@@ -13,7 +13,8 @@ The [hosted A2E build](docs/a2e.md) tests signed application delivery and
 startup. The full desktop still runs on Linux.
 
 [Build the renderer](#build-the-renderer) · [Linux desktop](#run-the-linux-development-build) ·
-[User and developer guide](docs/guide.md) · [Port status](docs/guide.md#port-status)
+[User and developer guide](docs/guide.md) · [Port status](docs/guide.md#port-status) ·
+[Support Execute Software on Ko-fi](https://ko-fi.com/execsoftware)
 
 ## Work in Antimatter
 
@@ -88,7 +89,8 @@ Shared history uses the primary profile. Named profiles stay separate.
 
 ## Contributing and license
 
-Read the [contribution guide](contributing.md) before submitting changes.
+Meet the [contributors](contributors.md) and read the
+[contribution guide](contributing.md) before submitting changes.
 Keep credentials, local profiles and model files outside Git. Antimatter
 Next is distributed under the [MIT License](license). See the
 [project notice](notice.md) for attribution and dependency details.
