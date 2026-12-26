@@ -14,12 +14,13 @@ read Remote-device-store, issue-remote-device, authenticate-remote-device, revok
 read Remote-pairing-error, pairing-error, protocol-safe-integer, parse-remote-pairing-exchange from antimatter.remote_pairing_protocol
 read random-remote-token from antimatter.remote_pairing_offers
 read member-of from antimatter.preferences
-read Local-chat from antimatter.local_chat
+read Local-chat, revoke-device-guidance from antimatter.local_chat
 read Provider-session from antimatter.local_provider
 read Remote-inference, make-remote-inference, begin-remote-inference, stop-remote-inference, advance-remote-inference, remote-inference-active
     from antimatter.remote_inference
 read json-field, json-text from antimatter.projects
-read read-remote-bootstrap, read-remote-transcript, remote-read-id, read-live-remote-event-scopes from antimatter.remote_readonly
+read read-remote-bootstrap, read-remote-transcript, remote-read-id, read-live-remote-event-scopes, publish-remote-steering from antimatter.remote_readonly
+read Remote-steering-session, make-remote-steering-session, forget-remote-steering from antimatter.remote_steering
 read apply-remote-thread-command, remote-thread-command-outcome, command-response from antimatter.remote_thread_commands
 read Remote-event-journal, make-remote-event-journal, append-remote-thread-event, remote-event-cursor, replay-device-remote-events,
     remote-replay-needs-scopes
@@ -54,13 +55,14 @@ public Remote-http-session begin record
     field epochs as array of Remote-event-epoch
     field waits as array of Remote-event-wait
     field journal as Remote-event-journal
+    field notes as Remote-steering-session
     field published-approvals as array of text
 end record
 
 public make-remote-http-session returns Remote-http-session begin paragraph
     give build Remote-http-session with state-root being "", host-version being "", desktop-chat being Option.None, providers being Option.None, trust-file being "",
         inference being (make-remote-inference with nothing), epochs being [], waits being [],
-        journal being (make-remote-event-journal with nothing), published-approvals being []
+        journal being (make-remote-event-journal with nothing), notes being (make-remote-steering-session with nothing), published-approvals being []
 end paragraph
 
 reply-json receives wire as engine, handle as number, verb as request-method, keeping as boolean,
@@ -120,11 +122,16 @@ public cancel-remote-http-device receives session as Remote-http-session, wire a
         when previous.id does not equal device-id then append previous to epochs end when
     end repeat
     set session.epochs to epochs
+    when session.desktop-chat.is-some with nothing then evaluate revoke-device-guidance with (session.desktop-chat.unwrap with nothing), device-id end when
+    evaluate forget-remote-steering with session.notes, device-id
     evaluate stop-remote-inference with session.inference, session.desktop-chat, device-id, session.journal
 end paragraph
 
 public advance-remote-http receives session as Remote-http-session, wire as engine, devices as Remote-device-store, wall as number, present as number returns nothing begin paragraph
     evaluate advance-remote-inference with session.inference, session.desktop-chat, session.state-root, devices.key, session.journal, wall
+    when session.desktop-chat.is-some with nothing and (the length of session.notes.views) is greater than 0 then
+        evaluate publish-remote-steering with session.notes, (session.desktop-chat.unwrap with nothing), session.journal, session.state-root, devices.key, wall
+    end when
     when (the length of session.waits) equals 0 then give nothing end when
     variable remaining as array of Remote-event-wait is []
     variable validated as Option of array of text is Option.None
@@ -254,10 +261,13 @@ read-reply receives session as Remote-http-session, wire as engine, delivery as 
         value stream is stream-entry.unwrap with nothing
         value paired-turns is remote-inference-active with session.inference, session.desktop-chat
         set response to read-remote-bootstrap with session.state-root, session.host-version, devices.offers, devices.key, device,
-            (remote-event-cursor with stream.epoch, (session.journal.sequence minus stream.baseline)), selected, session.desktop-chat, paired-turns
+            (remote-event-cursor with stream.epoch, (session.journal.sequence minus stream.baseline)), selected, session.desktop-chat, paired-turns, session.notes
     otherwise
         value id is nil.std.text::remove-prefix with route, "/v1/threads/"
-        when remote-read-id with id then set response to read-remote-transcript with session.state-root, devices.key, id, session.desktop-chat end when
+        when remote-read-id with id then
+            value caller is (text-value with (member-of with device, "id")).unwrap with nothing
+            set response to read-remote-transcript with session.state-root, devices.key, id, session.desktop-chat, caller, session.notes
+        end when
     end when
     when response.is-error with nothing then
         value failed is response.unwrap-error with nothing
@@ -335,7 +345,7 @@ public route-remote-http receives session as Remote-http-session, wire as engine
     end when
     when submit-command then
         value applied is apply-remote-thread-command with session.state-root, devices.offers.identity.host-id,
-            devices.key, public-device, request.body, wall, session.desktop-chat, session.inference, session.journal
+            devices.key, public-device, request.body, wall, session.desktop-chat, session.inference, session.journal, session.notes
         when applied.is-ok with nothing then
             value change is (applied.unwrap with nothing).change
             when change.is-some with nothing then

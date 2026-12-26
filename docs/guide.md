@@ -343,6 +343,11 @@ replies and can stop them. Run `python3 tests/remote_text_chat.py --package
 <bundle>`, `python3 tests/remote_turn_cancel.py --package <bundle>`, and
 `python3 tests/remote_steering.py --package <bundle>` to check live replies,
 restart recovery, Stop, and steering with disposable providers and paired devices.
+The Matrix fixture in `tests/fixtures/remote_steering_retention.matrix`
+checks the in-memory limits and expiry with a simulated clock. Compile it
+with the same standard library, NIL Web and backend include paths as the
+server, then run it with `nilinterpreter --no-ai`.
+
 Paired turns can read and search files and inspect Git in their confirmed
 conversation folder. Devices granted Approvals can also request file edits.
 The conversation's access setting and the device's grant determine whether an
@@ -659,6 +664,19 @@ you previously enabled it and the saved address is still available. Use **Turn o
 to disable Remote on future launches. The TLS host supports pairing exchanges,
 event cursors, and device revocation. The panel displays the endpoint and public
 device records.
+
+While a reply is streaming, a paired phone can queue a note for the next
+step. It can send that note immediately, cancel it, or withdraw it to edit
+the draft. The phone sees only notes it submitted. Desktop notes stay
+private, and a second phone cannot replace or control a pending note.
+Revoking a phone withdraws its pending instructions. Instructions already
+sent to the model cannot be recalled.
+
+The host keeps the phone's note text and delivery status in memory so the
+phone can recover an undelivered draft after Stop. For completed replies,
+the host keeps these notes for up to ten minutes, subject to a shared limit
+of 32 receipt groups and 4 MiB. Stopping the listener clears the notes. A phone paired again
+gets a new identity and cannot read the earlier pairing's notes.
 
 The host keeps applied Remote command receipts for up to seven days. A separate
 history retains up to 50,000 paired creation, rename, pin, model, delete, and Chat start
