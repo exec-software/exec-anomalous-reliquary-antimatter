@@ -24,13 +24,15 @@ read indexed-command-effect, remember-indexed-effect, encode-turn-effect, valid-
 read rooted-remote-project, remote-creation-root, remote-project-id, remote-read-id, remote-thread-summary from antimatter.remote_readonly
 read live-thread-root from antimatter.thread_workspace
 read Confirmed-root from antimatter.workspace
-read Local-chat, local-thread-busy, local-turn-id-busy, can-queue-local-steer, queue-remote-steer, local-tool-pending, decide-local-tool
+read Local-chat, local-thread-busy, local-turn-id-busy, can-queue-local-steer, can-control-remote-steer, control-remote-steer, local-tool-pending, decide-local-tool
     from antimatter.local_chat
+read Remote-steering-session, watch-remote-steering from antimatter.remote_steering
 read Remote-inference, Remote-turn-launch, locate-remote-turn-control, cancel-reserved-remote-turn from antimatter.remote_inference
 read Remote-event-journal, append-remote-steer-ack, append-remote-approval-resolution from antimatter.remote_event_journal
 
 constant command-body-limit as number is 262144
 constant steer-limit as number is 32768
+constant note-pattern is (nil.std.text::compile-pattern with "[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}").unwrap with nothing
 constant revision-pattern is (nil.std.text::compile-pattern with "0|[1-9][0-9]{0,15}").unwrap with nothing
 
 Remote-thread-command begin record
@@ -112,6 +114,10 @@ remote-turn-fields receives payload as `Value` returns Result of text, Remote-pa
         plus (json-field with "accessMode", (json-text with access)) plus "," plus (json-field with "content", (json-text with content)))
 end paragraph
 
+turn-control receives kind as text returns boolean begin paragraph
+    give kind equals "turn.cancel" or kind equals "turn.steer" or kind equals "turn.unsteer" or kind equals "approval.resolve"
+end paragraph
+
 parse-command receives body as text, wall as number returns Result of Remote-thread-command, Remote-pairing-error begin paragraph
     when (nil.std.text::byte-at with body, command-body-limit) is at least 0 then
         give Result.Error holding (pairing-error with "LIMIT_EXCEEDED", 413, "The request body is too large.")
@@ -132,7 +138,7 @@ parse-command receives body as text, wall as number returns Result of Remote-thr
     value operation-kind is member-text with node, "kind"
     when not (remote-read-id with id) or not (remote-read-id with workspace-id) or not (remote-read-id with project-id)
         or (shape-of with payload) does not equal "object" then give Result.Error holding (invalid with nothing) end when
-    when operation-kind equals "turn.cancel" or operation-kind equals "turn.steer" or operation-kind equals "approval.resolve" then
+    when turn-control with operation-kind then
         value request-id is nil.std.text::trim with (member-text with payload, "requestId")
         value expected is member-text with node, "expectedThreadRevision"
         when not (remote-read-id with request-id)
@@ -151,6 +157,23 @@ parse-command receives body as text, wall as number returns Result of Remote-thr
             end when
             set fields to fields plus "," plus (json-field with "note", (json-text with instruction)) plus ","
                 plus (json-field with "now", (when (immediate.unwrap with nothing) give "true" otherwise give "false" end when))
+            when (object-has with payload, "clientNoteId").unwrap-or with no then
+                value client-id is member-text with payload, "clientNoteId"
+                when (immediate.unwrap with nothing) or client-id does not equal id
+                    or not (((nil.std.text::full-match with note-pattern, client-id).unwrap-or with Option.None).is-some with nothing) then
+                    give Result.Error holding (invalid with nothing)
+                end when
+                set fields to fields plus "," plus (json-field with "clientNoteId", (json-text with client-id))
+            end when
+            when (object-has with payload, "guidanceId").unwrap-or with no then
+                value guidance-id is member-text with payload, "guidanceId"
+                when not (immediate.unwrap with nothing) or not (remote-read-id with guidance-id) then give Result.Error holding (invalid with nothing) end when
+                set fields to fields plus "," plus (json-field with "guidanceId", (json-text with guidance-id))
+            end when
+        otherwise when operation-kind equals "turn.unsteer" then
+            value guidance-id is member-text with payload, "guidanceId"
+            when not (remote-read-id with guidance-id) then give Result.Error holding (invalid with nothing) end when
+            set fields to fields plus "," plus (json-field with "guidanceId", (json-text with guidance-id))
         otherwise when operation-kind equals "approval.resolve" then
             value approval-id is nil.std.text::trim with (member-text with payload, "approvalId")
             value approved is bool-value with (member-of with payload, "approved")
@@ -648,7 +671,7 @@ end paragraph
 
 apply-turn-control receives state-root as text, project-key as text, device-id as text, command as Remote-thread-command,
     digest as text, snapshot as `Value`, history as Remote-receipt-history, receipts as array of `Value`, wall as number, desktop-chat as Option of Local-chat,
-    inference as Remote-inference, journal as Remote-event-journal, stop-overflow as boolean
+    inference as Remote-inference, journal as Remote-event-journal, notes as Remote-steering-session, stop-overflow as boolean
     returns Result of Remote-thread-command-result, Remote-pairing-error begin paragraph
     when (rooted-remote-project with state-root, snapshot, project-key, command.project-id).is-none with nothing then
         give Result.Error holding (pairing-error with "PROJECT_MISMATCH", 403, "This command belongs to an unavailable project.")
@@ -658,7 +681,8 @@ apply-turn-control receives state-root as text, project-key as text, device-id a
         command.project-id, device-id, request-id
     when reserved.is-error with nothing then
         value failure is reserved.unwrap-error with nothing
-        when failure.code does not equal "TURN_NOT_FOUND" or command.operation-kind does not equal "turn.cancel"
+        when failure.code does not equal "TURN_NOT_FOUND" or (command.operation-kind does not equal "turn.cancel"
+            and command.operation-kind does not equal "turn.unsteer" and command.operation-kind does not equal "turn.steer")
             or not (finished-paired-turn with state-root, project-key, command.project-id, device-id, request-id, receipts) then
             give Result.Error holding failure
         end when
@@ -676,14 +700,26 @@ apply-turn-control receives state-root as text, project-key as text, device-id a
     end when
     value target is reserved.unwrap with nothing
     value chat is desktop-chat.unwrap with nothing
-    value steering is command.operation-kind equals "turn.steer"
+    value removing is command.operation-kind equals "turn.unsteer"
+    value steering is command.operation-kind equals "turn.steer" or removing
     value deciding is command.operation-kind equals "approval.resolve"
     value approval-id is member-text with command.patch, "approvalId"
     when deciding and not (local-tool-pending with chat, target.scope.response-message-id, target.receipt, approval-id) then
         give Result.Error holding (pairing-error with "APPROVAL_NOT_FOUND", 404, "That approval is no longer pending.")
     end when
-    when steering and not (can-queue-local-steer with chat, target.scope.response-message-id, target.receipt) then
-        give Result.Error holding (pairing-error with "TURN_NOT_STEERABLE", 409, "That turn cannot accept a steering note.")
+    value instruction is nil.std.text::trim with (member-text with command.patch, "note")
+    value immediate is (bool-value with (member-of with command.patch, "now")).unwrap-or with no
+    value identity is member-text with command.patch, "clientNoteId"
+    value note-id is when identity equals "" give (member-text with command.patch, "guidanceId") otherwise give identity end when
+    value action is when removing give "cancel" otherwise when not immediate give "queue"
+        otherwise when note-id equals "" give "immediate" otherwise give "send" end when
+    when steering then
+        when not (can-queue-local-steer with chat, target.scope.response-message-id, target.receipt) then
+            give Result.Error holding (pairing-error with "TURN_NOT_STEERABLE", 409, "That turn cannot accept a steering note.")
+        end when
+        when not (can-control-remote-steer with chat, target.scope.response-message-id, target.receipt, device-id, note-id, action, instruction) then
+            give Result.Error holding (pairing-error with "STEER_CHANGED", 409, "That steering note is no longer available.")
+        end when
     end when
     value outcome is make-turn-outcome with command.id, request-id, wall
     value access-marker is when deciding give ("," plus (json-field with "capability", (json-text with "approvals")))
@@ -699,12 +735,11 @@ apply-turn-control receives state-root as text, project-key as text, device-id a
             when decide-local-tool with chat, target.scope.response-message-id, target.receipt, approval-id, approved then
                 evaluate append-remote-approval-resolution with journal, target.scope, device-id, approval-id, approved, wall
             end when
-        otherwise
-            value instruction is member-text with command.patch, "note"
-            value immediate is (bool-value with (member-of with command.patch, "now")).unwrap with nothing
-            when queue-remote-steer with chat, target.scope.response-message-id, target.receipt, instruction, immediate then
-                evaluate append-remote-steer-ack with journal, target.scope, device-id, command.id, wall
+        otherwise when control-remote-steer with chat, target.scope.response-message-id, target.receipt, device-id, note-id, action, instruction then
+            when identity does not equal "" then
+                evaluate watch-remote-steering with notes, device-id, target.scope, target.receipt, target.user-id, target.prompt-sha
             end when
+            when not removing then evaluate append-remote-steer-ack with journal, target.scope, device-id, command.id, wall end when
         end when
         give Result.Ok holding (build Remote-thread-command-result with replayed being no, outcome being outcome,
             change being Option.None, launch being Option.None)
@@ -725,7 +760,7 @@ end paragraph
 
 public apply-remote-thread-command receives state-root as text, host-id as text, project-key as text,
     device as `Value`, body as text, wall as number, desktop-chat as Option of Local-chat,
-    inference as Remote-inference, journal as Remote-event-journal returns Result of Remote-thread-command-result, Remote-pairing-error begin paragraph
+    inference as Remote-inference, journal as Remote-event-journal, notes as Remote-steering-session returns Result of Remote-thread-command-result, Remote-pairing-error begin paragraph
     value submitted is parse-command with body, wall
     when submitted.is-error with nothing then give Result.Error holding (submitted.unwrap-error with nothing) end when
     value command is submitted.unwrap with nothing
@@ -788,8 +823,8 @@ public apply-remote-thread-command receives state-root as text, host-id as text,
     when command.operation-kind equals "thread.create" then
         give apply-creation with state-root, project-key, device-id, command, digest, snapshot, history, receipts, wall
     end when
-    when command.operation-kind equals "turn.cancel" or command.operation-kind equals "turn.steer" or command.operation-kind equals "approval.resolve" then
-        give apply-turn-control with state-root, project-key, device-id, command, digest, snapshot, history, receipts, wall, desktop-chat, inference, journal, full
+    when turn-control with command.operation-kind then
+        give apply-turn-control with state-root, project-key, device-id, command, digest, snapshot, history, receipts, wall, desktop-chat, inference, journal, notes, full
     end when
     value thread is workspace-thread with state-root, command.thread-id
     when thread.is-error with nothing then give Result.Error holding (pairing-error with "NOT_FOUND", 404, "Conversation not found.") end when

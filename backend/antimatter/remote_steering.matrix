@@ -1,0 +1,133 @@
+book antimatter.remote_steering
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.text
+read Local-chat, remote-steering-version, remote-steering-json, owns-running-local-turn from antimatter.local_chat
+read Remote-turn-event-scope from antimatter.remote_event_journal
+read chat-member, chat-json-text from antimatter.chat_json
+read chat-steering-sha from antimatter.chat_steering_history
+
+!!! A reconnecting phone can reconcile its draft until these receipts expire
+!!! or the listener stops. No note text goes to the shared conversation store,
+!!! command receipts or event journal.
+constant terminal-limit as number is 32
+constant terminal-budget as number is 4194304
+constant terminal-ms as number is 600000
+
+public Remote-steering-view begin record
+    field device-id as text
+    field scope as Remote-turn-event-scope
+    field receipt as text
+    field user-id as text
+    field prompt-sha as text
+    field version as number
+    field encoded as text
+    field bytes as number
+    field finished as number
+end record
+
+public Remote-steering-session begin record
+    field views as array of Remote-steering-view
+    field next-expiry as number
+    field watching as boolean
+end record
+
+public make-remote-steering-session returns Remote-steering-session begin paragraph
+    give build Remote-steering-session with views being [], next-expiry being 0, watching being no
+end paragraph
+
+public forget-remote-steering receives notes as Remote-steering-session, device-id as text returns nothing begin paragraph
+    variable retained as array of Remote-steering-view is []
+    repeat for each display-row in notes.views
+        when display-row.device-id does not equal device-id then append display-row to retained end when
+    end repeat
+    set notes.views to retained
+end paragraph
+
+public watch-remote-steering receives notes as Remote-steering-session, device-id as text, scope as Remote-turn-event-scope,
+    receipt as text, user-id as text, prompt-sha as text returns nothing begin paragraph
+    repeat for each display-row in notes.views
+        when display-row.device-id equals device-id and display-row.receipt equals receipt then give nothing end when
+    end repeat
+    append (build Remote-steering-view with device-id being device-id, scope being scope, receipt being receipt,
+        user-id being user-id, prompt-sha being prompt-sha, version being 0, encoded being "[]", bytes being 2, finished being 0) to notes.views
+    set notes.watching to yes
+end paragraph
+
+!!! Active turns have their own limits. Bound completed receipts by age,
+!!! count and encoded size, independently of the event replay budget.
+prune-completed receives notes as Remote-steering-session, wall as number returns nothing begin paragraph
+    variable remaining as number is terminal-budget
+    variable count as number is 0
+    variable cursor is the length of notes.views
+    set notes.next-expiry to 0
+    repeat while cursor is greater than 0
+        set cursor to cursor minus 1
+        value display-row is notes.views at cursor
+        when display-row.finished equals 0 then continue repeating end when
+        value expires is display-row.finished plus terminal-ms
+        when wall is at least expires or count is at least terminal-limit or display-row.bytes is greater than remaining then
+            set display-row.encoded to "[]"
+            continue repeating
+        end when
+        set remaining to remaining minus display-row.bytes
+        set count to count plus 1
+        when notes.next-expiry equals 0 or expires is less than notes.next-expiry then set notes.next-expiry to expires end when
+    end repeat
+    variable retained as array of Remote-steering-view is []
+    repeat for each display-row in notes.views
+        when display-row.finished equals 0 or display-row.encoded does not equal "[]" then append display-row to retained end when
+    end repeat
+    set notes.views to retained
+end paragraph
+
+public refresh-remote-steering receives notes as Remote-steering-session, chat as Local-chat, wall as number
+    returns array of Remote-steering-view begin paragraph
+    variable changes as array of Remote-steering-view is []
+    variable due is notes.next-expiry is greater than 0 and wall is at least notes.next-expiry
+    when not notes.watching and not due then give changes end when
+    set notes.watching to no
+    repeat for each display-row in notes.views
+        when display-row.finished does not equal 0 then continue repeating end when
+        value response is display-row.scope.response-message-id
+        value version is remote-steering-version with chat, response, display-row.receipt
+        when version does not equal display-row.version then
+            set display-row.version to version
+            value encoded is remote-steering-json with chat, response, display-row.receipt, display-row.device-id
+            when encoded does not equal display-row.encoded then
+                set display-row.encoded to encoded
+                set display-row.bytes to the length of (nil.std.text::to-bytes with encoded)
+                append display-row to changes
+            end when
+        end when
+        when owns-running-local-turn with chat, response, display-row.receipt then
+            set notes.watching to yes
+        otherwise
+            set display-row.finished to wall
+            set due to yes
+        end when
+    end repeat
+    when due then evaluate prune-completed with notes, wall end when
+    give changes
+end paragraph
+
+member-text receives node as `Value`, name as text returns text begin paragraph
+    give (chat-json-text with (chat-member with node, name)).unwrap-or with ""
+end paragraph
+
+public owned-remote-steering receives notes as Remote-steering-session, device-id as text, project-id as text,
+    thread-id as text, response-id as text, user as `Value` returns text begin paragraph
+    variable cursor is the length of notes.views
+    repeat while cursor is greater than 0
+        set cursor to cursor minus 1
+        value display-row is notes.views at cursor
+        when display-row.device-id does not equal device-id or display-row.scope.project-id does not equal project-id
+            or display-row.scope.thread-id does not equal thread-id or display-row.scope.response-message-id does not equal response-id then continue repeating end when
+        when display-row.prompt-sha does not equal "" and display-row.user-id does not equal "" and (member-text with user, "role") equals "user"
+            and (member-text with user, "id") equals display-row.user-id and (chat-steering-sha with (member-text with user, "content")) equals display-row.prompt-sha then
+            give display-row.encoded
+        end when
+    end repeat
+    give "[]"
+end paragraph

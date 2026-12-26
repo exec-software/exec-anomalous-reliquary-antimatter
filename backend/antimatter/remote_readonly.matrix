@@ -18,7 +18,8 @@ read Confirmed-root, confirmed-default-workspace from antimatter.workspace
 read Remote-pairing-offers from antimatter.remote_pairing_offers
 read Local-chat, Desktop-live-reply, desktop-live-replies, desktop-turn-for from antimatter.local_chat
 read chat-steering-sha from antimatter.chat_steering_history
-read Remote-event-journal, append-remote-thread-event, remote-event-scope-key from antimatter.remote_event_journal
+read Remote-event-journal, append-remote-thread-event, remote-event-scope-key, append-remote-steering-change from antimatter.remote_event_journal
+read Remote-steering-session, owned-remote-steering, refresh-remote-steering from antimatter.remote_steering
 read project-remote-inference from antimatter.remote_progress
 read read-remote-project-history, current-remote-project-root, remember-visible-remote-roots from antimatter.remote_project_history
 
@@ -300,7 +301,25 @@ matching-live-reply receives replies as array of Desktop-live-reply, message-id 
     give Option.None
 end paragraph
 
-transcript-json receives conversation as Remote-conversation, state-root as text, chat as Option of Local-chat returns text begin paragraph
+public publish-remote-steering receives notes as Remote-steering-session, chat as Local-chat, journal as Remote-event-journal,
+    state-root as text, project-key as text, wall as number returns nothing begin paragraph
+    value changes is refresh-remote-steering with notes, chat, wall
+    when (the length of changes) equals 0 then give nothing end when
+    value available is load-projection with state-root, project-key
+    when available.is-error with nothing then give nothing end when
+    repeat for each display-row in changes
+        repeat for each candidate in (available.unwrap with nothing).conversations
+            when candidate.identifier equals display-row.scope.thread-id and candidate.project.id equals display-row.scope.project-id then
+                value summary is remote-thread-summary with candidate.thread, candidate.identifier, candidate.project.id
+                evaluate append-remote-steering-change with journal, display-row.scope, display-row.device-id, summary, wall
+                stop repeating
+            end when
+        end repeat
+    end repeat
+end paragraph
+
+transcript-json receives conversation as Remote-conversation, state-root as text, chat as Option of Local-chat,
+    device-id as text, notes as Remote-steering-session returns text begin paragraph
     value thread is conversation.thread
     value rows is (chat-json-items with (chat-member with thread, "messages"), 10000).unwrap with nothing
     value live is when chat.is-some with nothing
@@ -343,6 +362,12 @@ transcript-json receives conversation as Remote-conversation, state-root as text
             (json-field with "failed", (json-flag with failed)),
             (json-field with "attachments", (attachments-json with message)),
             (json-field with "tools", (tools-json with metadata, approval, live-match))]
+        !!! Desktop typedGuidance is private. Only read the caller's live session.
+        when role equals "assistant" and offset is greater than 0 and (the length of notes.views) is greater than 0 then
+            value prior is (rows.get with (offset minus 1)).unwrap with nothing
+            value device-notes is owned-remote-steering with notes, device-id, conversation.project.id, conversation.identifier, message-id, prior
+            when device-notes does not equal "[]" then append (json-field with "typedGuidance", device-notes) to fields end when
+        end when
         value provider-id is member-text with thread, "providerId"
         value model-id is member-text with metadata, "modelId"
         when provider-id does not equal "" and model-id does not equal "" then
@@ -416,11 +441,11 @@ checked-response receives encoded as text returns Result of text, text begin par
 end paragraph
 
 public read-remote-transcript receives state-root as text, project-key as text, identifier as text,
-    desktop-chat as Option of Local-chat returns Result of text, text begin paragraph
+    desktop-chat as Option of Local-chat, device-id as text, notes as Remote-steering-session returns Result of text, text begin paragraph
     value available is load-projection with state-root, project-key
     when available.is-error with nothing then give Result.Error holding (available.unwrap-error with nothing) end when
     repeat for each conversation in (available.unwrap with nothing).conversations
-        when conversation.identifier equals identifier then give checked-response with (transcript-json with conversation, state-root, desktop-chat) end when
+        when conversation.identifier equals identifier then give checked-response with (transcript-json with conversation, state-root, desktop-chat, device-id, notes) end when
     end repeat
     give Result.Ok holding ""
 end paragraph
@@ -444,7 +469,7 @@ end paragraph
 
 public read-remote-bootstrap receives state-root as text, host-version as text, offers as Remote-pairing-offers,
     project-key as text, device as `Value`, cursor as text, selected-id as text, desktop-chat as Option of Local-chat,
-    paired as array of Remote-active-turn-view returns Result of text, text begin paragraph
+    paired as array of Remote-active-turn-view, notes as Remote-steering-session returns Result of text, text begin paragraph
     value available is load-projection with state-root, project-key
     when available.is-error with nothing then give Result.Error holding (available.unwrap-error with nothing) end when
     value projection is available.unwrap with nothing
@@ -525,12 +550,15 @@ public read-remote-bootstrap receives state-root as text, host-version as text, 
             append (encode-object with turn-fields) to active-turns
         end when
         append (encode-object with summary) to summaries
-        when conversation.identifier equals selected then set selected-thread to transcript-json with conversation, state-root, desktop-chat end when
+        when conversation.identifier equals selected then
+            set selected-thread to transcript-json with conversation, state-root, desktop-chat, (member-text with device, "id"), notes
+        end when
     end repeat
     value encoded-projects is when default-project equals "" give "[]"
         otherwise when (the length of projects) equals 0 give ("[" plus default-project plus "]")
         otherwise give ("[" plus default-project plus "," plus (nil.std.text::join with (nil.std.collections::vec-from with projects), ",") plus "]") end when
     variable fields as array of text is [(json-field with "protocolVersion", "1"), (json-field with "hostVersion", (json-text with host-version)),
+        (json-field with "supportsSteeringControls", "true"),
         (json-field with "host", workspace), (json-field with "workspace", workspace),
         (json-field with "capabilities", capabilities), (json-field with "revision", (json-text with (projection.revision becomes text))),
         (json-field with "projects", encoded-projects), (json-field with "models", (catalog-json with state-root)),
