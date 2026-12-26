@@ -17,48 +17,16 @@ if [ ! -f "$interpreter" ] && [ -z "${NIL_INTERPRETER:-}" ]; then interpreter="$
 if [ ! -f "$builder" ] && [ -z "${NIL_BUILDER:-}" ]; then builder="$sdk/bin/nilbuild"; fi
 stdlib=${NIL_STD:-"$sdk/nilstd"}
 if [ -z "${NIL_STD:-}" ] && [ "$sdk" = "$root/build/nil-sdk" ]; then stdlib="$root/build/deps/nil/nilstd/src"; fi
-if [ -z "${NIL_STD:-}" ] && [ -d "$stdlib/src" ]; then stdlib="$stdlib/src"; fi
+if [ -d "$stdlib/src" ]; then stdlib="$stdlib/src"; fi
 
 for executable in "$compiler" "$interpreter"; do
     if [ ! -f "$executable" ] || [ ! -x "$executable" ]; then
-        printf 'NIL executable unavailable at %s\n' "$executable" >&2
+        printf 'NIL executable unavailable at %s. Check NIL_SDK and binary overrides.\n' "$executable" >&2
         exit 1
     fi
 done
-if [ ! -f "$nil_web/src/nilweb/http/client.matrix" ] || [ ! -f "$nil_web/src/nilweb/http/response_framing.matrix" ] ||
-   [ ! -f "$nil_web/src/nilweb/http/sse.matrix" ] ||
-   ! grep -q 'public start-https-client' "$nil_web/src/nilweb/http/client.matrix"; then
-    printf 'Set NIL_WEB_ROOT to the pinned nil-web checkout with the verified HTTPS client. See readme.md.\n' >&2
-    exit 1
-fi
-if [ ! -f "$stdlib/net/socket.ny" ] || ! grep -q 'pub fn resolve_async' "$stdlib/net/socket.ny" ||
-   ! grep -q 'pub fn begin_tls' "$stdlib/net/socket.ny" || [ ! -f "$stdlib/security/keyring.ny" ] ||
-   ! grep -q 'pub fn replace_verified_rooted_snapshot' "$stdlib/io/file.ny" ||
-   ! grep -q 'pub fn is_executable' "$stdlib/io/file.ny" ||
-   ! grep -q 'pub fn create_verified_rooted_tree' "$stdlib/io/file.ny" ||
-   ! grep -q 'pub fn create_verified_rooted_file' "$stdlib/io/file.ny" ||
-   ! grep -q 'pub fn probe_verified_rooted_path' "$stdlib/io/file.ny" ||
-   ! grep -q 'pub fn remove_verified_rooted_entry' "$stdlib/io/file.ny" ||
-   ! grep -q 'pub fn read_verified_rooted_snapshot_with_permissions' "$stdlib/io/file.ny" ||
-   ! grep -qs 'pub fn start_duplex_verified' "$stdlib/process/process.ny" ||
-   ! grep -qs 'pub fn start_detached_verified' "$stdlib/process/process.ny" ||
-   ! grep -qs 'pub fn start_background_verified' "$stdlib/process/process.ny" ||
-   ! grep -q 'pub fn to_bytes' "$stdlib/text/string_utils.ny" ||
-   ! grep -qs 'pub fn prefix_utf16' "$stdlib/text/string_utils.ny" ||
-   ! grep -qs 'pub fn decode_base64_bytes' "$stdlib/security/base64.ny" ||
-   ! grep -qs 'pub fn listen_private_unix' "$stdlib/net/socket.ny" ||
-   ! grep -qs 'pub fn format_utc_iso8601' "$stdlib/datetime/std_time.ny" ||
-   ! grep -qs 'pub fn array_items' "$stdlib/nildata/nildata.ny" ||
-   ! grep -qs 'pub fn read_regular_stream' "$stdlib/io/file.ny" ||
-   ! grep -qs 'pub fn directory_names' "$stdlib/io/file.ny" ||
-   ! grep -qs 'pub fn filesystem_space' "$stdlib/io/file.ny" ||
-   ! grep -qs 'pub fn read_symbolic_link' "$stdlib/io/file.ny" ||
-   ! grep -qs 'pub fn decode_utf8' "$stdlib/text/string_utils.ny" ||
-   ! grep -qs 'pub fn inspect_png_jpeg' "$stdlib/image/raster.ny" ||
-   ! grep -qs 'pub fn parse_iso8601_timestamp' "$stdlib/datetime/std_time.ny"; then
-    printf 'Use the pinned NIL interpreter and standard library for Antimatter. See readme.md.\n' >&2
-    exit 1
-fi
+. "$root/scripts/sdk-preflight.sh"
+antimatter_check_sdk_sources "$stdlib" "$nil_web"
 
 ANTIMATTER_RENDERER_DIR=${ANTIMATTER_RENDERER_DIR:-"$root/dist"}
 antimatter_instance_profile

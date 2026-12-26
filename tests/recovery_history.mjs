@@ -3,6 +3,20 @@ import { test } from 'node:test';
 import { prepareRecoveryHistory, recoveryCheckpoint, recoveryCheckpointText } from '../renderer/src/lib/recoveryHistory.ts';
 import { buildGuidanceTranscriptParts } from '../renderer/src/lib/conversationGuidance.ts';
 import { mergeHostThread, settleRestoredMessage } from '../renderer/src/lib/conversationSync.ts';
+import { sanitizeConversationRequest, visibleRequestMessages } from '../src/api/requestMessages.ts';
+
+test('Particle interruptions preserve partial text and omit empty assistant rows from later model requests', () => {
+  const visible = [
+    { id: 'question', role: 'user', content: 'Please continue' },
+    { id: 'empty', role: 'assistant', content: '', meta: { interrupted: true, sourceName: 'Particle' } },
+    { id: 'partial', role: 'assistant', content: 'So far', meta: { interrupted: true, sourceName: 'Particle' } },
+  ];
+  const projected = visibleRequestMessages(visible);
+  assert.deepEqual(projected.map(({ id }) => id), ['question', 'partial']);
+  const cached = visible.map(({ meta, ...message }) => message);
+  assert.deepEqual(sanitizeConversationRequest(cached, visible), [cached[0], cached[2]]);
+  assert.equal(visible[1].meta.interrupted, true);
+});
 
 test('recover through an inclusive checkpoint with fresh identities and visible prose', () => {
   const messages = [

@@ -36,8 +36,14 @@ a release or change the daily installation.
   the five diagnostic exits, pattern validation and NILData replies against
   the release SDK. Preserve the separate Linux state and WebView probes
   and their four additional diagnostic matches. Verify the signed
-  desktop clock grant and separate server wall time. Connect a successful
-  private loopback listener to the guest's WebView navigation request.
+  desktop and listener clock grants and separate server wall time.
+  Keep the desktop smoke through setup and exit 0 working without the Linux
+  NIL interpreter. The v4 startup probe reaches the first verified listing
+  of the private download directory. Advance it to accepting HTTP requests
+  and connect the guest server to WebKit. Keep comparing `setup:get`,
+  `surface:get`, `surface:open-layout` and `user:get` against the Linux
+  server in the paired desktop probe.
+  Verify the setup wizard and Lambda desktop separately from the page check.
   Exercise task-bound filesystem, process and network effects and show
   specific failures for unsupported services.
 - Run the real renderer, input and workspace workflow in a booted Anomalous

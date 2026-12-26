@@ -2,12 +2,29 @@
 
 ## What Particle sends, and where
 
-What you type, to the host and port in `~/.antimatter/particle.nildata`, and
-nowhere else. There are no accounts, no API keys, no telemetry, and no second
-destination.
+Particle sends the prompt and any configured system instructions to the model
+endpoint shown by `particle doctor`. When you continue a shared chat, the
+request includes its visible user and assistant text. Desktop tool arguments,
+tool results, attachments, drafts and workspace settings stay on the desktop.
+Check the model address before continuing a sensitive chat.
 
-`particle doctor` prints that address. If it is not the one you expect, the
-settings file is the only place it can have come from.
+When connected to the primary desktop, Particle also sends interactive
+turns, interruption status and the selected model name to its local history
+service. Paired devices with access to the workspace can see saved turns.
+`particle ask` bypasses history.
+
+## Local desktop connection
+
+Particle reads `particle-history.json` from the primary desktop's private
+profile. It requires a mode-0700 directory and an owner-only, singly linked
+regular file with mode 0600. It checks the directory identity and limits the
+read to 4096 bytes. Keep the profile and its parent directories under your
+control. Only set `ANTIMATTER_STATE_DIR` to a trusted absolute path.
+
+The descriptor supplies a local port and a temporary credential. Particle
+uses it only for history requests to the numeric IPv4 loopback address.
+Use different ports for history and the model. Named desktop profiles
+including A2E do not participate in sharing.
 
 ## The settings file
 
@@ -16,9 +33,9 @@ variable, imports code or interpolates — it is read, not run. This matters
 because a settings file is the artifact most likely to have arrived from
 somewhere else, and a format that can execute is one that eventually will.
 
-Particle reads `~/.antimatter/particle.nildata`. It never reads or writes
-Antimatter's own configuration, and `particle settings` will not overwrite a
-settings file that exists.
+Particle reads `~/.antimatter/particle.nildata` or the file in the directory
+selected by `ANTIMATTER_HOME`. The `particle settings` command preserves any
+existing settings file.
 
 ## Transport
 

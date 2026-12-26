@@ -12,7 +12,7 @@ SCREEN = (2464, 920)
 
 
 class ComparisonScreen:
-    def __init__(self):
+    def __init__(self, *, guest=None):
         import gi
         gi.require_version("Gtk", "3.0")
         from gi.repository import Gtk, Gdk
@@ -26,8 +26,13 @@ class ComparisonScreen:
         Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         board = Gtk.Fixed()
         self.background.add(board)
-        for x, (title, note) in zip(WINDOWS, (("Linux ELF", "Mainline reference"),
-                                              ("A2E", "Signed Reliquary  /  Linux-hosted UI"))):
+        self.guest = guest
+        right = {
+            None: ("A2E", "Signed Reliquary  /  Linux-hosted UI"),
+            "smoke": ("A2E guest", "Signed desktop  /  Setup-only HTTP controller"),
+            "paired": ("A2E guest", "Signed desktop  /  Linux-hosted server"),
+        }[guest]
+        for x, (title, note) in zip(WINDOWS, (("Linux ELF", "Mainline reference"), right)):
             label = Gtk.Label()
             label.set_markup(f'{title}    <span size="15000" weight="normal" foreground="#a6b7cb">{note}</span>')
             board.put(label, x, 30)
@@ -53,13 +58,17 @@ class ComparisonScreen:
         actual = dict(line.split("=", 1) for line in geometry.splitlines())
         assert tuple(int(actual[k]) for k in ("X", "Y", "WIDTH", "HEIGHT")) == (WINDOWS[index], TOP, WIDTH, HEIGHT)
 
-    def capture(self, output, image_digest):
-        # Read both windows at once, excluding the labels from pixel counts.
-        # The app includes a live clock, so differences are evidence, not a pass threshold.
-        self.settle(3.5)
+    def frame(self):
         root = self.gdk.get_default_root_window()
         assert (root.get_width(), root.get_height()) == SCREEN
-        frame = self.gdk.pixbuf_get_from_window(root, 0, 0, *SCREEN)
+        return self.gdk.pixbuf_get_from_window(root, 0, 0, *SCREEN)
+
+    def capture(self, output, image_digest, frame=None):
+        # Read both windows at once, excluding the labels from pixel counts.
+        # The app includes a live clock, so differences are evidence, not a pass threshold.
+        if frame is None:
+            self.settle(3.5)
+            frame = self.frame()
         assert frame.get_n_channels() == 3
         stride, raw = frame.get_rowstride(), frame.get_pixels()
 
@@ -70,12 +79,21 @@ class ComparisonScreen:
         assert len(left) == len(right) == WIDTH * HEIGHT * 3
         different = sum(left[i:i+3] != right[i:i+3] for i in range(0, len(left), 3))
         delta = max(abs(a-b) for a, b in zip(left, right))
+        scope = {
+            None: "First-run setup on one private X11 display with a Linux-hosted A2E UI",
+            "smoke": ("Running Linux reference beside the last visible ANPG desktop smoke frame. "
+                      "The guest uses a restricted Linux HTTP controller."),
+            "paired": ("Running Linux reference beside the last visible ANPG desktop frame. "
+                       "The signed server edition runs on the Linux NIL interpreter over private loopback."),
+        }[self.guest]
         result = {
-            "scope": "First-run setup on one private X11 display with a Linux-hosted A2E UI",
+            "scope": scope,
             "screenshot": output.name, "reliquary_sha256": image_digest,
             "linux_x": WINDOWS[0], "a2e_x": WINDOWS[1], "y": TOP,
             "width": WIDTH, "height": HEIGHT, "pixel_format": "RGB8",
             "linux_pixel_sha256": sha256(left).hexdigest(), "a2e_pixel_sha256": sha256(right).hexdigest(),
+            "linux_uniform_frame": left == left[:3] * (WIDTH * HEIGHT),
+            "a2e_uniform_frame": right == right[:3] * (WIDTH * HEIGHT),
             "total_pixels": WIDTH * HEIGHT, "different_pixels": different, "max_channel_delta": delta,
         }
         success, image = frame.save_to_bufferv("png", [], [])
@@ -86,3 +104,5 @@ class ComparisonScreen:
             json.dump(result, stream, indent=2)
             stream.write("\n")
         print(f"{different} of {WIDTH * HEIGHT} pixels differ. Largest RGB channel difference is {delta}.")
+        if result["linux_uniform_frame"] or result["a2e_uniform_frame"]:
+            print("A window contains only one color. Check whether the application finished painting.")

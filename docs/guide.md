@@ -80,8 +80,29 @@ and `ANTIMATTER_PORT` take precedence. Choose another port if two names collide.
   mesh in the inspector to edit it. Setup updates the storage totals and
   license list when the optional texture pass changes. This build has no
   installer or inference runner for local 3D generation.
-- The separate [Particle terminal client](../particle/README.md) builds from
-  its own source directory.
+- The [Particle terminal client](../particle/README.md) shares chat history
+  with the primary desktop. Named profiles and hosted A2E sessions stay
+  separate.
+
+### Continue desktop Chat from Particle
+
+Build Particle in its own directory and keep the primary desktop open.
+Use `particle chats` to list chats and `particle resume <id>` to continue
+one. The terminal uses its configured model. Check `particle doctor` before
+sending a sensitive conversation. Only the visible user and assistant text
+goes into the resumed prompt. Tools, attachments, private drafts and
+workspace permissions stay on the desktop.
+
+If two clients edit the same chat, Particle keeps the unsaved reply in
+the terminal. Use `/sync` to retry or `/save <path>` to export the text.
+For a one-off prompt that stays outside shared history, use `particle ask`.
+
+Run the real terminal and desktop against a local model fixture with
+`dbus-run-session -- xvfb-run -a python3 tests/particle_history.py --package artifacts/current/linux --particle particle/build/particle`.
+Use `python3 tests/particle_large_turn.py --package artifacts/current/linux`
+to check the 8 MiB body limit. With the disposable keyring dependencies
+installed, `python3 tests/particle_remote.py --package artifacts/current/linux`
+also checks active phone turns and project visibility.
 
 Run `python3 tests/lambda_desktop.py /path/to/antimatter-next --sdk /path/to/sdk --chrome /path/to/chrome`
 to check interface changes, draft and stream continuity, profile persistence,
@@ -113,8 +134,9 @@ They check the reply text in the transcript after reloading either interface.
 and desktop checks on each. A2E runs the signed server and desktop entry
 points through initialization and compares their diagnostic exits against
 Linux. Disposable Linux probes exercise private state, real lock contention
-and WebView creation through the guest. The full UI still uses the Linux
-NIL VM and WebView after a guest check of the desktop URL.
+and WebView navigation through the guest. The paired probe runs the signed
+guest desktop with a Linux-hosted server. Normal hosted sessions use the
+Linux NIL interpreter for both programs after a guest check of the URL.
 
 ## Run the standalone ELF build
 
@@ -191,28 +213,41 @@ required API. Use compatible development builds for desktop qualification.
 | Input | Required capabilities |
 | --- | --- |
 | [NIL Framework](https://github.com/exec-software/exec-nil-framework) | Djinn needs a built compiler, the process runner with `run_wait`, bounded I/O and pattern support. The desktop needs a matching compiler, interpreter and standard library with verified rooted file operations including `read_versioned_rooted_snapshot`. |
-| [NIL Web](https://github.com/exec-software/exec-nil-framework-web) | The HTTP client and server must support request limits per route and verified HTTPS. |
-| [NIL WebView](https://github.com/exec-software/exec-nil-framework-webview) | Build the GTK provider, text opener and preview inspection library together. |
+| [NIL Web](https://github.com/exec-software/exec-nil-framework-web) | The HTTP client needs verified HTTPS. The server needs `allow-large-post` for exact paths and `allow-large-post-segment` for a single identifier between fixed path components. |
+| [NIL WebView](https://github.com/exec-software/exec-nil-framework-webview) | Build the GTK provider and `nilwebview-open-text` together. Include the WebKit extension for preview inspection. |
 
-For a Linux development workstation, set the following variables to absolute
-paths. The example assumes sibling source trees with an out-of-tree build
-named `build` in each. Set `DJINN_SDK` separately when using a different
-compiler to bootstrap Djinn. Build the native dependencies with
-`CMAKE_SKIP_RPATH=ON`. Export `DJINN_SDK` in the shell before setup. Keep the other overrides
-in the environment or the ignored `build/djinn.paths` file.
+Export `DJINN_SDK` before setup. It selects a built framework tree or a
+flat SDK for the build tool. The public
+[process branch](https://github.com/exec-software/exec-nil-framework/tree/68c2b8e64e30364f0b854eb218a0953d0ed1592b)
+has the declarations Djinn checks, but it lacks the application's versioned
+file operations. Point `NIL_SDK` and `NIL_STD` at the matching runtime and
+standard library from a compatible application build.
+
+The example uses sibling source trees with out-of-tree builds named `build`.
+Here `nil-app` is the application framework checkout. Both SDKs may share
+one checkout if it supports all the required APIs. Configure native builds
+with `CMAKE_SKIP_RPATH=ON`.
 
 ```sh
 export DJINN_SDK="$(cd ../exec-nil-framework && pwd)"
-export NIL_SDK="$DJINN_SDK/build"
-export NIL_STD="$DJINN_SDK/nilstd/src"
+export NIL_SDK="$(cd ../nil-app/build && pwd)"
+export NIL_STD="$(cd ../nil-app/nilstd/src && pwd)"
 export NIL_WEB_ROOT="$(cd ../exec-nil-framework-web && pwd)"
 export NIL_WEBVIEW_ROOT="$(cd ../exec-nil-framework-webview && pwd)"
 export NILWEBVIEW_PROVIDER="$NIL_WEBVIEW_ROOT/build/native/libnilwebview.so"
+./scripts/package-elf.sh --check-sdk
 ./setup.sh
 .execute/djinn.an inspect
 .execute/djinn.an build linux
 ./artifacts/current/linux/antimatter
 ```
+
+`--check-sdk` checks paths and source declarations without compiling or
+creating a package. It reports which setting and API need attention. The
+Linux build verifies the native ABI and compiles both programs. Browser
+development runs the same server checks without requiring WebView.
+Direct script invocations read the environment. Djinn's build driver can
+also load application overrides from the ignored `build/djinn.paths` file.
 
 Djinn runs the secret audit before dispatching a build. Use the explicit
 `linux` target for a standalone package. The default `both` target also

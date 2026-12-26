@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Exercise the SDK checks without a compiler, a renderer or a user profile."""
+
+import os
+from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
+
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+NIL = {
+    "io/file.ny": (
+        "read_versioned_rooted_snapshot replace_verified_rooted_snapshot is_executable "
+        "create_verified_rooted_tree create_verified_rooted_file probe_verified_rooted_path "
+        "remove_verified_rooted_entry read_verified_rooted_snapshot_with_permissions "
+        "read_regular_stream directory_names filesystem_space read_symbolic_link"
+    ),
+    "net/socket.ny": "resolve_async begin_tls listen_private_unix",
+    "security/keyring.ny": "",
+    "security/base64.ny": "decode_base64_bytes",
+    "process/process.ny": "start_duplex_verified start_detached_verified start_background_verified",
+    "text/string_utils.ny": "to_bytes prefix_utf16 decode_utf8",
+    "datetime/std_time.ny": "format_utc_iso8601 parse_iso8601_timestamp",
+    "nildata/nildata.ny": "array_items",
+    "image/raster.ny": "inspect_png_jpeg",
+}
+
+
+def write(path, content="", executable=False):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content)
+    if executable:
+        path.chmod(0o700)
+
+
+def check(root):
+    sdk, web, view = root / "NIL runtime", root / "Web", root / "WebView"
+    std = sdk / "nilstd/src"
+    for path, functions in NIL.items():
+        write(std / path, "".join(f"pub fn {name}()\n" for name in functions.split()))
+    for tool in ("nilcompiler", "nilinterpreter", "nilbuild"):
+        write(sdk / "bin" / tool, "#!/bin/sh\nexit 99\n", executable=True)
+    write(sdk / "LICENSE")
+    http = web / "src/nilweb/http"
+    write(http / "client.matrix", "".join(f"public start-https-client{suffix} receives host as text\n"
+                                          for suffix in ("", "-bounded", "-at-addresses")))
+    write(http / "response_framing.matrix")
+    write(http / "sse.matrix")
+    engine = web / "src/nilweb/server/engine.matrix"
+    fixed = "public allow-large-post receives server as engine\n"
+    segmented = "public allow-large-post-segment receives server as engine\n"
+    write(engine, fixed + segmented)
+    for module in ("folder", "window_control", "preview", "tray"):
+        write(view / f"src/nilwebview/{module}.matrix")
+    write(view / "build/native/libnilwebview.so")
+    write(view / "build/native/nilwebview-open-text", "#!/bin/sh\nexit 99\n", executable=True)
+    env = dict(PATH=os.environ["PATH"], HOME=str(root), NIL_SDK=str(sdk),
+               NIL_WEB_ROOT=str(web), NIL_WEBVIEW_ROOT=str(view))
+
+    def run(script, *args, success=False):
+        result = subprocess.run([SCRIPTS / script, *args], cwd=root, env=env,
+                                capture_output=True, text=True, timeout=10)
+        assert result.returncode == (0 if success else 1), result
+        return result.stderr
+
+    run("package-elf.sh", "--check-sdk", success=True)
+    # The flat SDK convention and explicit source roots are also supported.
+    for tool in (sdk / "bin").iterdir():
+        tool.rename(sdk / tool.name)
+    env["NIL_STD"] = str(std.parent)
+    run("package-elf.sh", "--check-sdk", success=True)
+    write(engine, fixed)
+    assert "NIL_WEB_ROOT lacks allow-large-post-segment " in run("package-elf.sh", "--check-sdk")
+    write(engine, fixed + segmented)
+    (view / "src/nilwebview/tray.matrix").unlink()
+    assert "NIL_WEBVIEW_ROOT" in run("package-elf.sh", "--check-sdk")
+
+    # Prefix matches and comments must not satisfy missing declarations.
+    io = std / "io/file.ny"
+    write(io, io.read_text().replace("read_versioned_rooted_snapshot(", "read_versioned_rooted_snapshot_other("))
+    write(engine, "!!! " + fixed + segmented)
+    for script, args in (("serve.sh", []), ("package-elf.sh", ["--check-sdk"])):
+        error = run(script, *args)
+        assert "NIL_STD lacks read_versioned_rooted_snapshot " in error, error
+        assert "NIL_WEB_ROOT lacks allow-large-post " in error, error
+        assert ("NIL_WEBVIEW_ROOT" in error) == (script == "package-elf.sh"), error
+
+
+if __name__ == "__main__":
+    with TemporaryDirectory(prefix="antimatter-sdk-") as directory:
+        check(Path(directory))
+    print("SDK layouts, missing API diagnostics and browser isolation passed.")

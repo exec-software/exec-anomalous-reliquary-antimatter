@@ -82,8 +82,9 @@ python3 tests/elf_package.py --package artifacts/current/linux
 
 The [desktop checks](docs/guide.md#check-desktop-chat) use disposable
 profiles and local providers. See [Dimension integration](docs/dimension.md)
-for storage and packaging details. The [Particle terminal client](particle/README.md)
-has its own build instructions.
+for storage and packaging details. You can [build Particle](particle/README.md)
+and [continue a desktop chat in the terminal](docs/guide.md#continue-desktop-chat-from-particle).
+Shared history uses the primary profile. Named profiles stay separate.
 
 ## Contributing and license
 

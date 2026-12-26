@@ -130,7 +130,7 @@ def require_port_closed(port):
 
 
 @contextmanager
-def packaged_server(bundle, cwd, env, *, use_fixture_exchange=False, abrupt_shutdown=False):
+def packaged_server(bundle, cwd, env, *, use_fixture_exchange=False, abrupt_shutdown=False, startup_timeout=30):
     port = unused_port()
     token = secrets.token_hex(16)
     env = env | {"ANTIMATTER_PORT": str(port), "ANTIMATTER_READY_TOKEN": token}
@@ -143,7 +143,7 @@ def packaged_server(bundle, cwd, env, *, use_fixture_exchange=False, abrupt_shut
         env = env | {"ANTIMATTER_RENDERER_DIR": str(program / "renderer")}
         command = [bundle / "bin/nilinterpreter", "--no-ai", "--memory-mode=safe", program / "server.nil"]
     with launch(command, cwd, env) as (process, _):
-        deadline = time.monotonic() + 30
+        deadline = time.monotonic() + startup_timeout
         while time.monotonic() < deadline:
             assert process.poll() is None, f"Packaged server exited during startup: {process.returncode}"
             try:
@@ -168,7 +168,7 @@ def packaged_server(bundle, cwd, env, *, use_fixture_exchange=False, abrupt_shut
             require_port_closed(port)
 
 
-def check_server(bundle, renderer, cwd, env, workspace):
+def check_server(bundle, renderer, cwd, env, workspace, *, startup_timeout=30):
     workspace.mkdir()
     path = workspace / "note.txt"
     initial = "Original résumé ☀\r\n"
@@ -178,7 +178,7 @@ def check_server(bundle, renderer, cwd, env, workspace):
     root = str(workspace)
     thread = "elf-package-test"
 
-    with packaged_server(bundle, cwd, env) as port:
+    with packaged_server(bundle, cwd, env, startup_timeout=startup_timeout) as port:
         assert request(port, "GET", "/") == (200, (renderer / "index.html").read_bytes())
         assets = sorted((renderer / "assets").glob("*.js"))
         assert assets, "Packaged renderer has no JavaScript assets"
@@ -207,7 +207,7 @@ def check_server(bundle, renderer, cwd, env, workspace):
         assert path.read_bytes() == updated.encode()
         assert stat.S_IMODE(path.stat().st_mode) == 0o640
 
-    with packaged_server(bundle, cwd, env) as port:
+    with packaged_server(bundle, cwd, env, startup_timeout=startup_timeout) as port:
         assert bridge(port, "setup:get")["showOnStartup"] is False
         assert bridge(port, "conversations:load")["activeThreadId"] == thread
         assert bridge(port, "mcp:workspaceState", thread) == {

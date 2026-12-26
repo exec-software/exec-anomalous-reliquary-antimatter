@@ -11,7 +11,8 @@ use the same WebView and the same optional vendor payloads.
 
 ## Build the pair
 
-The additional A2E development checkout must contain `a2e/package.py`,
+The additional A2E development checkout must support `a2e.linux.probe.v4`
+and contain `a2e/package.py`, `a2e/probe_hosted.py`,
 `native/probe_webview.cpp`, `tests/verify_profile.sh` and
 `tests/check_native.py`. A checkout without these files cannot assemble
 the hosted edition. Use `.execute/djinn.an build linux` for the standalone
@@ -25,7 +26,9 @@ checkouts of `exec-nil-framework` with a built compiler for Djinn,
 independent verification. Override their locations with `DJINN_SDK`,
 `A2E_ROOT` and `ANOMALOUS_ROOT`. A2E needs x86-64 Linux, Python 3.10+ with `cryptography`, a C11
 compiler, GNU binutils, OpenSSL development files, liblz4.so.1 and a Rust
-compiler with edition 2024 support.
+compiler with edition 2024 support. The loopback checks in `build compare`
+require Python 3.12+, Linux user and network namespaces, procfs, util-linux
+`unshare` with `--keep-caps` and iproute2.
 
 Run these commands in the application checkout.
 
@@ -144,8 +147,9 @@ hosted UI use `./a2e run antimatter-next.re`.
 
 From the A2E bundle, explicitly select a temporary Linux service fixture.
 The paired build uses the matching NIL SDK source tree and a C++17
-compiler for the WebView adapter. The probe runs the signed program's
-own entry point without starting the Linux NIL interpreter.
+compiler for the WebView adapter. The guest runs the signed program's
+own entry point. The `desktop paired` scenario also launches a Linux
+NIL interpreter for the server.
 
 ```sh
 ./a2e probe antimatter-next.re server shared
@@ -153,8 +157,12 @@ own entry point without starting the Linux NIL interpreter.
 ./a2e probe antimatter-next.re server occupied
 ./a2e probe antimatter-next.re server fresh
 ./a2e probe antimatter-next.re server private
+./a2e probe antimatter-next.re server listener
+./a2e probe antimatter-next.re server startup
 env -u DISPLAY -u WAYLAND_DISPLAY ./a2e probe antimatter-next.re desktop window
 env -u WAYLAND_DISPLAY dbus-run-session -- xvfb-run -a ./a2e probe antimatter-next.re desktop window
+env -u WAYLAND_DISPLAY dbus-run-session -- xvfb-run -a ./a2e probe antimatter-next.re desktop smoke
+env -u WAYLAND_DISPLAY dbus-run-session -- xvfb-run -a ./a2e probe antimatter-next.re desktop paired
 ```
 
 The first three fixtures match Linux's rejection of nonprivate state,
@@ -166,9 +174,36 @@ Fresh and private state acquire the lock, sample wall time and reach
 `net.listen`. Under Xvfb the desktop creates a hidden 1200 × 800 WebView,
 reads the ANPG monotonic clock, processes the provider's Ready event,
 sets its minimum size and reaches `webview.v1.navigate`. These three
-cases return 1 with a JSON `blocked` location. No fixture opens a listener
-or navigates. The controller closes its resources and removes its private
-profile on exit.
+cases return 1 with a JSON `blocked` location.
+
+The following scenarios use separate private networks with loopback only.
+`server listener` registers a real nonblocking listening socket for reads.
+It then initializes update settings and stops at `random.hex`, before
+accepting a connection. The test observes the same listening state in the
+packaged Linux interpreter using a separate network namespace.
+
+`server startup` permits one 24-byte random draw. Its receipt records
+only the byte count. The server checks for a Git executable, verifies
+the disposable state directory and creates its private download folder.
+It stops at `file.list_verified_rooted_directory`. The guest server
+does not yet accept HTTP requests.
+
+`desktop smoke` runs the signed desktop through navigation, renderer setup,
+window close and exit 0. A Linux HTTP controller serves verified renderer
+bytes and only the `setup:get` bridge call. It uses the signed server's
+`antimatter__setup__default_setup` function for that fresh-state response.
+The comparison checks the served hashes, operation IDs, real WebView
+events and page-check retries. It compares the setup value, desktop output
+and exit with a fresh Linux server and desktop. Other renderer requests
+are refused. The controller removes its private profile on exit.
+
+`desktop paired` instead connects the guest desktop to the matching
+server edition running on Linux. The comparison checks the interpreter,
+server and renderer hashes and compares four fresh-profile responses
+with Linux. These are `setup:get`, `surface:get`, `surface:open-layout`
+and `user:get`. The request credentials and disposable profile stay
+inside the test. The guest drives the WebView and exits after its page
+check succeeds.
 
 ## Read the comparison
 
@@ -188,9 +223,9 @@ status of both programs against the packaged Linux interpreter. The
 The separate `linux_probes` section records the disposable scenarios,
 including ordered replies and matches against the unchanged Linux build.
 Only the hosted path runs the full editor workflow. Ordinary launches
-and the server probe keep only `edition_read`. The v2 desktop probe
-selects a separate signed descriptor with `clock_read`. Its committed
-samples are in `anpg.monotonic_ms`. The Linux server fixture supplies
+and the original server probes keep only `edition_read`. The v4 listener,
+startup and desktop probes use separate signed descriptors with `clock_read`.
+Their committed samples are in `anpg.monotonic_ms`. The Linux server fixture supplies
 wall time after locking and records it in the `std_time.now` reply.
 
 The verified projection’s `a2e.json` identifies the loader, SDK binaries,
@@ -221,6 +256,26 @@ It excludes the labels above them. The report includes the verified
 Reliquary digest, pixel counts, both frame hashes and the largest channel
 difference. The clock and other live content can change between paints,
 so the counts are diagnostic. The right-hand window uses the hosted UI.
+
+To compare the freestanding guest desktop with the Linux reference, run
+
+```sh
+python3 tests/a2e_windows.py --guest-smoke --capture /tmp/antimatter-guest.png
+python3 tests/a2e_windows.py --guest-paired --capture /tmp/antimatter-paired.png
+```
+
+This records the last visible smoke frame before the guest closes and
+writes the matching `.receipt.json` beside the PNG and pixel report.
+The Linux reference has had time to settle. The guest closes as soon as
+its page check succeeds. The capture shows what each application actually
+displayed at that instant. A successful setup read does not establish
+visual parity. The setup-only controller declines `surface:get`, which
+makes the renderer choose classic mode. A fresh Linux profile chooses
+Lambda and then reads `surface:open-layout`. The setup wizard also needs
+`user:get`. The paired capture exercises these calls with the Linux
+server. Run the runtime's `tests/check_renderer_bridge.py` with the pair
+directory and `--next "$PWD"` from this checkout to compare the limited
+controller separately. Keep captures and their receipts outside Git.
 
 ## Maintaining the build tool
 

@@ -94,9 +94,17 @@ def check_manifest(linux, hosted, verified, files, report):
             or receipt["roles"] != {role: manifest["roles"][role]["sha256"] for role in ROLES}):
         raise AssertionError("Inspection receipt disagrees with the signed runtime or application manifest")
     policy = manifest["linux_probe"]
-    if (policy["schema"] != "a2e.linux.probe.v2"
-            or "std_time.monotonic_milliseconds" not in policy["operations"]["desktop"]
-            or "std_time.now" not in policy["operations"]["server"]
+    if (policy["schema"] != "a2e.linux.probe.v4"
+            or policy["paired_server"] != {"execution": "linux-hosted-nil", "role": "server",
+                                           "network": "private-loopback", "profile": "disposable"}
+            or policy["startup"] != {"random_bytes": 24, "draws": 1, "root": "/state",
+                                     "git_candidates": ["/usr/bin/git", "/bin/git"], "child": "model-downloads"}
+            or not {"std_time.monotonic_milliseconds", "webview.v1.navigate",
+                    "webview.v1.evaluate_function"} <= set(policy["operations"]["desktop"])
+            or not {"std_time.now", "std_time.monotonic_milliseconds", "net.listen",
+                    "net.set_blocking", "net.watch", "random.hex", "file.is_executable",
+                    "file.inspect_rooted_directory", "file.probe_verified_rooted_path",
+                    "file.create_verified_rooted_private_directory"} <= set(policy["operations"]["server"])
             or fingerprint(hosted / "libexec/probe-webview")["sha256"] != policy["adapter_sha256"]):
         raise AssertionError("Expected the signed WebView probe adapter from the matching NIL SDK")
     report["linux_probe_policy"] = policy
@@ -132,10 +140,10 @@ def check_manifest(linux, hosted, verified, files, report):
         normal = bytearray(descriptor.read_bytes())
         if struct.unpack_from("<Q", normal, 48) != (2,):
             raise AssertionError(f"Unexpected ordinary {role} grant")
-        if role == "desktop":
-            struct.pack_into("<Q", normal, 48, 6)
-            if normal.hex() != policy["desktop_anpg"]:
-                raise AssertionError("Timed desktop changes more than its clock-read grant")
+        struct.pack_into("<Q", normal, 48, 6)
+        alternate = "desktop_anpg" if role == "desktop" else "listener_anpg"
+        if normal.hex() != policy[alternate]:
+            raise AssertionError(f"{role} probe changes more than its clock-read grant")
         packed = fingerprint(data / f"{role}.nil.lz4")
         if not packed["bytes"] or packed["bytes"] != meta["packed_bytes"] or packed["sha256"] != meta["packed_sha256"]:
             raise AssertionError(f"Packed {role} bytes differ from the A2E manifest")
@@ -223,7 +231,7 @@ def exercise(root, bundle, renderer, result, gui, originals=None, identity=None)
         env["A2E_TRACE"] = str(trace)
     # This checks the HTTP assets, exact edited UTF-8 bytes, revision and mode,
     # then restarts, reopens the saved workspace and restores its CRLF contents.
-    elf_package.check_server(bundle, renderer, cwd, env, workspace)
+    elf_package.check_server(bundle, renderer, cwd, env, workspace, startup_timeout=90)
     result["workspace"] = fingerprint(workspace / "note.txt")
     if originals is not None:
         result["serve_admissions"], result["serve_deliveries"], _ = check_deliveries(
@@ -270,6 +278,19 @@ def compare(options, report):
         probes = report["linux_probes"] = {"server": {}, "desktop": {}}
         a2e_state.check(linux, hosted, root, probes["server"])
         a2e_desktop.check(linux, hosted, root, probes["desktop"], options.gui)
+        if "startup" not in probes["server"]["scenarios"]:
+            raise AssertionError("Missing signed server startup comparison")
+        if options.gui:
+            paired = probes["desktop"]["scenarios"]["paired"]
+            if (not paired["matches_linux"] or paired["paired_server"]["sha256"] != originals["server"]["sha256"]
+                    or paired["paired_server"]["interpreter_sha256"] != report["runtime"]["bin/nilinterpreter"]["sha256"]):
+                raise AssertionError("Paired desktop did not use the admitted Linux server or interpreter")
+            smoke = probes["desktop"]["scenarios"]["smoke"]
+            setup = smoke["setup"]
+            if (setup["sha256"] != originals["server"]["sha256"]
+                    or setup["reads"] != (originals["server"]["packed_bytes"] + 4095) // 4096
+                    or setup["function"] != report["linux_probe_policy"]["smoke"]["setup_function"]):
+                raise AssertionError("Desktop setup did not use the signed server edition")
         for role, probe in probes.items():
             if (probe["reliquary_sha256"] != report["reliquary"]["sha256"]
                     or probe["sha256"] != originals[role]["sha256"]):

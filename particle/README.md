@@ -11,6 +11,8 @@ and starts in a tenth of a second.
 particle                     talk to the model, on a surface
 particle ask <question>      one answer, as plain text
 particle models              what the server is holding
+particle chats               list shared Antimatter chats
+particle resume [id]         open a shared chat
 particle doctor              check the settings and the server
 particle settings            write a starting settings file
 ```
@@ -74,8 +76,35 @@ There is no provider abstraction and no list of supported services. An
 abstraction over two providers is a guess about the third, and the cost of being
 wrong is paid at the moment someone is trying to get an answer out of a model.
 
-No API keys, no accounts, no telemetry. Particle sends what you type to the
-host and port in your settings file and nowhere else.
+Particle sends requests to the model endpoint in its settings. Antimatter
+shares chat history with Particle over a local connection.
+
+## Shared chats
+
+Start the primary Antimatter desktop under the same user account as Particle.
+Run `particle chats` to find a chat ID, then `particle resume <id>`
+to open it. Inside Particle, use `/chats` to list chats and `/open <id>` to
+switch. Without an ID, `particle resume` and `/open` pick the most recently
+updated chat if its reply was interrupted. Otherwise, they pick the active
+desktop chat or fall back to the most recently updated chat.
+
+Particle sends the chat's visible text to the model configured in its settings.
+Antimatter retains the original tools, attachments, and workspace binding.
+Saved turns are available in Antimatter desktop and to paired phones with
+access to the chat's workspace.
+
+Particle discovers the primary desktop through `particle-history.json` in
+`$XDG_DATA_HOME/antimatter-next` or `~/.local/share/antimatter-next`. For a
+custom desktop location, set `ANTIMATTER_STATE_DIR` to the same absolute,
+private directory in both programs. Named profiles, including A2E, keep
+history separate. `ANTIMATTER_HOME` selects only Particle's settings directory.
+Interactive turns sync when the desktop is connected. `particle ask` runs
+independently of the desktop.
+
+Press Ctrl+C during a reply to stop and keep the text that arrived. Use
+`/resume` to continue. When Particle is idle and its reply is saved, Ctrl+C
+closes it. Use `/sync` to retry a failed save or `/save <path>` to export a
+local copy if another client changed the chat before your reply could be saved.
 
 ## Two shapes, chosen for you
 
@@ -97,6 +126,7 @@ particle ask "what changed in this diff" < diff.txt
 | Page | What is in it |
 | --- | --- |
 | `src/particle/types.matrix` | every record, on one page |
+| `src/particle/history.matrix` | primary desktop discovery, visible chat text and revision-checked saves |
 | `src/particle/settings.matrix` | the NILData settings file, and what happens when it is absent |
 | `src/particle/provider.matrix` | the chat-completions wire, whole and streamed |
 | `src/particle/commands.matrix` | the slash commands |
@@ -131,7 +161,7 @@ Early, and honest about which parts.
 | The surface, streaming, commands, settings | working, and checked on a pseudo-terminal |
 | `ask`, `models`, `doctor`, `settings` | working |
 | Tools, agents, files, images | **absent.** Antimatter has them; Particle does not reach them yet |
-| Saved conversations that reopen | **absent.** `/save` writes Markdown; nothing reads it back |
+| Shared chats | Reopen a desktop chat or an interrupted reply. `/save` exports the transcript as Markdown. |
 | Windows | **refused**, because `nil.std.io.terminal` has no Windows implementation |
 
 [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Manual](docs/manual.html)

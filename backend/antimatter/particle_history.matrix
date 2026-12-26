@@ -1,0 +1,156 @@
+book antimatter.particle_history
+
+read everything from nil.std.core
+read nil.std.io
+read RootedDirectory from nil.std.io
+read nil.std.text
+read random-below, random-hex, hmac-sha256-hex, matches-hmac-sha256-hex from nil.std.security
+read everything from nilweb.server.engine
+read everything from nilweb.http.headers
+read everything from nilweb.http.method
+read everything from nilweb.http.request
+read everything from nilweb.http.response
+read save-private-profile-record from antimatter.state
+read chat-json-parse, chat-shape from antimatter.chat_json
+read json-field, json-text from antimatter.projects
+read particle-error, particle-query, particle-write, Particle-result from antimatter.particle_threads
+read Local-chat, local-thread-busy from antimatter.local_chat
+read Remote-host, publish-local-history-change from antimatter.remote_host
+
+constant discovery as text is "particle-history.json"
+constant credential-domain as text is "antimatter-particle-history-v1"
+constant limit-bytes as number is 8388608
+constant id-pattern is (nil.std.text::compile-pattern with "[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}").unwrap with nothing
+
+!!! Only the default desktop owns a history listener. Keep it separate from
+!!! the browser bridge so a terminal credential can never authorize a desktop action.
+public Particle-history begin record
+    field wire as engine
+    field authority as text
+    field tag as text
+    field profile as RootedDirectory
+    field digest as text
+    field revision as text
+end record
+
+open-listener receives port as number, profile as RootedDirectory returns Option of Particle-history begin paragraph
+    value wire is start-engine with "127.0.0.1", port, 16
+    when not wire.live then give Option.None end when
+    value maximum is limit-bytes plus 16384
+    when not (allow-large-post with wire, "/v1/chats", maximum)
+        or not (allow-large-post-segment with wire, "/v1/chats/", "/turn", maximum) then
+        evaluate stop-engine with wire
+        give Option.None
+    end when
+    value secret is (random-hex with 32).unwrap-or with ""
+    value tag is (hmac-sha256-hex with ("Bearer " plus secret), credential-domain).unwrap-or with ""
+    value document is "{" plus (json-field with "version", "1") plus "," plus (json-field with "port", (port becomes text))
+        plus "," plus (json-field with "token", (json-text with secret)) plus "}"
+    when (the length of secret) equals 64 and (the length of tag) equals 64
+        and (save-private-profile-record with profile.path, discovery, document, 4096) then
+        value saved is nil.std.io::read-versioned-rooted-snapshot with profile.path, profile.identity, discovery, 4096
+        when saved.is-ok with nothing then
+            value snapshot is saved.unwrap with nothing
+            when (nil.std.text::from-bytes with snapshot.content) equals (document plus newline) then
+                give Option.Some holding (build Particle-history with wire being wire, authority being ("127.0.0.1:" plus (port becomes text)),
+                    tag being tag, profile being profile, digest being snapshot.sha256, revision being snapshot.revision)
+            end when
+        end when
+    end when
+    evaluate stop-engine with wire
+    give Option.None
+end paragraph
+
+public start-particle-history receives state-root as text returns Option of Particle-history begin paragraph
+    value opened is nil.std.io::inspect-rooted-directory with state-root
+    when opened.is-error with nothing then give Option.None end when
+    value profile is opened.unwrap with nothing
+    repeat for trial from 0 to 8
+        value selected is random-below with 16384
+        when selected.is-error with nothing then give Option.None end when
+        value active is open-listener with (49152 plus (selected.unwrap with nothing)), profile
+        when active.is-some with nothing then give active end when
+    end repeat
+    give Option.None
+end paragraph
+
+public stop-particle-history receives active as Option of Particle-history returns nothing begin paragraph
+    when active.is-none with nothing then give nothing end when
+    value host is active.unwrap with nothing
+    evaluate stop-engine with host.wire
+    !!! A replacement belongs to another publisher, even if the path is unchanged.
+    evaluate nil.std.io::unlink-versioned-owned-rooted-file with host.profile.path, host.profile.identity, discovery,
+        host.digest, host.revision, 4096
+end paragraph
+
+authorized receives host as Particle-history, request as http-request returns boolean begin paragraph
+    value hosts is field-values with request.fields, "Host"
+    value authorization is field-values with request.fields, "Authorization"
+    when (the length of hosts) does not equal 1 or (hosts at 0) does not equal host.authority
+        or (the length of (field-values with request.fields, "Origin")) does not equal 0
+        or (the length of authorization) does not equal 1 or (the length of (authorization at 0)) does not equal 71 then give no end when
+    when not ((matches-hmac-sha256-hex with (authorization at 0), credential-domain, host.tag).unwrap-or with no) then give no end when
+    !!! Revoking discovery or replacing the profile also revokes existing clients.
+    value opened is nil.std.io::read-versioned-rooted-snapshot with host.profile.path, host.profile.identity, discovery, 4096
+    when opened.is-error with nothing then give no end when
+    value current is opened.unwrap with nothing
+    give current.revision equals host.revision and current.sha256 equals host.digest
+end paragraph
+
+route-history receives host as Particle-history, request as http-request, chat as Local-chat, remote as Remote-host,
+    closing as boolean returns Particle-result begin paragraph
+    when not request.well-formed then give particle-error with 400, "Malformed request." end when
+    when not (authorized with host, request) then give particle-error with 401, "Use the local Antimatter history file." end when
+    value method is method-name with request.verb
+    value path is request.target
+    value unknown is "Unknown chat history route."
+    variable identifier as text is ""
+    when path does not equal "/v1/chats" then
+        when not (nil.std.text::starts-with with path, "/v1/chats/") then give particle-error with 404, unknown end when
+        variable finish as number is the length of path
+        when method equals "POST" then
+            when not (nil.std.text::ends-with with path, "/turn") then give particle-error with 404, unknown end when
+            set finish to finish minus 5
+        end when
+        when finish is at most 10 or finish is greater than 266 then give particle-error with 404, unknown end when
+        set identifier to nil.std.text::substring with path, 10, (finish minus 10)
+        when ((nil.std.text::full-match with id-pattern, identifier).unwrap-or with Option.None).is-none with nothing then
+            give particle-error with 404, unknown
+        end when
+    end when
+    when method equals "GET" and request.body equals "" then give particle-query with host.profile, identifier end when
+    when method does not equal "POST" then give particle-error with 404, unknown end when
+    when (the length of (field-values with request.fields, "Content-Type")) does not equal 1
+        or (content-kind with request) does not equal "application/json" then give particle-error with 415, "Expected a JSON request." end when
+    when (the length of request.body) is greater than limit-bytes then give particle-error with 413, "Chat turn is too large." end when
+    value parsed is chat-json-parse with request.body
+    when parsed.is-error with nothing then give particle-error with 400, "Invalid JSON request." end when
+    value input is parsed.unwrap with nothing
+    when (chat-shape with input) does not equal "object" then give particle-error with 400, "Expected a JSON object." end when
+    !!! This check and the guarded store commit share the desktop event loop.
+    when closing or (identifier does not equal "" and (local-thread-busy with chat, identifier)) then
+        give particle-error with 409, "Antimatter is busy or this chat already has an active turn."
+    end when
+    repeat for each turn in remote.http.inference.turns
+        when turn.scope.thread-id equals identifier then give particle-error with 409, "This chat already has an active turn." end when
+    end repeat
+    give particle-write with host.profile, identifier, input
+end paragraph
+
+public advance-particle-history receives active as Option of Particle-history, chat as Local-chat, remote as Remote-host,
+    closing as boolean returns nothing begin paragraph
+    when active.is-none with nothing then give nothing end when
+    value host is active.unwrap with nothing
+    value delivery is pump with host.wire, 0
+    when not delivery.found then give nothing end when
+    value request is parse-request with delivery.request
+    value result is route-history with host, request, chat, remote, closing
+    when result.changed does not equal "" then
+        evaluate publish-local-history-change with remote, result.changed, (result.status equals 201)
+    end when
+    variable response is make-response with result.status, "application/json; charset=utf-8", result.body
+    set response to with-header with response, "Cache-Control", "no-store"
+    set response to with-header with response, "X-Content-Type-Options", "nosniff"
+    set response to with-header with response, "Connection", "close"
+    evaluate reply with host.wire, delivery.handle, (render-response with response, request.verb), no
+end paragraph

@@ -5,9 +5,11 @@ usage() {
     cat <<'EOF'
 Usage
   scripts/package-elf.sh [output-directory]
+  scripts/package-elf.sh --check-sdk
 
 Build a Linux x86-64 Antimatter package. The default output is
 build/elf/antimatter-next. The output directory must be unused.
+Use --check-sdk to check SDK paths and source declarations without building.
 
 Install the locked renderer dependencies with npm ci before packaging.
 The script builds the renderer unless ANTIMATTER_RENDERER_DIR points to
@@ -45,9 +47,6 @@ fi
 export LC_ALL=C
 umask 022
 [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ] || fail 'Packaging requires Linux x86-64.'
-for tool in readelf ldd node; do
-    command -v "$tool" >/dev/null 2>&1 || fail "Packaging requires $tool."
-done
 
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
 requested=${1:-"$root/build/elf/antimatter-next"}
@@ -82,12 +81,11 @@ case $provider in
     *) fail 'NILWEBVIEW_PROVIDER must be an absolute library path.' ;;
 esac
 for executable in "$compiler" "$interpreter" "$builder"; do
-    [ -f "$executable" ] && [ -x "$executable" ] || fail "NIL executable unavailable at $executable"
+    [ -f "$executable" ] && [ -x "$executable" ] || fail "NIL executable unavailable at $executable. Check NIL_SDK and binary overrides."
 done
-for source_dir in "$stdlib" "$nil_web/src" "$webview/src"; do
-    [ -d "$source_dir" ] || fail "NIL source directory unavailable at $source_dir"
-done
-[ -f "$provider" ] || fail "WebView provider unavailable at $provider"
+. "$root/scripts/sdk-preflight.sh"
+antimatter_check_sdk_sources "$stdlib" "$nil_web" "$webview"
+[ -f "$provider" ] || fail "WebView provider unavailable at $provider. Set NILWEBVIEW_PROVIDER to the built library."
 provider_directory=$(dirname -- "$provider")
 text_opener=$provider_directory/nilwebview-open-text
 inspection=$provider_directory/preview-inspection/libnilwebview-preview-inspection.so
@@ -95,6 +93,13 @@ inspection=$provider_directory/preview-inspection/libnilwebview-preview-inspecti
 [ -f "$root/scripts/instance.sh" ] || fail 'The Antimatter instance selector is missing.'
 [ -f "$root/scripts/elf-launcher.sh" ] || fail 'The Antimatter ELF launcher is missing.'
 [ -f "$nil_license" ] || fail "NIL license unavailable at $nil_license. Set NIL_LICENSE to the SDK's license file."
+if [ "$requested" = --check-sdk ]; then
+    printf '%s\n' 'SDK paths and required source declarations found. Run the Linux build to verify the native ABI and compile the application.'
+    exit 0
+fi
+for tool in readelf ldd node; do
+    command -v "$tool" >/dev/null 2>&1 || fail "Packaging requires $tool."
+done
 
 verify_elf() {
     elf=$1

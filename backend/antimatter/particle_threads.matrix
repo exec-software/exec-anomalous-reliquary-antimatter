@@ -1,0 +1,287 @@
+book antimatter.particle_threads
+
+read everything from nil.std.core
+read nil.std.core.sorting_indices
+read everything from nil.std.nildata
+read nil.std.datetime
+read RootedDirectory from nil.std.io
+read byte-at, fold-whitespace, join, prefix-utf16, trim-ascii, utf16-length from nil.std.text
+read vec-from from nil.std.collections
+read random-hex from nil.std.security
+read everything from antimatter.chat_json
+read ui-trim from antimatter.desktop_preferences
+read new-uuid from antimatter.identifiers
+read json-field, json-text from antimatter.projects
+read Conversation-base, read-conversation-turn-base, publish-conversation-turn, snapshot-thread-limit,
+    workspace-revision from antimatter.threads
+read confirmed-default-workspace from antimatter.workspace
+
+public Particle-result begin record
+    field status as number
+    field body as text
+    field changed as text
+    field revision as number
+end record
+
+constant message-limit as number is 16384
+constant full as text is "Conversation capacity is full."
+constant unavailable as text is "Antimatter could not process this chat history request."
+
+public particle-error receives status as number, message as text returns Particle-result begin paragraph
+    value detail is "{" plus (json-field with "message", (json-text with message)) plus "}"
+    give build Particle-result with status being status, body being ("{" plus (json-field with "error", detail) plus "}"),
+        changed being "", revision being 0
+end paragraph
+
+field-text receives item as `Value`, key as text returns text begin paragraph
+    give (chat-json-text with (chat-member with item, key)).unwrap-or with ""
+end paragraph
+
+updated-at receives thread as `Value` returns number begin paragraph
+    value created is (as-i64 with (chat-member with thread, "createdAt")).unwrap-or with 0
+    give (as-i64 with (chat-member with thread, "updatedAt")).unwrap-or with created
+end paragraph
+
+summary-fields receives thread as `Value` returns text begin paragraph
+    value messages is chat-member with thread, "messages"
+    value count is (chat-json-size with messages).unwrap with nothing
+    variable interrupted as boolean is no
+    when count is greater than 0 then
+        value last is ((array-get-bounded with messages, (count minus 1), chat-value-byte-limit).unwrap with nothing).unwrap with nothing
+        value meta is chat-member with last, "meta"
+        set interrupted to (field-text with last, "role") equals "assistant"
+            and ((bool-value with (chat-member with meta, "interrupted")).unwrap-or with no)
+    end when
+    give (json-field with "id", (chat-member with thread, "id").encoded) plus ","
+        plus (json-field with "title", (chat-member with thread, "title").encoded) plus ","
+        plus (json-field with "revision", ((workspace-revision with thread) becomes text)) plus ","
+        plus (json-field with "updatedAt", ((updated-at with thread) becomes text)) plus ","
+        plus (json-field with "interrupted", (when interrupted give "true" otherwise give "false" end when))
+end paragraph
+
+list-chats receives document as `Value`, rows as ArrayItems returns text begin paragraph
+    variable active as text is "null"
+    value selected is field-text with document, "activeThreadId"
+    variable stamps as array of floating is []
+    variable summaries as array of text is []
+    repeat for offset from 0 to (rows.length with nothing)
+        value thread is (rows.get with offset).unwrap with nothing
+        when (field-text with thread, "id") equals selected then set active to (json-text with selected) end when
+        append ((updated-at with thread) becomes floating) to stamps
+        append ("{" plus (summary-fields with thread) plus "}") to summaries
+    end repeat
+    variable sorted as array of text is []
+    repeat for each index in (stable-sort-indices-f64 with stamps, yes)
+        append (summaries at index) to sorted
+    end repeat
+    value chats is "[" plus (join with (vec-from with sorted), ",") plus "]"
+    give "{" plus (json-field with "activeThreadId", active) plus "," plus (json-field with "chats", chats) plus "}"
+end paragraph
+
+!!! Construct a positive projection. Never expand archived tool text or relay
+!!! system prompts, provider metadata, attachments, notes, drafts or grants.
+visible-chat receives thread as `Value` returns Particle-result begin paragraph
+    value rows is chat-json-items with (chat-member with thread, "messages"), message-limit
+    when rows.is-error with nothing then give particle-error with 500, unavailable end when
+    value messages is rows.unwrap with nothing
+    when messages.total-length is greater than message-limit then give particle-error with 409, full end when
+    variable visible as array of text is []
+    repeat for offset from 0 to (messages.length with nothing)
+        value item is (messages.get with offset).unwrap with nothing
+        value role is field-text with item, "role"
+        when role does not equal "user" and role does not equal "assistant" then continue repeating end when
+        value content is chat-member with item, "content"
+        when (chat-shape with content) does not equal "text" or content.encoded equals (quote plus quote) then continue repeating end when
+        append ("{" plus (json-field with "role", (json-text with role)) plus "," plus (json-field with "content", content.encoded) plus "}") to visible
+    end repeat
+    value sequence is "[" plus (join with (vec-from with visible), ",") plus "]"
+    value body is "{" plus (summary-fields with thread) plus "," plus (json-field with "messages", sequence) plus "}"
+    give build Particle-result with status being 200, body being body, changed being "", revision being 0
+end paragraph
+
+find-chat receives rows as ArrayItems, identifier as text returns number begin paragraph
+    repeat for offset from 0 to (rows.length with nothing)
+        when (field-text with ((rows.get with offset).unwrap with nothing), "id") equals identifier then give offset end when
+    end repeat
+    give minus 1
+end paragraph
+
+public particle-query receives profile as RootedDirectory, identifier as text returns Particle-result begin paragraph
+    value opened is read-conversation-turn-base with profile
+    when opened.is-error with nothing then give particle-error with 500, unavailable end when
+    value base is opened.unwrap with nothing
+    value loaded is chat-json-items with (chat-member with base.document, "threads"), snapshot-thread-limit
+    when loaded.is-error with nothing then give particle-error with 500, unavailable end when
+    value rows is loaded.unwrap with nothing
+    when identifier equals "" then
+        give build Particle-result with status being 200, body being (list-chats with base.document, rows),
+            changed being "", revision being base.generation.revision
+    end when
+    value index is find-chat with rows, identifier
+    when index is less than 0 then give particle-error with 404, "Conversation not found." end when
+    variable reply is visible-chat with ((rows.get with index).unwrap with nothing)
+    set reply.revision to base.generation.revision
+    give reply
+end paragraph
+
+Particle-turn begin record
+    field title as text
+    field model as text
+    field interrupted as boolean
+    field expected as number
+    field user as text
+    field assistant as text
+end record
+
+parse-turn receives input as `Value`, creating as boolean returns Result of Particle-turn, text begin paragraph
+    when (chat-shape with input) does not equal "object" then give Result.Error holding "Expected a JSON object." end when
+    value prompt is chat-member with input, "user"
+    value answer is chat-member with input, "assistant"
+    value stopped is bool-value with (chat-member with input, "interrupted")
+    value interrupted is stopped.unwrap-or with no
+    value user is (chat-json-text with prompt).unwrap-or with ""
+    value normalized is trim-ascii with (fold-whitespace with user, no)
+    when normalized equals "" or (chat-shape with answer) does not equal "text"
+        or (answer.encoded equals (quote plus quote) and not interrupted) then
+        give Result.Error holding "A chat turn needs a user message and an assistant reply or interruption."
+    end when
+    when stopped.is-error with nothing and ((chat-json-has with input, "interrupted").unwrap-or with no) then
+        give Result.Error holding "Invalid interruption status."
+    end when
+    variable model as text is ""
+    when (chat-json-has with input, "model").unwrap-or with no then
+        value supplied is chat-json-text with (chat-member with input, "model")
+        when supplied.is-error with nothing or (utf16-length with (supplied.unwrap with nothing)) is greater than 512 then
+            give Result.Error holding "Invalid model identifier."
+        end when
+        value raw is supplied.unwrap with nothing
+        repeat for offset from 0 to (the length of raw)
+            value octet is byte-at with raw, offset
+            when octet is less than 32 or octet equals 127 then give Result.Error holding "Invalid model identifier." end when
+        end repeat
+        set model to ui-trim with raw
+    end when
+    variable title as text is ""
+    variable expected as number is 0
+    when creating then
+        when (chat-json-has with input, "title").unwrap-or with no then
+            set title to ui-trim with (trim-ascii with (field-text with input, "title"))
+        otherwise
+            set title to ui-trim with (prefix-utf16 with normalized, 240)
+        end when
+        when title equals "" or (utf16-length with title) is greater than 240 then give Result.Error holding "Invalid conversation title." end when
+    otherwise
+        !!! JSON numbers such as 1.0 and 1e0 are also safe integer revisions
+        !!! in the original host. Reject strings and fractional values.
+        value raw is (numeric-text with (chat-member with input, "revision")).unwrap-or with ""
+        value requested is (Convert.try-to-f64 with raw).unwrap-or with 0.0
+        when requested is less than 1.0 or requested is greater than 9007199254740991.0 then
+            give Result.Error holding "Invalid conversation revision."
+        end when
+        set expected to requested becomes number
+        when (expected becomes floating) does not equal requested then give Result.Error holding "Invalid conversation revision." end when
+    end when
+    give Result.Ok holding (build Particle-turn with title being title, model being model, interrupted being interrupted,
+        expected being expected, user being prompt.encoded, assistant being answer.encoded)
+end paragraph
+
+turn-messages receives turn as Particle-turn, stamp as text returns Result of text, text begin paragraph
+    value user-id is new-uuid with nothing
+    value answer-id is new-uuid with nothing
+    when user-id.is-error with nothing or answer-id.is-error with nothing then give Result.Error holding unavailable end when
+    value created is json-field with "createdAt", stamp
+    variable meta is "{" plus created plus "," plus (json-field with "finishedAt", stamp) plus ","
+        plus (json-field with "sourceName", (json-text with "Particle"))
+    when turn.model does not equal "" then set meta to meta plus "," plus (json-field with "modelId", (json-text with turn.model)) end when
+    when turn.interrupted then set meta to meta plus "," plus (json-field with "interrupted", "true") end when
+    value user is "{" plus (json-field with "id", (json-text with (user-id.unwrap with nothing))) plus ","
+        plus (json-field with "role", (json-text with "user")) plus "," plus (json-field with "content", turn.user) plus ","
+        plus (json-field with "meta", ("{" plus created plus "}")) plus "}"
+    value answer is "{" plus (json-field with "id", (json-text with (answer-id.unwrap with nothing))) plus ","
+        plus (json-field with "role", (json-text with "assistant")) plus "," plus (json-field with "content", turn.assistant) plus ","
+        plus (json-field with "meta", (meta plus "}")) plus "}"
+    give Result.Ok holding (user plus "," plus answer)
+end paragraph
+
+create-chat receives state-root as text, title as text, stamp as text, messages as text returns Result of `Value`, text begin paragraph
+    value generated is new-uuid with nothing
+    when generated.is-error with nothing then give Result.Error holding unavailable end when
+    variable location is json-field with "directory", "null"
+    !!! Only the verified host default can grant a directory. This binding
+    !!! stays fixed when another workspace becomes the desktop default.
+    value workspace is confirmed-default-workspace with state-root
+    when workspace.is-some with nothing then
+        value root is workspace.unwrap with nothing
+        value grant is random-hex with 24
+        when grant.is-error with nothing then give Result.Error holding unavailable end when
+        value path is json-text with root.root
+        value binding is "{" plus (json-field with "path", path) plus "," plus (json-field with "confirmed", "true") plus ","
+            plus (json-field with "identity", (json-text with root.identity)) plus ","
+            plus (json-field with "grantId", (json-text with (grant.unwrap with nothing))) plus "}"
+        set location to (json-field with "directory", path) plus "," plus (json-field with "workspaceBinding", binding)
+    end when
+    value row is "{" plus (json-field with "id", (json-text with (generated.unwrap with nothing))) plus ","
+        plus (json-field with "title", (json-text with title)) plus "," plus (json-field with "projectId", (json-text with "@ungrouped")) plus ","
+        plus (json-field with "createdAt", stamp) plus "," plus (json-field with "updatedAt", stamp) plus ","
+        plus (json-field with "revision", "1") plus "," plus location plus "," plus (json-field with "messages", ("[" plus messages plus "]")) plus "}"
+    give chat-json-parse with row
+end paragraph
+
+append-turn receives thread as `Value`, stamp as number, messages as text returns Result of `Value`, text begin paragraph
+    value existing is chat-member with thread, "messages"
+    value count is (chat-json-size with existing).unwrap with nothing
+    value revision is workspace-revision with thread
+    when count plus 2 is greater than message-limit or revision is at least 9007199254740990 then give Result.Error holding full end when
+    value initial is when count equals 0 give "[" otherwise give (nil.std.text::remove-suffix with existing.encoded, "]") plus "," end when
+    value joined is chat-json-parse with (initial plus messages plus "]")
+    when joined.is-error with nothing then give Result.Error holding full end when
+    value appended is chat-json-set with thread, "messages", (joined.unwrap with nothing)
+    when appended.is-error with nothing then give Result.Error holding full end when
+    value updated is updated-at with thread
+    value latest is when updated is greater than stamp give updated otherwise give stamp end when
+    value advanced is chat-json-set with (appended.unwrap with nothing), "updatedAt", ((integer-value with (latest becomes text)).unwrap with nothing)
+    when advanced.is-error with nothing then give Result.Error holding full end when
+    give chat-json-set with (advanced.unwrap with nothing), "revision", ((integer-value with ((revision plus 1) becomes text)).unwrap with nothing)
+end paragraph
+
+public particle-write receives profile as RootedDirectory, identifier as text, input as `Value` returns Particle-result begin paragraph
+    value creating is identifier equals ""
+    value parsed is parse-turn with input, creating
+    when parsed.is-error with nothing then give particle-error with 400, (parsed.unwrap-error with nothing) end when
+    value turn is parsed.unwrap with nothing
+    value opened is read-conversation-turn-base with profile
+    when opened.is-error with nothing then give particle-error with 500, unavailable end when
+    value base is opened.unwrap with nothing
+    value loaded is chat-json-items with (chat-member with base.document, "threads"), snapshot-thread-limit
+    when loaded.is-error with nothing then give particle-error with 500, unavailable end when
+    value rows is loaded.unwrap with nothing
+    variable position as number is minus 1
+    when creating then
+        when rows.total-length is at least snapshot-thread-limit then give particle-error with 409, full end when
+    otherwise
+        set position to find-chat with rows, identifier
+        when position is less than 0 then give particle-error with 404, "Conversation not found." end when
+        value current is workspace-revision with ((rows.get with position).unwrap with nothing)
+        when current does not equal turn.expected then
+            give particle-error with 409, (formatted "Conversation changed (expected revision {turn.expected}, current {current}).")
+        end when
+    end when
+    value stamp is nil.std.datetime::now with nothing
+    value pair is turn-messages with turn, (stamp becomes text)
+    when pair.is-error with nothing then give particle-error with 500, unavailable end when
+    value changed is when creating give (create-chat with profile.path, turn.title, (stamp becomes text), (pair.unwrap with nothing))
+        otherwise give (append-turn with ((rows.get with position).unwrap with nothing), stamp, (pair.unwrap with nothing)) end when
+    when changed.is-error with nothing then
+        when (changed.unwrap-error with nothing) equals unavailable then give particle-error with 500, unavailable end when
+        give particle-error with 409, full
+    end when
+    value thread is changed.unwrap with nothing
+    value saved is publish-conversation-turn with base, position, thread
+    when saved.is-error with nothing then
+        when (saved.unwrap-error with nothing) equals full then give particle-error with 409, full end when
+        give particle-error with 409, "The conversation changed. Refresh it and try again."
+    end when
+    give build Particle-result with status being (when creating give 201 otherwise give 200 end when),
+        body being ("{" plus (summary-fields with thread) plus "}"), changed being (field-text with thread, "id"),
+        revision being (saved.unwrap with nothing)
+end paragraph

@@ -30,7 +30,7 @@ read thread-has-tool-archive, keep-authorized-tool-archive, restore-durable-tool
 
 public constant conversation-store-byte-limit as number is 32505856
 constant snapshot-name as text is "conversations.json"
-constant snapshot-thread-limit as number is 200
+public constant snapshot-thread-limit as number is 200
 
 !!! Renderer checkpoints use the v55 desktop wire shape. The caller owns the
 !!! state directory and serializes access while holding the server lock.
@@ -430,7 +430,7 @@ Conversation-publication begin record
     field owner as text
 end record
 
-Conversation-base begin record
+public Conversation-base begin record
     field generation as Conversation-generation
     field document as `Value`
 end record
@@ -1070,6 +1070,66 @@ public checkpoint-chat-answer receives state-root as text, thread as text, user-
     give Result.Ok holding no
 end paragraph
 
+!!! Host-owned turns operate on the private row, never on the expanded desktop
+!!! projection. Preserve the file revision through validation and publication.
+public read-conversation-turn-base receives profile as RootedDirectory returns Result of Conversation-base, text begin paragraph
+    value saved is rooted-conversation-base with profile
+    when saved.is-error with nothing then give saved end when
+    value checked is read-threads with (chat-member with (saved.unwrap with nothing).document, "threads")
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    give saved
+end paragraph
+
+write-owned-conversation-version receives generation as Conversation-generation, updated as `Value` returns Result of text, text begin paragraph
+    value profile is generation.root
+    value bytes is state-bytes with updated.encoded
+    when generation.digest equals "" then
+        give create-versioned-owned-rooted-file with profile.path, profile.identity, snapshot-name,
+            generation.file-revision, bytes, (the length of updated.encoded)
+    end when
+    give replace-versioned-owned-rooted-file with profile.path, profile.identity, snapshot-name,
+        generation.digest, generation.file-revision, bytes, conversation-store-byte-limit
+end paragraph
+
+public publish-conversation-turn receives base as Conversation-base, position as number, thread as `Value`
+    returns Result of number, text begin paragraph
+    value capacity is "Conversation capacity is full."
+    value original is chat-member with base.document, "threads"
+    value count is (chat-json-size with original).unwrap with nothing
+    value prior is base.generation.revision
+    when prior is at least 9007199254740990 or (revision-of with thread) is less than 1 then give Result.Error holding capacity end when
+    variable updated as `Value` is original
+    when position equals minus 1 then
+        when count is at least snapshot-thread-limit then give Result.Error holding capacity end when
+        value tail is when count equals 0 give "]" otherwise give ("," plus (substring with original.encoded, 1, ((the length of original.encoded) minus 1))) end when
+        value added is chat-json-parse with ("[" plus thread.encoded plus tail)
+        when added.is-error with nothing then give Result.Error holding capacity end when
+        set updated to added.unwrap with nothing
+    otherwise
+        value previous is array-get-bounded with original, position, chat-value-byte-limit
+        when previous.is-error with nothing or (previous.unwrap with nothing).is-none with nothing then give Result.Error holding snapshot-changed end when
+        value row is (previous.unwrap with nothing).unwrap with nothing
+        when (thread-id with row) does not equal (thread-id with thread) or (revision-of with thread) does not equal ((revision-of with row) plus 1) then
+            give Result.Error holding snapshot-changed
+        end when
+        value changed is chat-json-replace with original, position, thread
+        when changed.is-error with nothing then give Result.Error holding capacity end when
+        set updated to changed.unwrap with nothing
+    end when
+    value validated is read-threads with updated
+    when validated.is-error with nothing then give Result.Error holding (validated.unwrap-error with nothing) end when
+    value candidate is chat-json-set with base.document, "threads", updated
+    when candidate.is-error with nothing then give Result.Error holding capacity end when
+    value revision is prior plus 1
+    value versioned is chat-json-set with (candidate.unwrap with nothing), "revision", ((integer-value with (revision becomes text)).unwrap with nothing)
+    when versioned.is-error with nothing or (the length of (versioned.unwrap with nothing).encoded) is greater than conversation-store-byte-limit then
+        give Result.Error holding capacity
+    end when
+    value written is write-owned-conversation-version with base.generation, (versioned.unwrap with nothing)
+    when written.is-error with nothing then give Result.Error holding snapshot-changed end when
+    give Result.Ok holding revision
+end paragraph
+
 publish-rooted-remote-history receives state-root as text, current as `Value`, candidate as `Value`, prior as Remote-receipt-history, history as Remote-receipt-history
     returns Result of text, text begin paragraph
     value failure is "The conversation changed; refresh it and try again."
@@ -1086,14 +1146,7 @@ publish-rooted-remote-history receives state-root as text, current as `Value`, c
     value versioned is chat-json-set with candidate, "revision", ((integer-value with (revision becomes text)).unwrap with nothing)
     when versioned.is-error with nothing then give Result.Error holding (versioned.unwrap-error with nothing) end when
     value updated is versioned.unwrap with nothing
-    value generation is base.generation
-    value bytes is state-bytes with updated.encoded
-    !!! The first Remote snapshot contains only the state from one bounded command.
-    value written is when generation.digest equals ""
-        give (create-versioned-owned-rooted-file with profile.path, profile.identity, snapshot-name,
-            generation.file-revision, bytes, (the length of updated.encoded))
-        otherwise give (replace-versioned-owned-rooted-file with profile.path, profile.identity, snapshot-name,
-            generation.digest, generation.file-revision, bytes, conversation-store-byte-limit) end when
+    value written is write-owned-conversation-version with base.generation, updated
     when written.is-error with nothing then give Result.Error holding failure end when
     give desktop-snapshot-json with updated, state-root
 end paragraph

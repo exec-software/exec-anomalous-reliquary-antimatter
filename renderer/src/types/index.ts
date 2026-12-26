@@ -180,6 +180,7 @@ export interface MessageMeta {
   finishedAt?: number;
   chunks?: number;
   failed?: boolean;
+  interrupted?: true;
   operationalError?: import('../../../src/api/operationalErrors').OperationalError;
   tools?: ToolActivity[];
   /**
