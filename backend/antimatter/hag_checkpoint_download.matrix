@@ -1,0 +1,127 @@
+book antimatter.hag_checkpoint_download
+
+read everything from nil.std.core
+read nil.std.datetime
+read nil.std.io
+read nil.std.text
+read nil.std.system
+read RootedDirectory from nil.std.io
+read Catalog-origin, make-catalog-origin from antimatter.catalog_browser
+read Catalog-transfer-file from antimatter.catalog_transfer_plan
+read resolve-catalog-file from antimatter.catalog_transfer_wire
+read Catalog-transfer-worker, make-catalog-transfer-worker, advance-catalog-transfer-worker, suspend-catalog-transfer-worker,
+    begin-held-catalog-cache-import
+    from antimatter.catalog_transfer_worker
+read Hag-checkpoint-pins, hag-checkpoint-relative, hag-release-checkpoint-pins, valid-hag-checkpoint-path from antimatter.hag_checkpoint
+
+constant release-repository as text is "unsloth/Qwen3-0.6B-GGUF"
+constant release-commit as text is "50968a4468ef4233ed78cd7c3de230dd1d61a56b"
+constant download-timeout as number is 900000
+constant unavailable-destination as text is "The private HAG checkpoints directory changed or could not be opened."
+
+public Hag-checkpoint-download begin record
+    field origin as Catalog-origin
+    field worker as Catalog-transfer-worker
+    field checkpoint as text
+    field directory as RootedDirectory
+    field until-ms as number
+end record
+
+private-checkpoint-directory receives parent as RootedDirectory, child as text returns Result of RootedDirectory, text begin paragraph
+    value probe is nil.std.io::probe-verified-rooted-path with parent.path, parent.identity, child
+    when probe.is-error with nothing then give Result.Error holding unavailable-destination end when
+    value kind is probe.unwrap with nothing
+    when kind equals "missing" then give nil.std.io::create-verified-rooted-private-directory with parent.path, parent.identity, child end when
+    when kind does not equal "directory" then give Result.Error holding unavailable-destination end when
+    value opened is nil.std.io::inspect-verified-rooted-directory with parent.path, parent.identity, child
+    when opened.is-error with nothing then give Result.Error holding unavailable-destination end when
+    value directory is opened.unwrap with nothing
+    when not ((nil.std.io::is-private-directory with directory.path).unwrap-or with no) then give Result.Error holding unavailable-destination end when
+    give opened
+end paragraph
+
+!!! Call from native host code only after explicit HAG opt-in and package preflight.
+!!! The release fixes the remote address, bytes, digest and private destination.
+public begin-release-hag-checkpoint-download receives profile as RootedDirectory, relative as text returns Result of Hag-checkpoint-download, text begin paragraph
+    value origin is (make-catalog-origin with "", "").unwrap with nothing
+    value pins is hag-release-checkpoint-pins with nothing
+    value pending is begin-hag-checkpoint-download-at with profile, origin, pins, relative
+    when pending.is-ok with nothing then
+        value home is (nil.std.system::get-environment-variable with "HOME").unwrap-or with ""
+        evaluate try-installed-hag-checkpoint with (pending.unwrap with nothing), home, pins
+    end when
+    give pending
+end paragraph
+
+public begin-hag-checkpoint-download receives profile as RootedDirectory, origin as Catalog-origin, pins as Hag-checkpoint-pins
+    returns Result of Hag-checkpoint-download, text begin paragraph
+    give begin-hag-checkpoint-download-at with profile, origin, pins, hag-checkpoint-relative
+end paragraph
+
+public begin-hag-checkpoint-download-at receives profile as RootedDirectory, origin as Catalog-origin, pins as Hag-checkpoint-pins,
+    relative as text returns Result of Hag-checkpoint-download, text begin paragraph
+    when not (valid-hag-checkpoint-path with relative) or not ((nil.std.io::is-private-directory with profile.path).unwrap-or with no) then give Result.Error holding unavailable-destination end when
+    value hag is private-checkpoint-directory with profile, "hag"
+    when hag.is-error with nothing then give Result.Error holding (hag.unwrap-error with nothing) end when
+    value directory is private-checkpoint-directory with (hag.unwrap with nothing), "models"
+    when directory.is-error with nothing then give Result.Error holding (directory.unwrap-error with nothing) end when
+    value root is directory.unwrap with nothing
+    value leaf is nil.std.io::basename with relative
+    value destination is nil.std.io::probe-verified-rooted-path with root.path, root.identity, leaf
+    when destination.is-error with nothing then give Result.Error holding unavailable-destination end when
+    value kind is destination.unwrap with nothing
+    when kind does not equal "file" and kind does not equal "missing" then give Result.Error holding unavailable-destination end when
+    value existing is kind equals "file"
+    when existing and not ((nil.std.io::is-private-regular-file with (root.path plus "/" plus leaf)).unwrap-or with no) then
+        give Result.Error holding unavailable-destination
+    end when
+    value opened is when existing give (nil.std.io::open-rooted-file-check with root.path, root.identity, leaf, pins.bytes, pins.sha256)
+        otherwise give (nil.std.io::open-rooted-file-stage with root.path, root.identity, (leaf plus ".incomplete"), leaf, pins.bytes, pins.sha256) end when
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    value file is build Catalog-transfer-file with path being leaf, size being pins.bytes, sha256 being pins.sha256
+    value target is resolve-catalog-file with origin, release-repository, release-commit, (nil.std.io::basename with hag-checkpoint-relative)
+    value ready is make-catalog-transfer-worker with (opened.unwrap with nothing), target, file, existing
+    when ready.is-error with nothing then give Result.Error holding (ready.unwrap-error with nothing) end when
+    give Result.Ok holding (build Hag-checkpoint-download with origin being origin, worker being (ready.unwrap with nothing),
+        checkpoint being (root.path plus "/" plus leaf), directory being root, until-ms being ((nil.std.datetime::monotonic-milliseconds with nothing) plus download-timeout))
+end paragraph
+
+public try-installed-hag-checkpoint receives job as Hag-checkpoint-download, home as text, pins as Hag-checkpoint-pins returns nothing begin paragraph
+    when job.worker.published-file or job.worker.offset does not equal 0 or job.worker.phase does not equal "checking" then give nothing end when
+    value found is nil.std.io::inspect-rooted-directory with home
+    when found.is-error with nothing or (found.unwrap with nothing).path does not equal home then give nothing end when
+    value root is found.unwrap with nothing
+    value legacy is ".beholdd/models/qwen3-0.6b-hag/" plus (nil.std.io::basename with hag-checkpoint-relative)
+    value opened is nil.std.io::open-rooted-linked-file-check with root.path, root.identity, "", legacy, pins.bytes, pins.sha256
+    when opened.is-error with nothing then give nothing end when
+    value dest is job.directory
+    value leaf is nil.std.io::basename with job.checkpoint
+    value stage is nil.std.io::open-rooted-anonymous-file-stage with dest.path, dest.identity, leaf, pins.bytes, pins.sha256
+    when stage.is-error with nothing then
+        evaluate nil.std.io::close-rooted-file-stage with (opened.unwrap with nothing), no
+        give nothing
+    end when
+    evaluate begin-held-catalog-cache-import with job.worker, (opened.unwrap with nothing), (stage.unwrap with nothing)
+end paragraph
+
+public cancel-hag-checkpoint-download receives job as Hag-checkpoint-download returns nothing begin paragraph
+    when job.worker.phase equals "ready" or job.worker.phase equals "failed" then give nothing end when
+    value stopped is suspend-catalog-transfer-worker with job.worker, (not job.worker.published-file)
+    set job.worker.phase to "failed"
+    set job.worker.detail to when stopped.is-error with nothing give (stopped.unwrap-error with nothing)
+        otherwise give "HAG checkpoint download cancelled." end when
+end paragraph
+
+public advance-hag-checkpoint-download receives job as Hag-checkpoint-download returns Option of Result of text, text begin paragraph
+    when job.worker.phase equals "ready" then give Option.Some holding (Result.Ok holding job.checkpoint) end when
+    when job.worker.phase equals "failed" then give Option.Some holding (Result.Error holding job.worker.detail) end when
+    when (nil.std.datetime::monotonic-milliseconds with nothing) is at least job.until-ms then
+        value stopped is suspend-catalog-transfer-worker with job.worker, (not job.worker.published-file)
+        set job.worker.phase to "failed"
+        set job.worker.detail to when stopped.is-error with nothing give (stopped.unwrap-error with nothing)
+            otherwise give "The HAG checkpoint download timed out." end when
+        give Option.Some holding (Result.Error holding job.worker.detail)
+    end when
+    evaluate advance-catalog-transfer-worker with job.worker, job.origin, ""
+    give Option.None
+end paragraph

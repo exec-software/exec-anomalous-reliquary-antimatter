@@ -1,0 +1,136 @@
+book antimatter.catalog_hf_cache
+
+read everything from nil.std.core
+read nil.std.io
+read RootedDirectory from nil.std.io
+read nil.std.system.environment
+read nil.std.text
+read Catalog-transfer-file from antimatter.catalog_transfer_plan
+read valid-catalog-file, valid-catalog-digest, valid-catalog-repo, valid-catalog-revision from antimatter.catalog_metadata
+
+Cache-address begin record
+    field root as RootedDirectory
+    field blob as text
+    field snapshot as text
+end record
+
+public Catalog-cache-publication begin record
+    field download-id as text
+    field file-index as number
+    field address as Cache-address
+    field file as Catalog-transfer-file
+    field source as number
+    field target as number
+    field offset as number
+end record
+
+cache-environment receives name as text returns text begin paragraph
+    give nil.std.text::trim with ((nil.std.system::get-environment-variable with name).unwrap-or with "")
+end paragraph
+
+public hugging-face-cache-directory returns text begin paragraph
+    value direct is cache-environment with "HF_HUB_CACHE"
+    when direct does not equal "" then give nil.std.io::normalize with (nil.std.io::absolute with direct) end when
+    value legacy is cache-environment with "HUGGINGFACE_HUB_CACHE"
+    when legacy does not equal "" then give nil.std.io::normalize with (nil.std.io::absolute with legacy) end when
+    value hub is cache-environment with "HF_HOME"
+    when hub does not equal "" then give nil.std.io::normalize with (nil.std.io::absolute with (hub plus "/hub")) end when
+    value xdg is cache-environment with "XDG_CACHE_HOME"
+    when xdg does not equal "" then give nil.std.io::normalize with (nil.std.io::absolute with (xdg plus "/huggingface/hub")) end when
+    value home is (nil.std.system::get-environment-variable with "HOME").unwrap-or with ""
+    when home equals "" then give "" end when
+    give nil.std.io::normalize with (nil.std.io::absolute with (home plus "/.cache/huggingface/hub"))
+end paragraph
+
+cache-address-for receives cache as text, repo as text, revision as text, file as Catalog-transfer-file
+    returns Option of Cache-address begin paragraph
+    when cache equals "" or not (valid-catalog-repo with repo) or not (valid-catalog-revision with revision)
+        or not (valid-catalog-file with file.path) or not (valid-catalog-digest with file.sha256) then give Option.None end when
+    value root is nil.std.io::inspect-rooted-directory with cache
+    when root.is-error with nothing or (root.unwrap with nothing).path does not equal cache then give Option.None end when
+    value repo-directory is "models--" plus (nil.std.text::replace with repo, "/", "--")
+    give Option.Some holding (build Cache-address with root being (root.unwrap with nothing),
+        blob being (repo-directory plus "/blobs/" plus file.sha256),
+        snapshot being (repo-directory plus "/snapshots/" plus revision plus "/" plus file.path))
+end paragraph
+
+!!! Repository, commit, and file metadata are those independently confirmed by
+!!! the server's pinned catalog request. An unsafe or missing cache entry is a miss.
+public open-hugging-face-cache-file receives cache as text, repo as text, revision as text, file as Catalog-transfer-file
+    returns number begin paragraph
+    value resolved is cache-address-for with cache, repo, revision, file
+    when resolved.is-none with nothing then give 0 end when
+    value address is resolved.unwrap with nothing
+    value directory is address.root
+    value linked is nil.std.io::open-rooted-linked-file-check
+        with directory.path, directory.identity, address.snapshot, address.blob, file.size, file.sha256
+    when linked.is-ok with nothing then give linked.unwrap with nothing end when
+    value kind is (nil.std.io::probe-verified-rooted-path with directory.path, directory.identity, address.snapshot).unwrap-or with ""
+    !!! A pinned revision may reuse an existing content-addressed blob before its
+    !!! snapshot is present. A regular snapshot is also supported when links
+    !!! were disabled. An existing mismatched link counts as a cache miss.
+    when kind does not equal "file" and kind does not equal "missing" then give 0 end when
+    value direct is when kind equals "file" give address.snapshot otherwise give address.blob end when
+    give (nil.std.io::open-rooted-linked-file-check
+        with directory.path, directory.identity, "", direct, file.size, file.sha256).unwrap-or with 0
+end paragraph
+
+open-cache-blob receives address as Cache-address, file as Catalog-transfer-file returns number begin paragraph
+    give (nil.std.io::open-rooted-linked-file-check with address.root.path, address.root.identity, "", address.blob,
+        file.size, file.sha256).unwrap-or with 0
+end paragraph
+
+public begin-catalog-cache-publication receives cache as text, source-root as RootedDirectory, download-id as text, file-index as number,
+    repo as text, revision as text, file as Catalog-transfer-file returns Option of Catalog-cache-publication begin paragraph
+    value resolved is cache-address-for with cache, repo, revision, file
+    when resolved.is-none with nothing then give Option.None end when
+    value address is resolved.unwrap with nothing
+    variable target is open-cache-blob with address, file
+    variable source as number is 0
+    when target equals 0 then
+        value status is (nil.std.io::probe-verified-rooted-path with address.root.path, address.root.identity, address.blob).unwrap-or with ""
+        when status does not equal "missing" then give Option.None end when
+        set source to (nil.std.io::open-rooted-file-check with source-root.path, source-root.identity,
+            download-id plus "/" plus file.path, file.size, file.sha256).unwrap-or with 0
+        when source equals 0 then give Option.None end when
+        set target to (nil.std.io::open-rooted-anonymous-file-stage with address.root.path, address.root.identity, address.blob,
+            file.size, file.sha256).unwrap-or with 0
+        when target equals 0 then
+            evaluate nil.std.io::close-rooted-file-stage with source, no
+            give Option.None
+        end when
+    end when
+    give Option.Some holding (build Catalog-cache-publication with download-id being download-id, file-index being file-index,
+        address being address, file being file, source being source, target being target, offset being 0)
+end paragraph
+
+public stop-catalog-cache-publication receives publication as Catalog-cache-publication returns nothing begin paragraph
+    when publication.source does not equal 0 then evaluate nil.std.io::close-rooted-file-stage with publication.source, no end when
+    when publication.target does not equal 0 then evaluate nil.std.io::close-rooted-file-stage with publication.target, no end when
+    set publication.source to 0
+    set publication.target to 0
+end paragraph
+
+public advance-catalog-cache-publication receives publication as Catalog-cache-publication returns boolean begin paragraph
+    value copied is when publication.source equals 0 give (nil.std.io::verify-rooted-file-stage with publication.target, 1048576)
+        otherwise give (nil.std.io::copy-rooted-file-check with publication.source, publication.target, publication.offset, 1048576) end when
+    when copied.is-error with nothing or (copied.unwrap with nothing) is at most publication.offset then
+        evaluate stop-catalog-cache-publication with publication
+        give yes
+    end when
+    set publication.offset to copied.unwrap with nothing
+    when publication.offset is less than publication.file.size then give no end when
+    value published is nil.std.io::publish-rooted-file-link with publication.target, publication.address.snapshot
+    when published.is-ok with nothing then
+        set publication.target to 0
+    otherwise when publication.source does not equal 0 and (nil.std.text::ends-with with (published.unwrap-error with nothing), "staged file destination already exists") then
+        !!! Another writer won the blob name. Verify its inode and checksum
+        !!! before publishing our revision's alias.
+        evaluate stop-catalog-cache-publication with publication
+        set publication.target to open-cache-blob with publication.address, publication.file
+        set publication.offset to 0
+        when publication.target does not equal 0 then give no end when
+    end when
+    evaluate stop-catalog-cache-publication with publication
+    give yes
+end paragraph

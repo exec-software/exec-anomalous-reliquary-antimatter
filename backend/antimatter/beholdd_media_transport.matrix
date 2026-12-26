@@ -1,0 +1,482 @@
+book antimatter.beholdd_media_transport
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.collections
+read nil.std.datetime
+read nil.std.math
+read nil.std.text
+read everything from nilweb.http.headers
+read make-streaming-response-decoder from nilweb.http.response_framing
+read everything from antimatter.local_exchange
+read Movie-clip-stage, movie-clip-byte-limit, open-movie-clip-stage, append-movie-clip-stage, discard-movie-clip-stage from antimatter.movie_clip_stage
+read Provider-session, Provider-target, provider-source-target from antimatter.local_provider
+read member-of, shape-of from antimatter.preferences
+
+constant json-limit as number is 1048576
+constant image-limit as number is 16777216
+constant audio-limit as number is 134217728
+constant video-limit as number is 33554432
+constant step-timeout as number is 15000
+constant job-timeout as number is 1800000
+constant video-timeout as number is 7200000
+constant cleanup-timeout as number is 5000
+constant poll-delay as number is 1000
+constant video-poll-delay as number is 1500
+constant remote-id-pattern is (nil.std.text::compile-pattern with "[A-Za-z0-9_-]{1,128}").unwrap with nothing
+constant phase-pattern is (nil.std.text::compile-pattern with "[A-Za-z0-9_ -]{1,80}").unwrap with nothing
+
+public Beholdd-video-output begin record
+    field width as number
+    field height as number
+    field frames as number
+    field fps as number
+    field seconds as floating
+    field audio as boolean
+end record
+
+
+public Beholdd-media-request begin record
+    field target as Provider-target
+    field trust-file as text
+    field model as text
+    field medium as text
+    field job-path as text
+    field advertised as `Value`
+    field exchange as Option of Local-exchange
+    field fragments as array of text
+    field stage as text
+    field deadline as number
+    field poll-at as number
+    field remote-id as text
+    field remote-finished as boolean
+    field cancel-requested as boolean
+    field terminal as text
+    field problem as text
+    field phase as text
+    field progress as text
+    field seed as number
+    field video-output as Option of Beholdd-video-output
+    field video-notes as array of text
+    field video-file as Option of Movie-clip-stage
+    field content-type as text
+    field content as text
+end record
+
+member-text receives document as `Value`, key as text returns text begin paragraph
+    give (text-value with (member-of with document, key)).unwrap-or with ""
+end paragraph
+
+matches receives subject as text, pattern as Pattern returns boolean begin paragraph
+    give ((nil.std.text::full-match with pattern, subject).unwrap-or with Option.None).is-some with nothing
+end paragraph
+
+open-step receives job as Beholdd-media-request, stage as text, method as text, path as text,
+    body as text, timeout as number, maximum as number returns boolean begin paragraph
+    value accept is when stage does not equal "content" give "application/json"
+        otherwise when job.medium equals "image" give "image/png"
+        otherwise when job.medium equals "video" give "video/mp4, video/webm, application/octet-stream"
+        otherwise give "audio/wav" end when
+    value fields is add-field with (add-field with (no-headers with nothing), "Content-Type", "application/json"), "Accept", accept
+    value opened is open-exchange with job.target, method, path, fields, body, job.trust-file, timeout, maximum
+    when opened.is-error with nothing then give no end when
+    value exchange is opened.unwrap with nothing
+    when stage equals "content" and job.video-file.is-some with nothing then
+        set exchange.decoder to make-streaming-response-decoder with maximum
+    end when
+    set job.exchange to Option.Some holding exchange
+    set job.fragments to []
+    set job.stage to stage
+    give yes
+end paragraph
+
+local-media-target receives target as Provider-target returns boolean begin paragraph
+    give not target.secure and target.host equals "127.0.0.1" and target.base-path equals "/v1" and target.credential equals ""
+        and target.port is at least 1 and target.port is at most 65535
+        and target.base-url equals ("http://127.0.0.1:" plus (target.port becomes text) plus "/v1")
+end paragraph
+
+public beholdd-media-target receives providers as Provider-session, state-root as text, source-id as text returns Result of Provider-target, text begin paragraph
+    value resolved is provider-source-target with providers, state-root, source-id
+    when resolved.is-error with nothing then give resolved end when
+    value target is resolved.unwrap with nothing
+    value source is from-json with target.source-snapshot
+    when source.is-error with nothing or (member-text with (source.unwrap with nothing), "kind") does not equal "beholdd"
+        or not (local-media-target with target) then
+        give Result.Error holding "Choose an unauthenticated local Beholdd connection."
+    end when
+    give resolved
+end paragraph
+
+public begin-beholdd-media receives target as Provider-target, medium as text, model as text, trust-file as text returns Result of Beholdd-media-request, text begin paragraph
+    when medium does not equal "image" and medium does not equal "audio" and medium does not equal "video" then
+        give Result.Error holding "Choose Beholdd Image, Audio, or Video."
+    end when
+    when not (local-media-target with target) then
+        give Result.Error holding "Choose an unauthenticated local Beholdd connection."
+    end when
+    value lookup is when medium equals "image" give "/images/models"
+        otherwise when medium equals "video" give "/videos/models" otherwise give "/audio/models" end when
+    value jobs is when medium equals "image" give "/images"
+        otherwise when medium equals "video" give "/videos" otherwise give "/audio/generations" end when
+    value timeout is when medium equals "video" give video-timeout otherwise give job-timeout end when
+    value present is nil.std.datetime::monotonic-milliseconds with nothing
+    value job is build Beholdd-media-request with target being target, trust-file being trust-file, model being model,
+        medium being medium, job-path being jobs, advertised being ((null-value with nothing).unwrap with nothing),
+        exchange being Option.None, fragments being [], stage being "", deadline being (present plus timeout), poll-at being 0,
+        remote-id being "", remote-finished being no, cancel-requested being no, terminal being "", problem being "", phase being "connecting",
+        progress being "0", seed being (minus 1), video-output being Option.None, video-notes being [],
+        video-file being Option.None, content-type being "", content being ""
+    when not (open-step with job, "lookup", "GET", lookup, "", step-timeout, json-limit) then
+        give Result.Error holding ("Could not connect to the Beholdd " plus medium plus " runtime.")
+    end when
+    give Result.Ok holding job
+end paragraph
+
+public stage-beholdd-video receives job as Beholdd-media-request, clip as Movie-clip-stage
+    returns boolean begin paragraph
+    when job.medium does not equal "video" or job.stage does not equal "lookup" or job.video-file.is-some with nothing then give no end when
+    set job.video-file to Option.Some holding clip
+    give yes
+end paragraph
+
+close-current receives job as Beholdd-media-request returns nothing begin paragraph
+    when job.exchange.is-some with nothing then evaluate close-exchange with (job.exchange.unwrap with nothing) end when
+    set job.exchange to Option.None
+    set job.fragments to []
+end paragraph
+
+public abandon-beholdd-media receives job as Beholdd-media-request returns nothing begin paragraph
+    evaluate close-current with job
+    when job.video-file.is-some with nothing then
+        evaluate discard-movie-clip-stage with (job.video-file.unwrap with nothing)
+        set job.video-file to Option.None
+    end when
+    set job.content to ""
+    set job.stage to "finished"
+end paragraph
+
+finish-media receives job as Beholdd-media-request, terminal as text, problem as text returns nothing begin paragraph
+    evaluate abandon-beholdd-media with job
+    set job.terminal to terminal
+    set job.problem to problem
+    when job.remote-id does not equal "" and not job.remote-finished then
+        value path is job.job-path plus "/" plus job.remote-id
+        evaluate open-step with job, "deleting", "DELETE", path, "", cleanup-timeout, json-limit
+    end when
+end paragraph
+
+public reject-beholdd-media receives job as Beholdd-media-request, problem as text returns nothing begin paragraph
+    when job.terminal does not equal "" then give nothing end when
+    evaluate finish-media with job, "failed", problem
+end paragraph
+
+public cancel-beholdd-media receives job as Beholdd-media-request returns nothing begin paragraph
+    when job.terminal does not equal "" then give nothing end when
+    set job.cancel-requested to yes
+    set job.phase to "cancelling"
+    !!! Once POST starts, its response may be the only way to learn what to
+    !!! cancel. This stage has its own short deadline and never gets retried.
+    when job.stage does not equal "submitting" then
+        evaluate finish-media with job, "cancelled", ""
+    end when
+end paragraph
+
+advertised-model receives document as `Value`, name as text returns `Value` begin paragraph
+    value missing is (null-value with nothing).unwrap with nothing
+    value listed is array-items with (member-of with document, "data"), 512
+    when listed.is-error with nothing or (listed.unwrap with nothing).total-length is greater than 512 then give missing end when
+    value entries is listed.unwrap with nothing
+    repeat for index from 0 to entries.total-length
+        value item is (entries.get with index).unwrap with nothing
+        when (member-text with item, "id") equals name then give item end when
+    end repeat
+    give missing
+end paragraph
+
+admit-video-model receives found as `Value` returns `Value` begin paragraph
+    value available is (bool-value with (member-of with found, "available")).unwrap-or with yes
+    when not available then give (null-value with nothing).unwrap with nothing end when
+    value admitted is (new-object with nothing).unwrap with nothing
+    value identified is (object-set with admitted, "id", (member-of with found, "id")).unwrap with nothing
+    give (object-set with identified, "available", ((boolean-value with yes).unwrap with nothing)).unwrap with nothing
+end paragraph
+
+!!! Callers validate the admitted model's media-specific capabilities before
+!!! sending a body. The routes and origin are always fixed by the transport.
+public submit-beholdd-media receives job as Beholdd-media-request, body as text returns nothing begin paragraph
+    when job.stage does not equal "admitted" then give nothing end when
+    when (nil.std.datetime::monotonic-milliseconds with nothing) is at least job.deadline then
+        evaluate reject-beholdd-media with job, ("Beholdd " plus job.medium plus " generation timed out.")
+        give nothing
+    end when
+    when not (open-step with job, "submitting", "POST", job.job-path, body, step-timeout, json-limit) then
+        evaluate reject-beholdd-media with job, ("Could not submit a " plus job.medium plus " job to Beholdd.")
+    otherwise
+        set job.phase to "submitting"
+    end when
+end paragraph
+
+media-progress receives document as `Value` returns text begin paragraph
+    value encoded is (numeric-text with (member-of with document, "progress")).unwrap-or with "0"
+    value parsed is Convert.try-to-f64 with encoded
+    when parsed.is-error with nothing then give "0" end when
+    value numeric is parsed.unwrap with nothing
+    when numeric is less than 0.0 then give "0" end when
+    when numeric is greater than 100.0 then give "100" end when
+    give encoded
+end paragraph
+
+video-number receives document as `Value`, key as text returns floating begin paragraph
+    value encoded is (numeric-text with (member-of with document, key)).unwrap-or with ""
+    give (Convert.try-to-f64 with encoded).unwrap-or with (minus 1.0)
+end paragraph
+
+video-whole-number receives document as `Value`, key as text, maximum as floating returns number begin paragraph
+    value amount is video-number with document, key
+    when not (nil.std.math::is-finite with amount) or amount is less than 0.0 or amount is greater than maximum
+        or (nil.std.math::floor with amount) does not equal amount then give minus 1 end when
+    give amount becomes number
+end paragraph
+
+checked-video-output receives output as `Value` returns Option of Beholdd-video-output begin paragraph
+    value width is video-whole-number with output, "width", 4096.0
+    value height is video-whole-number with output, "height", 4096.0
+    value frames is video-whole-number with output, "frames", 14401.0
+    value fps is video-whole-number with output, "fps", 120.0
+    value seconds is video-number with output, "seconds"
+    when width is less than 1 or height is less than 1 or frames is less than 1 or fps is less than 1
+        or not (nil.std.math::is-finite with seconds) or seconds is at most 0.0 or seconds is greater than 121.0 then
+        give Option.None
+    end when
+    value audio is (bool-value with (member-of with output, "audio")).unwrap-or with no
+    give Option.Some holding (build Beholdd-video-output with width being width, height being height,
+        frames being frames, fps being fps, seconds being seconds, audio being audio)
+end paragraph
+
+video-content-type receives fields as array of header-field returns text begin paragraph
+    value types is field-values with fields, "Content-Type"
+    when (the length of types) does not equal 1 then give "" end when
+    value raw is types at 0
+    value cut is nil.std.text::index_of with raw, ";"
+    value first is when cut is at least 0 give (nil.std.text::substring with raw, 0, cut) otherwise give raw end when
+    value media is nil.std.text::to_lower with (nil.std.text::trim with first)
+    when media equals "application/octet-stream" then give "video/mp4" end when
+    when media equals "video/mp4" or media equals "video/webm" then give media end when
+    give ""
+end paragraph
+
+open-video-file receives output as Movie-clip-stage, mime as text, fields as array of header-field
+    returns Result of boolean, text begin paragraph
+    value encodings is field-values with fields, "Content-Encoding"
+    when (the length of encodings) is greater than 1 or ((the length of encodings) equals 1 and
+        (nil.std.text::to_lower with (nil.std.text::trim with (encodings at 0))) does not equal "identity") then
+        give Result.Error holding "Beholdd returned video with unsupported content encoding."
+    end when
+    give open-movie-clip-stage with output, mime
+end paragraph
+
+record-video-terminal receives job as Beholdd-media-request, document as `Value` returns nothing begin paragraph
+    when job.medium does not equal "video" then give nothing end when
+    value status is member-text with document, "status"
+    set job.remote-finished to status equals "completed" or status equals "failed" or status equals "cancelled"
+end paragraph
+
+video-result-notes receives document as `Value` returns array of text begin paragraph
+    value listed is array-items-bounded with (member-of with document, "notes"), 100, json-limit
+    variable notes as array of text is []
+    when listed.is-error with nothing then give notes end when
+    value entries is listed.unwrap with nothing
+    repeat for index from 0 to (entries.length with nothing)
+        value line is text-value with ((entries.get with index).unwrap with nothing)
+        when line.is-ok with nothing then append (nil.std.text::prefix_utf16 with (line.unwrap with nothing), 500) to notes end when
+        when (the length of notes) equals 20 then stop repeating end when
+    end repeat
+    give notes
+end paragraph
+
+record-status receives job as Beholdd-media-request, document as `Value`, present as number returns nothing begin paragraph
+    value current is member-text with document, "status"
+    when current equals "completed" then
+        value output is member-of with document, "output"
+        when job.medium equals "video" then
+            set job.video-output to checked-video-output with output
+            when job.video-output.is-none with nothing then
+                evaluate reject-beholdd-media with job, "Beholdd returned invalid video output metadata."
+                give nothing
+            end when
+            set job.video-notes to video-result-notes with document
+        end when
+        value seed is when job.medium equals "video" give (video-whole-number with output, "seed", 4294967295.0)
+            otherwise give ((as-i64 with (member-of with output, "seed")).unwrap-or with (minus 1)) end when
+        when seed is at least 0 and seed is at most 4294967295 then set job.seed to seed end when
+        set job.phase to "downloading"
+        set job.progress to "100"
+        value maximum is when job.video-file.is-some with nothing give movie-clip-byte-limit
+            otherwise when job.medium equals "image" give image-limit
+            otherwise when job.medium equals "video" give video-limit otherwise give audio-limit end when
+        value path is job.job-path plus "/" plus job.remote-id plus "/content"
+        when not (open-step with job, "content", "GET", path, "", (job.deadline minus present), maximum) then
+            evaluate reject-beholdd-media with job, ("Could not download the generated " plus job.medium plus ".")
+        end when
+        give nothing
+    end when
+    when current equals "queued" or current equals "in_progress" then
+        value phase is member-text with document, "phase"
+        when job.medium equals "video" then
+            set job.phase to when phase equals "loading" or phase equals "generating" or phase equals "decoding" or phase equals "exporting"
+                give phase otherwise give current end when
+        otherwise
+            set job.phase to when matches with phase, phase-pattern give phase otherwise give current end when
+        end when
+        set job.progress to media-progress with document
+        set job.stage to "waiting"
+        set job.poll-at to present plus (when job.medium equals "video" give video-poll-delay otherwise give poll-delay end when)
+        give nothing
+    end when
+    value reason is when current equals "failed" or current equals "cancelled"
+        give ("Beholdd " plus job.medium plus " generation " plus current plus ". Check the runtime log.")
+        otherwise give ("Beholdd returned an unexpected " plus job.medium plus " job status.") end when
+    evaluate reject-beholdd-media with job, reason
+end paragraph
+
+receive-media-step receives job as Beholdd-media-request, contents as text, present as number returns nothing begin paragraph
+    when job.stage equals "content" then
+        when job.medium equals "video" and contents equals "" then
+            evaluate reject-beholdd-media with job, "Beholdd returned an empty video."
+            give nothing
+        end when
+        set job.content to contents
+        set job.stage to "received"
+        give nothing
+    end when
+    value decoded is from-json with contents
+    when decoded.is-error with nothing or (shape-of with (decoded.unwrap with nothing)) does not equal "object" then
+        when job.cancel-requested then evaluate finish-media with job, "cancelled", ""
+        otherwise evaluate reject-beholdd-media with job, ("Beholdd returned an invalid " plus job.medium plus " response.")
+        end when
+        give nothing
+    end when
+    value document is decoded.unwrap with nothing
+    when job.stage equals "lookup" then
+        variable found is advertised-model with document, job.model
+        when job.medium equals "video" and (shape-of with found) does not equal "null" then
+            set found to admit-video-model with found
+        end when
+        when (shape-of with found) equals "null" then
+            evaluate reject-beholdd-media with job, ("This Beholdd server does not advertise the selected " plus job.medium plus " model.")
+        otherwise
+            set job.advertised to found
+            set job.stage to "admitted"
+        end when
+        give nothing
+    end when
+
+    value response-id is member-text with document, "id"
+    when job.stage equals "submitting" then
+        when not (matches with response-id, remote-id-pattern) then
+            when job.cancel-requested then evaluate finish-media with job, "cancelled", ""
+            otherwise evaluate reject-beholdd-media with job, ("Beholdd returned an invalid " plus job.medium plus " job ID.")
+            end when
+            give nothing
+        end when
+        set job.remote-id to response-id
+        when job.cancel-requested then
+            evaluate record-video-terminal with job, document
+            evaluate finish-media with job, "cancelled", ""
+            give nothing
+        end when
+    otherwise when ((object-has with document, "id").unwrap-or with no) and response-id does not equal job.remote-id then
+        evaluate reject-beholdd-media with job, ("Beholdd returned a different " plus job.medium plus " job ID.")
+        give nothing
+    end when
+    evaluate record-video-terminal with job, document
+    evaluate record-status with job, document, present
+end paragraph
+
+public advance-beholdd-media receives job as Beholdd-media-request returns nothing begin paragraph
+    when job.stage equals "received" or job.stage equals "finished" then give nothing end when
+    value present is nil.std.datetime::monotonic-milliseconds with nothing
+    when job.stage does not equal "deleting" and present is at least job.deadline then
+        evaluate reject-beholdd-media with job, ("Beholdd " plus job.medium plus " generation timed out.")
+        give nothing
+    end when
+    when job.stage equals "admitted" then give nothing end when
+    when job.stage equals "waiting" then
+        when present is at least job.poll-at then
+            when not (open-step with job, "polling", "GET", (job.job-path plus "/" plus job.remote-id), "", step-timeout, json-limit) then
+                evaluate reject-beholdd-media with job, ("Could not read the Beholdd " plus job.medium plus " job.")
+            end when
+        end when
+        give nothing
+    end when
+    value exchange is job.exchange.unwrap with nothing
+    repeat for packet from 0 to 8
+        value polled is poll-exchange with exchange
+        when polled.is-error with nothing then
+            when job.stage equals "deleting" then evaluate abandon-beholdd-media with job
+            otherwise when job.cancel-requested then evaluate finish-media with job, "cancelled", ""
+            otherwise
+                evaluate reject-beholdd-media with job, (when job.stage equals "content"
+                    give ("Could not download the generated " plus job.medium plus " within its size limit.")
+                    otherwise give ("The Beholdd " plus job.medium plus " server request failed.") end when)
+            end when
+            give nothing
+        end when
+        value batch is polled.unwrap with nothing
+        when job.stage equals "deleting" and (batch.head-ready or batch.complete) then
+            evaluate abandon-beholdd-media with job
+            give nothing
+        end when
+        when batch.head-ready and (batch.status is less than 200 or batch.status is greater than 299) then
+            when job.cancel-requested then evaluate finish-media with job, "cancelled", ""
+            otherwise evaluate reject-beholdd-media with job, ("Beholdd returned HTTP " plus (batch.status becomes text) plus ".")
+            end when
+            give nothing
+        end when
+        when batch.head-ready and job.stage equals "content" and job.medium equals "video" then
+            when batch.status does not equal 200 then
+                evaluate reject-beholdd-media with job, "Beholdd returned an incomplete video response."
+                give nothing
+            end when
+            set job.content-type to video-content-type with batch.fields
+            when job.content-type equals "" then
+                evaluate reject-beholdd-media with job, "Beholdd returned a non-video response for its saved clip."
+                give nothing
+            end when
+            when job.video-file.is-some with nothing then
+                value opened is open-video-file with (job.video-file.unwrap with nothing), job.content-type, batch.fields
+                when opened.is-error with nothing then
+                    evaluate reject-beholdd-media with job, (opened.unwrap-error with nothing)
+                    give nothing
+                end when
+            end when
+        end when
+        when job.stage equals "content" and job.video-file.is-some with nothing then
+            value output is job.video-file.unwrap with nothing
+            when batch.body does not equal "" then
+                value appended is append-movie-clip-stage with output, batch.body
+                when appended.is-error with nothing then
+                    evaluate reject-beholdd-media with job, (appended.unwrap-error with nothing)
+                    give nothing
+                end when
+            end when
+            when batch.complete then
+                set job.exchange to Option.None
+                when output.offset equals 0 then evaluate reject-beholdd-media with job, "Beholdd returned an empty video."
+                otherwise set job.stage to "received" end when
+                give nothing
+            end when
+        otherwise when batch.body does not equal "" then
+            append batch.body to job.fragments
+        end when
+        when batch.complete then
+            value contents is nil.std.text::join with (nil.std.collections::vec-from with job.fragments), ""
+            set job.exchange to Option.None
+            set job.fragments to []
+            evaluate receive-media-step with job, contents, present
+            give nothing
+        end when
+        when not batch.head-ready and batch.body equals "" then give nothing end when
+    end repeat
+end paragraph

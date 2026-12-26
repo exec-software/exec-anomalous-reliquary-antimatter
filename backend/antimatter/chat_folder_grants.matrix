@@ -1,0 +1,195 @@
+book antimatter.chat_folder_grants
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read nil.std.io
+read nil.std.text
+read json-string from antimatter.chat_protocol
+read join-wire-items from antimatter.openai_chat_tools
+read member-of, tool-fields-allowed from antimatter.preferences
+read json-field from antimatter.projects
+read Confirmed-root, inspect-workspace-folder, relative-to-root from antimatter.workspace
+
+public constant request-folder-tool as text is "request_folder_access"
+public constant request-folder-definition as text is begin text
+{"type":"function","function":{"name":"request_folder_access","description":"Ask the user to allow a specific existing folder outside the project for this Antimatter session. Use this when the user asked to work in a specific folder that file tools refused. It still takes the usual file permissions to edit anything there.","parameters":{"type":"object","properties":{"path":{"type":"string","maxLength":4096,"description":"Absolute path of the requested folder."},"reason":{"type":"string","maxLength":300,"description":"Why this task needs the folder, shown to the user."}},"required":["path"],"additionalProperties":false}}}
+end text
+
+constant maximum-folders as number is 64
+constant invalid-folder as text is "Choose an existing folder by its absolute path."
+constant protected-folder as text is "Antimatter’s private directories are unavailable to Chat file tools."
+constant changed-folder as text is "The folder changed on disk. Approve its current location to use it."
+
+public Folder-grant-request begin record
+    field root as Confirmed-root
+    field reason as text
+    field arguments as text
+end record
+
+public Session-folder begin record
+    field root as Confirmed-root
+    field reason as text
+    field granted-at as number
+    field generation as number
+    field policy-based as boolean
+end record
+
+public Session-folder-grants begin record
+    field roots as array of Session-folder
+    field protected as array of text
+    field ready as boolean
+    field generation as number
+    field outside-enabled as boolean
+    field policy-generation as number
+end record
+
+public make-session-folder-grants returns Session-folder-grants begin paragraph
+    give build Session-folder-grants with roots being [], protected being [], ready being no, generation being 0,
+        outside-enabled being no, policy-generation being 0
+end paragraph
+
+public protect-session-folder-roots receives grants as Session-folder-grants, paths as array of text returns nothing begin paragraph
+    set grants.ready to no
+    set grants.protected to []
+    repeat for each path in paths
+        when path equals "" then continue repeating end when
+        value checked is inspect-workspace-folder with path
+        when checked.is-error with nothing then give nothing end when
+        append (checked.unwrap with nothing).root to grants.protected
+    end repeat
+    set grants.ready to yes
+end paragraph
+
+inside-path receives root as text, path as text returns boolean begin paragraph
+    give root equals "/" or path equals root or (nil.std.text::starts-with with path, (root plus "/"))
+end paragraph
+
+check-folder-scope receives grants as Session-folder-grants, root as Confirmed-root returns Result of Confirmed-root, text begin paragraph
+    when not grants.ready or root.root equals "/" then give Result.Error holding protected-folder end when
+    repeat for each path in grants.protected
+        when (inside-path with path, root.root) or (inside-path with root.root, path) then
+            give Result.Error holding protected-folder
+        end when
+    end repeat
+    give Result.Ok holding root
+end paragraph
+
+public prepare-folder-grant-request receives grants as Session-folder-grants, input as text returns Result of Folder-grant-request, text
+    begin paragraph
+    value parsed is from-json-bounded with input, 8192
+    when parsed.is-error with nothing then give Result.Error holding invalid-folder end when
+    value args is parsed.unwrap with nothing
+    when not (tool-fields-allowed with args, ["path", "reason"]) then give Result.Error holding invalid-folder end when
+    value path is (text-value with (member-of with args, "path")).unwrap-or with ""
+    value reason-node is member-of with args, "reason"
+    value reason-type is (kind with reason-node).unwrap-or with ""
+    when reason-type does not equal "text" and reason-type does not equal "null" then give Result.Error holding "Supply a short reason for folder access." end when
+    value found is inspect-workspace-folder with (nil.std.text::trim with path)
+    when found.is-error with nothing then give Result.Error holding invalid-folder end when
+    value checked is check-folder-scope with grants, (found.unwrap with nothing)
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    value root is checked.unwrap with nothing
+    value reason is nil.std.text::prefix-utf16 with (nil.std.text::fold-whitespace with ((text-value with reason-node).unwrap-or with ""), no), 300
+    value encoded is "{" plus (json-field with "path", (json-string with root.root))
+        plus "," plus (json-field with "reason", (json-string with reason)) plus "}"
+    give Result.Ok holding (build Folder-grant-request with root being root, reason being reason, arguments being encoded)
+end paragraph
+
+live-folder-root receives root as Confirmed-root returns boolean begin paragraph
+    value current is inspect-workspace-folder with root.root
+    give current.is-ok with nothing and (current.unwrap with nothing).root equals root.root
+        and (current.unwrap with nothing).identity equals root.identity
+end paragraph
+
+public grant-session-folder receives grants as Session-folder-grants, root as Confirmed-root, reason as text returns Result of boolean, text
+    begin paragraph
+    value checked is check-folder-scope with grants, root
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    when not (live-folder-root with root) then give Result.Error holding changed-folder end when
+    variable retained as array of Session-folder is []
+    repeat for each row in grants.roots
+        when row.root.root equals root.root then
+            when row.root.identity equals root.identity then give Result.Ok holding no end when
+        otherwise append row to retained end when
+    end repeat
+    when (the length of retained) is at least maximum-folders then give Result.Error holding "Revoke a folder before allowing another." end when
+    set grants.generation to grants.generation plus 1
+    append (build Session-folder with root being root, reason being reason, granted-at being (now in milliseconds),
+        generation being grants.generation, policy-based being no) to retained
+    set grants.roots to retained
+    give Result.Ok holding yes
+end paragraph
+
+public set-session-folder-boundary receives grants as Session-folder-grants, outside as boolean returns nothing begin paragraph
+    when grants.outside-enabled equals outside then give nothing end when
+    set grants.outside-enabled to outside
+    set grants.policy-generation to grants.policy-generation plus 1
+end paragraph
+
+public revoke-session-folder receives grants as Session-folder-grants, path as text returns nothing begin paragraph
+    when path equals "" then evaluate set-session-folder-boundary with grants, no end when
+    variable retained as array of Session-folder is []
+    repeat for each row in grants.roots
+        when path does not equal "" and row.root.root does not equal path then append row to retained end when
+    end repeat
+    set grants.roots to retained
+end paragraph
+
+public session-folders-json receives grants as Session-folder-grants returns text begin paragraph
+    variable rows as text is ""
+    repeat for each row in grants.roots
+        value detail is when row.reason equals "" give "" otherwise give ("," plus (json-field with "reason", (json-string with row.reason))) end when
+        value entry is "{" plus (json-field with "path", (json-string with row.root.root)) plus ","
+            plus (json-field with "grantedAt", (row.granted-at becomes text)) plus detail plus "}"
+        set rows to join-wire-items with rows, entry
+    end repeat
+    value outside is when grants.outside-enabled give "true" otherwise give "false" end when
+    give "{" plus (json-field with "roots", ("[" plus rows plus "]")) plus "," plus (json-field with "outsideEnabled", outside) plus "}"
+end paragraph
+
+public folder-grant-current receives grants as Session-folder-grants, folder as Session-folder returns boolean begin paragraph
+    when folder.policy-based then
+        give grants.outside-enabled and folder.generation equals grants.policy-generation and (live-folder-root with folder.root)
+    end when
+    repeat for each row in grants.roots
+        when row.generation equals folder.generation then give live-folder-root with row.root end when
+    end repeat
+    give no
+end paragraph
+
+public session-folder-for-path receives grants as Session-folder-grants, path as text, directory-target as boolean, write as boolean
+    returns Option of Session-folder begin paragraph
+    when not (nil.std.text::starts-with with path, "/") then give Option.None end when
+    variable selected as Option of Session-folder is Option.None
+    variable length as number is 0
+    repeat for each row in grants.roots
+        value width is the length of row.root.root
+        when width is greater than length and (relative-to-root with row.root.root, path, yes).is-ok with nothing then
+            set selected to Option.Some holding row
+            set length to width
+        end when
+    end repeat
+    when selected.is-some with nothing or not grants.outside-enabled then give selected end when
+    give folder-under-session-policy with grants, path, directory-target, write
+end paragraph
+
+!!! A relaxed session policy still resolves a physical scope for each action.
+!!! It does not admit aliases, app-private directories, or the filesystem root.
+folder-under-session-policy receives grants as Session-folder-grants, path as text, directory-target as boolean, write as boolean
+    returns Option of Session-folder begin paragraph
+    when (relative-to-root with "/", path, no).is-error with nothing then give Option.None end when
+    variable candidate is when directory-target give path otherwise give (nil.std.io::dirname with path) end when
+    repeat while candidate does not equal "" and candidate does not equal "/"
+        value inspected is inspect-workspace-folder with candidate
+        when inspected.is-ok with nothing then
+            value root is inspected.unwrap with nothing
+            when root.root does not equal candidate or (check-folder-scope with grants, root).is-error with nothing then give Option.None end when
+            give Option.Some holding (build Session-folder with root being root, reason being "", granted-at being 0,
+                generation being grants.policy-generation, policy-based being yes)
+        end when
+        when not write and candidate does not equal path then give Option.None end when
+        set candidate to nil.std.io::dirname with candidate
+    end repeat
+    give Option.None
+end paragraph

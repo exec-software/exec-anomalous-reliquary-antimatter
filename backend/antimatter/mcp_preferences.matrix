@@ -1,0 +1,133 @@
+book antimatter.mcp_preferences
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.io
+read nil.std.text
+read member-of, shape-of from antimatter.preferences
+read json-text from antimatter.projects
+
+constant filename as text is "mcp-servers.json"
+constant byte-limit as number is 262144
+constant maximum-servers as number is 128
+constant maximum-tools as number is 128
+constant invalid-store as text is "The saved MCP server list must be a private v55 configuration."
+
+Mcp-edit begin record
+    field root as nil.std.io::RootedDirectory
+    field document as `Value`
+    field servers as `Value`
+    field server as `Value`
+    field index as number
+    field sha256 as text
+    field revision as text
+end record
+
+saved-server receives state-root as text, identifier as text returns Result of Mcp-edit, text begin paragraph
+    when identifier equals "" or identifier equals "antimatter" or (nil.std.text::starts_with with identifier, "plugin.") then
+        give Result.Error holding "This MCP server is managed outside the saved local configuration."
+    end when
+    value checked is nil.std.io::inspect-rooted-directory with state-root
+    when checked.is-error with nothing then give Result.Error holding invalid-store end when
+    value root is checked.unwrap with nothing
+    value opened is nil.std.io::read_versioned_rooted_snapshot with root.path, root.identity, filename, byte-limit
+    when opened.is-error with nothing then give Result.Error holding invalid-store end when
+    value snapshot is opened.unwrap with nothing
+    value access is nil.std.io::read_verified_rooted_snapshot_with_permissions with root.path, root.identity, filename, byte-limit
+    when access.is-error with nothing then give Result.Error holding invalid-store end when
+    value private-file is access.unwrap with nothing
+    when private-file.permissions does not equal 384 or private-file.sha256 does not equal snapshot.sha256 or
+        not (nil.std.text::is-valid-utf8 with snapshot.content, no) then give Result.Error holding invalid-store end when
+    value document-held is from-json-bounded with (nil.std.text::from-bytes with snapshot.content), byte-limit
+    when document-held.is-error with nothing then give Result.Error holding invalid-store end when
+    value document is document-held.unwrap with nothing
+    when ((as-i64 with (member-of with document, "version")).unwrap-or with 0) does not equal 1 then
+        give Result.Error holding invalid-store
+    end when
+    value servers is member-of with document, "servers"
+    value entries is array-items with servers, maximum-servers
+    when entries.is-error with nothing or (entries.unwrap with nothing).total-length is greater than maximum-servers then
+        give Result.Error holding invalid-store
+    end when
+    value listed is entries.unwrap with nothing
+    variable position is 0 minus 1
+    repeat for index from 0 to listed.total-length
+        value candidate is (listed.get with index).unwrap with nothing
+        value found is (text-value with (member-of with candidate, "id")).unwrap-or with ""
+        when found equals identifier then
+            when position is at least 0 then give Result.Error holding "The MCP configuration contains duplicate server IDs." end when
+            set position to index
+        end when
+    end repeat
+    when position is less than 0 then give Result.Error holding "The saved MCP server was not found." end when
+    give Result.Ok holding (build Mcp-edit with root being root, document being document, servers being servers,
+        server being ((listed.get with position).unwrap with nothing), index being position, sha256 being snapshot.sha256,
+        revision being snapshot.revision)
+end paragraph
+
+save-field receives edit as Mcp-edit, key as text, value-held as `Value` returns Result of text, text begin paragraph
+    value changed is object-set-bounded with edit.server, key, value-held, byte-limit
+    when changed.is-error with nothing then give Result.Error holding invalid-store end when
+    value servers is array-set-bounded with edit.servers, edit.index, (changed.unwrap with nothing), byte-limit
+    when servers.is-error with nothing then give Result.Error holding invalid-store end when
+    value document is object-set-bounded with edit.document, "servers", (servers.unwrap with nothing), byte-limit
+    when document.is-error with nothing then give Result.Error holding invalid-store end when
+    value updated is (document.unwrap with nothing).encoded plus newline
+    value saved is nil.std.io::replace_versioned_rooted_snapshot with edit.root.path, edit.root.identity, filename, edit.sha256,
+        edit.revision, (nil.std.text::to-bytes with updated), byte-limit
+    when saved.is-error with nothing then give Result.Error holding "The private MCP configuration could not be saved. Refresh Tools and try again." end when
+    give Result.Ok holding "true"
+end paragraph
+
+public save-mcp-server-enabled receives state-root as text, identifier as text, enabled as boolean returns Result of text, text begin paragraph
+    value opened is saved-server with state-root, identifier
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    value selected is opened.unwrap with nothing
+    value present is bool-value with (member-of with selected.server, "enabled")
+    when present.is-ok with nothing and (present.unwrap with nothing) equals enabled then give Result.Ok holding "true" end when
+    value serialized is (from-json with (when enabled give "true" otherwise give "false" end when)).unwrap with nothing
+    give save-field with selected, "enabled", serialized
+end paragraph
+
+public save-mcp-tool-enabled receives state-root as text, identifier as text, expected as text, name as text, enabled as boolean returns Result of text, text begin paragraph
+    value opened is saved-server with state-root, identifier
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    value selected is opened.unwrap with nothing
+    when not ((bool-value with (member-of with selected.server, "enabled")).unwrap-or with no) then
+        give Result.Error holding "Enable the saved MCP server before changing its tools."
+    end when
+    when selected.server.encoded does not equal expected then
+        give Result.Error holding "The saved MCP tool configuration changed. Refresh Tools and try again."
+    end when
+    value disabled is member-of with selected.server, "disabledTools"
+    variable names as array of text is []
+    when (shape-of with disabled) does not equal "null" then
+        value entries is array-items with disabled, maximum-tools
+        when entries.is-error with nothing or (entries.unwrap with nothing).total-length is greater than maximum-tools then
+            give Result.Error holding "The saved MCP disabled tool list is invalid."
+        end when
+        value listed is entries.unwrap with nothing
+        repeat for offset from 0 to listed.total-length
+            value entry is text-value with ((listed.get with offset).unwrap with nothing)
+            when entry.is-error with nothing then give Result.Error holding "The saved MCP disabled tool list is invalid." end when
+            append (entry.unwrap with nothing) to names
+        end repeat
+    end when
+    variable seen is no
+    variable retained as array of text is []
+    repeat for each entry in names
+        when entry equals name then
+            set seen to yes
+            continue repeating
+        end when
+        append (json-text with entry) to retained
+    end repeat
+    when enabled and not seen then give Result.Ok holding "true" end when
+    when not enabled and seen then give Result.Ok holding "true" end when
+    when not enabled then
+        when (the length of retained) is at least maximum-tools then give Result.Error holding "The saved MCP disabled tool list is full." end when
+        append (json-text with name) to retained
+    end when
+    value serialized is "[" plus (nil.std.text::join with (nil.std.collections::vec-from with retained), ",") plus "]"
+    give save-field with selected, "disabledTools", ((from-json with serialized).unwrap with nothing)
+end paragraph

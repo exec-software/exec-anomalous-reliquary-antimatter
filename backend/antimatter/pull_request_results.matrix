@@ -1,0 +1,341 @@
+book antimatter.pull_request_results
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.text
+read member-of, shape-of from antimatter.preferences
+read bounded-text, json-field, json-text from antimatter.projects
+
+public constant pull-request-limit as number is 100
+public constant maximum-pull-request-number as number is 9007199254740991
+public constant maximum-pull-request-offset as number is 1000000
+constant files-limit as number is 1000
+!!! NILData validates at most this many input values, which bounds the full check rollup.
+constant checks-limit as number is 65536
+
+public Pull-request-repository begin record
+    field workspace as text
+    field owner as text
+    field name as text
+    field slug as text
+    field url as text
+end record
+
+public Pull-request-issue begin record
+    field kind as text
+    field message as text
+    field action as text
+end record
+
+public pull-request-patch-result receives repository as Pull-request-repository, requested as number, offset as number, source as text
+    returns Result of text, text begin paragraph
+    value valid is decode-utf8 with (to-bytes with source), no
+    when valid.is-error with nothing then give Result.Error holding "GitHub returned a diff that is not UTF-8." end when
+    value lf is from-byte with 10
+    value total is (count with source, lf) plus 1
+    variable cursor as number is 0
+    variable patch as text is ""
+    variable selected as number is 0
+    when offset is less than total then
+        repeat for index from 0 to offset
+            set cursor to (index-of-from with source, lf, cursor) plus 1
+        end repeat
+        repeat while offset plus selected is less than total and selected is less than 200
+            value boundary is index-of-from with source, lf, cursor
+            value last is when boundary is less than 0 give (the length of source) otherwise give boundary end when
+            value line is substring with source, cursor, (last minus cursor)
+            value clipped is prefix-utf16 with line, 4000
+            value suffix is when (the length of clipped) is less than (the length of line) give " [long line truncated]" otherwise give "" end when
+            value row is ((offset plus selected plus 1) becomes text) plus ": " plus clipped plus suffix
+            when selected is greater than 0 then
+                when (the length of patch) plus (the length of row) plus 1 is greater than 32000 then stop repeating end when
+                set patch to patch plus lf
+            end when
+            set patch to patch plus row
+            set selected to selected plus 1
+            set cursor to last plus 1
+        end repeat
+    end when
+    value next-offset is when offset plus selected is less than total give ((offset plus selected) becomes text) otherwise give "null" end when
+    give Result.Ok holding ("{" plus (json-field with "repository", (json-text with repository.slug)) plus ","
+        plus (json-field with "number", (requested becomes text)) plus "," plus (json-field with "totalLines", (total becomes text)) plus ","
+        plus (json-field with "offset", (offset becomes text)) plus ","
+        plus (json-field with "nextOffset", next-offset) plus "," plus (json-field with "patch", (json-text with patch)) plus "}")
+end paragraph
+
+public pull-request-tool-result receives patch as text, detail as text returns Result of text, text begin paragraph
+    value parsed is from-json with detail
+    when parsed.is-error with nothing then give Result.Error holding "The GitHub pull request details are invalid." end when
+    value data is parsed.unwrap with nothing
+    value pr is member-of with data, "pullRequest"
+    value body is (text-value with (member-of with data, "body")).unwrap-or with ""
+    value clipped is prefix-utf16 with body, 4000
+    value truncated is when (the length of clipped) is less than (the length of body) give "true" otherwise give "false" end when
+    give Result.Ok holding ("{" plus (json-field with "title", (member-of with pr, "title").encoded) plus ","
+        plus (json-field with "url", (member-of with pr, "url").encoded) plus ","
+        plus (json-field with "changedFiles", (member-of with data, "changedFiles").encoded) plus ","
+        plus (json-field with "descriptionTruncated", truncated) plus "," plus (json-field with "body", (json-text with clipped)) plus ","
+        plus (substring with patch, 1, ((the length of patch) minus 1)))
+end paragraph
+
+public describe-pull-request-issue receives code as text returns Pull-request-issue begin paragraph
+    consider code
+        when "no-workspace" then give build Pull-request-issue with kind being code,
+            message being "Choose a project to see its pull requests.", action being "Open a project folder first."
+        when "git-missing" then give build Pull-request-issue with kind being code,
+            message being "Git is not installed or is not on PATH.", action being "Install Git, then restart Antimatter."
+        when "not-repository" then give build Pull-request-issue with kind being code,
+            message being "This project is not an accessible Git repository.",
+            action being "Choose the repository folder and refresh."
+        when "no-origin" then give build Pull-request-issue with kind being code,
+            message being "This repository has no readable origin remote.",
+            action being "Add a GitHub origin remote in your terminal, then refresh."
+        when "unsupported-origin" then give build Pull-request-issue with kind being code,
+            message being "This origin is not a supported, credential-free GitHub URL.",
+            action being "Use an SSH or HTTPS github.com origin without embedded tokens. Other Git hosts are not supported by this view yet."
+        when "gh-missing" then give build Pull-request-issue with kind being code,
+            message being "GitHub CLI (gh) is not installed or is not on PATH.",
+            action being "Install GitHub CLI, run gh auth login in your terminal, then restart Antimatter."
+        when "authentication" then give build Pull-request-issue with kind being code,
+            message being "GitHub CLI needs access to this repository.",
+            action being "Run gh auth login or gh auth refresh in your terminal, then refresh this page."
+        when "unreachable" then give build Pull-request-issue with kind being code,
+            message being "GitHub could not be reached.", action being "Check your connection or VPN, then refresh."
+        otherwise give build Pull-request-issue with kind being "failed",
+            message being "GitHub CLI could not read the pull requests.",
+            action being "Check gh auth status and repository access in your terminal, then refresh."
+    end consider
+end paragraph
+
+public gh-failure-kind receives stdout as text, stderr as text, timed-out as boolean returns text begin paragraph
+    !!! Classify the diagnostic without ever returning child output.
+    value detail is nil.std.text::to_lower with (stderr plus " " plus stdout)
+    repeat for each marker in ["gh auth login", "not logged", "authentication", "bad credentials", "http 401", "http 403", "oauth"]
+        when nil.std.text::contains with detail, marker then give "authentication" end when
+    end repeat
+    when (nil.std.text::contains with detail, "token") and
+        ((nil.std.text::contains with detail, "expired") or (nil.std.text::contains with detail, "invalid")) then
+        give "authentication"
+    end when
+    when timed-out then give "unreachable" end when
+    repeat for each marker in ["timed out", "timeout", "enotfound", "econn", "network", "no such host",
+        "could not resolve", "unable to connect", "error connecting"]
+        when nil.std.text::contains with detail, marker then give "unreachable" end when
+    end repeat
+    give "failed"
+end paragraph
+
+alphanumeric receives octet as number returns boolean begin paragraph
+    give (octet is at least 48 and octet is at most 57) or (octet is at least 65 and octet is at most 90)
+        or (octet is at least 97 and octet is at most 122)
+end paragraph
+
+repository-part receives part as text, owner as boolean returns boolean begin paragraph
+    value width is the length of part
+    value limit is when owner give 39 otherwise give 255 end when
+    when width equals 0 or width is greater than limit or part equals "." or part equals ".." then give no end when
+    when owner and not (alphanumeric with (nil.std.text::byte_at with part, 0)) then give no end when
+    repeat for position from 0 to width
+        value octet is nil.std.text::byte_at with part, position
+        when not ((alphanumeric with octet) or octet equals 45 or (not owner and (octet equals 46 or octet equals 95))) then
+            give no
+        end when
+    end repeat
+    give yes
+end paragraph
+
+public parse-github-repository receives remote as text, workspace as text returns Result of Pull-request-repository, text begin paragraph
+    value address is nil.std.text::trim with remote
+    value lower is nil.std.text::to_lower with address
+    variable prefix as number is 0
+    repeat for each scheme in ["git@github.com:", "https://github.com/", "https://github.com:443/", "ssh://git@github.com/"]
+        when nil.std.text::starts_with with lower, scheme then
+            set prefix to the length of scheme
+            stop repeating
+        end when
+    end repeat
+    when prefix equals 0 then give nil.std.core::Result.Error holding "unsupported-origin" end when
+    variable path is nil.std.text::substring with address, prefix, ((the length of address) minus prefix)
+    when nil.std.text::ends_with with path, "/" then
+        set path to nil.std.text::substring with path, 0, ((the length of path) minus 1)
+    end when
+    when nil.std.text::ends_with with (nil.std.text::to_lower with path), ".git" then
+        set path to nil.std.text::substring with path, 0, ((the length of path) minus 4)
+    end when
+    value slash is nil.std.text::index_of with path, "/"
+    when slash is less than 1 then give nil.std.core::Result.Error holding "unsupported-origin" end when
+    value owner is nil.std.text::substring with path, 0, slash
+    value name is nil.std.text::substring with path, slash plus 1, ((the length of path) minus slash minus 1)
+    when not (repository-part with owner, yes) or not (repository-part with name, no) then
+        give nil.std.core::Result.Error holding "unsupported-origin"
+    end when
+    value slug is owner plus "/" plus name
+    give nil.std.core::Result.Ok holding (build Pull-request-repository with workspace being workspace,
+        owner being owner, name being name, slug being slug, url being ("https://github.com/" plus slug))
+end paragraph
+
+Pull-request-row begin record
+    field pr-number as number
+    field stamp as text
+    field encoded as text
+end record
+
+item-text receives node as `Value`, key as text, maximum as number returns text begin paragraph
+    value decoded is text-value with (member-of with node, key)
+    value raw is decoded.unwrap-or with ""
+    when (the length of raw) is at most maximum then give raw end when
+    give bounded-text with raw, (maximum minus (the length of "…"))
+end paragraph
+
+item-count receives node as `Value`, key as text returns number begin paragraph
+    value found is (as-i64 with (member-of with node, key)).unwrap-or with 0
+    give when found is at least 0 and found is at most maximum-pull-request-number give found otherwise give 0 end when
+end paragraph
+
+checks-summary receives checks as `Value` returns text begin paragraph
+    value selected is array-items with checks, checks-limit
+    when selected.is-error with nothing then give "none" end when
+    value batch is selected.unwrap with nothing
+    value count is batch.length with nothing
+    when count equals 0 then give "none" end when
+    variable pending as boolean is no
+    repeat for offset from 0 to count
+        value check is (batch.get with offset).unwrap with nothing
+        value conclusion is item-text with check, "conclusion", 32
+        value value-text is when conclusion does not equal "" give conclusion otherwise give (item-text with check, "state", 32) end when
+        value state is nil.std.text::to_upper with value-text
+        when state equals "FAILURE" or state equals "ERROR" or state equals "TIMED_OUT"
+            or state equals "CANCELLED" or state equals "ACTION_REQUIRED" or state equals "STARTUP_FAILURE" or state equals "STALE" then give "failing" end when
+        when state does not equal "SUCCESS" and state does not equal "NEUTRAL" and state does not equal "SKIPPED" then set pending to yes end when
+    end repeat
+    give when pending give "pending" otherwise give "passing" end when
+end paragraph
+
+review-summary receives review as text returns text begin paragraph
+    consider review
+        when "APPROVED" then give "approved"
+        when "CHANGES_REQUESTED" then give "changes-requested"
+        when "REVIEW_REQUIRED" then give "required"
+        otherwise give "none"
+    end consider
+end paragraph
+
+encode-pull-request-row receives item as `Value`, repository as Pull-request-repository returns Result of Pull-request-row, text begin paragraph
+    value pr-number is item-count with item, "number"
+    when pr-number equals 0 then give nil.std.core::Result.Error holding "failed" end when
+    value pr-text is pr-number becomes text
+    value title is item-text with item, "title", 500
+    value author is item-text with (member-of with item, "author"), "login", 100
+    value draft is (bool-value with (member-of with item, "isDraft")).unwrap-or with no
+    value stamp is item-text with item, "updatedAt", 100
+    value row is "{" plus (json-field with "number", pr-text)
+        plus "," plus (json-field with "title", (json-text with (when title equals "" give ("Pull request #" plus pr-text) otherwise give title end when)))
+        plus "," plus (json-field with "url", (json-text with (repository.url plus "/pull/" plus pr-text)))
+        plus "," plus (json-field with "author", (json-text with (when author equals "" give "Unknown author" otherwise give author end when)))
+        plus "," plus (json-field with "draft", (when draft give "true" otherwise give "false" end when))
+        plus "," plus (json-field with "base", (json-text with (item-text with item, "baseRefName", 500)))
+        plus "," plus (json-field with "head", (json-text with (item-text with item, "headRefName", 500)))
+        plus "," plus (json-field with "updatedAt", (json-text with stamp))
+        plus "," plus (json-field with "review", (json-text with (review-summary with (item-text with item, "reviewDecision", 32))))
+        plus "," plus (json-field with "checks", (json-text with (checks-summary with (member-of with item, "statusCheckRollup")))) plus "}"
+    give nil.std.core::Result.Ok holding (build Pull-request-row with pr-number being pr-number, stamp being stamp, encoded being row)
+end paragraph
+
+repository-json receives repository as Pull-request-repository returns text begin paragraph
+    give "{" plus (json-field with "workspace", (json-text with repository.workspace))
+        plus "," plus (json-field with "owner", (json-text with repository.owner))
+        plus "," plus (json-field with "name", (json-text with repository.name))
+        plus "," plus (json-field with "slug", (json-text with repository.slug))
+        plus "," plus (json-field with "url", (json-text with repository.url)) plus "}"
+end paragraph
+
+list-json receives repository as text, items as text, issue as text returns text begin paragraph
+    value stamp is now in milliseconds
+    give "{" plus (json-field with "repository", repository) plus "," plus (json-field with "items", items)
+        plus "," plus (json-field with "limit", (pull-request-limit becomes text))
+        plus "," plus (json-field with "fetchedAt", (stamp becomes text)) plus "," plus (json-field with "issue", issue) plus "}"
+end paragraph
+
+public pull-request-list-error receives repository as Option of Pull-request-repository, code as text returns text begin paragraph
+    value issue is describe-pull-request-issue with code
+    value problem is "{" plus (json-field with "kind", (json-text with issue.kind))
+        plus "," plus (json-field with "message", (json-text with issue.message))
+        plus "," plus (json-field with "action", (json-text with issue.action)) plus "}"
+    value origin is when repository.is-some with nothing give (repository-json with (repository.unwrap with nothing)) otherwise give "null" end when
+    give list-json with origin, "[]", problem
+end paragraph
+
+public pull-request-list-result receives repository as Pull-request-repository, payload as text returns Result of text, text begin paragraph
+    value parsed is from-json with payload
+    when parsed.is-error with nothing then give nil.std.core::Result.Error holding "failed" end when
+    value selected is array-items with (parsed.unwrap with nothing), pull-request-limit
+    when selected.is-error with nothing then give nil.std.core::Result.Error holding "failed" end when
+    value items is selected.unwrap with nothing
+    variable rows as array of Pull-request-row is []
+    repeat for offset from 0 to (items.length with nothing)
+        value encoded is encode-pull-request-row with ((items.get with offset).unwrap with nothing), repository
+        when encoded.is-error with nothing then give nil.std.core::Result.Error holding "failed" end when
+        append (encoded.unwrap with nothing) to rows
+    end repeat
+    repeat for offset from 1 to (the length of rows)
+        value moving is rows at offset
+        variable cursor as number is offset
+        repeat while cursor is greater than 0
+            value earlier is rows at (cursor minus 1)
+            when earlier.stamp is at least moving.stamp then stop repeating end when
+            set rows at cursor to earlier
+            set cursor to cursor minus 1
+        end repeat
+        set rows at cursor to moving
+    end repeat
+    variable rendered as text is ""
+    repeat for each row in rows
+        when rendered does not equal "" then set rendered to rendered plus "," end when
+        set rendered to rendered plus row.encoded
+    end repeat
+    give nil.std.core::Result.Ok holding (list-json with (repository-json with repository), ("[" plus rendered plus "]"), "null")
+end paragraph
+
+public pull-request-detail-result receives repository as Pull-request-repository, requested as number, payload as text returns Result of text, text begin paragraph
+    value parsed is from-json with payload
+    when parsed.is-error with nothing then give nil.std.core::Result.Error holding "failed" end when
+    value item is parsed.unwrap with nothing
+    value rendered is encode-pull-request-row with item, repository
+    when rendered.is-error with nothing then give nil.std.core::Result.Error holding "failed" end when
+    value row is rendered.unwrap with nothing
+    when row.pr-number does not equal requested then give nil.std.core::Result.Error holding "failed" end when
+    value files is member-of with item, "files"
+    value selected is array-items with files, files-limit
+    variable count as number is 0
+    variable shown as number is 0
+    variable entries as text is ""
+    when selected.is-ok with nothing then
+        value batch is selected.unwrap with nothing
+        set count to batch.total-length
+        repeat for offset from 0 to (batch.length with nothing)
+            value file is (batch.get with offset).unwrap with nothing
+            value path is item-text with file, "path", 2048
+            when path equals "" then continue repeating end when
+            value entry is "{" plus (json-field with "path", (json-text with path))
+                plus "," plus (json-field with "additions", ((item-count with file, "additions") becomes text))
+                plus "," plus (json-field with "deletions", ((item-count with file, "deletions") becomes text)) plus "}"
+            when (the length of entries) plus (the length of entry) is greater than 786432 then stop repeating end when
+            when entries does not equal "" then set entries to entries plus "," end when
+            set entries to entries plus entry
+            set shown to shown plus 1
+        end repeat
+    otherwise when (shape-of with files) equals "array" then
+        give nil.std.core::Result.Error holding "failed"
+    end when
+    value reported is item-count with item, "changedFiles"
+    value changed is when reported is greater than count give reported otherwise give count end when
+    value result is "{" plus (json-field with "repository", (repository-json with repository))
+        plus "," plus (json-field with "pullRequest", row.encoded)
+        plus "," plus (json-field with "body", (json-text with (item-text with item, "body", 65536)))
+        plus "," plus (json-field with "files", ("[" plus entries plus "]"))
+        plus "," plus (json-field with "changedFiles", (changed becomes text))
+        plus "," plus (json-field with "additions", ((item-count with item, "additions") becomes text))
+        plus "," plus (json-field with "deletions", ((item-count with item, "deletions") becomes text))
+        plus "," plus (json-field with "filesTruncated", (when shown is less than changed give "true" otherwise give "false" end when)) plus "}"
+    give nil.std.core::Result.Ok holding result
+end paragraph

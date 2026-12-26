@@ -1,0 +1,381 @@
+book antimatter.catalog_downloads
+
+read everything from nil.std.core
+read RootedDirectory from nil.std.io
+read nil.std.collections
+read nil.std.text
+read Catalog-origin from antimatter.catalog_browser
+read Catalog-transfer-plan from antimatter.catalog_transfer_plan
+read resolve-catalog-file from antimatter.catalog_transfer_wire
+read Catalog-transfer-worker, make-catalog-transfer-worker, advance-catalog-transfer-worker, suspend-catalog-transfer-worker,
+    try-catalog-cache from antimatter.catalog_transfer_worker
+read hugging-face-cache-directory, Catalog-cache-publication, begin-catalog-cache-publication,
+    advance-catalog-cache-publication, stop-catalog-cache-publication from antimatter.catalog_hf_cache
+read catalog-transfer-root, prepare-catalog-transfer-file, clear-catalog-transfer-file, valid-catalog-download-id,
+    catalog-root-available, storage-error from antimatter.catalog_transfer_storage
+read Catalog-download, catalog-download-limit, make-catalog-download, catalog-download-json, persist-catalog-download,
+    restore-catalog-downloads, remove-catalog-download-marker from antimatter.catalog_download_records
+read begin-catalog-gguf-inspection, advance-catalog-gguf-inspection, stop-catalog-gguf-inspection from antimatter.catalog_gguf_metadata
+
+public Catalog-downloads begin record
+    field storage as Result of RootedDirectory, text
+    field jobs as array of Catalog-download
+    field storage-error as text
+    field cli-cache as text
+    field cache-publication as Option of Catalog-cache-publication
+end record
+
+public make-catalog-downloads receives state-root as text returns Catalog-downloads begin paragraph
+    value storage is catalog-transfer-root with state-root, yes
+    value cache is hugging-face-cache-directory with nothing
+    when storage.is-error with nothing then
+        give build Catalog-downloads with storage being storage, jobs being [], storage-error being (storage.unwrap-error with nothing),
+            cli-cache being cache, cache-publication being Option.None
+    end when
+    value loaded is restore-catalog-downloads with (storage.unwrap with nothing)
+    when loaded.is-error with nothing then
+        give build Catalog-downloads with storage being storage, jobs being [], storage-error being (loaded.unwrap-error with nothing),
+            cli-cache being cache, cache-publication being Option.None
+    end when
+    give build Catalog-downloads with storage being storage, jobs being (loaded.unwrap with nothing), storage-error being "",
+        cli-cache being cache, cache-publication being Option.None
+end paragraph
+
+public catalog-downloads-json receives queue as Catalog-downloads returns Result of text, text begin paragraph
+    when queue.storage-error does not equal "" then give Result.Error holding queue.storage-error end when
+    variable rows as array of text is []
+    repeat for each job in queue.jobs
+        append (catalog-download-json with job) to rows
+    end repeat
+    give Result.Ok holding ("[" plus (nil.std.text::join with (nil.std.collections::vec-from with rows), ",") plus "]")
+end paragraph
+
+public catalog-downloads-active receives queue as Catalog-downloads returns boolean begin paragraph
+    when queue.storage-error does not equal "" then give no end when
+    when queue.cache-publication.is-some with nothing then give yes end when
+    repeat for each job in queue.jobs
+        when job.state equals "downloading" or job.state equals "queued" or job.removal does not equal "" or (needs-metadata with job)
+            or (needs-cache-publication with queue, job) then give yes end when
+    end repeat
+    give no
+end paragraph
+
+needs-cache-publication receives queue as Catalog-downloads, job as Catalog-download returns boolean begin paragraph
+    give queue.cli-cache does not equal "" and job.removal equals "" and job.cache-considered-files is less than job.done-files
+end paragraph
+
+finish-cache-publication receives journal as RootedDirectory, job as Catalog-download, index as number returns nothing begin paragraph
+    set job.cache-considered-files to index plus 1
+    !!! Publishing to a second cache never changes the completed download state.
+    evaluate persist-catalog-download with journal, job
+end paragraph
+
+advance-cache-publications receives queue as Catalog-downloads, journal as RootedDirectory returns nothing begin paragraph
+    when queue.cache-publication.is-some with nothing then
+        value publication is queue.cache-publication.unwrap with nothing
+        repeat for each job in queue.jobs
+            when job.id does not equal publication.download-id then continue repeating end when
+            when (needs-cache-publication with queue, job) and publication.file-index equals job.cache-considered-files then
+                when not (advance-catalog-cache-publication with publication) then give nothing end when
+                evaluate finish-cache-publication with journal, job, publication.file-index
+            end when
+            stop repeating
+        end repeat
+        evaluate stop-catalog-cache-publication with publication
+        set queue.cache-publication to Option.None
+        give nothing
+    end when
+    repeat for each job in queue.jobs
+        when not (needs-cache-publication with queue, job) then continue repeating end when
+        value index is job.cache-considered-files
+        value file is job.plan.files at index
+        set queue.cache-publication to begin-catalog-cache-publication with queue.cli-cache, job.root, job.id, index,
+            job.plan.repo, job.plan.revision, file
+        when queue.cache-publication.is-none with nothing then evaluate finish-cache-publication with journal, job, index end when
+        give nothing
+    end repeat
+end paragraph
+
+needs-metadata receives job as Catalog-download returns boolean begin paragraph
+    give job.state equals "ready" and job.plan.role equals "model" and not job.metadata-checked
+end paragraph
+
+finish-metadata receives root as RootedDirectory, job as Catalog-download returns nothing begin paragraph
+    set job.metadata-checked to yes
+    set job.inspection to Option.None
+    value saved is persist-catalog-download with root, job
+    when saved.is-error with nothing then set job.facts to Option.None end when
+end paragraph
+
+advance-job-metadata receives journal as RootedDirectory, job as Catalog-download returns nothing begin paragraph
+    when not (catalog-root-available with job.root) then
+        evaluate stop-job-metadata with job
+        set job.facts to Option.None
+        evaluate finish-metadata with journal, job
+        give nothing
+    end when
+    when job.inspection.is-none with nothing then
+        value file is job.plan.files at 0
+        value opened is begin-catalog-gguf-inspection with job.root, (job.id plus "/" plus file.path), file
+        when opened.is-error with nothing then
+            set job.facts to Option.None
+            evaluate finish-metadata with journal, job
+        otherwise
+            set job.inspection to Option.Some holding (opened.unwrap with nothing)
+        end when
+        give nothing
+    end when
+    value task is job.inspection.unwrap with nothing
+    evaluate advance-catalog-gguf-inspection with task
+    when task.phase equals "done" then
+        set job.facts to task.facts
+        evaluate finish-metadata with journal, job
+    end when
+end paragraph
+
+stop-job-metadata receives job as Catalog-download returns nothing begin paragraph
+    when job.inspection.is-some with nothing then
+        evaluate stop-catalog-gguf-inspection with (job.inspection.unwrap with nothing)
+        set job.inspection to Option.None
+    end when
+end paragraph
+
+public enqueue-catalog-download receives queue as Catalog-downloads, plan as Catalog-transfer-plan, destination as RootedDirectory,
+    time as number returns Result of text, text begin paragraph
+    when queue.storage-error does not equal "" then give Result.Error holding queue.storage-error end when
+    repeat for each current in queue.jobs
+        when (nil.std.text::to-lower with current.plan.repo) equals (nil.std.text::to-lower with plan.repo) and current.plan.revision equals plan.revision
+            and current.plan.variant equals plan.variant then give catalog-downloads-json with queue end when
+    end repeat
+    when (the length of queue.jobs) is at least catalog-download-limit then give Result.Error holding "The model download list is full." end when
+    when not (catalog-root-available with destination) then give Result.Error holding storage-error end when
+    value created is make-catalog-download with plan, destination, time
+    when created.is-error with nothing then give Result.Error holding (created.unwrap-error with nothing) end when
+    value job is created.unwrap with nothing
+    value persisted is persist-catalog-download with (queue.storage.unwrap with nothing), job
+    when persisted.is-error with nothing then give Result.Error holding (persisted.unwrap-error with nothing) end when
+    append job to queue.jobs
+    give catalog-downloads-json with queue
+end paragraph
+
+suspend-job receives job as Catalog-download returns Result of boolean, text begin paragraph
+    when job.worker.is-none with nothing then give Result.Ok holding yes end when
+    value worker is job.worker.unwrap with nothing
+    set job.worker to Option.None
+    value stopped is suspend-catalog-transfer-worker with worker, no
+    set job.current-bytes to worker.offset
+    give stopped
+end paragraph
+
+persist-job-change receives root as RootedDirectory, job as Catalog-download returns Result of boolean, text begin paragraph
+    value saved is persist-catalog-download with root, job
+    when saved.is-error with nothing then
+        evaluate suspend-job with job
+        set job.state to "failed"
+        set job.detail to saved.unwrap-error with nothing
+    end when
+    give saved
+end paragraph
+
+fail-job receives root as RootedDirectory, job as Catalog-download, detail as text returns nothing begin paragraph
+    evaluate suspend-job with job
+    set job.state to "failed"
+    set job.detail to detail
+    evaluate persist-job-change with root, job
+end paragraph
+
+begin-job receives root as RootedDirectory, origin as Catalog-origin, cache as text, job as Catalog-download, time as number returns nothing begin paragraph
+    when job.done-files equals (the length of job.plan.files) then
+        set job.state to "ready"
+        set job.finished to time
+        evaluate persist-job-change with root, job
+        give nothing
+    end when
+    value file is job.plan.files at job.done-files
+    value planned is prepare-catalog-transfer-file with job.root, job.id, file
+    when planned.is-error with nothing then
+        evaluate fail-job with root, job, (planned.unwrap-error with nothing)
+        give nothing
+    end when
+    value destination is planned.unwrap with nothing
+    value target is resolve-catalog-file with origin, job.plan.repo, job.plan.revision, file.path
+    value opened is make-catalog-transfer-worker with destination.stage, target, file, destination.published-file
+    when opened.is-error with nothing then
+        evaluate fail-job with root, job, (opened.unwrap-error with nothing)
+        give nothing
+    end when
+    value worker is opened.unwrap with nothing
+    evaluate try-catalog-cache with worker, cache, job.root, job.id, job.plan.repo, job.plan.revision, file
+    set job.worker to Option.Some holding worker
+    set job.current-bytes to worker.offset
+    set job.state to "downloading"
+    when job.started equals 0 then set job.started to time end when
+    evaluate persist-job-change with root, job
+end paragraph
+
+progress-job receives root as RootedDirectory, origin as Catalog-origin, job as Catalog-download, token as text, time as number returns nothing begin paragraph
+    when not (catalog-root-available with job.root) then
+        evaluate fail-job with root, job, storage-error
+        give nothing
+    end when
+    value worker is job.worker.unwrap with nothing
+    !!! Drain a bounded batch without making an idle TLS connection monopolize the server loop.
+    repeat for packet from 0 to 8
+        value previous-phase is worker.phase
+        value previous-offset is worker.offset
+        value previous-check is worker.checked
+        evaluate advance-catalog-transfer-worker with worker, origin, token
+        when worker.phase equals "failed" or worker.phase equals "ready"
+            or (worker.phase equals previous-phase and worker.offset equals previous-offset and worker.checked equals previous-check) then stop repeating end when
+    end repeat
+    set job.current-bytes to worker.offset
+    when worker.phase equals "failed" then
+        evaluate fail-job with root, job, worker.detail
+    otherwise when worker.phase equals "ready" then
+        set job.worker to Option.None
+        set job.completed-bytes to job.completed-bytes plus worker.size
+        set job.current-bytes to 0
+        set job.done-files to job.done-files plus 1
+        set job.state to "queued"
+        when job.done-files equals (the length of job.plan.files) then
+            set job.state to "ready"
+            set job.finished to time
+        end when
+        evaluate persist-job-change with root, job
+    end when
+end paragraph
+
+public advance-catalog-downloads receives queue as Catalog-downloads, origin as Catalog-origin, token as text, time as number returns nothing begin paragraph
+    when queue.storage-error does not equal "" then give nothing end when
+    value root is queue.storage.unwrap with nothing
+    evaluate advance-cache-publications with queue, root
+    repeat for each job in queue.jobs
+        when job.removal does not equal "" then
+            value removed is finish-discard with queue, root, job
+            when removed.is-error with nothing then evaluate fail-discard with root, job, (removed.unwrap-error with nothing) end when
+            give nothing
+        end when
+    end repeat
+    repeat for each job in queue.jobs
+        when job.state equals "downloading" then
+            when job.plan.requires-account and token equals "" then
+                evaluate fail-job with root, job, "Save a Hugging Face token to resume this download."
+            otherwise
+                evaluate progress-job with root, origin, job, token, time
+            end when
+            give nothing
+        end when
+    end repeat
+    repeat for each job in queue.jobs
+        when job.state equals "queued" then
+            when job.plan.requires-account and token equals "" then
+                evaluate fail-job with root, job, "Save a Hugging Face token to resume this download."
+            otherwise
+                evaluate begin-job with root, origin, queue.cli-cache, job, time
+            end when
+            give nothing
+        end when
+    end repeat
+    repeat for each job in queue.jobs
+        when needs-metadata with job then
+            evaluate advance-job-metadata with root, job
+            give nothing
+        end when
+    end repeat
+end paragraph
+
+begin-discard receives queue as Catalog-downloads, root as RootedDirectory, job as Catalog-download, delete-files as boolean returns Result of text, text begin paragraph
+    evaluate stop-job-metadata with job
+    value suspended is suspend-job with job
+    when suspended.is-error with nothing then
+        value detail is suspended.unwrap-error with nothing
+        evaluate fail-discard with root, job, detail
+        give Result.Error holding detail
+    end when
+    set job.state to "failed"
+    set job.detail to "Removing this model download."
+    set job.removal to when delete-files give "delete" otherwise give "keep" end when
+    value saved is persist-job-change with root, job
+    when saved.is-error with nothing then
+        set job.removal to ""
+        give Result.Error holding (saved.unwrap-error with nothing)
+    end when
+    value removed is finish-discard with queue, root, job
+    when removed.is-error with nothing then evaluate fail-discard with root, job, (removed.unwrap-error with nothing) end when
+    give removed
+end paragraph
+
+fail-discard receives root as RootedDirectory, job as Catalog-download, detail as text returns nothing begin paragraph
+    set job.removal to ""
+    set job.done-files to 0
+    set job.cache-considered-files to 0
+    set job.completed-bytes to 0
+    set job.current-bytes to 0
+    set job.finished to 0
+    evaluate fail-job with root, job, detail
+end paragraph
+
+finish-discard receives queue as Catalog-downloads, root as RootedDirectory, job as Catalog-download returns Result of text, text begin paragraph
+    repeat for each file in job.plan.files
+        value disposed is clear-catalog-transfer-file with job.root, job.id, file, job.removal equals "delete"
+        when disposed.is-error with nothing then give Result.Error holding (disposed.unwrap-error with nothing) end when
+    end repeat
+    value removed is remove-catalog-download-marker with root, job
+    when removed.is-error with nothing then give Result.Error holding (removed.unwrap-error with nothing) end when
+    variable remaining as array of Catalog-download is []
+    repeat for each item in queue.jobs
+        when item.id does not equal job.id then append item to remaining end when
+    end repeat
+    set queue.jobs to remaining
+    give catalog-downloads-json with queue
+end paragraph
+
+public control-catalog-download receives queue as Catalog-downloads, state-action as text, id as text, delete-files as boolean returns Result of text, text begin paragraph
+    when queue.storage-error does not equal "" then give Result.Error holding queue.storage-error end when
+    when not (valid-catalog-download-id with id) then give Result.Error holding "Choose an existing model download." end when
+    value root is queue.storage.unwrap with nothing
+    repeat for each job in queue.jobs
+        when job.id does not equal id then continue repeating end when
+        consider state-action
+            when "hub:pause" then begin block
+                when job.state equals "queued" or job.state equals "downloading" then
+                    value stopped is suspend-job with job
+                    set job.state to "paused"
+                    when stopped.is-error with nothing then set job.detail to stopped.unwrap-error with nothing end when
+                    value saved is persist-job-change with root, job
+                    when saved.is-error with nothing then give Result.Error holding (saved.unwrap-error with nothing) end when
+                end when
+            end block
+            when "hub:resume" then begin block
+                when job.state equals "failed" or job.state equals "paused" then
+                    set job.detail to ""
+                    set job.state to "queued"
+                    value saved is persist-job-change with root, job
+                    when saved.is-error with nothing then give Result.Error holding (saved.unwrap-error with nothing) end when
+                end when
+            end block
+            when "hub:cancel" then begin block
+                when job.state equals "ready" then give Result.Error holding "Remove this verified model from Downloads." end when
+                give begin-discard with queue, root, job, yes
+            end block
+            when "hub:remove" then begin block
+                when job.state does not equal "ready" then give Result.Error holding "Cancel this unfinished download instead." end when
+                give begin-discard with queue, root, job, delete-files
+            end block
+            otherwise give Result.Error holding "Unknown model download action."
+        end consider
+        give catalog-downloads-json with queue
+    end repeat
+    give Result.Error holding "Choose an existing model download."
+end paragraph
+
+public close-catalog-downloads receives queue as Catalog-downloads returns nothing begin paragraph
+    when queue.cache-publication.is-some with nothing then
+        evaluate stop-catalog-cache-publication with (queue.cache-publication.unwrap with nothing)
+        set queue.cache-publication to Option.None
+    end when
+    repeat for each job in queue.jobs
+        evaluate stop-job-metadata with job
+        evaluate suspend-job with job
+    end repeat
+end paragraph

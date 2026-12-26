@@ -1,0 +1,342 @@
+book antimatter.impulse_journal
+
+read everything from nil.std.core
+read nil.std.core.sorting_indices
+read nil.std.math
+read nil.std.text
+read ui-length, ui-trim from antimatter.desktop_preferences
+
+public constant impulse-concern-limit as number is 24
+public constant impulse-decision-limit as number is 500
+public constant impulse-logged-signal-limit as number is 16
+public constant impulse-hour-ms as number is 3600000
+public constant impulse-maximum-date as number is 8640000000000000
+public constant impulse-drive-names as array of text is ["vigilance", "curiosity", "diligence", "company", "rest"]
+constant concerns-decay-per-hour as floating is 0.04
+constant concern-floor as floating is 0.08
+constant maximum-concern-batch as number is 1024
+constant control-pattern-source as text is begin text
+    [\x01-\x08\x0b-\x1f]
+end text
+constant control-pattern is (nil.std.text::compile-pattern with (nil.std.text::trim with control-pattern-source)).unwrap with nothing
+
+public Impulse-journal-drive begin record
+    field id as text
+    field level as floating
+    field updated-at as number
+end record
+
+public Impulse-journal-concern begin record
+    field id as text
+    field summary as text
+    field weight as floating
+    field created-at as number
+    field updated-at as number
+    field visits as number
+    field origin as text
+end record
+
+public Impulse-journal-concern-input begin record
+    field id as text
+    field summary as text
+    field weight as Option of floating
+    field origin as text
+end record
+
+public Impulse-logged-signal begin record
+    field key as text
+    field summary as text
+    field weight as floating
+end record
+
+public Impulse-memory-reference begin record
+    field store as text
+    field row-ref as text
+end record
+
+public Impulse-journal-decision begin record
+    field id as text
+    field timestamp as number
+    field signals as array of Impulse-logged-signal
+    field drives as array of Impulse-journal-drive
+    field deliberated as boolean
+    field action as text
+    field intended as Option of text
+    field reason as text
+    field task-id as Option of text
+    field tokens as Option of number
+    field memory as Option of Impulse-memory-reference
+end record
+
+public Impulse-journal begin record
+    field drives as array of Impulse-journal-drive
+    field concerns as array of Impulse-journal-concern
+    field decisions as array of Impulse-journal-decision
+    field contact-at as Option of number
+end record
+
+public Impulse-spend begin record
+    field deliberations as number
+    field acts as number
+    field speech as number
+end record
+
+public impulse-journal-text receives input as text, maximum as number returns text begin paragraph
+    value non-null is nil.std.text::replace with input, (nil.std.text::from-byte with 0), " "
+    value clean is (nil.std.text::replace-matches with control-pattern, non-null, " ").unwrap-or with ""
+    give nil.std.text::prefix-utf16 with (ui-trim with clean), maximum
+end paragraph
+
+public impulse-journal-weight receives input as floating, fallback as floating returns floating begin paragraph
+    when not (nil.std.math::is-finite with input) then give fallback end when
+    give nil.std.math::min with 1.0, (nil.std.math::max with 0.0, input)
+end paragraph
+
+public impulse-journal-origin receives candidate as text returns text begin paragraph
+    give consider candidate
+        when "clock" give candidate
+        when "vitals" give candidate
+        when "task" give candidate
+        when "workspace" give candidate
+        when "message" give candidate
+        when "external" give candidate
+        otherwise give "self"
+    end consider
+end paragraph
+
+public valid-impulse-journal-action receives candidate as text returns boolean begin paragraph
+    give candidate equals "sleep" or candidate equals "note" or candidate equals "act" or candidate equals "speak"
+end paragraph
+
+public valid-impulse-journal-date receives timestamp as number returns boolean begin paragraph
+    give timestamp is greater than 0 and timestamp is at most impulse-maximum-date
+end paragraph
+
+public impulse-journal-id receives supplied as text, fallback as text returns text begin paragraph
+    give when supplied does not equal "" and (ui-length with supplied) is at most 64 give supplied otherwise give fallback end when
+end paragraph
+
+!!! Normalize the five reference drives in order. Missing and stale optional
+!!! fields fall back to rest and future readings receive a current timestamp.
+public normalize-impulse-journal-drives receives source as array of Impulse-journal-drive, now-ms as number
+    returns array of Impulse-journal-drive begin paragraph
+    variable drives as array of Impulse-journal-drive is []
+    repeat for each id in impulse-drive-names
+        variable reading as Impulse-journal-drive is build Impulse-journal-drive with id being id, level being 0.0, updated-at being now-ms
+        repeat for each found in source
+            when found.id equals id then
+                value updated is when found.updated-at is greater than 0 and found.updated-at is less than now-ms
+                    give found.updated-at otherwise give now-ms end when
+                set reading to build Impulse-journal-drive with id being id,
+                    level being (impulse-journal-weight with found.level, 0.0), updated-at being updated
+                stop repeating
+            end when
+        end repeat
+        append reading to drives
+    end repeat
+    give drives
+end paragraph
+
+public make-impulse-journal receives now-ms as number returns Impulse-journal begin paragraph
+    give build Impulse-journal with drives being (normalize-impulse-journal-drives with [], now-ms), concerns being [],
+        decisions being [], contact-at being Option.None
+end paragraph
+
+public clear-impulse-journal receives journal as Impulse-journal, now-ms as number returns nothing begin paragraph
+    set journal.drives to normalize-impulse-journal-drives with [], now-ms
+    set journal.concerns to []
+    set journal.decisions to []
+    set journal.contact-at to Option.None
+end paragraph
+
+public save-impulse-journal-drives receives journal as Impulse-journal, readings as array of Impulse-journal-drive,
+    now-ms as number returns nothing begin paragraph
+    set journal.drives to normalize-impulse-journal-drives with readings, now-ms
+end paragraph
+
+public note-impulse-contact receives journal as Impulse-journal, touched as number returns nothing begin paragraph
+    when (valid-impulse-journal-date with touched) and touched is greater than (journal.contact-at.unwrap-or with 0) then
+        set journal.contact-at to Option.Some holding touched
+    end when
+end paragraph
+
+rank-concerns receives entries as array of Impulse-journal-concern returns array of Impulse-journal-concern begin paragraph
+    variable timestamps as array of floating is []
+    repeat for each concern in entries
+        append (concern.updated-at becomes floating) to timestamps
+    end repeat
+    value recent is nil.std.core::stable-sort-indices-f64 with timestamps, yes
+    variable weights as array of floating is []
+    repeat for each index in recent
+        append (entries at index).weight to weights
+    end repeat
+    value strongest is nil.std.core::stable-sort-indices-f64 with weights, yes
+    variable kept as array of Impulse-journal-concern is []
+    repeat for each index in strongest
+        append (entries at (recent at index)) to kept
+        when (the length of kept) equals impulse-concern-limit then stop repeating end when
+    end repeat
+    give kept
+end paragraph
+
+public remember-impulse-concerns receives journal as Impulse-journal, incoming as array of Impulse-journal-concern-input,
+    now-ms as number returns nothing begin paragraph
+    when (the length of incoming) equals 0 or (the length of incoming) is greater than maximum-concern-batch then give nothing end when
+    variable next as array of Impulse-journal-concern is []
+    repeat for each concern in journal.concerns
+        append concern to next
+    end repeat
+    repeat for each candidate in incoming
+        value summary is impulse-journal-text with candidate.summary, 300
+        when summary equals "" then continue repeating end when
+        value weight is impulse-journal-weight with (candidate.weight.unwrap-or with 0.6), 0.6
+        variable matched as boolean is no
+        repeat for index from 0 to (the length of next)
+            value existing is next at index
+            when existing.summary equals summary then
+                set next at index to build Impulse-journal-concern with id being existing.id, summary being summary,
+                    weight being (nil.std.math::max with existing.weight, weight), created-at being existing.created-at,
+                    updated-at being now-ms, visits being (existing.visits plus 1), origin being existing.origin
+                set matched to yes
+                stop repeating
+            end when
+        end repeat
+        when not matched and (impulse-journal-id with candidate.id, "") does not equal "" then
+            append (build Impulse-journal-concern with id being candidate.id, summary being summary, weight being weight,
+                created-at being now-ms, updated-at being now-ms, visits being 1, origin being (impulse-journal-origin with candidate.origin)) to next
+        end when
+    end repeat
+    set journal.concerns to rank-concerns with next
+end paragraph
+
+contains-id receives items as array of text, id as text returns boolean begin paragraph
+    repeat for each item in items
+        when item equals id then give yes end when
+    end repeat
+    give no
+end paragraph
+
+public resolve-impulse-concerns receives journal as Impulse-journal, ids as array of text returns nothing begin paragraph
+    when (the length of ids) equals 0 then give nothing end when
+    variable kept as array of Impulse-journal-concern is []
+    repeat for each concern in journal.concerns
+        when not (contains-id with ids, concern.id) then append concern to kept end when
+    end repeat
+    set journal.concerns to rank-concerns with kept
+end paragraph
+
+public weather-impulse-concerns receives journal as Impulse-journal, now-ms as number returns nothing begin paragraph
+    when (the length of journal.concerns) equals 0 then give nothing end when
+    variable kept as array of Impulse-journal-concern is []
+    variable changed as boolean is no
+    repeat for each concern in journal.concerns
+        value elapsed is when now-ms is greater than concern.updated-at give (now-ms minus concern.updated-at) otherwise give 0 end when
+        value hours is (elapsed becomes floating) over (impulse-hour-ms becomes floating)
+        value weight is concern.weight times (nil.std.math::pow with (1.0 minus concerns-decay-per-hour), hours)
+        when weight is less than concern-floor then
+            set changed to yes
+            continue repeating
+        end when
+        when weight does not equal concern.weight then set changed to yes end when
+        append (build Impulse-journal-concern with id being concern.id, summary being concern.summary, weight being weight,
+            created-at being concern.created-at, updated-at being concern.updated-at, visits being concern.visits, origin being concern.origin) to kept
+    end repeat
+    when changed then set journal.concerns to rank-concerns with kept end when
+end paragraph
+
+normalize-memory receives given as Impulse-memory-reference returns Impulse-memory-reference begin paragraph
+    give build Impulse-memory-reference with store being (impulse-journal-text with given.store, 64),
+        row-ref being (impulse-journal-text with given.row-ref, 200)
+end paragraph
+
+public normalize-impulse-journal-decision receives given as Impulse-journal-decision, fallback-id as text
+    returns Result of Impulse-journal-decision, text begin paragraph
+    when not (valid-impulse-journal-date with given.timestamp) or not (valid-impulse-journal-action with given.action) then
+        give Result.Error holding "An impulse journal entry needs a time and an action."
+    end when
+    value id is impulse-journal-id with given.id, (impulse-journal-id with fallback-id, "")
+    when id equals "" then give Result.Error holding "An impulse journal entry needs an identifier." end when
+    when id equals "" then give Result.Error holding "An impulse journal entry needs an identifier." end when
+    variable signals as array of Impulse-logged-signal is []
+    repeat for each signal in given.signals
+        append (build Impulse-logged-signal with key being (impulse-journal-text with signal.key, 120),
+            summary being (impulse-journal-text with signal.summary, 240), weight being (impulse-journal-weight with signal.weight, 0.0)) to signals
+        when (the length of signals) equals impulse-logged-signal-limit then stop repeating end when
+    end repeat
+    value asked is given.intended.unwrap-or with ""
+    value intended is when valid-impulse-journal-action with asked give (Option.Some holding asked) otherwise give Option.None end when
+    variable task-id as Option of text is Option.None
+    when given.task-id.is-some with nothing then
+        set task-id to Option.Some holding (nil.std.text::prefix-utf16 with (given.task-id.unwrap with nothing), 64)
+    end when
+    variable tokens as Option of number is Option.None
+    when given.tokens.is-some with nothing then
+        value count is given.tokens.unwrap with nothing
+        set tokens to Option.Some holding (when count is less than 0 give 0 otherwise give count end when)
+    end when
+    value memory is when given.memory.is-some with nothing give (Option.Some holding (normalize-memory with (given.memory.unwrap with nothing)))
+        otherwise give Option.None end when
+    give Result.Ok holding (build Impulse-journal-decision with id being id, timestamp being given.timestamp, signals being signals,
+        drives being (normalize-impulse-journal-drives with given.drives, given.timestamp), deliberated being given.deliberated,
+        action being given.action, intended being intended, reason being (impulse-journal-text with given.reason, 500),
+        task-id being task-id, tokens being tokens, memory being memory)
+end paragraph
+
+!!! Stored references are sorted by time. Insert a new decision ahead of any
+!!! existing decisions from the same millisecond so the newest tie comes first.
+public record-impulse-decision receives journal as Impulse-journal, candidate as Impulse-journal-decision, fallback-id as text
+    returns Result of Impulse-journal-decision, text begin paragraph
+    value checked is normalize-impulse-journal-decision with candidate, fallback-id
+    when checked.is-error with nothing then give checked end when
+    value decision is checked.unwrap with nothing
+    variable kept as array of Impulse-journal-decision is []
+    variable inserted as boolean is no
+    repeat for each existing in journal.decisions
+        when not inserted and decision.timestamp is at least existing.timestamp then
+            append decision to kept
+            set inserted to yes
+        end when
+        when (the length of kept) equals impulse-decision-limit then stop repeating end when
+        append existing to kept
+        when (the length of kept) equals impulse-decision-limit then stop repeating end when
+    end repeat
+    when not inserted and (the length of kept) is less than impulse-decision-limit then append decision to kept end when
+    set journal.decisions to kept
+    give checked
+end paragraph
+
+public attach-impulse-memory receives journal as Impulse-journal, id as text, memory as Impulse-memory-reference returns nothing begin paragraph
+    value saved is normalize-memory with memory
+    repeat for index from 0 to (the length of journal.decisions)
+        value existing is journal.decisions at index
+        when existing.id equals id then
+            set journal.decisions at index to build Impulse-journal-decision with id being existing.id, timestamp being existing.timestamp,
+                signals being existing.signals, drives being existing.drives, deliberated being existing.deliberated,
+                action being existing.action, intended being existing.intended, reason being existing.reason, task-id being existing.task-id,
+                tokens being existing.tokens, memory being (Option.Some holding saved)
+        end when
+    end repeat
+end paragraph
+
+!!! Keep v55's inclusive lower bound. Future-dated decisions still consume
+!!! budget if the wall clock goes backwards so restart cannot free spent work.
+public impulse-spend-since receives journal as Impulse-journal, now-ms as number returns Impulse-spend begin paragraph
+    value cutoff is now-ms minus impulse-hour-ms
+    variable deliberations as number is 0
+    variable acts as number is 0
+    variable speech as number is 0
+    repeat for each decision in journal.decisions
+        when decision.timestamp is less than cutoff then continue repeating end when
+        when decision.deliberated then set deliberations to deliberations plus 1 end when
+        when decision.action equals "act" then set acts to acts plus 1 end when
+        when decision.action equals "speak" then set speech to speech plus 1 end when
+    end repeat
+    give build Impulse-spend with deliberations being deliberations, acts being acts, speech being speech
+end paragraph
+
+public latest-impulse-deliberation receives journal as Impulse-journal returns Option of number begin paragraph
+    repeat for each decision in journal.decisions
+        when decision.deliberated then give Option.Some holding decision.timestamp end when
+    end repeat
+    give Option.None
+end paragraph

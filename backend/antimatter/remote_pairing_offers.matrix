@@ -1,0 +1,214 @@
+book antimatter.remote_pairing_offers
+
+read everything from nil.std.core
+read nil.std.core.convert
+read nil.std.security.base64
+read nil.std.security.mac
+read nil.std.security.random
+read nil.std.text
+read Verified-remote-identity, remote-identity-current from antimatter.remote_identity
+read Remote-pairing-exchange, Remote-pairing-error, pairing-error, protocol-safe-integer from antimatter.remote_pairing_protocol
+
+constant lifetime as number is 120000
+constant offer-unavailable as text is "The Remote pairing offer is unavailable."
+constant owner-pattern is (nil.std.text::compile-pattern with "[a-f0-9]{48}").unwrap with nothing
+constant ipv4-pattern is (nil.std.text::compile-pattern with "[0-9]{1,3}([.][0-9]{1,3}){3}").unwrap with nothing
+constant ipv6-pattern is (nil.std.text::compile-pattern with "[0-9A-Fa-f:.]{2,45}").unwrap with nothing
+constant port-pattern is (nil.std.text::compile-pattern with "[0-9]{1,5}").unwrap with nothing
+constant offered-capabilities is ["chat", "approvals"]
+
+public Remote-pairing-offer-view begin record
+    field id as text
+    field endpoint as text
+    field expires-at as number
+    field capabilities as array of text
+    field max-access as text
+end record
+
+Remote-pairing-offer begin record
+    field id as text
+    field owner as text
+    field expires-monotonic as number
+    field tag as text
+    field code as text
+end record
+
+!!! Belongs to one started listener. Retire on every listener stop or rebind.
+public Remote-pairing-offers begin record
+    field identity as Verified-remote-identity
+    field endpoint as text
+    field key as text
+    field current as Option of Remote-pairing-offer
+end record
+
+public Remote-pairing-admission begin record
+    field host-id as text
+    field certificate-pin as text
+    field device-name as text
+    field client-version as text
+    field minor-version as number
+    field capabilities as array of text
+    field max-access as text
+end record
+
+listener-endpoint receives endpoint as text returns boolean begin paragraph
+    when (the length of endpoint) is greater than 62 or not (nil.std.text::starts-with with endpoint, "https://") then give no end when
+    value authority is nil.std.text::remove-prefix with endpoint, "https://"
+    value bracketed is nil.std.text::starts-with with authority, "["
+    value boundary is when bracketed give (nil.std.text::index-of with authority, "]:")
+        otherwise give (nil.std.text::index-of with authority, ":") end when
+    when boundary is less than 0 then give no end when
+    value port-offset is boundary plus (when bracketed give 2 otherwise give 1 end when)
+    value port-text is nil.std.text::substring with authority, port-offset, ((the length of authority) minus port-offset)
+    when not (((nil.std.text::full-match with port-pattern, port-text).unwrap-or with Option.None).is-some with nothing) then give no end when
+    value port is nil.std.core::parse_i64 with port-text
+    when port is less than 1 or port is greater than 65535 then give no end when
+    when bracketed then
+        value host is nil.std.text::substring with authority, 1, (boundary minus 1)
+        give (nil.std.text::contains with host, ":") and
+            (((nil.std.text::full-match with ipv6-pattern, host).unwrap-or with Option.None).is-some with nothing)
+    end when
+    value host is nil.std.text::substring with authority, 0, boundary
+    when not (((nil.std.text::full-match with ipv4-pattern, host).unwrap-or with Option.None).is-some with nothing) then give no end when
+    repeat for each part in (nil.std.text::split with host, ".")
+        when (nil.std.core::parse_i64 with part) is greater than 255 then give no end when
+    end repeat
+    give yes
+end paragraph
+
+!!! The caller supplies the numeric HTTPS endpoint from the successfully bound listener.
+public make-remote-pairing-offers receives identity as Verified-remote-identity, endpoint as text
+    returns Result of Remote-pairing-offers, text begin paragraph
+    when not (listener-endpoint with endpoint) or not (remote-identity-current with identity) then
+        give Result.Error holding offer-unavailable
+    end when
+    value key is nil.std.security::random_bytes with 32
+    when key.is-error with nothing then give Result.Error holding offer-unavailable end when
+    give Result.Ok holding (build Remote-pairing-offers with identity being identity, endpoint being endpoint, key being (key.unwrap with nothing), current being Option.None)
+end paragraph
+
+public retire-remote-pairing-offers receives offers as Remote-pairing-offers returns nothing begin paragraph
+    set offers.current to Option.None
+    set offers.key to ""
+end paragraph
+
+public expire-remote-pairing-offer receives offers as Remote-pairing-offers, present as number returns nothing begin paragraph
+    when offers.current.is-none with nothing then give nothing end when
+    when present is at least (offers.current.unwrap with nothing).expires-monotonic then set offers.current to Option.None end when
+end paragraph
+
+public remote-pairing-session-current receives offers as Remote-pairing-offers returns boolean begin paragraph
+    when offers.key equals "" then give no end when
+    when remote-identity-current with offers.identity then give yes end when
+    evaluate retire-remote-pairing-offers with offers
+    give no
+end paragraph
+
+public random-remote-token receives length as number returns Result of text, text begin paragraph
+    value raw is nil.std.security::random_bytes with length
+    when raw.is-error with nothing then give Result.Error holding offer-unavailable end when
+    value encoded is nil.std.security::encode_base64_bytes with (nil.std.text::to_bytes with (raw.unwrap with nothing))
+    when encoded.is-error with nothing then give Result.Error holding offer-unavailable end when
+    value alphabet is nil.std.text::replace with (encoded.unwrap with nothing), "+", "-"
+    value url is nil.std.text::replace with alphabet, "/", "_"
+    give Result.Ok holding (nil.std.text::replace with url, "=", "")
+end paragraph
+
+offer-message receives id as text, secret as text returns text begin paragraph
+    value separator is nil.std.text::from-byte with 0
+    give "pairing-offer" plus separator plus id plus separator plus secret
+end paragraph
+
+!!! The constructor and TLS verifier admit only numeric HTTPS and a SHA-256 pin.
+private-code receives offers as Remote-pairing-offers, offer-info as Remote-pairing-offer-view, secret as text returns text begin paragraph
+    value colon is nil.std.text::replace with offer-info.endpoint, ":", "%3A"
+    value slash is nil.std.text::replace with colon, "/", "%2F"
+    value left is nil.std.text::replace with slash, "[", "%5B"
+    value endpoint is nil.std.text::replace with left, "]", "%5D"
+    value prefix is nil.std.text::replace with offers.identity.certificate-pin, "/", "%2F"
+    value plus-sign is nil.std.text::replace with prefix, "+", "%2B"
+    value pin is nil.std.text::replace with plus-sign, "=", "%3D"
+    give "ANTIMATTER-PAIRING-V1?endpoint=" plus endpoint plus "&host=" plus offers.identity.host-id
+        plus "&offer=" plus offer-info.id plus "&secret=" plus secret plus "&pin=" plus pin plus "&expires=" plus (offer-info.expires-at becomes text)
+end paragraph
+
+public begin-remote-pairing-offer receives offers as Remote-pairing-offers, owner as text, wall as number, present as number
+    returns Result of Remote-pairing-offer-view, text begin paragraph
+    when (the length of owner) does not equal 48 or
+        not (((nil.std.text::full-match with owner-pattern, owner).unwrap-or with Option.None).is-some with nothing)
+        or wall is less than 0 or wall is greater than (protocol-safe-integer minus lifetime)
+        or present is less than 0 or present is greater than (protocol-safe-integer minus lifetime)
+        or not (remote-pairing-session-current with offers) then give Result.Error holding offer-unavailable end when
+    set offers.current to Option.None
+    value minted-id is random-remote-token with 16
+    value minted-secret is random-remote-token with 32
+    when minted-id.is-error with nothing or minted-secret.is-error with nothing then give Result.Error holding offer-unavailable end when
+    value id is minted-id.unwrap with nothing
+    value secret is minted-secret.unwrap with nothing
+    value signed is nil.std.security::hmac_sha256_hex with offers.key, (offer-message with id, secret)
+    when signed.is-error with nothing then give Result.Error holding offer-unavailable end when
+    value offer-info is build Remote-pairing-offer-view with id being id, endpoint being offers.endpoint,
+        expires-at being (wall plus lifetime), capabilities being offered-capabilities, max-access being "full"
+    set offers.current to Option.Some holding (build Remote-pairing-offer with id being id, owner being owner,
+        expires-monotonic being (present plus lifetime), tag being (signed.unwrap with nothing), code being (private-code with offers, offer-info, secret))
+    give Result.Ok holding offer-info
+end paragraph
+
+owner-offer receives offers as Remote-pairing-offers, owner as text, id as text, present as number returns Option of Remote-pairing-offer begin paragraph
+    evaluate expire-remote-pairing-offer with offers, present
+    when offers.current.is-none with nothing or not (remote-pairing-session-current with offers) then give Option.None end when
+    value offer is offers.current.unwrap with nothing
+    when offer.owner does not equal owner or offer.id does not equal id then give Option.None end when
+    give offers.current
+end paragraph
+
+public active-pairing-id receives offers as Remote-pairing-offers, owner as text returns text begin paragraph
+    when offers.current.is-none with nothing then give "" end when
+    value offer is offers.current.unwrap with nothing
+    give when offer.owner equals owner give offer.id otherwise give "" end when
+end paragraph
+
+!!! Only trusted native QR encoding or clipboard code may receive this payload.
+public owned-pairing-code receives offers as Remote-pairing-offers, owner as text, id as text, present as number returns Result of text, text begin paragraph
+    value offer is owner-offer with offers, owner, id, present
+    when offer.is-none with nothing then give Result.Error holding offer-unavailable end when
+    give Result.Ok holding (offer.unwrap with nothing).code
+end paragraph
+
+public cancel-remote-pairing-offer receives offers as Remote-pairing-offers, owner as text, id as text, present as number returns boolean begin paragraph
+    when (owner-offer with offers, owner, id, present).is-none with nothing then give no end when
+    set offers.current to Option.None
+    give yes
+end paragraph
+
+public revoke-pairing-owner receives offers as Remote-pairing-offers, owner as text returns nothing begin paragraph
+    when (offers.current.is-some with nothing) and (offers.current.unwrap with nothing).owner equals owner then set offers.current to Option.None end when
+end paragraph
+
+invalid-offer returns Result of Remote-pairing-admission, Remote-pairing-error begin paragraph
+    give Result.Error holding (pairing-error with "PAIRING_OFFER_INVALID", 401, "This pairing offer is invalid or expired.")
+end paragraph
+
+public consume-remote-pairing-offer receives offers as Remote-pairing-offers, exchange as Remote-pairing-exchange, present as number
+    returns Result of Remote-pairing-admission, Remote-pairing-error begin paragraph
+    evaluate expire-remote-pairing-offer with offers, present
+    when offers.current.is-none with nothing or not (remote-pairing-session-current with offers) then give invalid-offer with nothing end when
+    value offer is offers.current.unwrap with nothing
+    value authenticated is nil.std.security::matches_hmac_sha256_hex with offers.key,
+        (offer-message with exchange.offer-id, exchange.secret), offer.tag
+    when not (authenticated.unwrap-or with no) or offer.id does not equal exchange.offer-id then give invalid-offer with nothing end when
+    !!! Retire before handing the admission to a private device transaction.
+    set offers.current to Option.None
+    variable capabilities as array of text is []
+    repeat for each allowed in offered-capabilities
+        repeat for each requested in exchange.requested
+            when allowed equals requested then
+                append allowed to capabilities
+                stop repeating
+            end when
+        end repeat
+    end repeat
+    give Result.Ok holding (build Remote-pairing-admission with host-id being offers.identity.host-id, certificate-pin being offers.identity.certificate-pin,
+        device-name being exchange.device-name, client-version being exchange.client-version,
+        minor-version being exchange.minor-version, capabilities being capabilities, max-access being "full")
+end paragraph

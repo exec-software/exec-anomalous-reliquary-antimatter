@@ -1,0 +1,139 @@
+book antimatter.security_report_formats
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read nil.std.text
+read encode-component from nilweb.http.uri
+read member-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+
+member-text receives node as `Value`, key as text returns text begin paragraph
+    give (text-value with (member-of with node, key)).unwrap-or with ""
+end paragraph
+
+report-time receives node as `Value`, key as text returns Result of text, text begin paragraph
+    value milliseconds is (as-i64 with (member-of with node, key)).unwrap-or with 0
+    give nil.std.datetime::format_utc_iso8601 with milliseconds
+end paragraph
+
+!!! A code span keeps authored paths out of Markdown link, HTML and autolink parsing.
+!!! GFM requires escaping its table delimiter even inside a code span.
+markdown-location receives source as text returns text begin paragraph
+    variable longest as number is 0
+    variable run as number is 0
+    repeat for offset from 0 to (nil.std.text::length with source)
+        when (nil.std.text::byte_at with source, offset) equals 96 then
+            set run to run plus 1
+            when run is greater than longest then set longest to run end when
+        otherwise
+            set run to 0
+        end when
+    end repeat
+    value backtick is nil.std.text::from_byte with 96
+    value backslash is nil.std.text::from_byte with 92
+    value fence is nil.std.text::repeat with backtick, (longest plus 1)
+    value escaped is nil.std.text::replace with source, "|", (backslash plus "|")
+    give fence plus " " plus escaped plus " " plus fence
+end paragraph
+
+public format-security-markdown receives redacted as `Value` returns Result of text, text begin paragraph
+    value finished is report-time with redacted, "completedAt"
+    value listed is array-items with (member-of with redacted, "findings"), 160
+    value coverage is array-items with (member-of with redacted, "limitations"), 8
+    when finished.is-error with nothing or listed.is-error with nothing or coverage.is-error with nothing then
+        give nil.std.core::Result.Error holding "Could not format this Security report as Markdown."
+    end when
+    value findings is listed.unwrap with nothing
+    value limits is coverage.unwrap with nothing
+    variable output is "# Security scan: Confirmed workspace" plus newline plus newline
+        plus "Completed: " plus (finished.unwrap with nothing) plus newline plus newline
+        plus (member-of with redacted, "scannedFiles").encoded plus " files scanned. "
+        plus ((findings.length with nothing) becomes text) plus " findings. "
+        plus (member-of with redacted, "skippedFiles").encoded plus " files skipped." plus newline plus newline
+    repeat for offset from 0 to (limits.length with nothing)
+        value limitation is (text-value with ((limits.get with offset).unwrap with nothing)).unwrap-or with ""
+        set output to output plus "- " plus limitation plus newline
+    end repeat
+    set output to output plus newline plus "| Severity | Finding | Location | Status |" plus newline
+        plus "| --- | --- | --- | --- |" plus newline
+    repeat for offset from 0 to (findings.length with nothing)
+        value item is (findings.get with offset).unwrap with nothing
+        value location is (member-text with item, "file") plus ":" plus (member-of with item, "line").encoded
+        set output to output plus "| " plus (member-text with item, "severity") plus " | " plus (member-text with item, "description")
+            plus " | " plus (markdown-location with location) plus " | " plus (member-text with item, "status") plus " |" plus newline
+    end repeat
+    give nil.std.core::Result.Ok holding output
+end paragraph
+
+seen-rule receives rules as array of text, identifier as text returns boolean begin paragraph
+    repeat for each rule in rules
+        when rule equals identifier then give yes end when
+    end repeat
+    give no
+end paragraph
+
+public format-security-sarif receives redacted as `Value` returns Result of text, text begin paragraph
+    value started is report-time with redacted, "startedAt"
+    value finished is report-time with redacted, "completedAt"
+    value listed is array-items with (member-of with redacted, "findings"), 160
+    when started.is-error with nothing or finished.is-error with nothing or listed.is-error with nothing then
+        give nil.std.core::Result.Error holding "Could not format this Security report as SARIF."
+    end when
+    value findings is listed.unwrap with nothing
+    variable emitted as array of text is []
+    variable rules as text is "["
+    variable results as text is "["
+    repeat for offset from 0 to (findings.length with nothing)
+        value item is (findings.get with offset).unwrap with nothing
+        value rule is member-text with item, "rule"
+        value description is (member-of with item, "description").encoded
+        when not (seen-rule with emitted, rule) then
+            when rules does not equal "[" then set rules to rules plus "," end when
+            append rule to emitted
+            set rules to rules plus "{" plus (json-field with "id", (json-text with rule))
+                plus "," plus (json-field with "shortDescription", ("{" plus (json-field with "text", description) plus "}")) plus "}"
+        end when
+        when offset is greater than 0 then set results to results plus "," end when
+        set results to results plus (sarif-result with item, rule, description)
+    end repeat
+    value driver is "{" plus (json-field with "name", (json-text with "Antimatter Security")) plus "," plus (json-field with "rules", (rules plus "]")) plus "}"
+    value tool is "{" plus (json-field with "driver", driver) plus "}"
+    value complete is not ((bool-value with (member-of with redacted, "cancelled")).unwrap-or with no)
+        and not ((bool-value with (member-of with redacted, "truncated")).unwrap-or with no)
+    value invocation is "[{" plus (json-field with "executionSuccessful", (when complete give "true" otherwise give "false" end when))
+        plus "," plus (json-field with "startTimeUtc", (json-text with (started.unwrap with nothing)))
+        plus "," plus (json-field with "endTimeUtc", (json-text with (finished.unwrap with nothing))) plus "}]"
+    value properties is "{" plus (json-field with "project", (member-of with redacted, "project").encoded)
+        plus "," plus (json-field with "limitations", (member-of with redacted, "limitations").encoded)
+        plus "," plus (json-field with "scannedFiles", (member-of with redacted, "scannedFiles").encoded)
+        plus "," plus (json-field with "skippedFiles", (member-of with redacted, "skippedFiles").encoded)
+        plus "," plus (json-field with "skippedLines", (member-of with redacted, "skippedLines").encoded) plus "}"
+    value run is "{" plus (json-field with "tool", tool) plus "," plus (json-field with "invocations", invocation)
+        plus "," plus (json-field with "results", (results plus "]")) plus "," plus (json-field with "properties", properties) plus "}"
+    give nil.std.core::Result.Ok holding ("{" plus (json-field with "version", (json-text with "2.1.0"))
+        plus "," plus (json-field with "runs", ("[" plus run plus "]")) plus "}" plus newline)
+end paragraph
+
+sarif-result receives item as `Value`, rule as text, description as text returns text begin paragraph
+    value severity is member-text with item, "severity"
+    value level is when severity equals "high" give "error" otherwise when severity equals "medium" give "warning" otherwise give "note" end when
+    value status is member-text with item, "status"
+    value encoded-path is encode-component with (member-text with item, "file")
+    value uri is nil.std.text::replace with encoded-path, "%2F", "/"
+    value artifact is "{" plus (json-field with "uri", (json-text with uri)) plus "}"
+    value region is "{" plus (json-field with "startLine", (member-of with item, "line").encoded) plus "}"
+    value physical is "{" plus (json-field with "artifactLocation", artifact) plus "," plus (json-field with "region", region) plus "}"
+    value locations is "[{" plus (json-field with "physicalLocation", physical) plus "}]"
+    variable result is "{" plus (json-field with "ruleId", (json-text with rule)) plus "," plus (json-field with "level", (json-text with level))
+        plus "," plus (json-field with "message", ("{" plus (json-field with "text", description) plus "}"))
+        plus "," plus (json-field with "locations", locations)
+        plus "," plus (json-field with "properties", ("{" plus (json-field with "triage", (json-text with status)) plus "}"))
+    when status equals "dismissed" then
+        value suppression as text is begin text
+            [{"kind":"external","justification":"Dismissed during review."}]
+        end text
+        set result to result plus "," plus (json-field with "suppressions", suppression)
+    end when
+    give result plus "}"
+end paragraph

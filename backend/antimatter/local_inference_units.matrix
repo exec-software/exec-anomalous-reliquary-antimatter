@@ -1,0 +1,322 @@
+book antimatter.local_inference_units
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read nil.std.io
+read RootedDirectory from nil.std.io
+read nil.std.process
+read nil.std.text
+read Provider-session, Provider-target, provider-source-records, provider-source-target, provider-target-current from antimatter.local_provider
+read Local-exchange, open-exchange-path, poll-exchange, close-exchange from antimatter.local_exchange
+read Observed-runtime-unit, runtime-unit-records, runtime-unit-port-hint, running-runtime-unit-names, observe-runtime-unit,
+    same-runtime-evidence, runtime-unit-properties, running-runtime-unit-command from antimatter.runtime_units
+read runtime-model-advertised from antimatter.runtime_profile_probes
+read local-inference-origin from antimatter.inference_servers
+read member-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+
+constant maximum-sources as number is 8
+constant maximum-replies as number is 12
+constant body-limit as number is 65536
+
+Unit-source begin record
+    field target as Provider-target
+    field name as text
+    field model as text
+end record
+
+public Unit-engine-observation begin record
+    field source as Unit-source
+    field observed as Observed-runtime-unit
+    field ready as boolean
+end record
+
+Unit-engine-probe begin record
+    field observation as Unit-engine-observation
+    field exchange as Option of Local-exchange
+    field phase as text
+    field status as number
+    field body as text
+end record
+
+public Unit-dashboard-request begin record
+    field handle as number
+    field keep-alive as boolean
+    field bundled as text
+    field cluster-authority as text
+end record
+
+Unit-dashboard-scan begin record
+    field profile as RootedDirectory
+    field root as RootedDirectory
+    field manager as text
+    field sources as array of Unit-source
+    field requests as array of Unit-dashboard-request
+    field candidates as array of Unit-engine-probe
+    field phase as text
+    field task as number
+    field expires as number
+end record
+
+public Unit-engine-dashboard begin record
+    field current as Option of Unit-dashboard-scan
+    field retired as number
+    field registered as array of Unit-engine-observation
+end record
+
+public Unit-dashboard-result begin record
+    field requests as array of Unit-dashboard-request
+    field registered as array of Unit-engine-observation
+end record
+
+public make-unit-engine-dashboard returns Unit-engine-dashboard begin paragraph
+    give build Unit-engine-dashboard with current being Option.None, retired being 0, registered being []
+end paragraph
+
+source-text receives item as `Value`, key as text returns text begin paragraph
+    give (text-value with (member-of with item, key)).unwrap-or with ""
+end paragraph
+
+configured-unit-sources receives profile as RootedDirectory, session as Provider-session returns array of Unit-source begin paragraph
+    value stored is provider-source-records with profile.path
+    when stored.is-error with nothing then give [] end when
+    value records is stored.unwrap with nothing
+    variable found as array of Unit-source is []
+    variable ports as array of number is []
+    repeat for index from 0 to ((nil.std.nildata::size with records).unwrap with nothing)
+        value item is ((array-get with records, index).unwrap with nothing).unwrap with nothing
+        when (source-text with item, "kind") does not equal "llama-cpp"
+            or not (nil.std.text::starts-with with (source-text with item, "baseUrl"), "http://127.0.0.1:") then continue repeating end when
+        value source-id is source-text with item, "id"
+        value parsed is provider-source-target with session, profile.path, source-id
+        when parsed.is-error with nothing then continue repeating end when
+        value target is parsed.unwrap with nothing
+        when target.secure or target.host does not equal "127.0.0.1" or target.protocol does not equal "openai-chat"
+            or (target.base-path does not equal "/v1" and target.base-path does not equal "")
+            or target.credential does not equal "" or target.credential-ref does not equal "" then continue repeating end when
+        variable duplicate as boolean is no
+        repeat for each port in ports
+            when port equals target.port then set duplicate to yes stop repeating end when
+        end repeat
+        when duplicate then continue repeating end when
+        append target.port to ports
+        when (the length of found) is at least maximum-sources then stop repeating end when
+        value models is member-of with item, "models"
+        value model is when ((nil.std.nildata::size with models).unwrap-or with 0) equals 1
+            give (source-text with (((array-get with models, 0).unwrap with nothing).unwrap with nothing), "id") otherwise give "" end when
+        append (build Unit-source with target being target, name being (source-text with item, "name"), model being model) to found
+    end repeat
+    give found
+end paragraph
+
+start-unit-scan-command receives scan as Unit-dashboard-scan, phase as text, args as array of text returns boolean begin paragraph
+    value started is nil.std.process::start-verified with scan.profile.path, scan.profile.identity, scan.manager, args, "", 2200, 262144
+    when started.is-error with nothing then give no end when
+    set scan.task to started.unwrap with nothing
+    set scan.phase to phase
+    give yes
+end paragraph
+
+public enqueue-unit-dashboard receives dashboard as Unit-engine-dashboard, profile as Option of RootedDirectory, unit-dir as text, manager as text,
+    session as Provider-session, request as Unit-dashboard-request returns boolean begin paragraph
+    when dashboard.current.is-some with nothing then
+        value existing is dashboard.current.unwrap with nothing
+        when (the length of existing.requests) is at least maximum-replies then give no end when
+        append request to existing.requests
+        give yes
+    end when
+    when profile.is-none with nothing or dashboard.retired is greater than 0 then give no end when
+    value admitted is profile.unwrap with nothing
+    value sources is configured-unit-sources with admitted, session
+    when (the length of sources) equals 0 then set dashboard.registered to [] give no end when
+    value root is nil.std.io::inspect-rooted-directory with unit-dir
+    when root.is-error with nothing or (root.unwrap with nothing).path does not equal unit-dir then give no end when
+    value scan is build Unit-dashboard-scan with profile being admitted, root being (root.unwrap with nothing),
+        manager being manager, sources being sources, requests being [request], candidates being [], phase being "",
+        task being 0, expires being ((nil.std.datetime::monotonic_milliseconds with nothing) plus 9000)
+    when not (start-unit-scan-command with scan, "list", running-runtime-unit-command) then give no end when
+    set dashboard.current to Option.Some holding scan
+    give yes
+end paragraph
+
+close-unit-probe receives probe as Unit-engine-probe returns nothing begin paragraph
+    when probe.exchange.is-some with nothing then evaluate close-exchange with (probe.exchange.unwrap with nothing) end when
+    set probe.exchange to Option.None
+end paragraph
+
+public close-unit-engine-dashboard receives dashboard as Unit-engine-dashboard returns nothing begin paragraph
+    when dashboard.current.is-none with nothing then give nothing end when
+    value scan is dashboard.current.unwrap with nothing
+    repeat for each probe in scan.candidates
+        evaluate close-unit-probe with probe
+    end repeat
+    when scan.task is greater than 0 then
+        evaluate nil.std.process::cancel with scan.task
+        set dashboard.retired to scan.task
+    end when
+    set dashboard.current to Option.None
+end paragraph
+
+same-observed-unit receives left as Observed-runtime-unit, right as Observed-runtime-unit returns boolean begin paragraph
+    give (same-runtime-evidence with left.binding, right.binding) and left.override-sha equals right.override-sha
+        and left.override-revision equals right.override-revision
+end paragraph
+
+observe-current-unit receives scan as Unit-dashboard-scan, observed as Unit-engine-observation returns boolean begin paragraph
+    value checked is observe-runtime-unit with scan.root, observed.observed.binding.unit, observed.source.target.port
+    give checked.is-ok with nothing and (same-observed-unit with (checked.unwrap with nothing), observed.observed)
+end paragraph
+
+open-unit-probe receives scan as Unit-dashboard-scan, probe as Unit-engine-probe, path as text returns nothing begin paragraph
+    when not (observe-current-unit with scan, probe.observation) then give nothing end when
+    value opened is open-exchange-path with probe.observation.source.target, "GET", path, [], "", "", 1450, body-limit
+    when opened.is-error with nothing then give nothing end when
+    set probe.exchange to Option.Some holding (opened.unwrap with nothing)
+    set probe.phase to path
+    set probe.body to ""
+    set probe.status to 0
+end paragraph
+
+advance-unit-probe receives scan as Unit-dashboard-scan, probe as Unit-engine-probe, session as Provider-session returns nothing begin paragraph
+    when probe.exchange.is-none with nothing then give nothing end when
+    value response is poll-exchange with (probe.exchange.unwrap with nothing)
+    when response.is-error with nothing then evaluate close-unit-probe with probe give nothing end when
+    value part is response.unwrap with nothing
+    when part.head-ready then set probe.status to part.status end when
+    set probe.body to probe.body plus part.body
+    when not part.complete then give nothing end when
+    set probe.exchange to Option.None
+    value parsed is from-json-bounded with probe.body, body-limit
+    when probe.status does not equal 200 or parsed.is-error with nothing then give nothing end when
+    value payload is parsed.unwrap with nothing
+    when probe.phase equals "/health" then
+        when (source-text with payload, "status") equals "ok"
+            and (provider-target-current with session, scan.profile.path, probe.observation.source.target) then
+            evaluate open-unit-probe with scan, probe, "/v1/models"
+        end when
+    otherwise
+        set probe.observation.ready to runtime-model-advertised with probe.observation.source.model, payload
+    end when
+end paragraph
+
+finish-unit-dashboard receives dashboard as Unit-engine-dashboard, scan as Unit-dashboard-scan, registered as array of Unit-engine-observation
+    returns Option of Unit-dashboard-result begin paragraph
+    evaluate close-unit-engine-dashboard with dashboard
+    set dashboard.registered to registered
+    give Option.Some holding (build Unit-dashboard-result with requests being scan.requests, registered being registered)
+end paragraph
+
+public advance-unit-engine-dashboard receives dashboard as Unit-engine-dashboard, session as Provider-session
+    returns Option of Unit-dashboard-result begin paragraph
+    when dashboard.retired is greater than 0 then
+        value expired is nil.std.process::poll with dashboard.retired
+        when expired.is-error with nothing or (expired.unwrap with nothing).is-some with nothing then set dashboard.retired to 0 end when
+    end when
+    when dashboard.current.is-none with nothing then give Option.None end when
+    value scan is dashboard.current.unwrap with nothing
+    when (nil.std.datetime::monotonic_milliseconds with nothing) is at least scan.expires then give finish-unit-dashboard with dashboard, scan, [] end when
+    when scan.phase equals "probe" then
+        variable args as array of text is ["--user", "show", runtime-unit-properties]
+        repeat for each probe in scan.candidates
+            evaluate advance-unit-probe with scan, probe, session
+            when probe.exchange.is-some with nothing then continue repeating end when
+            append probe.observation.observed.binding.unit.id to args
+        end repeat
+        when (the length of args) is less than (the length of scan.candidates) plus 3 then give Option.None end when
+        when not (start-unit-scan-command with scan, "verify", args) then give finish-unit-dashboard with dashboard, scan, [] end when
+        give Option.None
+    end when
+    value polled is nil.std.process::poll with scan.task
+    when polled.is-error with nothing then give finish-unit-dashboard with dashboard, scan, [] end when
+    value ended is polled.unwrap with nothing
+    when ended.is-none with nothing then give Option.None end when
+    set scan.task to 0
+    value result is ended.unwrap with nothing
+    when result.exit-code does not equal 0 or result.timed-out or result.output-limited or result.cancelled then
+        give finish-unit-dashboard with dashboard, scan, []
+    end when
+    when scan.phase equals "list" then
+        value names is running-runtime-unit-names with result.stdout
+        when names.is-error with nothing or (the length of (names.unwrap with nothing)) equals 0 then give finish-unit-dashboard with dashboard, scan, [] end when
+        variable args as array of text is ["--user", "show", runtime-unit-properties]
+        repeat for each name in (names.unwrap with nothing)
+            append name to args
+        end repeat
+        when not (start-unit-scan-command with scan, "show", args) then give finish-unit-dashboard with dashboard, scan, [] end when
+        give Option.None
+    end when
+    value units is runtime-unit-records with result.stdout
+    value current-profile is nil.std.io::inspect-rooted-directory with scan.profile.path
+    when current-profile.is-error with nothing or (current-profile.unwrap with nothing).identity does not equal scan.profile.identity then
+        give finish-unit-dashboard with dashboard, scan, []
+    end when
+    when scan.phase equals "show" then
+        repeat for each source in scan.sources
+            when not (provider-target-current with session, scan.profile.path, source.target) then continue repeating end when
+            variable found as array of Observed-runtime-unit is []
+            repeat for each unit in units
+                when (runtime-unit-port-hint with unit) does not equal source.target.port then continue repeating end when
+                value current is observe-runtime-unit with scan.root, unit, source.target.port
+                when current.is-ok with nothing then append (current.unwrap with nothing) to found end when
+            end repeat
+            when (the length of found) does not equal 1 then continue repeating end when
+            value observation is build Unit-engine-observation with source being source, observed being (found at 0), ready being no
+            value probe is build Unit-engine-probe with observation being observation, exchange being Option.None, phase being "", body being "", status being 0
+            evaluate open-unit-probe with scan, probe, "/health"
+            append probe to scan.candidates
+        end repeat
+        when (the length of scan.candidates) equals 0 then give finish-unit-dashboard with dashboard, scan, [] end when
+        set scan.phase to "probe"
+        give Option.None
+    end when
+    variable accepted as array of Unit-engine-observation is []
+    repeat for each probe in scan.candidates
+        value observation is probe.observation
+        when not (provider-target-current with session, scan.profile.path, observation.source.target) then continue repeating end when
+        variable matches as number is 0
+        variable same as boolean is no
+        repeat for each unit in units
+            when unit.id does not equal observation.observed.binding.unit.id then continue repeating end when
+            set matches to matches plus 1
+            value checked is observe-runtime-unit with scan.root, unit, observation.source.target.port
+            set same to checked.is-ok with nothing and (same-observed-unit with (checked.unwrap with nothing), observation.observed)
+        end repeat
+        when matches equals 1 and same then append observation to accepted end when
+    end repeat
+    give finish-unit-dashboard with dashboard, scan, accepted
+end paragraph
+
+public external-unit-action-error receives dashboard as Unit-engine-dashboard, session as Provider-session, state-root as text, id as text
+    returns text begin paragraph
+    repeat for each item in dashboard.registered
+        when ("engine:" plus item.source.target.provider-id) equals id
+            and (provider-target-current with session, state-root, item.source.target) then
+            give "This inference server is managed outside Antimatter."
+        end when
+    end repeat
+    give "That inference server is not available."
+end paragraph
+
+public unit-engine-origin receives item as Unit-engine-observation returns text begin paragraph
+    give local-inference-origin with item.source.target.port
+end paragraph
+
+public unit-engine-json receives item as Unit-engine-observation, busy as boolean returns text begin paragraph
+    value source is item.source
+    value unit is item.observed.binding.unit
+    give "{" plus (json-field with "id", (json-text with ("engine:" plus source.target.provider-id)))
+        plus "," plus (json-field with "name", (json-text with source.name))
+        plus "," plus (json-field with "sourceId", (json-text with source.target.provider-id))
+        plus "," plus (json-field with "sourceName", (json-text with source.name))
+        plus "," plus (json-field with "pid", (unit.pid becomes text))
+        plus "," plus (json-field with "endpoint", (json-text with (unit-engine-origin with item)))
+        plus "," plus (json-field with "detail", (json-text with unit.id))
+        plus "," plus (json-field with "role", (json-text with "A local llama.cpp server started outside Antimatter. Used, but not managed from here."))
+        plus "," plus (json-field with "ready", (when item.ready give "true" otherwise give "false" end when))
+        plus "," plus (json-field with "busy", (when busy give "true" otherwise give "false" end when))
+        plus "," plus (json-field with "running", "true") plus "," plus (json-field with "ownership", (json-text with "external"))
+        plus "," plus (json-field with "startedAt", "null") plus "," plus (json-field with "startable", "false")
+        plus "," plus (json-field with "lastExit", "null") plus "," plus (json-field with "logs", "[]")
+        plus "," plus (json-field with "statusError", "null") plus "}"
+end paragraph

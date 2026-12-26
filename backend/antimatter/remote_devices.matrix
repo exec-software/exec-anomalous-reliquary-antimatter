@@ -1,0 +1,416 @@
+book antimatter.remote_devices
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.collections
+read nil.std.io
+read nil.std.security.keyring
+read nil.std.security.mac
+read nil.std.security.random
+read nil.std.text
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read load-remote-file, remote-public-device from antimatter.remote_settings
+read Remote-pairing-error, Remote-pairing-exchange, pairing-error from antimatter.remote_pairing_protocol
+read Remote-pairing-offers, remote-pairing-session-current, retire-remote-pairing-offers, random-remote-token,
+    consume-remote-pairing-offer from antimatter.remote_pairing_offers
+
+constant filename as text is "pairing.json"
+constant maximum-file as number is 524288
+constant maximum-active as number is 64
+constant maximum-records as number is 2048
+constant maximum-date as number is 8640000000000000
+constant touch-interval as number is 60000
+constant keyring-timeout as number is 5500
+constant application as text is "exec-antimatter-next"
+constant key-kind as text is "secret-service"
+constant unavailable as text is "The saved Remote device store could not be verified."
+constant keyring-error as text is "Unlock the system keyring to prepare Remote device credentials."
+constant write-error as text is "The Remote device records changed or could not be saved."
+constant id-pattern is (nil.std.text::compile-pattern with "[A-Za-z0-9_-]{22}").unwrap with nothing
+constant token-pattern is (nil.std.text::compile-pattern with "[A-Za-z0-9_-]{43}").unwrap with nothing
+constant ref-pattern is (nil.std.text::compile-pattern with "[a-f0-9]{32}").unwrap with nothing
+constant tag-pattern is (nil.std.text::compile-pattern with "[a-f0-9]{64}").unwrap with nothing
+constant empty-read as text is begin text
+    {"version":1,"devices":[]}
+end text
+
+public Remote-device-store begin record
+    field offers as Remote-pairing-offers
+    field account as text
+    field ticket as number
+    field deadline as number
+    field phase as text
+    field key as text
+    field document as `Value`
+    field tag as text
+    field checksum as text
+    field problem as text
+end record
+
+public Remote-issued-device begin record
+    field host as text
+    field device as text
+    field bearer as text
+end record
+
+stored-text receives row as `Value`, field-name as text returns text begin paragraph
+    give (text-value with (member-of with row, field-name)).unwrap-or with ""
+end paragraph
+
+public-host receives offers as Remote-pairing-offers returns text begin paragraph
+    value identity is offers.identity
+    give "{" plus (json-field with "id", (json-text with identity.host-id)) plus ","
+        plus (json-field with "name", (json-text with identity.name)) plus ","
+        plus (json-field with "createdAt", (identity.created-at becomes text)) plus ","
+        plus (json-field with "certificatePin", (json-text with identity.certificate-pin)) plus "}"
+end paragraph
+
+private-host-document receives offers as Remote-pairing-offers, key-reference as text returns `Value` begin paragraph
+    value host is nil.std.text::remove-suffix with (public-host with offers), "}"
+    value encoded is "{"
+        plus (json-field with "version", "1") plus "," plus (json-field with "devices", "[]") plus ","
+        plus (json-field with "host", (host plus "," plus (json-field with "keyStorage", (json-text with key-kind)) plus ","
+            plus (json-field with "keyRef", (json-text with key-reference)) plus "}")) plus "}"
+    give (from-json with encoded).unwrap with nothing
+end paragraph
+
+keyring-account receives offers as Remote-pairing-offers, key-reference as text returns Result of text, text begin paragraph
+    value identity is offers.identity
+    value scope is identity.root.path plus ":" plus identity.root.identity plus ":" plus identity.host-id plus ":" plus identity.certificate-pin
+    value digest is nil.std.io::sha256_hex with (nil.std.text::to-bytes with scope)
+    when digest.is-error with nothing then give Result.Error holding unavailable end when
+    give Result.Ok holding ("remote-devices:" plus (digest.unwrap with nothing) plus ":" plus key-reference)
+end paragraph
+
+unsigned-store-message receives document as `Value` returns text begin paragraph
+    give "remote-device-store" plus (nil.std.text::from-byte with 0) plus document.encoded
+end paragraph
+
+device-token-message receives id as text, secret as text returns text begin paragraph
+    give "device:" plus id plus (nil.std.text::from-byte with 0) plus secret
+end paragraph
+
+host-matches receives document as `Value`, offers as Remote-pairing-offers returns boolean begin paragraph
+    value host is member-of with document, "host"
+    value identity is offers.identity
+    give ((nil.std.nildata::size with host).unwrap-or with 0) equals 6
+        and (stored-text with host, "id") equals identity.host-id and (stored-text with host, "name") equals identity.name
+        and ((as-i64 with (member-of with host, "createdAt")).unwrap-or with -1) equals identity.created-at
+        and (stored-text with host, "certificatePin") equals identity.certificate-pin and (stored-text with host, "keyStorage") equals key-kind
+        and (((nil.std.text::full-match with ref-pattern, (stored-text with host, "keyRef")).unwrap-or with Option.None).is-some with nothing)
+end paragraph
+
+device-rows receives document as `Value` returns Result of ArrayItems, text begin paragraph
+    give array-items-bounded with (member-of with document, "devices"), maximum-records, maximum-file
+end paragraph
+
+valid-rows receives document as `Value` returns boolean begin paragraph
+    value loaded is device-rows with document
+    when loaded.is-error with nothing then give no end when
+    value rows is loaded.unwrap with nothing
+    when rows.total-length is greater than maximum-records then give no end when
+    repeat for index from 0 to rows.total-length
+        value row is (rows.get with index).unwrap with nothing
+        when ((nil.std.nildata::size with row).unwrap-or with 0) does not equal 9
+            or (remote-public-device with row).is-error with nothing
+            or not (((nil.std.text::full-match with tag-pattern, (stored-text with row, "tokenHash")).unwrap-or with Option.None).is-some with nothing) then give no end when
+    end repeat
+    give yes
+end paragraph
+
+!!! Preparation is asynchronous. The HMAC key stays independent of the TLS private key.
+public prepare-remote-device-store receives offers as Remote-pairing-offers, keyring-enabled as boolean, present as number
+    returns Result of Remote-device-store, text begin paragraph
+    when not keyring-enabled then give Result.Error holding keyring-error end when
+    when not (remote-pairing-session-current with offers) then give Result.Error holding unavailable end when
+    value root is offers.identity.root
+    value loaded is load-remote-file with root, filename, empty-read, maximum-file, unavailable
+    when loaded.is-error with nothing then give Result.Error holding unavailable end when
+    value saved is loaded.unwrap with nothing
+    value checksum is saved.checksum
+    variable document is saved.document
+    variable tag is ""
+    variable new-key is ""
+    when checksum equals "" then
+        value key-reference is nil.std.security::random_hex with 16
+        value generated is random-remote-token with 32
+        when key-reference.is-error with nothing or generated.is-error with nothing then give Result.Error holding unavailable end when
+        set document to private-host-document with offers, (key-reference.unwrap with nothing)
+        set new-key to generated.unwrap with nothing
+        value signed is nil.std.security::hmac_sha256_hex with new-key, (unsigned-store-message with document)
+        when signed.is-error with nothing then give Result.Error holding unavailable end when
+        set tag to signed.unwrap with nothing
+    otherwise
+        set tag to stored-text with document, "storeMac"
+        when ((nil.std.nildata::size with document).unwrap-or with 0) does not equal 4
+            or not (host-matches with document, offers) then give Result.Error holding unavailable end when
+        value unsigned-doc is object-remove with document, "storeMac"
+        when unsigned-doc.is-error with nothing then give Result.Error holding unavailable end when
+        set document to unsigned-doc.unwrap with nothing
+    end when
+    value key-reference is stored-text with (member-of with document, "host"), "keyRef"
+    value scoped is keyring-account with offers, key-reference
+    when scoped.is-error with nothing then give Result.Error holding unavailable end when
+    value account is scoped.unwrap with nothing
+    value opened is when checksum equals "" give (nil.std.security::keyring_store_begin with application, account, new-key)
+        otherwise give (nil.std.security::keyring_lookup_begin with application, account) end when
+    when opened.is-error with nothing then give Result.Error holding keyring-error end when
+    give Result.Ok holding (build Remote-device-store with offers being offers, account being account, ticket being (opened.unwrap with nothing),
+        deadline being (present plus keyring-timeout), phase being (when checksum equals "" give "storing" otherwise give "checking" end when),
+        key being "", document being document, tag being tag, checksum being checksum, problem being "")
+end paragraph
+
+public close-remote-device-store receives store as Remote-device-store returns nothing begin paragraph
+    when store.ticket does not equal 0 then evaluate nil.std.security::keyring_cancel with store.ticket end when
+    set store.ticket to 0
+    set store.key to ""
+    set store.phase to "closed"
+    evaluate retire-remote-pairing-offers with store.offers
+end paragraph
+
+fail-store receives store as Remote-device-store, problem as text returns nothing begin paragraph
+    evaluate close-remote-device-store with store
+    set store.problem to problem
+end paragraph
+
+snapshot-is-current receives store as Remote-device-store returns boolean begin paragraph
+    value root is store.offers.identity.root
+    value observed is nil.std.io::read_verified_rooted_snapshot_with_permissions with root.path, root.identity, filename, maximum-file
+    when observed.is-error with nothing then give no end when
+    value snapshot is observed.unwrap with nothing
+    give (snapshot.permissions equals 384 or snapshot.permissions equals 256) and snapshot.sha256 equals store.checksum
+end paragraph
+
+write-device-store receives store as Remote-device-store, next as `Value`, secret as text returns boolean begin paragraph
+    when not (remote-pairing-session-current with store.offers) then give no end when
+    value root is store.offers.identity.root
+    value tag is nil.std.security::hmac_sha256_hex with secret, (unsigned-store-message with next)
+    when tag.is-error with nothing then give no end when
+    value encoded is object-set-bounded with next, "storeMac", ((string-value with (tag.unwrap with nothing)).unwrap with nothing), maximum-file
+    when encoded.is-error with nothing then give no end when
+    value content is nil.std.text::to-bytes with (encoded.unwrap with nothing).encoded
+    value digest is nil.std.io::sha256_hex with content
+    when digest.is-error with nothing then give no end when
+    when store.checksum equals "" then
+        value created is nil.std.io::create_verified_rooted_file with root.path, root.identity, filename, content, no
+        when created.is-error with nothing then give no end when
+    otherwise when (nil.std.io::replace_verified_rooted_snapshot with root.path, root.identity, filename, store.checksum, content, maximum-file).is-error with nothing then
+        give no
+    end when
+    set store.checksum to digest.unwrap with nothing
+    when not (snapshot-is-current with store) or not (remote-pairing-session-current with store.offers) then give no end when
+    set store.document to next
+    set store.tag to tag.unwrap with nothing
+    give yes
+end paragraph
+
+public advance-remote-device-store receives store as Remote-device-store, present as number returns nothing begin paragraph
+    when store.ticket equals 0 then give nothing end when
+    when not (remote-pairing-session-current with store.offers) then
+        evaluate fail-store with store, unavailable
+        give nothing
+    end when
+    value checked is nil.std.security::keyring_poll with store.ticket
+    when checked.is-error with nothing then
+        evaluate fail-store with store, keyring-error
+        give nothing
+    end when
+    value reply is checked.unwrap with nothing
+    when reply.status equals "pending" then
+        when present is at least store.deadline then evaluate fail-store with store, keyring-error end when
+        give nothing
+    end when
+    set store.ticket to 0
+    when reply.status does not equal "ready" then
+        evaluate fail-store with store, keyring-error
+        give nothing
+    end when
+    when store.phase equals "storing" then
+        value lookup is nil.std.security::keyring_lookup_begin with application, store.account
+        when lookup.is-error with nothing then
+            evaluate fail-store with store, keyring-error
+            give nothing
+        end when
+        set store.ticket to lookup.unwrap with nothing
+        set store.deadline to present plus keyring-timeout
+        set store.phase to "checking"
+        give nothing
+    end when
+    when not (((nil.std.text::full-match with token-pattern, reply.secret).unwrap-or with Option.None).is-some with nothing)
+        or not ((nil.std.security::matches_hmac_sha256_hex with reply.secret, (unsigned-store-message with store.document), store.tag).unwrap-or with no)
+        or not (valid-rows with store.document) then
+        evaluate fail-store with store, unavailable
+        give nothing
+    end when
+    value current is when store.checksum equals "" give (write-device-store with store, store.document, reply.secret)
+        otherwise give (snapshot-is-current with store) end when
+    when not current then
+        evaluate fail-store with store, write-error
+        give nothing
+    end when
+    set store.key to reply.secret
+    set store.phase to "ready"
+end paragraph
+
+public remote-device-store-current receives store as Remote-device-store returns boolean begin paragraph
+    when store.phase does not equal "ready" or store.key equals "" then give no end when
+    when (remote-pairing-session-current with store.offers) and (snapshot-is-current with store) then give yes end when
+    evaluate fail-store with store, unavailable
+    give no
+end paragraph
+
+device-index receives rows as ArrayItems, id as text returns number begin paragraph
+    repeat for index from 0 to rows.total-length
+        when (stored-text with ((rows.get with index).unwrap with nothing), "id") equals id then give index end when
+    end repeat
+    give minus 1
+end paragraph
+
+authorize-time receives wall as number returns boolean begin paragraph
+    give wall is at least 0 and wall is at most maximum-date
+end paragraph
+
+save-devices receives store as Remote-device-store, mutation as Result of `Value`, text returns boolean begin paragraph
+    when mutation.is-ok with nothing then
+        value devices is mutation.unwrap with nothing
+        value next is object-set-bounded with store.document, "devices", devices, maximum-file
+        when next.is-ok with nothing and (write-device-store with store, (next.unwrap with nothing), store.key) then give yes end when
+    end when
+    evaluate fail-store with store, write-error
+    give no
+end paragraph
+
+public issue-remote-device receives store as Remote-device-store, input as Remote-pairing-exchange, wall as number, present as number
+    returns Result of Remote-issued-device, Remote-pairing-error begin paragraph
+    when not (authorize-time with wall) or not (remote-device-store-current with store) then
+        give Result.Error holding (pairing-error with "PAIRING_UNAVAILABLE", 503, unavailable)
+    end when
+    value admitted is consume-remote-pairing-offer with store.offers, input, present
+    when admitted.is-error with nothing then give Result.Error holding (admitted.unwrap-error with nothing) end when
+    value grant is admitted.unwrap with nothing
+    value rows is (device-rows with store.document).unwrap with nothing
+    variable active as number is 0
+    repeat for index from 0 to rows.total-length
+        value device is (rows.get with index).unwrap with nothing
+        when (shape-of with (member-of with device, "revokedAt")) equals "null" then set active to active plus 1 end when
+    end repeat
+    when active is at least maximum-active or rows.total-length is at least maximum-records then
+        give Result.Error holding (pairing-error with "DEVICE_LIMIT", 409, "This host has reached its trusted-device limit.")
+    end when
+    value minted-id is random-remote-token with 16
+    value minted-secret is random-remote-token with 32
+    when minted-id.is-error with nothing or minted-secret.is-error with nothing then
+        give Result.Error holding (pairing-error with "PAIRING_UNAVAILABLE", 503, unavailable)
+    end when
+    value id is minted-id.unwrap with nothing
+    value secret is minted-secret.unwrap with nothing
+    value signed is nil.std.security::hmac_sha256_hex with store.key, (device-token-message with id, secret)
+    when signed.is-error with nothing or (device-index with rows, id) is at least 0 then
+        give Result.Error holding (pairing-error with "PAIRING_UNAVAILABLE", 503, unavailable)
+    end when
+    variable capabilities as array of text is []
+    repeat for each capability in grant.capabilities
+        append (json-text with capability) to capabilities
+    end repeat
+    value caps is "[" plus (nil.std.text::join with (nil.std.collections::vec-from with capabilities), ",") plus "]"
+    value timestamp is wall becomes text
+    value encoded is "{" plus (json-field with "id", (json-text with id)) plus ","
+        plus (json-field with "name", (json-text with grant.device-name)) plus ","
+        plus (json-field with "clientVersion", (json-text with grant.client-version)) plus ","
+        plus (json-field with "capabilities", caps) plus "," plus (json-field with "maxAccess", (json-text with grant.max-access)) plus ","
+        plus (json-field with "createdAt", timestamp) plus "," plus (json-field with "lastSeenAt", timestamp) plus ","
+        plus (json-field with "revokedAt", "null") plus "," plus (json-field with "tokenHash", (json-text with (signed.unwrap with nothing))) plus "}"
+    value record-value is (from-json with encoded).unwrap with nothing
+    value public-row is remote-public-device with record-value
+    value next is array-append-bounded with (member-of with store.document, "devices"), record-value, maximum-file
+    when public-row.is-error with nothing or not (save-devices with store, next) then
+        give Result.Error holding (pairing-error with "PAIRING_UNAVAILABLE", 503, write-error)
+    end when
+    give Result.Ok holding (build Remote-issued-device with host being (public-host with store.offers),
+        device being (public-row.unwrap with nothing), bearer being (id plus "." plus secret))
+end paragraph
+
+access-rank receives mode as text returns number begin paragraph
+    consider mode
+        when "read" then give 1
+        when "ask" then give 2
+        when "full" then give 3
+        otherwise give 0
+    end consider
+end paragraph
+
+public allows-capability receives row as `Value`, required as text returns boolean begin paragraph
+    when required equals "" then give yes end when
+    value opened is array-items with (member-of with row, "capabilities"), 6
+    when opened.is-error with nothing then give no end when
+    value capabilities is opened.unwrap with nothing
+    repeat for index from 0 to capabilities.total-length
+        when ((text-value with ((capabilities.get with index).unwrap with nothing)).unwrap-or with "") equals required then give yes end when
+    end repeat
+    give no
+end paragraph
+
+unauthorized-device returns Result of text, Remote-pairing-error begin paragraph
+    give Result.Error holding (pairing-error with "UNAUTHORIZED", 401, "Device authorization is invalid or revoked.")
+end paragraph
+
+public authenticate-remote-device receives store as Remote-device-store, authorization as text, capability as text, access as text, wall as number
+    returns Result of text, Remote-pairing-error begin paragraph
+    when (the length of authorization) does not equal 73 or not (nil.std.text::starts-with with authorization, "Bearer ")
+        or (nil.std.text::byte-at with authorization, 29) does not equal 46 or not (authorize-time with wall) then give unauthorized-device with nothing end when
+    value id is nil.std.text::substring with authorization, 7, 22
+    value secret is nil.std.text::substring with authorization, 30, 43
+    when not (((nil.std.text::full-match with id-pattern, id).unwrap-or with Option.None).is-some with nothing)
+        or not (((nil.std.text::full-match with token-pattern, secret).unwrap-or with Option.None).is-some with nothing)
+        or not (remote-device-store-current with store) then give unauthorized-device with nothing end when
+    value rows is (device-rows with store.document).unwrap with nothing
+    value index is device-index with rows, id
+    when index is less than 0 then give unauthorized-device with nothing end when
+    variable row is (rows.get with index).unwrap with nothing
+    when (shape-of with (member-of with row, "revokedAt")) does not equal "null"
+        or not ((nil.std.security::matches_hmac_sha256_hex with store.key, (device-token-message with id, secret),
+            (stored-text with row, "tokenHash")).unwrap-or with no) then give unauthorized-device with nothing end when
+    value required as number is access-rank with access
+    when not (allows-capability with row, capability) then
+        give Result.Error holding (pairing-error with "CAPABILITY_REQUIRED", 403, "This device does not have the required Remote capability.")
+    end when
+    when required equals 0 or (access-rank with (stored-text with row, "maxAccess")) is less than required then
+        give Result.Error holding (pairing-error with "ACCESS_CEILING", 403, "This device cannot request that access level.")
+    end when
+    value last-seen is (as-i64 with (member-of with row, "lastSeenAt")).unwrap-or with -1
+    when last-seen is less than 0 or (wall minus last-seen) is at least touch-interval then
+        value touched is object-set with row, "lastSeenAt", ((integer-value with (wall becomes text)).unwrap with nothing)
+        when touched.is-error with nothing then give unauthorized-device with nothing end when
+        set row to touched.unwrap with nothing
+        when not (save-devices with store, (nil.std.nildata::array-set with (member-of with store.document, "devices"), index, row)) then
+            give unauthorized-device with nothing
+        end when
+    end when
+    value public-row is remote-public-device with row
+    when public-row.is-error with nothing then give unauthorized-device with nothing end when
+    give Result.Ok holding (public-row.unwrap with nothing)
+end paragraph
+
+!!! A transport calls this only after it authenticated the original subscription.
+public remote-device-subscription-current receives store as Remote-device-store, id as text returns boolean begin paragraph
+    when not (remote-device-store-current with store) then give no end when
+    value rows is (device-rows with store.document).unwrap with nothing
+    value index is device-index with rows, id
+    when index is less than 0 then give no end when
+    value row is (rows.get with index).unwrap with nothing
+    give (shape-of with (member-of with row, "revokedAt")) equals "null" and (allows-capability with row, "chat")
+end paragraph
+
+public revoke-remote-device receives store as Remote-device-store, id as text, wall as number returns Result of boolean, text begin paragraph
+    when not (authorize-time with wall) or not (remote-device-store-current with store) then give Result.Error holding unavailable end when
+    value rows is (device-rows with store.document).unwrap with nothing
+    value index is device-index with rows, id
+    when index is less than 0 then give Result.Ok holding no end when
+    value row is (rows.get with index).unwrap with nothing
+    when (shape-of with (member-of with row, "revokedAt")) does not equal "null" then give Result.Ok holding no end when
+    value revoked is object-set with row, "revokedAt", ((integer-value with (wall becomes text)).unwrap with nothing)
+    when revoked.is-error with nothing or not (save-devices with store,
+        (nil.std.nildata::array-set with (member-of with store.document, "devices"), index, (revoked.unwrap with nothing))) then give Result.Error holding write-error end when
+    give Result.Ok holding yes
+end paragraph

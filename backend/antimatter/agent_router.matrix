@@ -1,0 +1,264 @@
+book antimatter.agent_router
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read everything from nilweb.http.headers
+read nil.std.collections
+read nil.std.text
+read agent-route-catalog from antimatter.agent_registry
+read member-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read encode-chat-request-with-settings, decode-chat-packet, decode-anthropic-packet, decode-responses-packet from antimatter.chat_protocol
+read Agent-model-target from antimatter.local_provider
+read thinking-source-kind from antimatter.chat_thinking
+read execution-problem from antimatter.chat_context
+read Local-exchange, open-exchange, poll-exchange, close-exchange from antimatter.local_exchange
+
+constant routing-instructions as text is begin text
+    You route work to specialised agents. Reply with JSON only, no prose:
+    {"agent": "<id from the list>", "title": "<six words or fewer>", "why": "<one short sentence>"}
+    Choose the single best fit. If nothing fits well, choose the closest and say so in "why".
+end text
+constant stopwords as text is "|the|a|an|and|or|for|to|of|in|on|is|it|this|that|with|my|me|please|can|you|i|we|should|need|want|some|"
+constant word-pattern is (nil.std.text::compile-pattern with "[a-z0-9]{3,}").unwrap with nothing
+constant roster-byte-limit as number is 16777216
+public constant route-timeout-ms as number is 6000
+
+public Routed-agent begin record
+    field id as text
+    field name as text
+    field title as text
+    field why as text
+    field guessed as boolean
+    field revision as text
+end record
+
+public Agent-route-exchange begin record
+    field link as Local-exchange
+    field protocol as text
+    field status as number
+    field payload as text
+end record
+
+route-text receives row as `Value`, key as text returns text begin paragraph
+    give nil.std.text::trim with ((text-value with (member-of with row, key)).unwrap-or with "")
+end paragraph
+
+tag-list receives row as `Value`, key as text returns array of text begin paragraph
+    value parsed is array-items with (member-of with row, key), 64
+    when parsed.is-error with nothing then give [] end when
+    value values is parsed.unwrap with nothing
+    variable actual as array of text is []
+    repeat for index from 0 to values.length with nothing
+        value label is (text-value with ((values.get with index).unwrap with nothing)).unwrap-or with ""
+        when label does not equal "" then append label to actual end when
+    end repeat
+    give actual
+end paragraph
+
+public routing-roster receives state-root as text returns Result of array of `Value`, text begin paragraph
+    value loaded is agent-route-catalog with state-root
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    value document is from-json-bounded with (loaded.unwrap with nothing), roster-byte-limit
+    when document.is-error with nothing then give Result.Error holding "The Agents roster is unavailable." end when
+    value parsed is array-items-bounded with (document.unwrap with nothing), 256, roster-byte-limit
+    when parsed.is-error with nothing then give Result.Error holding "The Agents roster is unavailable." end when
+    value entries is parsed.unwrap with nothing
+    variable items as array of `Value` is []
+    variable names as array of text is []
+    repeat for index from 0 to entries.length with nothing
+        value row is (entries.get with index).unwrap with nothing
+        append row to items
+        append (nil.std.text::lowercase-unicode with (route-text with row, "name")) to names
+    end repeat
+    variable ordered as array of `Value` is []
+    repeat for each index in (stable-sort-indices-text with names, no)
+        append (items at index) to ordered
+    end repeat
+    give Result.Ok holding ordered
+end paragraph
+
+join-labels receives labels as array of text returns text begin paragraph
+    give nil.std.text::join with (nil.std.collections::vec-from with labels), ", "
+end paragraph
+
+agent-catalogue receives agents as array of `Value` returns text begin paragraph
+    variable roster as array of text is []
+    repeat for each agent in agents
+        value labels is join-labels with (tag-list with agent, "tags")
+        value tools is join-labels with (tag-list with agent, "tools")
+        value rounds is (as-i64 with (member-of with agent, "maxRounds")).unwrap-or with 8
+        value access is when (route-text with agent, "access") equals "full" give "" otherwise give "; read-only" end when
+        value tags is when labels equals "" give "" otherwise give (" [" plus labels plus "]") end when
+        append ("- " plus (route-text with agent, "id") plus ": " plus (route-text with agent, "description") plus tags
+            plus " (tools: " plus (when tools equals "" give "every tool" otherwise give tools end when)
+            plus "; " plus (rounds becomes text) plus " rounds" plus access plus ")") to roster
+    end repeat
+    give nil.std.text::join with (nil.std.collections::vec-from with roster), newline
+end paragraph
+
+request-words receives prompt as text returns array of text begin paragraph
+    value downcase is nil.std.text::lowercase-unicode with prompt
+    value words is (nil.std.text::find-all-matches with word-pattern, downcase).unwrap-or with []
+    variable retained as array of text is []
+    variable last as text is ""
+    repeat for each index in (stable-sort-indices-text with words, no)
+        value word is words at index
+        when word equals last or (nil.std.text::contains with stopwords, ("|" plus word plus "|")) then continue repeating end when
+        append word to retained
+        set last to word
+    end repeat
+    give retained
+end paragraph
+
+agent-score receives words as array of text, agent as `Value` returns number begin paragraph
+    value tags is tag-list with agent, "tags"
+    value haystack is nil.std.text::lowercase-unicode with ((route-text with agent, "name") plus " "
+        plus (route-text with agent, "description") plus " " plus (join-labels with tags))
+    variable score as number is 0
+    repeat for each word in words
+        when nil.std.text::contains with haystack, word then set score to score plus 1 end when
+    end repeat
+    repeat for each tag in tags
+        value needle is nil.std.text::lowercase-unicode with tag
+        repeat for each word in words
+            when word equals needle then
+                set score to score plus 2
+                stop repeating
+            end when
+        end repeat
+    end repeat
+    give score
+end paragraph
+
+default-title receives prompt as text returns text begin paragraph
+    value clean is nil.std.text::trim with prompt
+    variable boundary is the length of clean
+    repeat for each punctuation in [".", newline, "!", "?"]
+        value offset is nil.std.text::index-of with clean, punctuation
+        when offset is at least 0 and offset is less than boundary then set boundary to offset end when
+    end repeat
+    value first is nil.std.text::trim with (nil.std.text::substring with clean, 0, boundary)
+    when (nil.std.text::utf16-length with first) is greater than 58 then
+        give (nil.std.text::trim-end with (nil.std.text::prefix-utf16 with first, 55)) plus "…"
+    end when
+    give when first equals "" give "Untitled task" otherwise give first end when
+end paragraph
+
+routed-choice receives agent as `Value`, title as text, why as text, guessed as boolean returns Routed-agent begin paragraph
+    give build Routed-agent with id being (route-text with agent, "id"), name being (route-text with agent, "name"),
+        revision being (route-text with agent, "revision"), title being title, why being why, guessed being guessed
+end paragraph
+
+route-answer receives reply-text as text returns Option of `Value` begin paragraph
+    value first is nil.std.text::index-of with reply-text, "{"
+    when first is less than 0 then give Option.None end when
+    value last is nil.std.text::last-index-of with reply-text, "}"
+    when last is greater than first then
+        value whole is from-json with (nil.std.text::substring with reply-text, first, (last minus first plus 1))
+        when whole.is-ok with nothing then give Option.Some holding (whole.unwrap with nothing) end when
+    end when
+    value after is nil.std.text::substring with reply-text, first, ((the length of reply-text) minus first)
+    value repaired is from-json with ((nil.std.text::trim-end with after) plus "}")
+    give when repaired.is-ok with nothing give (Option.Some holding (repaired.unwrap with nothing)) otherwise give Option.None end when
+end paragraph
+
+!!! The roster is already ordered by name. Ties preserve that order.
+public choose-agent-route receives agents as array of `Value`, prompt as text, reply-text as text returns Option of Routed-agent begin paragraph
+    when (the length of agents) equals 0 then give Option.None end when
+    variable best is agents at 0
+    value title is default-title with prompt
+    when (the length of agents) equals 1 then
+        give Option.Some holding (routed-choice with best, title, ((route-text with best, "name") plus " is the only agent installed"), no)
+    end when
+    value answer is route-answer with reply-text
+    when answer.is-some with nothing then
+        value parsed is answer.unwrap with nothing
+        value id is route-text with parsed, "agent"
+        repeat for each agent in agents
+            when id does not equal (route-text with agent, "id") then continue repeating end when
+            value name is route-text with agent, "name"
+            value proposed is nil.std.text::prefix-utf16 with (route-text with parsed, "title"), 120
+            value reason is nil.std.text::prefix-utf16 with (route-text with parsed, "why"), 240
+            give Option.Some holding (routed-choice with agent, (when proposed equals "" give title otherwise give proposed end when),
+                (when reason equals "" give ("routed to " plus name) otherwise give reason end when), no)
+        end repeat
+    end when
+    value words is request-words with prompt
+    variable points as number is minus 1
+    repeat for each agent in agents
+        value candidate is agent-score with words, agent
+        when candidate is greater than points then
+            set points to candidate
+            set best to agent
+        end when
+    end repeat
+    value reason is when points is greater than 0 give "closest match on wording"
+        otherwise give ("no clear match; picked " plus (route-text with best, "name")) end when
+    give Option.Some holding (routed-choice with best, title, reason, yes)
+end paragraph
+
+public encode-routed-agent receives selected as Routed-agent returns text begin paragraph
+    give "{" plus (json-field with "agentId", (json-text with selected.id))
+        plus "," plus (json-field with "agentName", (json-text with selected.name))
+        plus "," plus (json-field with "title", (json-text with selected.title))
+        plus "," plus (json-field with "why", (json-text with selected.why))
+        plus "," plus (json-field with "guessed", (when selected.guessed give "true" otherwise give "false" end when)) plus "}"
+end paragraph
+
+routing-body receives agents as array of `Value`, prompt as text, model as text, protocol as text, source-kind as text returns Result of text, text begin paragraph
+    value system is routing-instructions plus newline plus newline plus "Agents:" plus newline plus (agent-catalogue with agents)
+    value system-message is "{" plus (json-field with "role", (json-text with "system"))
+        plus "," plus (json-field with "content", (json-text with system)) plus "}"
+    value user-message is "{" plus (json-field with "role", (json-text with "user"))
+        plus "," plus (json-field with "content", (json-text with prompt)) plus "}"
+    value body is "{" plus (json-field with "messages", ("[" plus system-message plus "," plus user-message plus "]")) plus "}"
+    value source is from-json with body
+    when source.is-error with nothing then give Result.Error holding "Could not prepare the routing request." end when
+    value encoded is encode-chat-request-with-settings with (source.unwrap with nothing), model, protocol, "", 256, source-kind, "default"
+    when encoded.is-error with nothing then give encoded end when
+    value parsed is from-json with (encoded.unwrap with nothing)
+    when parsed.is-error with nothing then give Result.Error holding "Could not prepare the routing request." end when
+    value wire is object-set with (parsed.unwrap with nothing), "stream", ((boolean-value with no).unwrap with nothing)
+    when wire.is-error with nothing then give Result.Error holding "Could not prepare the routing request." end when
+    give to-json with (wire.unwrap with nothing)
+end paragraph
+
+public open-agent-route receives agents as array of `Value`, prompt as text, selected as Agent-model-target, trust-file as text
+    returns Result of Agent-route-exchange, text begin paragraph
+    value endpoint is selected.endpoint
+    value source is (from-json with endpoint.source-snapshot).unwrap with nothing
+    value body is routing-body with agents, prompt, selected.model, endpoint.protocol, (thinking-source-kind with source)
+    when body.is-error with nothing then give Result.Error holding (body.unwrap-error with nothing) end when
+    value problem is execution-problem with endpoint.protocol, endpoint.source-snapshot, (body.unwrap with nothing)
+    when problem does not equal "" then give Result.Error holding problem end when
+    value path is consider endpoint.protocol
+        when "openai-responses" give "/responses"
+        when "anthropic-messages" give "/messages"
+        otherwise give "/chat/completions"
+    end consider
+    value fields is add-field with (add-field with (no-headers with nothing), "Content-Type", "application/json"), "Accept", "application/json"
+    value opened is open-exchange with endpoint, "POST", path, fields, (body.unwrap with nothing), trust-file, route-timeout-ms, 65536
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    give Result.Ok holding (build Agent-route-exchange with link being (opened.unwrap with nothing), protocol being endpoint.protocol, status being 0, payload being "")
+end paragraph
+
+public stop-agent-route receives routing as Agent-route-exchange returns nothing begin paragraph
+    evaluate close-exchange with routing.link
+end paragraph
+
+public poll-agent-route receives routing as Agent-route-exchange returns Option of text begin paragraph
+    value polled is poll-exchange with routing.link
+    when polled.is-error with nothing then give Option.Some holding "" end when
+    value result is polled.unwrap with nothing
+    when result.head-ready then set routing.status to result.status end when
+    set routing.payload to routing.payload plus result.body
+    when not result.complete then give Option.None end when
+    when routing.status is less than 200 or routing.status is at least 300 then give Option.Some holding "" end when
+    value decoded is consider routing.protocol
+        when "openai-responses" give (decode-responses-packet with routing.payload, no, no)
+        when "anthropic-messages" give (decode-anthropic-packet with routing.payload, no, no)
+        otherwise give (decode-chat-packet with routing.payload, no)
+    end consider
+    give Option.Some holding (when decoded.is-ok with nothing give (decoded.unwrap with nothing).content otherwise give "" end when)
+end paragraph

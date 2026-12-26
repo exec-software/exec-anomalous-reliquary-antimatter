@@ -1,0 +1,321 @@
+book antimatter.catalog_legacy_beholdd
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.io
+read nil.std.text
+read nil.std.collections
+read no-headers from nilweb.http.headers
+read Local-exchange, open-exchange-path, poll-exchange, close-exchange from antimatter.local_exchange
+read Provider-session, Legacy-beholdd-source, Legacy-beholdd-model, legacy-beholdd-sources,
+    same-legacy-beholdd-source, publish-legacy-beholdd-model, withdraw-legacy-beholdd-model, legacy-owned-downloads from antimatter.local_provider
+read Catalog-download from antimatter.catalog_download_records
+read Catalog-downloads from antimatter.catalog_downloads
+read catalog-root-available from antimatter.catalog_transfer_storage
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+
+constant health-timeout as number is 1500
+constant health-budget as number is 16384
+
+Legacy-registration-result begin record
+    field download-id as text
+    field source as Legacy-beholdd-source
+    field status as text
+    field model-id as text
+    field detail as text
+end record
+
+Legacy-registration-task begin record
+    field download-id as text
+    field source as Legacy-beholdd-source
+    field exchange as Option of Local-exchange
+    field body as text
+    field status as number
+    field check-token as number
+    field file-index as number
+end record
+
+public Legacy-beholdd-registrations begin record
+    field active as Option of Legacy-registration-task
+    field results as array of Legacy-registration-result
+    field next-scan as number
+    field withdrawing as array of text
+    field reconciled as boolean
+    field invalidated as array of text
+end record
+
+public make-legacy-beholdd-registrations returns Legacy-beholdd-registrations begin paragraph
+    give build Legacy-beholdd-registrations with active being Option.None, results being [], next-scan being 0, withdrawing being [],
+        reconciled being no, invalidated being []
+end paragraph
+
+public legacy-beholdd-in-progress receives registrations as Legacy-beholdd-registrations returns boolean begin paragraph
+    give (registrations.active.is-some with nothing) or (the length of registrations.withdrawing) is greater than 0
+end paragraph
+
+legacy-model-eligible receives job as Catalog-download returns boolean begin paragraph
+    when job.state does not equal "ready" or job.removal does not equal "" or job.plan.role does not equal "model"
+        or not job.metadata-checked or (job.facts.is-none with nothing) then give no end when
+    value encoding is (job.facts.unwrap with nothing).file-type
+    give encoding is less than 100 or encoding is greater than 1023
+end paragraph
+
+public retry-legacy-beholdd-model receives registrations as Legacy-beholdd-registrations, downloads as Catalog-downloads,
+    session as Provider-session, state-root as text, managed-port as number, default-port as number, download-id as text returns boolean begin paragraph
+    when (the length of (legacy-beholdd-sources with session, state-root, managed-port, default-port)) equals 0 then give no end when
+    repeat for each job in downloads.jobs
+        when job.id does not equal download-id or not (legacy-model-eligible with job) then continue repeating end when
+        variable others as array of Legacy-registration-result is []
+        repeat for each outcome in registrations.results
+            when outcome.download-id does not equal download-id then append outcome to others end when
+        end repeat
+        set registrations.results to others
+        set registrations.next-scan to 0
+        give yes
+    end repeat
+    give no
+end paragraph
+
+public withdraw-legacy-beholdd-download receives registrations as Legacy-beholdd-registrations, state-root as text, download-id as text
+    returns boolean begin paragraph
+    value removed is withdraw-legacy-beholdd-model with state-root, download-id, ""
+    when removed.is-error with nothing then
+        append download-id to registrations.withdrawing
+        give no
+    end when
+    give removed.unwrap with nothing
+end paragraph
+
+stop-task receives task as Legacy-registration-task returns nothing begin paragraph
+    when task.exchange.is-some with nothing then evaluate close-exchange with (task.exchange.unwrap with nothing) end when
+    when task.check-token does not equal 0 then evaluate nil.std.io::close-rooted-file-stage with task.check-token, no end when
+end paragraph
+
+public close-legacy-beholdd-registrations receives registrations as Legacy-beholdd-registrations returns nothing begin paragraph
+    when registrations.active.is-some with nothing then evaluate stop-task with (registrations.active.unwrap with nothing) end when
+    set registrations.active to Option.None
+end paragraph
+
+finish-task receives registrations as Legacy-beholdd-registrations, task as Legacy-registration-task,
+    status as text, model-id as text, detail as text returns nothing begin paragraph
+    append (build Legacy-registration-result with download-id being task.download-id, source being task.source,
+        status being status, model-id being model-id, detail being detail) to registrations.results
+    evaluate close-legacy-beholdd-registrations with registrations
+end paragraph
+
+check-checkpoint receives job as Catalog-download, file-index as number returns Result of number, text begin paragraph
+    value checkpoint is job.plan.files at file-index
+    give nil.std.io::open-rooted-file-check with job.root.path, job.root.identity, job.id plus "/" plus checkpoint.path,
+        checkpoint.size, checkpoint.sha256
+end paragraph
+
+advance-health receives registrations as Legacy-beholdd-registrations, task as Legacy-registration-task, job as Catalog-download,
+    state-root as text returns boolean begin paragraph
+    value batch is poll-exchange with (task.exchange.unwrap with nothing)
+    when batch.is-error with nothing then
+        evaluate finish-task with registrations, task, "failed", "", "The configured Beholdd source did not answer its health check."
+        give no
+    end when
+    value response is batch.unwrap with nothing
+    when response.head-ready then set task.status to response.status end when
+    set task.body to task.body plus response.body
+    when not response.complete then give no end when
+    set task.exchange to Option.None
+    value decoded is from-json with task.body
+    set task.body to ""
+    when task.status is less than 200 or task.status is at least 300 or decoded.is-error with nothing then
+        evaluate finish-task with registrations, task, "failed", "", "The configured Beholdd source did not return a valid health response."
+        give no
+    end when
+    value health is decoded.unwrap with nothing
+    when (shape-of with health) does not equal "object" or (shape-of with (member-of with health, "engine")) does not equal "text" then
+        value removed is withdraw-legacy-beholdd-model with state-root, job.id, task.source.endpoint.provider-id
+        evaluate finish-task with registrations, task, "unsupported", "", "This Beholdd source does not advertise legacy path models."
+        give removed.unwrap-or with no
+    end when
+    value opened is check-checkpoint with job, 0
+    when opened.is-error with nothing then
+        value removed is withdraw-legacy-beholdd-model with state-root, job.id, task.source.endpoint.provider-id
+        evaluate finish-task with registrations, task, "failed", "", "The downloaded model file changed."
+        give removed.unwrap-or with no
+    end when
+    set task.check-token to opened.unwrap with nothing
+    give no
+end paragraph
+
+failed-verification receives registrations as Legacy-beholdd-registrations, task as Legacy-registration-task,
+    state-root as text returns boolean begin paragraph
+    value removed is withdraw-legacy-beholdd-model with state-root, task.download-id, task.source.endpoint.provider-id
+    evaluate finish-task with registrations, task, "failed", "", "The downloaded model did not pass its local checksum."
+    give removed.unwrap-or with no
+end paragraph
+
+advance-verification receives registrations as Legacy-beholdd-registrations, task as Legacy-registration-task, job as Catalog-download,
+    session as Provider-session, state-root as text, managed-port as number, default-port as number returns boolean begin paragraph
+    value checkpoint is job.plan.files at task.file-index
+    repeat for window-index from 0 to 4
+        value checked is nil.std.io::verify-rooted-file-stage with task.check-token, 1048576
+        when checked.is-error with nothing then give failed-verification with registrations, task, state-root end when
+        when (checked.unwrap with nothing) is less than checkpoint.size then continue repeating end when
+        value verified is nil.std.io::finish-rooted-file-check with task.check-token
+        when verified.is-error with nothing then give failed-verification with registrations, task, state-root end when
+        set task.check-token to 0
+        set task.file-index to task.file-index plus 1
+        when task.file-index is less than (the length of job.plan.files) then
+            value next is check-checkpoint with job, task.file-index
+            when next.is-error with nothing then give failed-verification with registrations, task, state-root end when
+            set task.check-token to next.unwrap with nothing
+            give no
+        end when
+        value facts is job.facts.unwrap with nothing
+        value name is when facts.model-name does not equal "" give facts.model-name otherwise give job.plan.label end when
+        value path is job.root.path plus "/" plus job.id plus "/" plus (job.plan.files at 0).path
+        value model is build Legacy-beholdd-model with download-id being job.id, path being path, label being name,
+            architecture being facts.architecture, quantization being job.plan.quantization, trained-context being facts.context-length
+        value saved is publish-legacy-beholdd-model with session, state-root, task.source, managed-port, default-port, model
+        when saved.is-error with nothing then
+            evaluate finish-task with registrations, task, "failed", "", (saved.unwrap-error with nothing)
+            give no
+        end when
+        evaluate finish-task with registrations, task, "registered", path, ""
+        give saved.unwrap with nothing
+    end repeat
+    give no
+end paragraph
+
+queue-orphaned-withdrawals receives registrations as Legacy-beholdd-registrations, downloads as Catalog-downloads,
+    state-root as text returns nothing begin paragraph
+    value owners is legacy-owned-downloads with state-root
+    when owners.is-error with nothing then give nothing end when
+    repeat for each download-id in (owners.unwrap with nothing)
+        when not (known-job with downloads, download-id) then append download-id to registrations.withdrawing end when
+    end repeat
+    set registrations.reconciled to yes
+end paragraph
+
+known-invalid receives registrations as Legacy-beholdd-registrations, download-id as text returns boolean begin paragraph
+    repeat for each current in registrations.invalidated
+        when current equals download-id then give yes end when
+    end repeat
+    give no
+end paragraph
+
+same-job-source receives outcome as Legacy-registration-result, download-id as text, source as Legacy-beholdd-source returns boolean begin paragraph
+    give outcome.download-id equals download-id and (same-legacy-beholdd-source with outcome.source, source)
+end paragraph
+
+attempted receives registrations as Legacy-beholdd-registrations, download-id as text, source as Legacy-beholdd-source returns boolean begin paragraph
+    repeat for each previous in registrations.results
+        when same-job-source with previous, download-id, source then give yes end when
+    end repeat
+    give no
+end paragraph
+
+known-job receives downloads as Catalog-downloads, download-id as text returns boolean begin paragraph
+    repeat for each job in downloads.jobs
+        when job.id equals download-id and job.state equals "ready" and job.removal equals "" then give yes end when
+    end repeat
+    give no
+end paragraph
+
+trim-results receives registrations as Legacy-beholdd-registrations, downloads as Catalog-downloads,
+    sources as array of Legacy-beholdd-source returns nothing begin paragraph
+    variable remaining as array of Legacy-registration-result is []
+    repeat for each outcome in registrations.results
+        when not (known-job with downloads, outcome.download-id) then continue repeating end when
+        repeat for each source in sources
+            when same-legacy-beholdd-source with outcome.source, source then
+                append outcome to remaining
+                stop repeating
+            end when
+        end repeat
+    end repeat
+    set registrations.results to remaining
+    variable invalidated as array of text is []
+    repeat for each download-id in registrations.invalidated
+        when known-job with downloads, download-id then append download-id to invalidated end when
+    end repeat
+    set registrations.invalidated to invalidated
+end paragraph
+
+open-task receives registrations as Legacy-beholdd-registrations, job as Catalog-download, source as Legacy-beholdd-source returns nothing begin paragraph
+    value exchange is open-exchange-path with source.endpoint, "GET", "/health", (no-headers with nothing), "", "", health-timeout, health-budget
+    value task is build Legacy-registration-task with download-id being job.id, source being source, body being "",
+        status being 0, check-token being 0, file-index being 0, exchange being Option.None
+    when exchange.is-error with nothing then
+        evaluate finish-task with registrations, task, "failed", "", "The configured Beholdd source did not answer its health check."
+    otherwise
+        set task.exchange to Option.Some holding (exchange.unwrap with nothing)
+        set registrations.active to Option.Some holding task
+    end when
+end paragraph
+
+public advance-legacy-beholdd-registrations receives registrations as Legacy-beholdd-registrations, downloads as Catalog-downloads,
+    session as Provider-session, state-root as text, managed-port as number, default-port as number, present as number returns boolean begin paragraph
+    when registrations.active.is-some with nothing then
+        value task is registrations.active.unwrap with nothing
+        repeat for each job in downloads.jobs
+            when job.id does not equal task.download-id or not (legacy-model-eligible with job) then continue repeating end when
+            when task.exchange.is-some with nothing then give advance-health with registrations, task, job, state-root end when
+            give advance-verification with registrations, task, job, session, state-root, managed-port, default-port
+        end repeat
+        evaluate close-legacy-beholdd-registrations with registrations
+        give no
+    end when
+    when present is less than registrations.next-scan or downloads.storage-error does not equal "" then give no end when
+    set registrations.next-scan to present plus 300
+    when not registrations.reconciled then evaluate queue-orphaned-withdrawals with registrations, downloads, state-root end when
+    variable remaining as array of text is []
+    variable changed as boolean is no
+    repeat for each download-id in registrations.withdrawing
+        value removed is withdraw-legacy-beholdd-model with state-root, download-id, ""
+        when removed.is-error with nothing then append download-id to remaining
+        otherwise when removed.unwrap with nothing then set changed to yes end when
+    end repeat
+    set registrations.withdrawing to remaining
+    when (the length of downloads.jobs) equals 0 then give changed end when
+    value sources is legacy-beholdd-sources with session, state-root, managed-port, default-port
+    evaluate trim-results with registrations, downloads, sources
+    repeat for each job in downloads.jobs
+        when job.state does not equal "ready" or not job.metadata-checked then continue repeating end when
+        when not (legacy-model-eligible with job) or not (catalog-root-available with job.root) then
+            when not (known-invalid with registrations, job.id) then
+                append job.id to registrations.invalidated
+                when withdraw-legacy-beholdd-download with registrations, state-root, job.id then set changed to yes end when
+            end when
+            continue repeating
+        end when
+        repeat for each source in sources
+            when attempted with registrations, job.id, source then continue repeating end when
+            evaluate open-task with registrations, job, source
+            give changed
+        end repeat
+    end repeat
+    give changed
+end paragraph
+
+public refresh-legacy-beholdd-links receives registrations as Legacy-beholdd-registrations, downloads as Catalog-downloads,
+    session as Provider-session, state-root as text, managed-port as number, default-port as number returns nothing begin paragraph
+    value sources is legacy-beholdd-sources with session, state-root, managed-port, default-port
+    repeat for each job in downloads.jobs
+        variable rows as array of text is []
+        when legacy-model-eligible with job then
+            repeat for each outcome in registrations.results
+                when outcome.download-id does not equal job.id then continue repeating end when
+                repeat for each source in sources
+                    when not (same-legacy-beholdd-source with outcome.source, source) then continue repeating end when
+                    append ("{" plus (json-field with "target", (json-text with "external")) plus ","
+                        plus (json-field with "sourceId", (json-text with source.endpoint.provider-id)) plus ","
+                        plus (json-field with "sourceName", (json-text with source.name)) plus ","
+                        plus (json-field with "status", (json-text with outcome.status)) plus ","
+                        plus (json-field with "modelId", (when outcome.model-id equals "" give "null" otherwise give (json-text with outcome.model-id) end when)) plus ","
+                        plus (json-field with "detail", (when outcome.detail equals "" give "null" otherwise give (json-text with outcome.detail) end when)) plus ","
+                        plus (json-field with "at", (job.finished becomes text)) plus "}") to rows
+                    stop repeating
+                end repeat
+            end repeat
+        end when
+        set job.external-registrations to "[" plus (nil.std.text::join with (nil.std.collections::vec-from with rows), ",") plus "]"
+    end repeat
+end paragraph

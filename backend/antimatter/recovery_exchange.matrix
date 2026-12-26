@@ -1,0 +1,359 @@
+book antimatter.recovery_exchange
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.io
+read nil.std.datetime
+read RootedDirectory from nil.std.io
+read nil.std.text
+read new-uuid from antimatter.identifiers
+read Confirmed-root, confirmed-default-workspace from antimatter.workspace
+read member-of from antimatter.preferences
+read active-workspace-thread from antimatter.threads
+read live-thread-root from antimatter.thread_workspace
+read window-authorized from antimatter.window_exchange
+read json-field, json-text from antimatter.projects
+
+public constant command-name as text is "recovery-inference-request.json"
+public constant frame-name as text is "recovery-inference-frame.json"
+public constant status-name as text is "recovery-status.json"
+public constant prompt-limit as number is 4096
+constant chat-prompt-lifetime as number is 60000
+constant mailbox-limit as number is 196608
+constant unavailable as text is "Native Recovery inference is unavailable."
+public constant invalid-mailbox as text is "The private Recovery inference mailbox changed or could not be read."
+constant recovery-id is (nil.std.text::compile-pattern with "[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}").unwrap with nothing
+
+public Recovery-mailbox begin record
+    field path as text
+    field identity as text
+end record
+
+public Recovery-slot begin record
+    field payload as `Value`
+    field checksum as text
+end record
+
+public Recovery-chat-origin begin record
+    field state-root as text
+    field run-id as text
+    field page as text
+    field owner as text
+    field thread as text
+    field grant as text
+    field expires as number
+end record
+
+public Recovery-chat-prompt begin record
+    field mailbox as Recovery-mailbox
+    field id as text
+    field checksum as text
+    field origin as Recovery-chat-origin
+end record
+
+public read-recovery-chat-origin receives payload as `Value`, state-root as text returns Recovery-chat-origin begin paragraph
+    give build Recovery-chat-origin with state-root being state-root,
+        run-id being (member-text with payload, "chatRun"), page being (member-text with payload, "chatPage"),
+        owner being (member-text with payload, "chatOwner"), thread being (member-text with payload, "chatThread"),
+        grant being (member-text with payload, "chatGrant"), expires being ((as-i64 with (member-of with payload, "expires")).unwrap-or with 0)
+end paragraph
+
+public recovery-chat-current-grant receives state-root as text, thread as text, scope as Confirmed-root returns Result of text, text begin paragraph
+    value unavailable is "Recovery prompts require this conversation's confirmed workspace."
+    value active is active-workspace-thread with state-root
+    when active.is-error with nothing or (member-text with (active.unwrap with nothing), "id") does not equal thread then
+        give Result.Error holding unavailable
+    end when
+    value selected is active.unwrap with nothing
+    value live is live-thread-root with state-root, selected
+    when live.is-error with nothing or (live.unwrap with nothing).root does not equal scope.root or (live.unwrap with nothing).identity does not equal scope.identity then
+        give Result.Error holding unavailable
+    end when
+    give Result.Ok holding (member-text with (member-of with selected, "workspaceBinding"), "grantId")
+end paragraph
+
+public recovery-chat-grant-current receives origin as Recovery-chat-origin, exchange as text, scope as Confirmed-root returns boolean begin paragraph
+    when origin.expires is at most (nil.std.datetime::monotonic-milliseconds with nothing)
+        or not (window-authorized with exchange, origin.owner) then give no end when
+    value grant is recovery-chat-current-grant with origin.state-root, origin.thread, scope
+    give grant.is-ok with nothing and (grant.unwrap with nothing) equals origin.grant
+end paragraph
+
+public Recovery-request-witness begin record
+    field mailbox as Recovery-mailbox
+    field id as text
+    field checksum as text
+    field default-state-root as text
+    field root as Confirmed-root
+    field edits as boolean
+    field chat-origin as Option of Recovery-chat-origin
+end record
+
+public recovery-request-current receives witness as Recovery-request-witness returns boolean begin paragraph
+    value stored is read-slot with witness.mailbox, command-name
+    when stored.is-error with nothing then give no end when
+    value slot is stored.unwrap with nothing
+    when slot.checksum does not equal witness.checksum or (member-text with slot.payload, "id") does not equal witness.id then give no end when
+    when witness.edits and not ((bool-value with (member-of with slot.payload, "reviewEdits")).unwrap-or with no) then give no end when
+    when witness.chat-origin.is-some with nothing then
+        when witness.edits or (member-text with slot.payload, "origin") does not equal "chat"
+            or not (recovery-chat-grant-current with (witness.chat-origin.unwrap with nothing), witness.mailbox.path, witness.root) then give no end when
+    end when
+    when witness.default-state-root equals "" then
+        give (member-text with slot.payload, "workspacePath") equals witness.root.root
+            and (member-text with slot.payload, "workspaceIdentity") equals witness.root.identity
+    end when
+    value current is confirmed-default-workspace with witness.default-state-root
+    when current.is-none with nothing then give no end when
+    value root is current.unwrap with nothing
+    give root.root equals witness.root.root and root.identity equals witness.root.identity
+end paragraph
+
+public Recovery-inference-frame begin record
+    field id as text
+    field phase as text
+    field content as text
+    field error as text
+    field activity as array of text
+    field approval-id as text
+    field approval-detail as text
+end record
+
+public member-text receives node as `Value`, key as text returns text begin paragraph
+    give (text-value with (member-of with node, key)).unwrap-or with ""
+end paragraph
+
+public valid-id receives id as text returns boolean begin paragraph
+    give ((nil.std.text::full-match with recovery-id, id).unwrap-or with Option.None).is-some with nothing
+end paragraph
+
+public open-mailbox receives exchange as text returns Result of Recovery-mailbox, text begin paragraph
+    when exchange equals "" or not ((nil.std.io::is_private_directory with exchange).unwrap-or with no) then
+        give Result.Error holding unavailable
+    end when
+    value examined is nil.std.io::inspect_rooted_directory with exchange
+    when examined.is-error with nothing then give Result.Error holding unavailable end when
+    value directory is examined.unwrap with nothing
+    give Result.Ok holding (build Recovery-mailbox with path being directory.path, identity being directory.identity)
+end paragraph
+
+public read-slot receives mailbox as Recovery-mailbox, name as text returns Result of Recovery-slot, text begin paragraph
+    !!! The other process can atomically replace a slot during a rooted probe
+    !!! or read. Take a fresh bounded sample after an inconsistent observation.
+    repeat for sample-index from 0 to 3
+        value found is nil.std.io::probe_verified_rooted_path with mailbox.path, mailbox.identity, name
+        when found.is-error with nothing then continue repeating end when
+        value entry is found.unwrap with nothing
+        when entry equals "missing" then
+            give Result.Ok holding (build Recovery-slot with payload being ((from-json with "{}").unwrap with nothing), checksum being "")
+        end when
+        when entry does not equal "file" then give Result.Error holding invalid-mailbox end when
+        value loaded is nil.std.io::read_verified_rooted_snapshot_with_permissions with mailbox.path, mailbox.identity, name, mailbox-limit
+        when loaded.is-error with nothing then continue repeating end when
+        value snapshot is loaded.unwrap with nothing
+        when snapshot.permissions does not equal 384 or not (nil.std.text::is_valid_utf8 with snapshot.content, no) then
+            give Result.Error holding invalid-mailbox
+        end when
+        value decoded is from-json-bounded with (nil.std.text::from_bytes with snapshot.content), mailbox-limit
+        when decoded.is-error with nothing or ((kind with (decoded.unwrap with nothing)).unwrap-or with "") does not equal "object" then
+            give Result.Error holding invalid-mailbox
+        end when
+        give Result.Ok holding (build Recovery-slot with payload being (decoded.unwrap with nothing), checksum being snapshot.sha256)
+    end repeat
+    give Result.Error holding invalid-mailbox
+end paragraph
+
+public save-slot receives mailbox as Recovery-mailbox, name as text, current as Recovery-slot, body as text
+    returns Result of boolean, text begin paragraph
+    value bytes is nil.std.text::to_bytes with body
+    when (the length of bytes) is greater than mailbox-limit then give Result.Error holding invalid-mailbox end when
+    when current.checksum equals "" then
+        value created is nil.std.io::create_verified_rooted_file with mailbox.path, mailbox.identity, name, bytes, no
+        when created.is-ok with nothing then give Result.Ok holding yes end when
+    otherwise
+        value replaced is nil.std.io::replace_verified_rooted_snapshot with mailbox.path, mailbox.identity, name, current.checksum, bytes, mailbox-limit
+        when replaced.is-ok with nothing then give Result.Ok holding yes end when
+    end when
+    !!! A checked atomic write can publish before reporting a directory sync error.
+    value observed is read-slot with mailbox, name
+    when observed.is-ok with nothing and (observed.unwrap with nothing).checksum does not equal "" and
+        (observed.unwrap with nothing).payload.encoded equals ((from-json with body).unwrap with nothing).encoded then
+        give Result.Ok holding yes
+    end when
+    give Result.Error holding invalid-mailbox
+end paragraph
+
+public read-recovery-status receives exchange as text returns Result of `Value`, text begin paragraph
+    value mailbox is open-mailbox with exchange
+    when mailbox.is-error with nothing then give Result.Error holding "Native Recovery status is unavailable." end when
+    value observed is read-slot with (mailbox.unwrap with nothing), status-name
+    when observed.is-error with nothing or (observed.unwrap with nothing).checksum equals "" then
+        give Result.Error holding "Native Recovery status is unavailable."
+    end when
+    give Result.Ok holding (observed.unwrap with nothing).payload
+end paragraph
+
+begin-recovery-request receives mailbox as Recovery-mailbox, key as text, input as text, workspace as Option of RootedDirectory,
+    review-edits as boolean, origin as Option of Recovery-chat-origin
+    returns Result of text, text begin paragraph
+    value stored is read-slot with mailbox, command-name
+    when stored.is-error with nothing then give Result.Error holding (stored.unwrap-error with nothing) end when
+    value slot is stored.unwrap with nothing
+    when (member-text with slot.payload, "id") does not equal "" then give Result.Error holding "Recovery already has a turn." end when
+    value minted is new-uuid with nothing
+    when minted.is-error with nothing then give minted end when
+    value id is minted.unwrap with nothing
+    variable scope as text is ""
+    when workspace.is-some with nothing then
+        value root is workspace.unwrap with nothing
+        set scope to "," plus (json-field with "workspacePath", (json-text with root.path))
+            plus "," plus (json-field with "workspaceIdentity", (json-text with root.identity))
+    end when
+    when review-edits then set scope to scope plus "," plus (json-field with "reviewEdits", "true") end when
+    when origin.is-some with nothing then
+        value source is origin.unwrap with nothing
+        set scope to scope plus "," plus (json-field with "origin", (json-text with "chat"))
+            plus "," plus (json-field with "chatRun", (json-text with source.run-id))
+            plus "," plus (json-field with "chatPage", (json-text with source.page))
+            plus "," plus (json-field with "chatOwner", (json-text with source.owner))
+            plus "," plus (json-field with "chatThread", (json-text with source.thread))
+            plus "," plus (json-field with "chatGrant", (json-text with source.grant))
+            plus "," plus (json-field with "expires", (source.expires becomes text))
+    end when
+    value body is "{" plus (json-field with "id", (json-text with id)) plus "," plus (json-field with key, (json-text with input)) plus scope plus "}"
+    value saved is save-slot with mailbox, command-name, slot, body
+    when saved.is-error with nothing then give Result.Error holding (saved.unwrap-error with nothing) end when
+    give Result.Ok holding id
+end paragraph
+
+begin-native-recovery-request receives exchange as text, key as text, input as text, workspace as Option of RootedDirectory, review-edits as boolean
+    returns Result of text, text begin paragraph
+    value opened is open-mailbox with exchange
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    value mailbox is opened.unwrap with nothing
+    give begin-recovery-request with mailbox, key, input, workspace, review-edits, Option.None
+end paragraph
+
+public begin-recovery-chat-prompt receives exchange as text, state-root as text, run-id as text, page as text, owner as text,
+    thread as text, scope as Confirmed-root, prompt as text returns Result of Recovery-chat-prompt, text begin paragraph
+    value size is the length of prompt
+    when size equals 0 or size is greater than prompt-limit or (nil.std.text::starts-with with prompt, "/") then
+        give Result.Error holding "Enter a single Recovery prompt of up to 4096 bytes."
+    end when
+    repeat for index from 0 to size
+        value octet is nil.std.text::byte-at with prompt, index
+        when octet is less than 32 or octet equals 127 then
+            give Result.Error holding "Enter a single Recovery prompt of up to 4096 bytes."
+        end when
+    end repeat
+    when not (window-authorized with exchange, owner) then give Result.Error holding unavailable end when
+    value grant is recovery-chat-current-grant with state-root, thread, scope
+    when grant.is-error with nothing then give Result.Error holding (grant.unwrap-error with nothing) end when
+    value opened is open-mailbox with exchange
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    value mailbox is opened.unwrap with nothing
+    value stamp is nil.std.datetime::monotonic-milliseconds with nothing
+    value origin is build Recovery-chat-origin with state-root being state-root, run-id being run-id, page being page, owner being owner,
+        thread being thread, grant being (grant.unwrap with nothing), expires being (stamp plus chat-prompt-lifetime)
+    value rooted is build RootedDirectory with path being scope.root, identity being scope.identity
+    value initiated is begin-recovery-request with mailbox, "prompt", prompt, (Option.Some holding rooted), no, (Option.Some holding origin)
+    when initiated.is-error with nothing then give Result.Error holding (initiated.unwrap-error with nothing) end when
+    value id is initiated.unwrap with nothing
+    value stored is read-slot with mailbox, command-name
+    when stored.is-error with nothing or (member-text with (stored.unwrap with nothing).payload, "id") does not equal id then
+        give Result.Error holding unavailable
+    end when
+    give Result.Ok holding (build Recovery-chat-prompt with mailbox being mailbox, id being id,
+        checksum being (stored.unwrap with nothing).checksum, origin being origin)
+end paragraph
+
+public retire-recovery-chat-prompt receives request as Recovery-chat-prompt, stopping as boolean returns nothing begin paragraph
+    value stored is read-slot with request.mailbox, command-name
+    when stored.is-error with nothing then give nothing end when
+    value slot is stored.unwrap with nothing
+    when slot.checksum does not equal request.checksum or (member-text with slot.payload, "id") does not equal request.id then give nothing end when
+    value body is when stopping give ("{" plus (json-field with "id", (json-text with request.id))
+        plus "," plus (json-field with "origin", (json-text with "chat")) plus "," plus (json-field with "stop", "true") plus "}")
+        otherwise give "{}" end when
+    evaluate save-slot with request.mailbox, command-name, slot, body
+end paragraph
+
+
+public begin-recovery-inference receives exchange as text, prompt as text, workspace as Option of RootedDirectory, review-edits as boolean
+    returns Result of text, text begin paragraph
+    value question is nil.std.text::trim with prompt
+    when question equals "" or (the length of question) is greater than prompt-limit then
+        give Result.Error holding "Enter a Recovery prompt of up to 4096 bytes."
+    end when
+    give begin-native-recovery-request with exchange, "prompt", question, workspace, review-edits
+end paragraph
+
+public begin-recovery-model-choice receives exchange as text, query as text returns Result of text, text begin paragraph
+    when (the length of query) is greater than 512 then give Result.Error holding "Enter a configured model or source name." end when
+    give begin-native-recovery-request with exchange, "model", query, Option.None, no
+end paragraph
+
+update-recovery-request receives exchange as text, id as text, stopping as boolean returns Result of boolean, text begin paragraph
+    when not (valid-id with id) then give Result.Error holding unavailable end when
+    value opened is open-mailbox with exchange
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    value mailbox is opened.unwrap with nothing
+    value stored is read-slot with mailbox, command-name
+    when stored.is-error with nothing then give Result.Error holding (stored.unwrap-error with nothing) end when
+    value slot is stored.unwrap with nothing
+    when (member-text with slot.payload, "id") does not equal id then give Result.Ok holding no end when
+    value body is when stopping give ("{" plus (json-field with "id", (json-text with id)) plus "," plus (json-field with "stop", "true") plus "}")
+        otherwise give "{}" end when
+    give save-slot with mailbox, command-name, slot, body
+end paragraph
+
+public stop-recovery-inference receives exchange as text, id as text returns Result of boolean, text begin paragraph
+    give update-recovery-request with exchange, id, yes
+end paragraph
+
+public release-recovery-inference receives exchange as text, id as text returns Result of boolean, text begin paragraph
+    give update-recovery-request with exchange, id, no
+end paragraph
+
+public new-frame receives id as text, phase as text, content as text, error as text returns Recovery-inference-frame begin paragraph
+    give build Recovery-inference-frame with id being id, phase being phase, content being content, error being error,
+        activity being [], approval-id being "", approval-detail being ""
+end paragraph
+
+public decode-frame receives payload as `Value` returns Recovery-inference-frame begin paragraph
+    give new-frame with (member-text with payload, "id"), (member-text with payload, "phase"),
+        (member-text with payload, "content"), (member-text with payload, "error")
+end paragraph
+
+poll-recovery-frame receives mailbox as Recovery-mailbox, id as text returns Result of Option of Recovery-inference-frame, text begin paragraph
+    when not (valid-id with id) then give Result.Error holding unavailable end when
+    value stored is read-slot with mailbox, frame-name
+    when stored.is-error with nothing then give Result.Error holding (stored.unwrap-error with nothing) end when
+    value frame is decode-frame with (stored.unwrap with nothing).payload
+    when frame.id does not equal id then give Result.Ok holding Option.None end when
+    when frame.phase does not equal "running" and frame.phase does not equal "done" and
+        frame.phase does not equal "failed" and frame.phase does not equal "cancelled" then
+        give Result.Error holding invalid-mailbox
+    end when
+    give Result.Ok holding (Option.Some holding frame)
+end paragraph
+
+
+public poll-recovery-inference receives exchange as text, id as text returns Result of Option of Recovery-inference-frame, text begin paragraph
+    value opened is open-mailbox with exchange
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    value mailbox is opened.unwrap with nothing
+    give poll-recovery-frame with mailbox, id
+end paragraph
+
+public poll-recovery-chat-prompt receives request as Recovery-chat-prompt returns Result of Option of Recovery-inference-frame, text begin paragraph
+    when request.origin.expires is at most (nil.std.datetime::monotonic-milliseconds with nothing) then
+        give Result.Error holding "The private Recovery prompt expired."
+    end when
+    value stored is read-slot with request.mailbox, command-name
+    when stored.is-error with nothing or (stored.unwrap with nothing).checksum does not equal request.checksum
+        or (member-text with (stored.unwrap with nothing).payload, "id") does not equal request.id then
+        give Result.Error holding "The private Recovery prompt was retired."
+    end when
+    give poll-recovery-frame with request.mailbox, request.id
+end paragraph

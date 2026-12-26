@@ -1,0 +1,109 @@
+book antimatter.connection_transport
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.text
+read header-field, add-field from nilweb.http.headers
+read Local-exchange, open-exchange-path, poll-exchange, close-exchange from antimatter.local_exchange
+read Provider-target from antimatter.local_provider
+read member-of, shape-of from antimatter.preferences
+
+constant endpoint-error as text is "Unsupported connection endpoint."
+constant network-error as text is "The provider could not be reached. Check your connection and try again."
+constant reply-error as text is "The provider returned an invalid response."
+constant maximum-reply as number is 2097152
+constant connection-hosts as array of text is ["slack.com", "discord.com", "graph.microsoft.com",
+    "gmail.googleapis.com", "oauth2.googleapis.com", "login.microsoftonline.com", "api.login.yahoo.com"]
+
+public Connection-http begin record
+    field exchange as Local-exchange
+    field host as text
+    field body as text
+    field outcome as Option of Result of text, text
+end record
+
+public connection-provider-host receives host as text returns boolean begin paragraph
+    repeat for each supported in connection-hosts
+        when host equals supported then give yes end when
+    end repeat
+    give no
+end paragraph
+
+connection-request-path receives path as text returns boolean begin paragraph
+    when (the length of path) is greater than 12288 or not (nil.std.text::starts-with with path, "/")
+        or (nil.std.text::starts-with with path, "//") then give no end when
+    repeat for offset from 0 to (the length of path)
+        value code is nil.std.text::byte-at with path, offset
+        when code is less than 33 or code is greater than 126 or code equals 35 or code equals 92 then give no end when
+    end repeat
+    give yes
+end paragraph
+
+!!! Renderer arguments never select a connection host or send an arbitrary
+!!! request. Provider and OAuth adapters build routes from validated fields.
+public begin-connection-http receives host as text, method as text, path as text, fields as array of header-field,
+    body as text returns Result of Connection-http, text begin paragraph
+    when not (connection-provider-host with host) or not (connection-request-path with path)
+        or (method does not equal "GET" and method does not equal "POST") then give Result.Error holding endpoint-error end when
+    value endpoint is build Provider-target with scheme being "https", secure being yes, host being host, port being 443,
+        base-path being "", base-url being ("https://" plus host), protocol being "openai-chat", provider-id being "",
+        source-snapshot being "", workload-choice being "", credential being "", credential-revision being 0, credential-ref being ""
+    value headers is add-field with fields, "Accept", "application/json"
+    value opened is open-exchange-path with endpoint, method, path, headers, body, "", 30000, maximum-reply
+    when opened.is-error with nothing then give Result.Error holding network-error end when
+    give Result.Ok holding (build Connection-http with exchange being (opened.unwrap with nothing), host being host,
+        body being "", outcome being Option.None)
+end paragraph
+
+finish-connection-http receives request as Connection-http, result as Result of text, text returns nothing begin paragraph
+    evaluate close-exchange with request.exchange
+    set request.body to ""
+    set request.outcome to Option.Some holding result
+end paragraph
+
+public cancel-connection-http receives request as Connection-http returns nothing begin paragraph
+    when request.outcome.is-none with nothing then evaluate finish-connection-http with request, (Result.Error holding "Connection request cancelled.") end when
+end paragraph
+
+provider-reply receives host as text, body as text returns Result of text, text begin paragraph
+    when body equals "" then give Result.Ok holding "{}" end when
+    value parsed is from-json-bounded with body, maximum-reply
+    when parsed.is-error with nothing then give Result.Error holding reply-error end when
+    value document is parsed.unwrap with nothing
+    value shape is shape-of with document
+    when shape does not equal "object" and shape does not equal "array" then give Result.Error holding reply-error end when
+    value accepted is bool-value with (member-of with document, "ok")
+    when host equals "slack.com" and accepted.is-ok with nothing and not (accepted.unwrap with nothing) then
+        value code is (text-value with (member-of with document, "error")).unwrap-or with ""
+        give Result.Error holding (consider code
+            when "invalid_auth" give "Sign in again to refresh this Slack connection."
+            when "token_revoked" give "Sign in again to refresh this Slack connection."
+            when "token_expired" give "Sign in again to refresh this Slack connection."
+            when "ratelimited" give "Slack rate limit reached. Wait before refreshing."
+            otherwise give "Slack denied the request. Check app permissions and channel membership."
+        end consider)
+    end when
+    give Result.Ok holding body
+end paragraph
+
+public advance-connection-http receives request as Connection-http returns nothing begin paragraph
+    when request.outcome.is-some with nothing then give nothing end when
+    value incoming is poll-exchange with request.exchange
+    when incoming.is-error with nothing then
+        evaluate finish-connection-http with request, (Result.Error holding network-error)
+        give nothing
+    end when
+    value batch is incoming.unwrap with nothing
+    when batch.head-ready and (batch.status is less than 200 or batch.status is greater than 299) then
+        value failure is consider batch.status
+            when 401 give "Sign in again to refresh this connection."
+            when 403 give "The provider denied access. Check the app permissions and account membership."
+            when 429 give "The provider rate limit was reached. Wait before refreshing."
+            otherwise give ("Provider request failed (" plus (batch.status becomes text) plus ").")
+        end consider
+        evaluate finish-connection-http with request, (Result.Error holding failure)
+        give nothing
+    end when
+    set request.body to request.body plus batch.body
+    when batch.complete then evaluate finish-connection-http with request, (provider-reply with request.host, request.body) end when
+end paragraph

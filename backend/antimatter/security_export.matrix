@@ -1,0 +1,191 @@
+book antimatter.security_export
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.text
+read Editor-session, start-native-save-pick, poll-native-save-pick, write-native-save-target from antimatter.editor_bridge
+read Confirmed-root, relative-to-root from antimatter.workspace
+read require-editor-root from antimatter.thread_workspace
+read workspace-thread, workspace-revision from antimatter.threads
+read member-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read read-security-report, security-report-revision, valid-security-report-id, valid-finding-status from antimatter.security_history
+read credential-rules, public-location from antimatter.security_rules
+read security-coverage from antimatter.security_scan
+read format-security-markdown, format-security-sarif from antimatter.security_report_formats
+
+constant json-filters as text is begin text
+    [{"name":"JSON","extensions":["json"]}]
+end text
+
+constant markdown-filters as text is begin text
+    [{"name":"Markdown","extensions":["md"]}]
+end text
+
+constant sarif-filters as text is begin text
+    [{"name":"SARIF","extensions":["sarif"]}]
+end text
+
+Pending-export begin record
+    field receipt as text
+    field owner as text
+    field thread as text
+    field workspace as Confirmed-root
+    field binding-revision as number
+    field report as text
+    field revision as number
+    field format as text
+end record
+
+public Security-exports begin record
+    field chooser as Option of Pending-export
+end record
+
+public make-security-exports returns Security-exports begin paragraph
+    give build Security-exports with chooser being nil.std.core::Option.None
+end paragraph
+
+current-report receives state-root as text, workspace as Confirmed-root, id as text, revision as number returns Result of `Value`, text begin paragraph
+    value history is read-security-report with state-root, workspace, id
+    when history.is-error with nothing then give nil.std.core::Result.Error holding (history.unwrap-error with nothing) end when
+    value parsed is from-json with (history.unwrap with nothing)
+    when parsed.is-error with nothing or (security-report-revision with (parsed.unwrap with nothing)) does not equal revision then
+        give nil.std.core::Result.Error holding "The Security report changed. Refresh it before exporting."
+    end when
+    give parsed
+end paragraph
+
+public begin-security-export receives exports as Security-exports, editor as Editor-session, state-root as text, thread as text,
+    owner as text, id as text, revision as number, format as text returns Result of text, text begin paragraph
+    when format does not equal "json" and format does not equal "markdown" and format does not equal "sarif" then
+        give nil.std.core::Result.Error holding "Choose JSON, SARIF, or Markdown for this Security export."
+    end when
+    when not (valid-security-report-id with id) or revision is less than 1 or revision is greater than 9007199254740991 then
+        give nil.std.core::Result.Error holding "Choose a current Security report before exporting."
+    end when
+    value bound is require-editor-root with state-root, "", thread, ""
+    value conversation is workspace-thread with state-root, thread
+    when bound.is-error with nothing or conversation.is-error with nothing then
+        give nil.std.core::Result.Error holding "Confirm this conversation's workspace before exporting a Security report."
+    end when
+    value workspace is bound.unwrap with nothing
+    value report is current-report with state-root, workspace, id, revision
+    when report.is-error with nothing then give nil.std.core::Result.Error holding (report.unwrap-error with nothing) end when
+    value file-extension is when format equals "markdown" give "md" otherwise give format end when
+    value filters is when format equals "markdown" give markdown-filters otherwise when format equals "sarif" give sarif-filters
+        otherwise give json-filters end when
+    value started is start-native-save-pick with editor, "Export security report", ("security-" plus id plus "." plus file-extension), filters, "security-export"
+    when started.is-error with nothing then give started end when
+    value receipt is started.unwrap with nothing
+    set exports.chooser to nil.std.core::Option.Some holding (build Pending-export with receipt being receipt, owner being owner,
+        thread being thread, workspace being workspace, binding-revision being (workspace-revision with (conversation.unwrap with nothing)),
+        report being id, revision being revision, format being format)
+    give nil.std.core::Result.Ok holding (json-text with receipt)
+end paragraph
+
+export-findings receives report as `Value` returns Result of text, text begin paragraph
+    value listed is array-items with (member-of with report, "findings"), 160
+    when listed.is-error with nothing then give nil.std.core::Result.Error holding "This Security report contains invalid findings." end when
+    value findings is listed.unwrap with nothing
+    value rules is credential-rules with nothing
+    variable rows as text is "["
+    repeat for offset from 0 to (findings.length with nothing)
+        value finding is (findings.get with offset).unwrap with nothing
+        value file is (text-value with (member-of with finding, "file")).unwrap-or with ""
+        value status is (text-value with (member-of with finding, "status")).unwrap-or with ""
+        value rule-id is (text-value with (member-of with finding, "rule")).unwrap-or with ""
+        value line is (as-i64 with (member-of with finding, "line")).unwrap-or with 0
+        value relative is relative-to-root with "/", file, no
+        when not (public-location with file) or relative.is-error with nothing or (relative.unwrap with nothing) does not equal file
+            or not (valid-finding-status with status) or line is less than 1 then
+            give nil.std.core::Result.Error holding "A finding in this Security report has invalid metadata."
+        end when
+        variable emitted as boolean is no
+        repeat for each rule in rules
+            when rule.id equals rule-id then
+                when offset is greater than 0 then set rows to rows plus "," end when
+                set rows to rows plus "{" plus (json-field with "mode", (json-text with "secrets"))
+                    plus "," plus (json-field with "rule", (json-text with rule.id))
+                    plus "," plus (json-field with "description", (json-text with rule.description))
+                    plus "," plus (json-field with "severity", (json-text with rule.severity))
+                    plus "," plus (json-field with "file", (json-text with file))
+                    plus "," plus (json-field with "line", (line becomes text))
+                    plus "," plus (json-field with "status", (json-text with status)) plus "}"
+                set emitted to yes
+            end when
+        end repeat
+        when not emitted then give nil.std.core::Result.Error holding "A finding in this Security report has an unknown classification." end when
+    end repeat
+    give nil.std.core::Result.Ok holding (rows plus "]")
+end paragraph
+
+report-count receives report as `Value`, key as text returns number begin paragraph
+    give (as-i64 with (member-of with report, key)).unwrap-or with 0
+end paragraph
+
+json-export receives report as `Value`, id as text, revision as number returns Result of text, text begin paragraph
+    value findings is export-findings with report
+    when findings.is-error with nothing then give findings end when
+    value cancelled is (bool-value with (member-of with report, "cancelled")).unwrap-or with no
+    value truncated is (bool-value with (member-of with report, "truncated")).unwrap-or with no
+    value coverage is security-coverage with cancelled, truncated, (report-count with report, "skippedFiles"),
+        (report-count with report, "skippedLines"), (report-count with report, "excludedDirectories")
+    variable contents as text is "{" plus (json-field with "id", (json-text with id))
+        plus "," plus (json-field with "revision", (revision becomes text))
+        plus "," plus (json-field with "project", (json-text with "Confirmed workspace"))
+        plus "," plus (json-field with "modes", ("[" plus (json-text with "secrets") plus "]"))
+    repeat for each key in ["startedAt", "completedAt", "scannedFiles", "scannedBytes", "skippedFiles", "skippedLines", "excludedDirectories"]
+        set contents to contents plus "," plus (json-field with key, ((report-count with report, key) becomes text))
+    end repeat
+    give nil.std.core::Result.Ok holding (contents plus "," plus (json-field with "cancelled", (when cancelled give "true" otherwise give "false" end when))
+        plus "," plus (json-field with "truncated", (when truncated give "true" otherwise give "false" end when))
+        plus "," plus (json-field with "limitations", coverage)
+        plus "," plus (json-field with "findings", (findings.unwrap with nothing)) plus "}" plus newline)
+end paragraph
+
+public poll-security-export receives exports as Security-exports, editor as Editor-session, state-root as text,
+    receipt as text, authority as text returns Result of text, text begin paragraph
+    when exports.chooser.is-none with nothing then give nil.std.core::Result.Error holding "This Security export receipt is invalid or expired." end when
+    value pending is exports.chooser.unwrap with nothing
+    when pending.receipt does not equal receipt or pending.owner does not equal authority then
+        give nil.std.core::Result.Error holding "This Security export receipt is invalid or expired."
+    end when
+    value picked is poll-native-save-pick with editor, receipt, "security-export", "This Security export receipt is invalid or expired."
+    when picked.is-error with nothing then
+        set exports.chooser to nil.std.core::Option.None
+        give nil.std.core::Result.Error holding (picked.unwrap-error with nothing)
+    end when
+    when (picked.unwrap with nothing).is-none with nothing then give nil.std.core::Result.Ok holding (export-reply with no, "") end when
+    set exports.chooser to nil.std.core::Option.None
+    value target is (picked.unwrap with nothing).unwrap with nothing
+    when target.path equals "" then give nil.std.core::Result.Ok holding (export-reply with yes, "") end when
+    value bound is require-editor-root with state-root, pending.workspace.root, pending.thread, pending.workspace.identity
+    value conversation is workspace-thread with state-root, pending.thread
+    when bound.is-error with nothing or conversation.is-error with nothing
+        or (workspace-revision with (conversation.unwrap with nothing)) does not equal pending.binding-revision then
+        give nil.std.core::Result.Error holding "This conversation's confirmed workspace changed. Open the report again before exporting."
+    end when
+    value report is current-report with state-root, (bound.unwrap with nothing), pending.report, pending.revision
+    when report.is-error with nothing then give nil.std.core::Result.Error holding (report.unwrap-error with nothing) end when
+    value encoded is json-export with (report.unwrap with nothing), pending.report, pending.revision
+    when encoded.is-error with nothing then give encoded end when
+    value redacted is encoded.unwrap with nothing
+    variable output is redacted
+    when pending.format does not equal "json" then
+        value projection is from-json with redacted
+        when projection.is-error with nothing then give nil.std.core::Result.Error holding "Could not encode this Security report." end when
+        value document is projection.unwrap with nothing
+        value formatted is when pending.format equals "markdown" give (format-security-markdown with document)
+            otherwise give (format-security-sarif with document) end when
+        when formatted.is-error with nothing then give formatted end when
+        set output to formatted.unwrap with nothing
+    end when
+    value written is write-native-save-target with target, output
+    when written.is-error with nothing then give written end when
+    give nil.std.core::Result.Ok holding (export-reply with yes, (written.unwrap with nothing))
+end paragraph
+
+export-reply receives done as boolean, path as text returns text begin paragraph
+    give "{" plus (json-field with "done", (when done give "true" otherwise give "false" end when))
+        plus "," plus (json-field with "path", (when path equals "" give "null" otherwise give (json-text with path) end when)) plus "}"
+end paragraph

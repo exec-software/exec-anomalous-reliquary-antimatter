@@ -1,0 +1,260 @@
+book antimatter.goetic_connection
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read nil.std.io
+read nil.std.security.keyring
+read nil.std.text
+read Provider-target, provider-probe-target from antimatter.local_provider
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read read-bounded-state, store-state from antimatter.state
+
+constant default-url as text is "http://127.0.0.1:3000"
+constant preference-file as text is "goetic-preferences.json"
+constant keyring-name as text is "exec-antimatter-next"
+constant keyring-timeout as number is 2500
+constant keyring-error as text is "Could not update the Goetic connection in the system keyring."
+constant invalid-token as text is "Enter the Goetic agent token in gta_<32 hex>.<64 hex> format."
+constant invalid-url as text is "Enter a Goetic origin using HTTPS or HTTP on 127.0.0.1."
+
+public Goetic-target begin record
+    field url as text
+    field endpoint as Provider-target
+end record
+
+public Goetic-authorization begin record
+    field target as Goetic-target
+    field secret as text
+    field source as text
+end record
+
+public Goetic-settings-change begin record
+    field item as Goetic-authorization
+    field ticket as number
+    field deadline as number
+    field downstream as number
+    field keep-alive as boolean
+end record
+
+public Goetic-connection begin record
+    field current as Goetic-authorization
+    field account as text
+    field mode as text
+    field environment as boolean
+    field fixed-url as text
+    field trouble as text
+    field generation as number
+    field lookup as number
+    field deadline as number
+    field changing as Option of Goetic-settings-change
+end record
+
+target-for receives supplied as text returns Result of Goetic-target, text begin paragraph
+    value raw is nil.std.text::trim with supplied
+    when (the length of raw) is greater than 512 then give Result.Error holding invalid-url end when
+    value pattern is (nil.std.text::compile-pattern with "https?://[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]{1,5})?/?").unwrap with nothing
+    value fitted is nil.std.text::full-match with pattern, raw
+    when fitted.is-error with nothing or (fitted.unwrap with nothing).is-none with nothing then give Result.Error holding invalid-url end when
+    value origin is nil.std.text::to-lower with (nil.std.text::remove-suffix with raw, "/")
+    value safe is when origin equals "http://localhost" or (nil.std.text::starts-with with origin, "http://localhost:") give
+        ("http://127.0.0.1" plus (nil.std.text::remove-prefix with origin, "http://localhost")) otherwise give origin end when
+    value address is when safe equals "http://127.0.0.1" give (safe plus ":80") otherwise give safe end when
+    value options is "{" plus (json-field with "baseUrl", (json-text with address)) plus "}"
+    value parsed is provider-probe-target with ((from-json with options).unwrap with nothing)
+    when parsed.is-error with nothing then give Result.Error holding invalid-url end when
+    value endpoint is parsed.unwrap with nothing
+    value standard is (endpoint.secure and endpoint.port equals 443) or (not endpoint.secure and endpoint.port equals 80)
+    value port is when standard give "" otherwise give (":" plus (endpoint.port becomes text)) end when
+    give Result.Ok holding (build Goetic-target with url being (endpoint.scheme plus "://" plus endpoint.host plus port), endpoint being endpoint)
+end paragraph
+
+valid-secret receives secret as text returns boolean begin paragraph
+    when (the length of secret) does not equal 101 then give no end when
+    value pattern is (nil.std.text::compile-pattern with "gta_[0-9a-f]{32}[.][0-9a-f]{64}").unwrap with nothing
+    value found is nil.std.text::full-match with pattern, secret
+    give found.is-ok with nothing and (found.unwrap with nothing).is-some with nothing
+end paragraph
+
+text-member receives node as `Value`, key as text returns text begin paragraph
+    give (text-value with (member-of with node, key)).unwrap-or with ""
+end paragraph
+
+public goetic-protected-text receives fragment as text, secret as text returns boolean begin paragraph
+    when secret equals "" then give no end when
+    give (nil.std.text::contains with fragment, secret) or (nil.std.text::contains with fragment, (nil.std.text::substring with secret, 37, 64))
+end paragraph
+
+load-preference receives state-root as text returns Goetic-target begin paragraph
+    value loaded is read-bounded-state with state-root, preference-file, "null", 1024
+    value document is from-json with (loaded.unwrap-or with "null")
+    when document.is-ok with nothing then
+        value selected is target-for with (text-member with (document.unwrap with nothing), "url")
+        when selected.is-ok with nothing then give selected.unwrap with nothing end when
+    end when
+    give (target-for with default-url).unwrap with nothing
+end paragraph
+
+new-lookup receives service as Goetic-connection, stamp as number returns nothing begin paragraph
+    value status is nil.std.security::keyring_lookup_begin with keyring-name, service.account
+    when status.is-error with nothing then set service.mode to "session" give nothing end when
+    set service.lookup to status.unwrap with nothing
+    set service.deadline to stamp plus keyring-timeout
+    set service.mode to "loading"
+end paragraph
+
+public make-goetic-connection receives state-root as text, enabled as boolean, url as text, entered as text returns Goetic-connection begin paragraph
+    value profile is nil.std.io::sha256-hex with (nil.std.text::to-bytes with state-root)
+    value account is "goetic:" plus (profile.unwrap-or with "")
+    value preferred is load-preference with state-root
+    value service is build Goetic-connection with
+        current being (build Goetic-authorization with target being preferred, secret being "", source being "unset"),
+        account being account, mode being "session", environment being no, fixed-url being "", trouble being "", generation being 0,
+        lookup being 0, deadline being 0, changing being Option.None
+    value secret is nil.std.text::trim with entered
+    value environment-url is nil.std.text::trim with url
+    when secret does not equal "" or environment-url does not equal "" then
+        value endpoint is target-for with (when environment-url equals "" give default-url otherwise give environment-url end when)
+        when endpoint.is-error with nothing or (secret does not equal "" and not (valid-secret with secret)) then
+            set service.environment to yes
+            set service.trouble to "The Goetic environment connection is invalid."
+            give service
+        end when
+        value configured is endpoint.unwrap with nothing
+        set service.fixed-url to configured.url
+        set service.current to build Goetic-authorization with target being configured, secret being secret,
+            source being (when secret equals "" give "unset" otherwise give "environment" end when)
+        when secret does not equal "" then set service.environment to yes give service end when
+    end when
+    when enabled and profile.is-ok with nothing then evaluate new-lookup with service, (nil.std.datetime::monotonic_milliseconds with nothing) end when
+    give service
+end paragraph
+
+public goetic-config-json receives service as Goetic-connection returns text begin paragraph
+    value current is service.current
+    value agent is when current.secret equals "" give "null" otherwise give (json-text with (nil.std.text::substring with current.secret, 4, 32)) end when
+    give "{" plus (json-field with "url", (json-text with current.target.url)) plus "," plus
+        (json-field with "configured", (when current.secret equals "" give "false" otherwise give "true" end when)) plus "," plus
+        (json-field with "agentId", agent) plus "," plus (json-field with "source", (json-text with current.source)) plus "," plus
+        (json-field with "readOnly", "false") plus "," plus (json-field with "problem", (json-text with service.trouble)) plus "}"
+end paragraph
+
+apply-authorization receives service as Goetic-connection, item as Goetic-authorization returns nothing begin paragraph
+    set service.current to item
+    set service.generation to service.generation plus 1
+end paragraph
+
+public advance-goetic-lookup receives service as Goetic-connection, stamp as number returns nothing begin paragraph
+    when service.lookup equals 0 then give nothing end when
+    value status is nil.std.security::keyring_poll with service.lookup
+    when status.is-error with nothing then set service.lookup to 0 set service.mode to "session" give nothing end when
+    value reply is status.unwrap with nothing
+    when reply.status equals "pending" then
+        when stamp is at least service.deadline then
+            evaluate nil.std.security::keyring_cancel with service.lookup
+            set service.lookup to 0
+            set service.mode to "session"
+        end when
+        give nothing
+    end when
+    set service.lookup to 0
+    set service.mode to when reply.status equals "ready" or reply.status equals "missing" give "keyring" otherwise give "session" end when
+    when reply.status does not equal "ready" then give nothing end when
+    value decoded is from-json with reply.secret
+    when decoded.is-error with nothing then set service.trouble to keyring-error give nothing end when
+    value stored is decoded.unwrap with nothing
+    value target is target-for with (text-member with stored, "url")
+    value secret is text-member with stored, "token"
+    when target.is-error with nothing or not (valid-secret with secret) then set service.trouble to keyring-error give nothing end when
+    value origin is target.unwrap with nothing
+    when service.fixed-url does not equal "" and origin.url does not equal service.fixed-url then give nothing end when
+    evaluate apply-authorization with service, (build Goetic-authorization with target being origin, secret being secret, source being "keyring")
+end paragraph
+
+apply-unset-or-session receives service as Goetic-connection, item as Goetic-authorization, state-root as text returns Result of text, text begin paragraph
+    value saved is store-state with state-root, preference-file, ("{" plus (json-field with "url", (json-text with item.target.url)) plus "}")
+    when saved.is-error with nothing then give Result.Error holding "Could not save the Goetic URL." end when
+    evaluate apply-authorization with service, item
+    set service.trouble to ""
+    give Result.Ok holding (goetic-config-json with service)
+end paragraph
+
+public begin-goetic-config-change receives service as Goetic-connection, state-root as text, input as `Value`,
+    downstream as number, keep-alive as boolean, stamp as number returns Result of text, text begin paragraph
+    when service.environment then give Result.Error holding "The Goetic connection is configured in the environment." end when
+    when service.lookup does not equal 0 or service.changing.is-some with nothing then give Result.Error holding "Goetic settings are changing. Try again shortly." end when
+    when (shape-of with input) does not equal "object" then give Result.Error holding "Expected Goetic connection settings." end when
+    value prior is service.current
+    value url-node is member-of with input, "url"
+    value url-present is (object-has with input, "url").unwrap-or with no
+    when url-present and (shape-of with url-node) does not equal "text" then give Result.Error holding invalid-url end when
+    variable target as Goetic-target is prior.target
+    when url-present then
+        value checked is target-for with (text-member with input, "url")
+        when checked.is-error with nothing then give Result.Error holding invalid-url end when
+        set target to checked.unwrap with nothing
+    end when
+    when service.fixed-url does not equal "" and target.url does not equal service.fixed-url then
+        give Result.Error holding "The Goetic URL is configured in the environment."
+    end when
+    value token-present is (object-has with input, "token").unwrap-or with no
+    value token-node is member-of with input, "token"
+    when token-present and (shape-of with token-node) does not equal "null" and (shape-of with token-node) does not equal "text" then
+        give Result.Error holding invalid-token
+    end when
+    value secret is when token-present give (nil.std.text::trim with (text-member with input, "token")) otherwise give prior.secret end when
+    when secret does not equal "" and not (valid-secret with secret) then give Result.Error holding invalid-token end when
+    when secret equals prior.secret and secret does not equal "" and target.url does not equal prior.target.url then
+        give Result.Error holding "Forget the Goetic token or enter a new one to change its origin."
+    end when
+    when not token-present and service.trouble does not equal "" then give Result.Error holding service.trouble end when
+    when not token-present and target.url equals prior.target.url then give Result.Ok holding (goetic-config-json with service) end when
+    value source is when secret equals "" give "unset" otherwise give service.mode end when
+    value item is build Goetic-authorization with target being target, secret being secret, source being source
+    when (not token-present or service.mode equals "session") and prior.source does not equal "keyring" then
+        give apply-unset-or-session with service, item, state-root
+    end when
+    when service.mode does not equal "keyring" then give Result.Error holding keyring-error end when
+    value envelope is "{" plus (json-field with "url", (json-text with target.url)) plus "," plus (json-field with "token", (json-text with secret)) plus "}"
+    value action is when secret equals "" give (nil.std.security::keyring_remove_begin with keyring-name, service.account)
+        otherwise give (nil.std.security::keyring_store_begin with keyring-name, service.account, envelope) end when
+    when action.is-error with nothing then give Result.Error holding keyring-error end when
+    set service.changing to Option.Some holding (build Goetic-settings-change with item being item, ticket being (action.unwrap with nothing),
+        deadline being (stamp plus keyring-timeout), downstream being downstream, keep-alive being keep-alive)
+    give Result.Ok holding ""
+end paragraph
+
+public poll-goetic-config-change receives service as Goetic-connection, work as Goetic-settings-change, state-root as text, stamp as number
+    returns Option of Result of text, text begin paragraph
+    value progress is nil.std.security::keyring_poll with work.ticket
+    when progress.is-error with nothing then give Option.Some holding (Result.Error holding keyring-error) end when
+    value reply is progress.unwrap with nothing
+    when reply.status equals "pending" then
+        when stamp is less than work.deadline then give Option.None end when
+        evaluate nil.std.security::keyring_cancel with work.ticket
+        evaluate new-lookup with service, stamp
+        give Option.Some holding (Result.Error holding keyring-error)
+    end when
+    when reply.status equals "unavailable" and service.current.source does not equal "keyring" then
+        set service.mode to "session"
+        when work.item.secret does not equal "" then set work.item.source to "session" end when
+        give Option.Some holding (apply-unset-or-session with service, work.item, state-root)
+    end when
+    when reply.status does not equal "ready" and not (reply.status equals "missing" and work.item.secret equals "") then
+        give Option.Some holding (Result.Error holding keyring-error)
+    end when
+    when work.item.secret equals "" then
+        value result is apply-unset-or-session with service, work.item, state-root
+        when result.is-error with nothing then evaluate apply-authorization with service, work.item end when
+        give Option.Some holding result
+    end when
+    evaluate apply-authorization with service, work.item
+    set service.trouble to ""
+    give Option.Some holding (Result.Ok holding (goetic-config-json with service))
+end paragraph
+
+public close-goetic-connection receives service as Goetic-connection returns nothing begin paragraph
+    when service.lookup does not equal 0 then evaluate nil.std.security::keyring_cancel with service.lookup end when
+    when service.changing.is-some with nothing then evaluate nil.std.security::keyring_cancel with (service.changing.unwrap with nothing).ticket end when
+end paragraph

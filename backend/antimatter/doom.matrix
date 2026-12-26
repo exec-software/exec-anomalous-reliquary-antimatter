@@ -1,0 +1,355 @@
+book antimatter.doom
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read everything from nil.std.io
+read nil.std.collections
+read nil.std.datetime
+read nil.std.security
+read nil.std.text
+read chat-member from antimatter.chat_json
+read json-field, json-text from antimatter.projects
+
+constant game-default as text is "freedoom2-0.13.0"
+constant chunk-size as number is 1048576
+constant transfer-lifetime as number is 45000
+constant wad-limit as number is 67108864
+constant save-limit as number is 12582912
+constant slot-limit as number is 2097152
+constant saves-empty as text is "[]"
+constant invalid-save as text is "Saved games could not be read. Existing files were kept."
+
+Doom-read begin record
+    field owner as text
+    field id as text
+    field data as text
+    field offset as number
+    field expires as number
+end record
+
+Doom-session begin record
+    field owner as text
+    field token as text
+    field game as text
+    field root as RootedDirectory
+    field present as boolean
+    field revision as text
+    field digest as text
+end record
+
+Doom-write begin record
+    field owner as text
+    field id as text
+    field session as text
+    field chunks as array of text
+    field received as number
+    field total as number
+    field expires as number
+end record
+
+public Doom-service begin record
+    field reading as Option of Doom-read
+    field writing as Option of Doom-write
+    field games as array of Doom-session
+    field picker as text
+    field picker-owner as text
+end record
+
+public make-doom returns Doom-service begin paragraph
+    give build Doom-service with reading being Option.None, writing being Option.None, games being [],
+        picker being "", picker-owner being ""
+end paragraph
+
+clock-ms returns number begin paragraph
+    give nil.std.datetime::monotonic_milliseconds with nothing
+end paragraph
+
+public expire-doom receives game as Doom-service returns nothing begin paragraph
+    value stamp is clock-ms with nothing
+    when game.reading.is-some with nothing and (game.reading.unwrap with nothing).expires is at most stamp then
+        set game.reading to Option.None
+    end when
+    when game.writing.is-some with nothing and (game.writing.unwrap with nothing).expires is at most stamp then
+        set game.writing to Option.None
+    end when
+end paragraph
+
+begin-doom-read receives service as Doom-service, owner as text, data as text returns Result of text, text begin paragraph
+    value minted is nil.std.security::random_hex with 24
+    when minted.is-error with nothing then give minted end when
+    value ticket is minted.unwrap with nothing
+    set service.reading to Option.Some holding (build Doom-read with owner being owner, id being ticket,
+        data being data, offset being 0, expires being ((clock-ms with nothing) plus transfer-lifetime))
+    give Result.Ok holding ("{" plus (json-field with "id", (json-text with ticket)) plus "," plus
+        (json-field with "bytes", ((nil.std.text::length with data) becomes text)) plus "}")
+end paragraph
+
+public doom-read-chunk receives service as Doom-service, owner as text, id as text, offset as number returns Result of text, text begin paragraph
+    evaluate expire-doom with service
+    when service.reading.is-none with nothing then give Result.Error holding "This game transfer expired." end when
+    value pending is service.reading.unwrap with nothing
+    when pending.owner does not equal owner or pending.id does not equal id or pending.offset does not equal offset then
+        give Result.Error holding "This game transfer does not belong to this window or its read offset changed."
+    end when
+    value remaining is (nil.std.text::length with pending.data) minus offset
+    value amount is when remaining is greater than chunk-size give chunk-size otherwise give remaining end when
+    value result is nil.std.text::substring with pending.data, offset, amount
+    when amount equals remaining then
+        set service.reading to Option.None
+    otherwise
+        set pending.offset to offset plus amount
+        set pending.expires to (clock-ms with nothing) plus transfer-lifetime
+    end when
+    give Result.Ok holding result
+end paragraph
+
+public discard-doom-read receives service as Doom-service, owner as text, id as text returns nothing begin paragraph
+    when service.reading.is-some with nothing then
+        value pending is service.reading.unwrap with nothing
+        when pending.owner equals owner and pending.id equals id then set service.reading to Option.None end when
+    end when
+end paragraph
+
+public doom-runtime-asset receives service as Doom-service, owner as text, directory as text, asset as text returns Result of text, text begin paragraph
+    value filename is consider asset
+        when "javascript" give "chocolate-doom.js"
+        when "wasm" give "chocolate-doom.wasm"
+        when "data" give "chocolate-doom.data"
+        otherwise give ""
+    end consider
+    value expected is consider asset
+        when "javascript" give 187718
+        when "wasm" give 1673014
+        when "data" give 28787748
+        otherwise give 0
+    end consider
+    value digest is consider asset
+        when "javascript" give "c5ed72bfc6875566aff22244083907cc5111aa87e33f4007e420368102faf51b"
+        when "wasm" give "6922e97650ff306d0fef584eb515d52fd1e09bb77bc7e8287b658e09977b54f7"
+        when "data" give "a8772e088847032510d97ba2312406a6998f21cbab44d4ff10696faa9c0ecd4b"
+        otherwise give ""
+    end consider
+    when filename equals "" then give Result.Error holding "Unknown game runtime asset." end when
+    when directory equals "" then give Result.Error holding "This standalone package has no Freedoom runtime." end when
+    value root is inspect_rooted_directory with directory
+    when root.is-error with nothing or (root.unwrap with nothing).path does not equal directory then
+        give Result.Error holding "This standalone package has no verified Freedoom runtime."
+    end when
+    value folder is root.unwrap with nothing
+    value readout is read_verified_rooted_snapshot with folder.path, folder.identity, filename, expected
+    when readout.is-error with nothing or (readout.unwrap with nothing).sha256 does not equal digest then
+        give Result.Error holding "The pinned Freedoom runtime asset could not be verified."
+    end when
+    give begin-doom-read with service, owner, (nil.std.text::from_bytes with (readout.unwrap with nothing).content)
+end paragraph
+
+little-u32 receives data as text, offset as number returns number begin paragraph
+    give (nil.std.text::byte_at with data, offset) plus ((nil.std.text::byte_at with data, (offset plus 1)) times 256) plus
+        ((nil.std.text::byte_at with data, (offset plus 2)) times 65536) plus ((nil.std.text::byte_at with data, (offset plus 3)) times 16777216)
+end paragraph
+
+public doom-chosen-wad receives service as Doom-service, owner as text, path as text returns Result of text, text begin paragraph
+    value name is basename with path
+    value parent is dirname with path
+    value root is inspect_rooted_directory with parent
+    when root.is-error with nothing or (root.unwrap with nothing).path does not equal parent then
+        give Result.Error holding "Choose a regular IWAD from a physical directory."
+    end when
+    value folder is root.unwrap with nothing
+    value readout is read_verified_rooted_snapshot with folder.path, folder.identity, name, wad-limit
+    when readout.is-error with nothing then give Result.Error holding "Choose a regular IWAD no larger than 64 MiB." end when
+    value snapshot is readout.unwrap with nothing
+    value contents is nil.std.text::from_bytes with snapshot.content
+    value length is nil.std.text::length with contents
+    when length is less than 12 or (nil.std.text::substring with contents, 0, 4) does not equal "IWAD" then
+        give Result.Error holding "Choose complete IWAD game data."
+    end when
+    value entries is little-u32 with contents, 4
+    value offset is little-u32 with contents, 8
+    when entries is greater than 1000000 or offset is less than 12 or offset plus (entries times 16) is greater than length then
+        give Result.Error holding "The WAD directory is invalid."
+    end when
+    value transfer is begin-doom-read with service, owner, contents
+    when transfer.is-error with nothing then give transfer end when
+    give Result.Ok holding ("{" plus (json-field with "name", (json-text with name)) plus "," plus
+        (json-field with "gameId", (json-text with snapshot.sha256)) plus "," plus
+        (json-field with "transfer", (transfer.unwrap with nothing)) plus "}")
+end paragraph
+
+valid-game receives candidate as text returns boolean begin paragraph
+    when candidate equals game-default then give yes end when
+    when (nil.std.text::length with candidate) does not equal 64 then give no end when
+    repeat for index from 0 to 64
+        value b is nil.std.text::byte_at with candidate, index
+        when not ((b is at least 48 and b is at most 57) or (b is at least 97 and b is at most 102)) then give no end when
+    end repeat
+    give yes
+end paragraph
+
+save-slot receives name as text returns number begin paragraph
+    when (nil.std.text::length with name) does not equal 12 or
+        (nil.std.text::substring with name, 0, 7) does not equal "doomsav" or
+        (nil.std.text::substring with name, 8, 4) does not equal ".dsg" then give minus 1 end when
+    give (nil.std.text::byte_at with name, 7) minus 48
+end paragraph
+
+bounded-member receives node as `Value`, key as text returns `Value` begin paragraph
+    give ((object_get_bounded with node, key, save-limit).unwrap-or with Option.None).unwrap-or with ((null-value with nothing).unwrap with nothing)
+end paragraph
+
+validated-saves receives item as `Value` returns boolean begin paragraph
+    value checked is array_items_bounded with item, 8, save-limit
+    when checked.is-error with nothing then give no end when
+    value entries is checked.unwrap with nothing
+    when entries.total-length is greater than 8 then give no end when
+    variable slots as array of number is []
+    variable total as number is 0
+    repeat for i from 0 to (entries.length with nothing)
+        value entry is (entries.get with i).unwrap with nothing
+        value slot is save-slot with ((text-value with (bounded-member with entry, "name")).unwrap-or with "")
+        when slot is less than 0 or slot is greater than 7 then give no end when
+        repeat for each seen in slots
+            when slot equals seen then give no end when
+        end repeat
+        append slot to slots
+        value encoded is text_value_bounded with (bounded-member with entry, "base64"), save-limit
+        when encoded.is-error with nothing or (nil.std.text::length with (encoded.unwrap with nothing)) is greater than 2796204 then give no end when
+        value bytes is nil.std.security::decode_base64_bytes with (encoded.unwrap with nothing)
+        when bytes.is-error with nothing then give no end when
+        value count is the length of (bytes.unwrap with nothing)
+        when count is less than 1 or count is greater than slot-limit then give no end when
+        set total to total plus count
+        when total is greater than 8388608 then give no end when
+    end repeat
+    give yes
+end paragraph
+
+game-path receives game as text returns text begin paragraph
+    give "doom-saves/" plus game plus ".json"
+end paragraph
+
+public doom-open-game receives service as Doom-service, state-root as text, owner as text, game as text returns Result of text, text begin paragraph
+    when not (valid-game with game) then give Result.Error holding "Invalid game identity." end when
+    value rooted is inspect_rooted_directory with state-root
+    when rooted.is-error with nothing then give Result.Error holding invalid-save end when
+    value root is rooted.unwrap with nothing
+    value path is game-path with game
+    value inspected is probe_verified_rooted_path with root.path, root.identity, path
+    when inspected.is-error with nothing then give Result.Error holding invalid-save end when
+    value present is (inspected.unwrap with nothing) does not equal "missing"
+    variable revision as text is ""
+    variable digest as text is ""
+    variable saves as text is saves-empty
+    when present then
+        value loaded is read_versioned_rooted_snapshot with root.path, root.identity, path, save-limit
+        when loaded.is-error with nothing then give Result.Error holding invalid-save end when
+        value load is loaded.unwrap with nothing
+        value decoded is from_json_bounded with (nil.std.text::from_bytes with load.content), save-limit
+        when decoded.is-error with nothing then give Result.Error holding invalid-save end when
+        value object is decoded.unwrap with nothing
+        value entries is bounded-member with object, "saves"
+        when ((as-i64 with (bounded-member with object, "version")).unwrap-or with 0) does not equal 1 or
+            ((text-value with (bounded-member with object, "gameId")).unwrap-or with "") does not equal game or
+            not (validated-saves with entries) then give Result.Error holding invalid-save end when
+        set saves to entries.encoded
+        set revision to load.revision
+        set digest to load.sha256
+    otherwise
+        value missing is capture_owned_rooted_missing_revision with root.path, root.identity, path
+        when missing.is-error with nothing then give Result.Error holding invalid-save end when
+        set revision to missing.unwrap with nothing
+    end when
+    value minted is nil.std.security::random_hex with 24
+    when minted.is-error with nothing then give minted end when
+    value token is minted.unwrap with nothing
+    value transfer is begin-doom-read with service, owner, saves
+    when transfer.is-error with nothing then give transfer end when
+    variable sessions as array of Doom-session is []
+    value requests is service.games
+    value start is when (the length of requests) is greater than 31 give 1 otherwise give 0 end when
+    repeat for index from start to (the length of requests)
+        value entry is requests at index
+        when entry.game does not equal game then append entry to sessions end when
+    end repeat
+    append (build Doom-session with owner being owner, token being token, game being game, root being root,
+        present being present, revision being revision, digest being digest) to sessions
+    set service.games to sessions
+    give Result.Ok holding ("{" plus (json-field with "token", (json-text with token)) plus "," plus
+        (json-field with "gameId", (json-text with game)) plus "," plus
+        (json-field with "transfer", (transfer.unwrap with nothing)) plus "}")
+end paragraph
+
+session-for receives service as Doom-service, owner as text, token as text returns Option of Doom-session begin paragraph
+    repeat for each entry in service.games
+        when entry.owner equals owner and entry.token equals token then give Option.Some holding entry end when
+    end repeat
+    give Option.None
+end paragraph
+
+public doom-save-begin receives service as Doom-service, owner as text, token as text, total as number returns Result of text, text begin paragraph
+    when (session-for with service, owner, token).is-none with nothing then give Result.Error holding "This game session is no longer active." end when
+    when total is less than 2 or total is greater than save-limit minus 128 then give Result.Error holding "Invalid game save size." end when
+    value minted is nil.std.security::random_hex with 24
+    when minted.is-error with nothing then give minted end when
+    value id is minted.unwrap with nothing
+    set service.writing to Option.Some holding (build Doom-write with owner being owner, id being id, session being token, chunks being [],
+        total being total, received being 0, expires being ((clock-ms with nothing) plus transfer-lifetime))
+    give Result.Ok holding (json-text with id)
+end paragraph
+
+pending-save receives service as Doom-service, owner as text, id as text returns Option of Doom-write begin paragraph
+    evaluate expire-doom with service
+    when service.writing.is-none with nothing then give Option.None end when
+    value writing is service.writing.unwrap with nothing
+    when writing.owner does not equal owner or writing.id does not equal id then give Option.None end when
+    give Option.Some holding writing
+end paragraph
+
+public doom-save-chunk receives service as Doom-service, owner as text, id as text, offset as number, contents as text returns Result of text, text begin paragraph
+    value pending is pending-save with service, owner, id
+    when pending.is-none with nothing then give Result.Error holding "This game save has expired." end when
+    value upload is pending.unwrap with nothing
+    value length is nil.std.text::length with contents
+    when length is less than 1 or length is greater than 262144 or (the length of upload.chunks) is at least 128 or
+        offset does not equal upload.received or offset plus length is greater than upload.total then
+        give Result.Error holding "Game save chunks must match the declared size and order."
+    end when
+    append contents to upload.chunks
+    set upload.received to offset plus length
+    set upload.expires to (clock-ms with nothing) plus transfer-lifetime
+    give Result.Ok holding (upload.received becomes text)
+end paragraph
+
+public doom-save-cancel receives service as Doom-service, owner as text, id as text returns nothing begin paragraph
+    when (pending-save with service, owner, id).is-some with nothing then set service.writing to Option.None end when
+end paragraph
+
+public doom-save-finish receives service as Doom-service, owner as text, id as text returns Result of text, text begin paragraph
+    value pending is pending-save with service, owner, id
+    when pending.is-none with nothing then give Result.Error holding "This game save has expired." end when
+    value upload is pending.unwrap with nothing
+    set service.writing to Option.None
+    value game is session-for with service, owner, upload.session
+    when game.is-none with nothing then give Result.Error holding "This game session is no longer active." end when
+    when upload.total does not equal upload.received then give Result.Error holding "This game save is incomplete." end when
+    value entered is from_json_bounded with (nil.std.text::join with (nil.std.collections::vec_from with upload.chunks), ""), save-limit
+    when entered.is-error with nothing or not (validated-saves with (entered.unwrap with nothing)) then
+        give Result.Error holding "Invalid game save slots."
+    end when
+    value session is game.unwrap with nothing
+    value document is "{" plus (json-field with "version", "1") plus "," plus (json-field with "gameId", (json-text with session.game)) plus
+        "," plus (json-field with "saves", (entered.unwrap with nothing).encoded) plus "}" plus newline
+    value path is game-path with session.game
+    value folder is session.root
+    value bytes is nil.std.text::to_bytes with document
+    value saved as Result of text, text is when session.present give (replace_versioned_owned_rooted_file with folder.path, folder.identity, path, session.digest,
+        session.revision, bytes, save-limit) otherwise give (create_versioned_owned_rooted_file with folder.path, folder.identity, path,
+        session.revision, bytes, save-limit) end when
+    when saved.is-error with nothing then give Result.Error holding "The game save could not be published. Reopen the game before trying again." end when
+    value measured is nil.std.io::sha256_hex with bytes
+    when measured.is-error with nothing then give Result.Error holding "The game save was published. Reopen the game before saving again." end when
+    set session.revision to saved.unwrap with nothing
+    set session.digest to measured.unwrap with nothing
+    set session.present to yes
+    give Result.Ok holding "null"
+end paragraph

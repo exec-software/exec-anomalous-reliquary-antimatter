@@ -1,0 +1,173 @@
+book antimatter.agent_task_store
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read RootedDirectory from nil.std.io
+read nil.std.collections
+read nil.std.io
+read nil.std.text
+read member-of, shape-of from antimatter.preferences
+read json-text from antimatter.projects
+read state-bytes from antimatter.state
+
+constant tasks-name as text is "tasks.json"
+constant maximum-bytes as number is 8388608
+constant maximum-rows as number is 256
+constant maximum-finished as number is 200
+constant problem as text is "The private Agent task queue is unavailable. Preserve or repair its file before starting new tasks."
+
+public Task-store begin record
+    field root as RootedDirectory
+    field revision as text
+    field rows as array of `Value`
+end record
+
+public task-field receives task as `Value`, name as text returns text begin paragraph
+    give (text-value with (member-of with task, name)).unwrap-or with ""
+end paragraph
+
+public task-value receives task as `Value`, name as text, encoded as text returns `Value` begin paragraph
+    give (object-set with task, name, ((from-json with encoded).unwrap with nothing)).unwrap with nothing
+end paragraph
+
+public task-text receives task as `Value`, name as text, content as text returns `Value` begin paragraph
+    give task-value with task, name, (json-text with content)
+end paragraph
+
+public task-workspace-scoped receives task as `Value` returns boolean begin paragraph
+    give (shape-of with (member-of with task, "workspaceGrant")) equals "object"
+end paragraph
+
+public manual-task receives task as `Value` returns boolean begin paragraph
+    value origin is task-field with task, "source"
+    give (origin equals "manual" or origin equals "router")
+        and (shape-of with (member-of with task, "schedule")) equals "null"
+        and (shape-of with (member-of with task, "spec")) equals "null"
+end paragraph
+
+public scheduled-agent-task receives task as `Value` returns boolean begin paragraph
+    give (task-field with task, "source") equals "schedule" and
+        ((bool-value with (member-of with task, "managedSchedule")).unwrap-or with no)
+end paragraph
+
+public chat-agent-task receives task as `Value` returns boolean begin paragraph
+    give (task-field with task, "source") equals "chat"
+end paragraph
+
+public schedule-archived receives task as `Value` returns boolean begin paragraph
+    give (bool-value with (member-of with task, "scheduleArchived")).unwrap-or with no
+end paragraph
+
+public visible-agent-task receives task as `Value` returns boolean begin paragraph
+    give (manual-task with task) or (scheduled-agent-task with task)
+end paragraph
+
+public active-task receives task as `Value` returns boolean begin paragraph
+    value phase is task-field with task, "state"
+    give phase equals "queued" or phase equals "running"
+end paragraph
+
+public find-task-index receives rows as array of `Value`, id as text returns number begin paragraph
+    repeat for index from 0 to (the length of rows)
+        when (task-field with (rows at index), "id") equals id then give index end when
+    end repeat
+    give -1
+end paragraph
+
+public finish-task-row receives task as `Value`, phase as text, detail as text, answer as text returns `Value` begin paragraph
+    value terminal is task-text with task, "state", phase
+    value finished is task-value with terminal, "finishedAt", ((now in milliseconds) becomes text)
+    value outcome is task-value with finished, "error", (when detail equals "" give "null" otherwise give (json-text with detail) end when)
+    value summary is when task-workspace-scoped with task
+        give (when (task-field with task, "workspaceAccess") equals "write" give "Read/write workspace run" otherwise give "Read-only workspace run" end when)
+        otherwise give "1 round, 0 tool calls" end when
+    value summarized is task-value with outcome, "summary", (when phase equals "done" give (json-text with summary) otherwise give "null" end when)
+    give task-text with summarized, "answer", answer
+end paragraph
+
+public open-task-store receives state-root as text returns Result of Task-store, text begin paragraph
+    value directory is nil.std.io::inspect_rooted_directory with state-root
+    when directory.is-error with nothing then give Result.Error holding problem end when
+    value root is directory.unwrap with nothing
+    value store is build Task-store with root being root, revision being "", rows being []
+    value existing is nil.std.io::probe_verified_rooted_path with root.path, root.identity, tasks-name
+    when existing.is-error with nothing then give Result.Error holding problem end when
+    when (existing.unwrap with nothing) equals "missing" then give Result.Ok holding store end when
+    when not ((nil.std.io::is_private_regular_file with (root.path plus "/" plus tasks-name)).unwrap-or with no) then
+        give Result.Error holding problem
+    end when
+    value readout is nil.std.io::read_verified_rooted_snapshot_with_permissions with root.path, root.identity, tasks-name, maximum-bytes
+    when readout.is-error with nothing then give Result.Error holding problem end when
+    value snapshot is readout.unwrap with nothing
+    value source is nil.std.text::decode-utf8 with snapshot.content, no
+    when snapshot.permissions does not equal 384 or source.is-error with nothing then give Result.Error holding problem end when
+    value parsed is from-json with (source.unwrap with nothing)
+    when parsed.is-error with nothing then give Result.Error holding problem end when
+    value document is parsed.unwrap with nothing
+    value version is (as-i64 with (member-of with document, "version")).unwrap-or with 0
+    when version does not equal 1 and version does not equal 2 then give Result.Error holding problem end when
+    value listed is array-items with (member-of with document, "tasks"), maximum-rows
+    when listed.is-error with nothing or (listed.unwrap with nothing).total-length is greater than maximum-rows then give Result.Error holding problem end when
+    value items is listed.unwrap with nothing
+    variable rows as array of `Value` is []
+    repeat for index from 0 to items.total-length
+        value row is (items.get with index).unwrap with nothing
+        value id is task-field with row, "id"
+        value phase is task-field with row, "state"
+        when id equals "" or (the length of id) is greater than 128 or (find-task-index with rows, id) is at least 0
+            or (phase does not equal "queued" and phase does not equal "running" and phase does not equal "done"
+                and phase does not equal "cancelled" and phase does not equal "failed") then give Result.Error holding problem end when
+        append row to rows
+    end repeat
+    set store.rows to rows
+    set store.revision to snapshot.sha256
+    give Result.Ok holding store
+end paragraph
+
+public save-task-rows receives store as Task-store, proposed as array of `Value` returns Result of boolean, text begin paragraph
+    variable rows as array of `Value` is []
+    variable fragments as array of text is []
+    variable occupied as number is 26
+    repeat for each row in proposed
+        when ((visible-agent-task with row) or (chat-agent-task with row)) and not (active-task with row) then continue repeating end when
+        set occupied to occupied plus (the length of row.encoded) plus 1
+        append row to rows
+        append row.encoded to fragments
+    end repeat
+    when occupied is greater than maximum-bytes or (the length of rows) is greater than maximum-rows then
+        give Result.Error holding "The Agent task queue is full."
+    end when
+    variable finished-count as number is 0
+    repeat for each row in proposed
+        when (not (visible-agent-task with row) and not (chat-agent-task with row)) or (active-task with row) then continue repeating end when
+        value next-size is occupied plus (the length of row.encoded) plus 1
+        when next-size is greater than maximum-bytes or (the length of rows) is at least maximum-rows then
+            when finished-count equals 0 then give Result.Error holding "The Agent task queue has no room for the latest result." end when
+            stop repeating
+        end when
+        when finished-count is at least maximum-finished then stop repeating end when
+        set occupied to next-size
+        set finished-count to finished-count plus 1
+        append row to rows
+        append row.encoded to fragments
+    end repeat
+    value payload is begin text
+        {"version":2,"tasks":
+    end text
+    value encoded is payload plus "[" plus (nil.std.text::join with (nil.std.collections::vec_from with fragments), ",") plus "]}" plus newline
+    value bytes is state-bytes with encoded
+    value root is store.root
+    when store.revision equals "" then
+        value digest is nil.std.io::sha256_hex with bytes
+        when digest.is-error with nothing then give Result.Error holding problem end when
+        value created is nil.std.io::create_verified_rooted_file with root.path, root.identity, tasks-name, bytes, no
+        when created.is-error with nothing then give Result.Error holding problem end when
+        set store.revision to digest.unwrap with nothing
+    otherwise
+        value replaced is nil.std.io::replace_verified_rooted_snapshot with root.path, root.identity, tasks-name, store.revision, bytes, maximum-bytes
+        when replaced.is-error with nothing then give Result.Error holding problem end when
+        set store.revision to replaced.unwrap with nothing
+    end when
+    set store.rows to rows
+    give Result.Ok holding yes
+end paragraph

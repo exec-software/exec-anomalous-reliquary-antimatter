@@ -1,0 +1,121 @@
+book antimatter.chat_auto_continue
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.text
+read member-of, tool-fields-allowed from antimatter.preferences
+read json-field from antimatter.projects
+read read-bounded-state, save-private-profile-record from antimatter.state
+
+constant preferences-file as text is "chat-auto-continue.json"
+constant file-limit as number is 16384
+
+public Auto-continue-settings begin record
+    field enabled as boolean
+    field maximum as number
+    field after-tool-limit as boolean
+end record
+
+constant mid-work-instruction as text is "Antimatter is continuing this turn automatically. Carry on with the next step you named. Keep using the work and tool results from this turn. Tell the user when the work is finished."
+constant limit-instruction as text is "Antimatter extended this turn's tool allowance. Continue from the current results and prioritize the most important remaining work."
+
+constant announces-source as text is begin text
+(?:^|[^a-z0-9_])(?:now |next,? |then )?(?:let me|let's|let us|i(?:'ll| will| am going to| am now going to))(?:[ \t]+[^.!?\n]*)?[:.]?\s*$|(?:^|[^a-z0-9_])(?:continuing|proceeding|moving on|carrying on)(?:[ \t]+[^.!?\n]*)?[:.]?\s*$|(?:^|[^a-z0-9_])(?:next steps?|remaining|still (?:to do|needed|left))\s*:\s*$
+end text
+constant addressed-source as text is begin text
+(?:^|[^a-z0-9_])you(?:r|rs|'d|'ll|'ve)?(?:[^a-z0-9_]|$)
+end text
+constant trim-source as text is begin text
+[*_`#>\s-]+$
+end text
+constant announces is (nil.std.text::compile-pattern with (nil.std.text::trim with announces-source))
+constant addressed is (nil.std.text::compile-pattern with (nil.std.text::trim with addressed-source))
+constant trailing-markup is (nil.std.text::compile-pattern with (nil.std.text::trim with trim-source))
+
+auto-defaults returns Auto-continue-settings begin paragraph
+    give build Auto-continue-settings with enabled being no, maximum being 3, after-tool-limit being yes
+end paragraph
+
+normalize-auto receives node as `Value` returns Auto-continue-settings begin paragraph
+    value enabled is (bool-value with (member-of with node, "enabled")).unwrap-or with no
+    variable maximum is (as-i64 with (member-of with node, "maxContinues")).unwrap-or with 3
+    when maximum is less than 0 then set maximum to 0 end when
+    when maximum is greater than 50 then set maximum to 50 end when
+    value on-tool-limit is (bool-value with (member-of with node, "onRoundLimit")).unwrap-or with yes
+    give build Auto-continue-settings with enabled being enabled, maximum being maximum, after-tool-limit being on-tool-limit
+end paragraph
+
+public read-auto-continue receives state-root as text returns Auto-continue-settings begin paragraph
+    value current is read-bounded-state with state-root, preferences-file, "", file-limit
+    when current.is-error with nothing then give auto-defaults with nothing end when
+    value stored is current.unwrap with nothing
+    value use-legacy is stored equals ""
+    value source is when use-legacy give ((read-bounded-state with state-root, "developer.json", "", file-limit).unwrap-or with "")
+        otherwise give stored end when
+    value decoded is from-json-bounded with source, file-limit
+    when decoded.is-error with nothing then give auto-defaults with nothing end when
+    value record-value is decoded.unwrap with nothing
+    when ((as-i64 with (member-of with record-value, "version")).unwrap-or with 0) does not equal 1 then give auto-defaults with nothing end when
+    give normalize-auto with (member-of with record-value, "autoContinue")
+end paragraph
+
+public auto-continue-state receives policy as Auto-continue-settings returns text begin paragraph
+    give "{" plus (json-field with "enabled", (when policy.enabled give "true" otherwise give "false" end when)) plus "," plus
+        (json-field with "maxContinues", (policy.maximum becomes text)) plus "," plus
+        (json-field with "onRoundLimit", (when policy.after-tool-limit give "true" otherwise give "false" end when)) plus "}"
+end paragraph
+
+public update-auto-continue receives state-root as text, patch as `Value` returns Result of text, text begin paragraph
+    when not (tool-fields-allowed with patch, ["enabled", "maxContinues", "onRoundLimit"]) then
+        give Result.Error holding "Invalid Chat continuation settings."
+    end when
+    value before is read-auto-continue with state-root
+    value enabled is when (object-has with patch, "enabled").unwrap-or with no give (bool-value with (member-of with patch, "enabled"))
+        otherwise give (Result.Ok holding before.enabled) end when
+    value maximum is when (object-has with patch, "maxContinues").unwrap-or with no give (as-i64 with (member-of with patch, "maxContinues"))
+        otherwise give (Result.Ok holding before.maximum) end when
+    value on-limit is when (object-has with patch, "onRoundLimit").unwrap-or with no give (bool-value with (member-of with patch, "onRoundLimit"))
+        otherwise give (Result.Ok holding before.after-tool-limit) end when
+    when enabled.is-error with nothing or maximum.is-error with nothing or on-limit.is-error with nothing then
+        give Result.Error holding "Invalid Chat continuation settings."
+    end when
+    variable allowance is maximum.unwrap with nothing
+    when allowance is less than 0 then set allowance to 0 end when
+    when allowance is greater than 50 then set allowance to 50 end when
+    value policy is build Auto-continue-settings with enabled being (enabled.unwrap with nothing), maximum being allowance,
+        after-tool-limit being (on-limit.unwrap with nothing)
+    value result is auto-continue-state with policy
+    value document is "{" plus (json-field with "version", "1") plus "," plus (json-field with "autoContinue", result) plus "}"
+    when not (save-private-profile-record with state-root, preferences-file, document, file-limit) then
+        give Result.Error holding "Could not save Chat continuation settings."
+    end when
+    give Result.Ok holding result
+end paragraph
+
+stopped-mid-work receives response as text returns boolean begin paragraph
+    value trimmed is nil.std.text::trim with response
+    when trimmed equals "" then give yes end when
+    value lines is nil.std.text::split-lines with trimmed
+    variable fenced is no
+    variable last is ""
+    repeat for index from 0 to (lines.length with nothing)
+        value line is (lines.get with index).unwrap with nothing
+        when nil.std.text::starts-with with line, "```" then set fenced to not fenced end when
+        value clean is nil.std.text::trim with line
+        when clean does not equal "" then set last to clean end when
+    end repeat
+    when fenced then give yes end when
+    when announces.is-error with nothing or addressed.is-error with nothing or trailing-markup.is-error with nothing then give no end when
+    value stripped is (nil.std.text::replace-matches with (trailing-markup.unwrap with nothing), last, "").unwrap-or with last
+    value tail is nil.std.text::to-lower with (nil.std.text::trim with stripped)
+    when tail equals "" or ((nil.std.text::first-match with (addressed.unwrap with nothing), tail).unwrap-or with Option.None).is-some with nothing then give no end when
+    give ((nil.std.text::first-match with (announces.unwrap with nothing), tail).unwrap-or with Option.None).is-some with nothing
+end paragraph
+
+public auto-continue-instruction receives policy as Auto-continue-settings, used as number, completed-tools as number,
+    reason as text, response as text returns text begin paragraph
+    when not policy.enabled or used is at least policy.maximum or completed-tools is less than 1 then give "" end when
+    when reason equals "round-limit" then give when policy.after-tool-limit give limit-instruction otherwise give "" end when end when
+    when (stopped-mid-work with response) then give mid-work-instruction end when
+    give ""
+end paragraph

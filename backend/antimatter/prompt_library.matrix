@@ -1,0 +1,490 @@
+book antimatter.prompt_library
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.io
+read nil.std.text
+read new-uuid from antimatter.identifiers
+read member-of, shape-of from antimatter.preferences
+read read-bounded-state, store-state from antimatter.state
+read byte-at, capture-length, compile-pattern, first-match, full-match, from-byte, replace-matches, substring, to-lower, trim from nil.std.text
+
+constant library-file as text is "prompt-library.json"
+constant maximum-library-bytes as number is 1048576
+constant maximum-prompts as number is 200
+public constant maximum-v55-prompt-library-bytes as number is 8388608
+constant maximum-revision as number is 9007199254740991
+constant initial-library as text is begin text
+    {"version":1,"revision":0,"entries":[]}
+end text
+constant markdown-prefix as text is begin text
+    ^\s*(#{1,6}|[-*+>]|[0-9]+[.)])\s+
+end text
+constant whitespace-runs as text is begin text
+    \s+
+end text
+constant forbidden-bytes as array of number is [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 127
+]
+
+decode-member receives node as `Value`, key as text returns text begin paragraph
+    value found is text-value with (member-of with node, key)
+    when found.is-ok with nothing then give found.unwrap with nothing end when
+    give ""
+end paragraph
+
+array-item receives nodes as `Value`, offset as number returns `Value` begin paragraph
+    give ((array-get with nodes, offset).unwrap with nothing).unwrap with nothing
+end paragraph
+
+normalized-newlines receives input as text returns text begin paragraph
+    value carriage-return is from-byte with 13
+    when not (nil.std.text::contains-literal with input, carriage-return) then give input end when
+    value bound is the length of input
+    value pairs is nil.std.text::replace-literal with input, (carriage-return plus newline), newline, yes, bound
+    when pairs.is-error with nothing then give input end when
+    value singles is nil.std.text::replace-literal with (pairs.unwrap with nothing).content, carriage-return, newline, yes, bound
+    when singles.is-error with nothing then give input end when
+    give (singles.unwrap with nothing).content
+end paragraph
+
+clean-title receives input as text returns text begin paragraph
+    value pattern is (compile-pattern with whitespace-runs).unwrap with nothing
+    value collapsed is replace-matches with pattern, (trim with input), " "
+    when collapsed.is-error with nothing then give nil.std.text::prefix-utf16 with (trim with input), 120 end when
+    give nil.std.text::prefix-utf16 with (collapsed.unwrap with nothing), 120
+end paragraph
+
+prompt-title receives title as text, body as text returns text begin paragraph
+    value explicit-title is clean-title with title
+    when explicit-title does not equal "" then give explicit-title end when
+
+    value prefix is (compile-pattern with markdown-prefix).unwrap with nothing
+    value limit is the length of body
+    variable start is 0
+    repeat while start is less than limit
+        variable next-line is start
+        repeat while next-line is less than limit and (byte-at with body, next-line) does not equal 10
+            set next-line to next-line plus 1
+        end repeat
+        variable line is substring with body, start, (next-line minus start)
+        value match-outcome is first-match with prefix, line
+        when match-outcome.is-ok with nothing then
+            consider match-outcome.unwrap with nothing
+                when Option.Some holding matched then begin block
+                    value taken is (capture-length with matched, 0).unwrap with nothing
+                    set line to substring with line, taken, ((the length of line) minus taken)
+                end block
+                otherwise begin block end block
+            end consider
+        end when
+        value candidate is clean-title with line
+        when candidate does not equal "" then give candidate end when
+        set start to next-line plus 1
+    end repeat
+    give "Untitled prompt"
+end paragraph
+
+clean-body receives node as `Value` returns Result of text, text begin paragraph
+    value decoded is text-value with node
+    when decoded.is-error with nothing then give Result.Error holding "A prompt must be text." end when
+    value body is normalized-newlines with (decoded.unwrap with nothing)
+    value bytes is the length of body
+    when bytes is greater than 65536 then give Result.Error holding "A prompt must be smaller than 64 KiB." end when
+    when (trim with body) equals "" then give Result.Error holding "A prompt needs some text before it can be saved." end when
+    repeat for each octet in forbidden-bytes
+        when nil.std.text::contains-literal with body, (from-byte with octet) then
+            give Result.Error holding "A prompt must be plain text."
+        end when
+    end repeat
+    give Result.Ok holding body
+end paragraph
+
+matches receives pattern as Pattern, candidate as text returns boolean begin paragraph
+    value found is full-match with pattern, candidate
+    give (found.is-ok with nothing) and ((found.unwrap with nothing).is-some with nothing)
+end paragraph
+
+clean-variables receives node as `Value` returns Result of `Value`, text begin paragraph
+    value empty is new-object with nothing
+    when (shape-of with node) equals "null" then give empty end when
+    when (shape-of with node) does not equal "object" then give Result.Error holding "Prompt variables must be named values." end when
+
+    value key-pattern is (compile-pattern with "[A-Za-z][A-Za-z0-9_ .-]{0,60}").unwrap with nothing
+    variable cleaned is empty.unwrap with nothing
+    variable filled is 0
+    repeat for offset from 0 to ((nil.std.nildata::size with node).unwrap with nothing)
+        when filled is at least 64 then give Result.Ok holding cleaned end when
+        value key is ((object-key with node, offset).unwrap with nothing).unwrap with nothing
+        when matches with key-pattern, key then
+            value raw is decode-member with node, key
+            when raw does not equal "" then
+                value shortened is nil.std.text::prefix-utf16 with (normalized-newlines with raw), 2000
+                value encoded is string-value with shortened
+                when encoded.is-error with nothing then give encoded end when
+                value changed is object-set with cleaned, key, (encoded.unwrap with nothing)
+                when changed.is-error with nothing then give changed end when
+                set cleaned to changed.unwrap with nothing
+                set filled to filled plus 1
+            end when
+        end when
+    end repeat
+    give Result.Ok holding cleaned
+end paragraph
+
+read-library receives state-root as text returns Result of `Value`, text begin paragraph
+    value loaded is read-bounded-state with state-root, library-file, initial-library, maximum-library-bytes
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    give decode-library with (loaded.unwrap with nothing)
+end paragraph
+
+decode-library receives contents as text returns Result of `Value`, text begin paragraph
+    value parsed is from-json-bounded with contents, maximum-library-bytes
+    when parsed.is-error with nothing then give parsed end when
+    value document is parsed.unwrap with nothing
+    value version is as-i64 with (member-of with document, "version")
+    value revision is as-i64 with (member-of with document, "revision")
+    value entries is member-of with document, "entries"
+    when version.is-error with nothing or (version.unwrap with nothing) does not equal 1
+        or revision.is-error with nothing or (revision.unwrap with nothing) is less than 0
+        or (revision.unwrap with nothing) is greater than 9007199254740991
+        or (shape-of with entries) does not equal "array"
+        or (nil.std.nildata::size with entries).unwrap with nothing is greater than maximum-prompts then
+        give Result.Error holding "Stored prompt library is invalid."
+    end when
+    give parsed
+end paragraph
+
+public-view receives document as `Value` returns Result of text, text begin paragraph
+    value without-version is object-remove with document, "version"
+    when without-version.is-error with nothing then give Result.Error holding (without-version.unwrap-error with nothing) end when
+    give to-json with (without-version.unwrap with nothing)
+end paragraph
+
+public prompt-library-read receives state-root as text returns Result of text, text begin paragraph
+    value loaded is read-library with state-root
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    give public-view with (loaded.unwrap with nothing)
+end paragraph
+
+revised-library receives document as `Value`, entries as `Value` returns Result of `Value`, text begin paragraph
+    value revision is (as-i64 with (member-of with document, "revision")).unwrap with nothing
+    when revision equals 9007199254740991 then give Result.Error holding "Prompt library revision limit reached." end when
+    value next-revision is (integer-value with ((revision plus 1) becomes text)).unwrap with nothing
+    value with-revision is (object-set with document, "revision", next-revision).unwrap with nothing
+    give object-set with with-revision, "entries", entries
+end paragraph
+
+persist-library receives state-root as text, document as `Value`, entries as `Value` returns Result of text, text begin paragraph
+    value changed is revised-library with document, entries
+    when changed.is-error with nothing then give Result.Error holding (changed.unwrap-error with nothing) end when
+    value next-document is changed.unwrap with nothing
+    value encoded is to-json with next-document
+    when encoded.is-error with nothing then give encoded end when
+    when (the length of (encoded.unwrap with nothing)) is greater than maximum-library-bytes then
+        give Result.Error holding "The saved prompt library holds up to 1 MiB of text."
+    end when
+    value stored is store-state with state-root, library-file, (encoded.unwrap with nothing)
+    when stored.is-error with nothing then give Result.Error holding (stored.unwrap-error with nothing) end when
+    give public-view with next-document
+end paragraph
+
+entry-index receives entries as `Value`, identifier as text returns number begin paragraph
+    repeat for offset from 0 to ((nil.std.nildata::size with entries).unwrap with nothing)
+        when (decode-member with (array-item with entries, offset), "id") equals identifier then give offset end when
+    end repeat
+    give minus 1
+end paragraph
+
+time-member receives entry as `Value`, key as text returns number begin paragraph
+    value decoded is as-i64 with (member-of with entry, key)
+    when decoded.is-ok with nothing then give decoded.unwrap with nothing end when
+    give 0
+end paragraph
+
+create-entry receives identifier as text, title as text, body as text, variables-node as `Value`,
+    created-at as number, updated-at as number returns Result of `Value`, text begin paragraph
+    value empty is (new-object with nothing).unwrap with nothing
+    value with-id is (object-set with empty, "id", ((string-value with identifier).unwrap with nothing)).unwrap with nothing
+    value with-title is (object-set with with-id, "title", ((string-value with title).unwrap with nothing)).unwrap with nothing
+    value with-body is (object-set with with-title, "body", ((string-value with body).unwrap with nothing)).unwrap with nothing
+    value with-vars is object-set with with-body, "variables", variables-node
+    when with-vars.is-error with nothing then give with-vars end when
+    value with-creation is object-set with (with-vars.unwrap with nothing), "createdAt", ((integer-value with (created-at becomes text)).unwrap with nothing)
+    when with-creation.is-error with nothing then give with-creation end when
+    give object-set with (with-creation.unwrap with nothing), "updatedAt", ((integer-value with (updated-at becomes text)).unwrap with nothing)
+end paragraph
+
+install-entry receives entries as `Value`, replacing as number, entry as `Value`,
+    title as text, updated-at as number returns Result of `Value`, text begin paragraph
+    variable next is (new-array with nothing).unwrap with nothing
+    variable inserted is no
+    repeat for offset from 0 to ((nil.std.nildata::size with entries).unwrap with nothing)
+        when offset does not equal replacing then
+            value prior is array-item with entries, offset
+            value prior-time is time-member with prior, "updatedAt"
+            when not inserted and (updated-at is greater than prior-time or
+                (updated-at equals prior-time and (to-lower with title) is less than (to-lower with (decode-member with prior, "title")))) then
+                value added is array-append with next, entry
+                when added.is-error with nothing then give added end when
+                set next to added.unwrap with nothing
+                set inserted to yes
+            end when
+            value retained is array-append with next, prior
+            when retained.is-error with nothing then give retained end when
+            set next to retained.unwrap with nothing
+        end when
+    end repeat
+    when not inserted then give array-append with next, entry end when
+    give Result.Ok holding next
+end paragraph
+
+public prompt-library-save receives state-root as text, input as `Value` returns Result of text, text begin paragraph
+    when (shape-of with input) does not equal "object" then give Result.Error holding "Invalid prompt." end when
+    value cleaned-body is clean-body with (member-of with input, "body")
+    when cleaned-body.is-error with nothing then give cleaned-body end when
+    value body is cleaned-body.unwrap with nothing
+    value title is prompt-title with (decode-member with input, "title"), body
+    value cleaned-variables is clean-variables with (member-of with input, "variables")
+    when cleaned-variables.is-error with nothing then give Result.Error holding (cleaned-variables.unwrap-error with nothing) end when
+    value variables-node is cleaned-variables.unwrap with nothing
+    value loaded is read-library with state-root
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    value document is loaded.unwrap with nothing
+    value entries is member-of with document, "entries"
+    value updated-at is now in milliseconds
+    variable identifier is decode-member with input, "id"
+    variable replacing is minus 1
+    variable created-at is updated-at
+    value editing is (object-has with input, "id").unwrap with nothing
+    when editing then
+        set replacing to entry-index with entries, identifier
+        when replacing is less than 0 then give Result.Error holding "That prompt is no longer in the library." end when
+        value prior is array-item with entries, replacing
+        value old-variables is member-of with prior, "variables"
+        when (decode-member with prior, "title") equals title and (decode-member with prior, "body") equals body
+            and old-variables.encoded equals variables-node.encoded then
+            give public-view with document
+        end when
+        set created-at to time-member with prior, "createdAt"
+    end when
+    when not editing then
+        when (nil.std.nildata::size with entries).unwrap with nothing is at least maximum-prompts then
+            give Result.Error holding "The prompt library holds 200 prompts. Delete one to save another."
+        end when
+        value generated is new-uuid with nothing
+        when generated.is-error with nothing then give generated end when
+        set identifier to generated.unwrap with nothing
+    end when
+    value entry is create-entry with identifier, title, body, variables-node, created-at, updated-at
+    when entry.is-error with nothing then give Result.Error holding (entry.unwrap-error with nothing) end when
+    value updated is install-entry with entries, replacing, (entry.unwrap with nothing), title, updated-at
+    when updated.is-error with nothing then give Result.Error holding (updated.unwrap-error with nothing) end when
+    give persist-library with state-root, document, (updated.unwrap with nothing)
+end paragraph
+
+public prompt-library-remove receives state-root as text, identifier-node as `Value` returns Result of text, text begin paragraph
+    value decoded is text-value with identifier-node
+    when decoded.is-error with nothing then give Result.Error holding "Invalid prompt." end when
+    value identifier is decoded.unwrap with nothing
+    value uuid-form is (compile-pattern with "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}").unwrap with nothing
+    when not (matches with uuid-form, identifier) then give Result.Error holding "Invalid prompt." end when
+
+    value loaded is read-library with state-root
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    value document is loaded.unwrap with nothing
+    value entries is member-of with document, "entries"
+    value offset is entry-index with entries, identifier
+    when offset is less than 0 then give public-view with document end when
+    value shortened is array-remove with entries, offset
+    when shortened.is-error with nothing then give Result.Error holding (shortened.unwrap-error with nothing) end when
+    give persist-library with state-root, document, (shortened.unwrap with nothing)
+end paragraph
+
+public prompt-id-in receives identifiers as array of text, wanted as text returns boolean begin paragraph
+    repeat for each identifier in identifiers
+        when identifier equals wanted then give yes end when
+    end repeat
+    give no
+end paragraph
+
+public Imported-prompt begin record
+    field id as text
+    field title as text
+    field node as `Value`
+end record
+
+public Prompt-import-candidates begin record
+    field prompts as array of Imported-prompt
+    field invalid as number
+end record
+
+public Prompt-import-result begin record
+    field library-json as text
+    field imported as number
+    field already-present as number
+end record
+
+legacy-entry receives row as `Value` returns Option of Imported-prompt begin paragraph
+    value id is decode-member with row, "id"
+    value uuid-form is (compile-pattern with "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}").unwrap with nothing
+    when not (matches with uuid-form, id) then give Option.None end when
+    value title is decode-member with row, "title"
+    value supplied is member-of with row, "body"
+    value body is decode-member with row, "body"
+    when title equals "" or (nil.std.text::utf16-length with title) is greater than 120 or (the length of body) is greater than 65536
+        or (clean-body with supplied).is-error with nothing then give Option.None end when
+    value original is member-of with row, "variables"
+    value variables is clean-variables with original
+    when (shape-of with original) does not equal "object" or variables.is-error with nothing
+        or (variables.unwrap with nothing).encoded does not equal original.encoded then give Option.None end when
+    value created is (as-i64 with (member-of with row, "createdAt")).unwrap-or with -1
+    value updated is (as-i64 with (member-of with row, "updatedAt")).unwrap-or with -1
+    when created is less than 0 or updated is less than 0 or created is greater than maximum-revision or updated is greater than maximum-revision then give Option.None end when
+
+    value built is create-entry with id, title, body, original, created, updated
+    when built.is-error with nothing then give Option.None end when
+    give Option.Some holding (build Imported-prompt with id being id, title being title, node being (built.unwrap with nothing))
+end paragraph
+
+legacy-library-member receives node as `Value`, name as text returns `Value` begin paragraph
+    value empty is (null-value with nothing).unwrap with nothing
+    give ((object-get-bounded with node, name, maximum-v55-prompt-library-bytes).unwrap-or with Option.None).unwrap-or with empty
+end paragraph
+
+public parse-v55-prompt-library receives contents as text returns Result of Prompt-import-candidates, text begin paragraph
+    value decoded is from-json-bounded with contents, maximum-v55-prompt-library-bytes
+    when decoded.is-error with nothing then give Result.Error holding "Choose an Antimatter v55 prompt-library.json file." end when
+    value source is decoded.unwrap with nothing
+    value version is (as-i64 with (legacy-library-member with source, "version")).unwrap-or with 0
+    when version does not equal 1 then give Result.Error holding "Choose a version 1 Antimatter v55 prompt library." end when
+    value loaded is array-items-bounded with (legacy-library-member with source, "entries"), maximum-prompts, maximum-v55-prompt-library-bytes
+    when loaded.is-error with nothing then give Result.Error holding "The v55 prompt library does not contain a readable prompt list." end when
+    value entries is loaded.unwrap with nothing
+    when entries.total-length is greater than maximum-prompts then give Result.Error holding "An Antimatter v55 library holds up to 200 prompts." end when
+    variable prompts as array of Imported-prompt is []
+    variable identifiers as array of text is []
+    variable invalid as number is 0
+    repeat for index from 0 to entries.total-length
+        value checked is legacy-entry with ((entries.get with index).unwrap with nothing)
+        when checked.is-none with nothing then
+            set invalid to invalid plus 1
+            continue repeating
+        end when
+        value found is checked.unwrap with nothing
+        when (prompt-id-in with identifiers, found.id) then
+            set invalid to invalid plus 1
+            continue repeating
+        end when
+        append found to prompts
+        append found.id to identifiers
+    end repeat
+    give Result.Ok holding (build Prompt-import-candidates with prompts being prompts, invalid being invalid)
+end paragraph
+
+public Prompt-import-library begin record
+    field identifiers as array of text
+    field available as number
+end record
+
+prompt-identifiers receives nodes as array of `Value` returns array of text begin paragraph
+    variable identifiers as array of text is []
+    repeat for each row in nodes
+        append (decode-member with row, "id") to identifiers
+    end repeat
+    give identifiers
+end paragraph
+
+library-entries receives document as `Value` returns array of `Value` begin paragraph
+    value selected is (array-items-bounded with (member-of with document, "entries"), maximum-prompts, maximum-library-bytes).unwrap with nothing
+    variable entries as array of `Value` is []
+    repeat for index from 0 to selected.total-length
+        append ((selected.get with index).unwrap with nothing) to entries
+    end repeat
+    give entries
+end paragraph
+
+public read-prompt-import-library receives state-root as text returns Result of Prompt-import-library, text begin paragraph
+    value opened is read-library with state-root
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    value entries is library-entries with (opened.unwrap with nothing)
+    give Result.Ok holding (build Prompt-import-library with identifiers being (prompt-identifiers with entries),
+        available being (maximum-prompts minus (the length of entries)))
+end paragraph
+
+sorted-library-entries receives entries as array of `Value` returns Result of `Value`, text begin paragraph
+    variable keys as array of text is []
+    repeat for each row in entries
+        value updated is time-member with row, "updatedAt"
+        !!! Ascending fixed-width inverse timestamps preserve newest-first order.
+        value age-key is nil.std.text::pad-left-char with ((maximum-revision minus updated) becomes text), 16, "0"
+        append (age-key plus (to-lower with (decode-member with row, "title"))) to keys
+    end repeat
+    variable ordered as array of text is []
+    repeat for each index in (stable-sort-indices-text with keys, no)
+        append (entries at index).encoded to ordered
+    end repeat
+    value encoded is "[" plus (nil.std.text::join with (nil.std.collections::vec-from with ordered), ",") plus "]"
+    when (the length of encoded) is greater than maximum-library-bytes then
+        give Result.Error holding "Choose fewer prompts. This library holds up to 1 MiB."
+    end when
+    give from-json-bounded with encoded, maximum-library-bytes
+end paragraph
+
+public append-v55-prompts receives state-root as text, picked as array of Imported-prompt returns Result of Prompt-import-result, text begin paragraph
+    value stale is "The prompt library changed or could not be written. Reopen the import to check which prompts are saved."
+    value folder is nil.std.io::inspect-rooted-directory with state-root
+    when folder.is-error with nothing then give Result.Error holding stale end when
+    value root is folder.unwrap with nothing
+    value kind is nil.std.io::probe-verified-rooted-path with root.path, root.identity, library-file
+    when kind.is-error with nothing then give Result.Error holding stale end when
+    value missing is (kind.unwrap with nothing) equals "missing"
+    variable revision as text is ""
+    variable sha as text is ""
+    variable contents as text is initial-library
+    when missing then
+        value captured is nil.std.io::capture-owned-rooted-missing-revision with root.path, root.identity, library-file
+        when captured.is-error with nothing then give Result.Error holding stale end when
+        set revision to captured.unwrap with nothing
+    otherwise
+        value private-file is (nil.std.io::is-private-regular-file with (root.path plus "/" plus library-file)).unwrap-or with no
+        when not private-file then give Result.Error holding stale end when
+        value prior is nil.std.io::read-versioned-rooted-snapshot with root.path, root.identity, library-file, maximum-library-bytes
+        when prior.is-error with nothing then give Result.Error holding stale end when
+        value file is prior.unwrap with nothing
+        set revision to file.revision
+        set sha to file.sha256
+        set contents to nil.std.text::from-bytes with file.content
+    end when
+    value opened is decode-library with contents
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    value document is opened.unwrap with nothing
+    variable rows is library-entries with document
+    variable identifiers is prompt-identifiers with rows
+    variable imported as number is 0
+    repeat for each selected in picked
+        when (prompt-id-in with identifiers, selected.id) then continue repeating end when
+        append selected.id to identifiers
+        append selected.node to rows
+        set imported to imported plus 1
+    end repeat
+    variable next-document is document
+    when imported is greater than 0 then
+        when (the length of rows) is greater than maximum-prompts then give Result.Error holding "Choose fewer prompts. This library holds up to 200 prompts." end when
+        value ordered is sorted-library-entries with rows
+        when ordered.is-error with nothing then give Result.Error holding (ordered.unwrap-error with nothing) end when
+        value revised is revised-library with document, (ordered.unwrap with nothing)
+        when revised.is-error with nothing then give Result.Error holding (revised.unwrap-error with nothing) end when
+        set next-document to revised.unwrap with nothing
+        value encoded is to-json-bounded with next-document, maximum-library-bytes
+        when encoded.is-error with nothing then give Result.Error holding "Choose fewer prompts. This library holds up to 1 MiB." end when
+        value bytes is nil.std.text::to-bytes with (encoded.unwrap with nothing)
+        value stored is when missing give (nil.std.io::create-versioned-owned-rooted-file with root.path, root.identity, library-file, revision, bytes, maximum-library-bytes)
+            otherwise give (nil.std.io::replace-versioned-owned-rooted-file with root.path, root.identity, library-file, sha, revision, bytes, maximum-library-bytes) end when
+        when stored.is-error with nothing then give Result.Error holding stale end when
+    end when
+    value projection is public-view with next-document
+    when projection.is-error with nothing then give Result.Error holding (projection.unwrap-error with nothing) end when
+    give Result.Ok holding (build Prompt-import-result with library-json being (projection.unwrap with nothing), imported being imported,
+        already-present being ((the length of picked) minus imported))
+end paragraph

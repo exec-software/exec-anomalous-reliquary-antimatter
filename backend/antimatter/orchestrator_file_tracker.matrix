@@ -1,0 +1,214 @@
+book antimatter.orchestrator_file_tracker
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read nil.std.math
+read nil.std.text
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+
+public constant file-tracker-byte-limit as number is 1048576
+constant issue-limit as number is 1024
+constant unknown-created as number is 8640000000000001
+constant unknown-priority as override double is 9007199254740992.0
+
+public File-tracker-issue begin record
+    field id as text
+    field identifier as text
+    field title as text
+    field state as text
+    field priority as override double
+    field created as number
+    field prompt-issue as `Value`
+end record
+
+public File-tracker-plan begin record
+    field candidates as array of File-tracker-issue
+    field blocked as array of File-tracker-issue
+    field terminal as array of File-tracker-issue
+    field skipped as number
+end record
+
+row-text receives node as `Value`, key as text, maximum as number returns text begin paragraph
+    value value-text is nil.std.text::trim with ((text-value with (member-of with node, key)).unwrap-or with "")
+    give when (the length of value-text) is at most maximum give value-text otherwise give "" end when
+end paragraph
+
+aliased-field receives node as `Value`, preferred as text, legacy as text returns `Value` begin paragraph
+    value found is member-of with node, preferred
+    give when (shape-of with found) equals "null" give (member-of with node, legacy) otherwise give found end when
+end paragraph
+
+public normalize-state receives label as text returns text begin paragraph
+    give nil.std.text::to_lower with (nil.std.text::trim with label)
+end paragraph
+
+public state-listed receives state as text, states as array of text returns boolean begin paragraph
+    repeat for each label in states
+        when state equals (normalize-state with label) then give yes end when
+    end repeat
+    give no
+end paragraph
+
+blocked-todo receives row as `Value`, terminal as array of text returns boolean begin paragraph
+    value blockers is aliased-field with row, "blockedBy", "blocked_by"
+    when (shape-of with blockers) does not equal "array" then give no end when
+    value entries is array-items-bounded with blockers, 1024, file-tracker-byte-limit
+    when entries.is-error with nothing then give yes end when
+    value opened is entries.unwrap with nothing
+    when opened.total-length is greater than 1024 then give yes end when
+    repeat for index from 0 to opened.total-length
+        value entry is (opened.get with index).unwrap with nothing
+        value state is normalize-state with (row-text with entry, "state", 96)
+        when state equals "" or not (state-listed with state, terminal) then give yes end when
+    end repeat
+    give no
+end paragraph
+
+issue-priority receives row as `Value` returns override double begin paragraph
+    value raw is (numeric-text with (member-of with row, "priority")).unwrap-or with ""
+    value parsed is (Convert.try_to_f64 with raw).unwrap-or with unknown-priority
+    give when parsed is greater than (0.0 minus unknown-priority) and parsed is less than unknown-priority and
+        parsed equals (nil.std.math::floor with parsed) give parsed otherwise give unknown-priority end when
+end paragraph
+
+issue-created receives row as `Value` returns number begin paragraph
+    value raw is (text-value with (aliased-field with row, "createdAt", "created_at")).unwrap-or with ""
+    give (nil.std.datetime::parse_iso8601_timestamp with raw).unwrap-or with unknown-created
+end paragraph
+
+sort-issues receives issues as array of File-tracker-issue returns array of File-tracker-issue begin paragraph
+    variable labels as array of text is []
+    repeat for each row in issues
+        append (nil.std.text::to_lower with row.identifier) to labels
+    end repeat
+    value label-order is stable-sort-indices-text with labels, no
+    variable timestamps as array of override double is []
+    repeat for each index in label-order
+        append ((issues at index).created becomes override double) to timestamps
+    end repeat
+    value time-order is stable-sort-indices-f64 with timestamps, no
+    variable priorities as array of override double is []
+    repeat for each index in time-order
+        append (issues at (label-order at index)).priority to priorities
+    end repeat
+    value priority-order is stable-sort-indices-f64 with priorities, no
+    variable sorted as array of File-tracker-issue is []
+    repeat for each index in priority-order
+        append (issues at (label-order at (time-order at index))) to sorted
+    end repeat
+    give sorted
+end paragraph
+
+nullable-prompt-field receives node as `Value` returns text begin paragraph
+    value raw is nil.std.text::trim with ((text-value with node).unwrap-or with "")
+    give when raw equals "" give "null" otherwise give (json-text with raw) end when
+end paragraph
+
+prompt-timestamp receives row as `Value`, key as text, fallback as text returns text begin paragraph
+    value raw is (text-value with (aliased-field with row, key, fallback)).unwrap-or with ""
+    value moment is nil.std.datetime::parse-iso8601-timestamp with raw
+    give when moment.is-ok with nothing give ((moment.unwrap with nothing) becomes text) otherwise give "null" end when
+end paragraph
+
+prompt-labels receives document as `Value` returns text begin paragraph
+    value parsed is array-items-bounded with document, 1024, file-tracker-byte-limit
+    when parsed.is-error with nothing then give "[]" end when
+    value entries is parsed.unwrap with nothing
+    variable encoded as array of text is []
+    repeat for index from 0 to (entries.length with nothing)
+        value label is text-value with ((entries.get with index).unwrap with nothing)
+        when label.is-ok with nothing then append (json-text with (nil.std.text::lowercase-unicode with (label.unwrap with nothing))) to encoded end when
+    end repeat
+    give "[" plus (nil.std.text::join with (nil.std.collections::vec-from with encoded), ",") plus "]"
+end paragraph
+
+prompt-blockers receives document as `Value` returns text begin paragraph
+    value parsed is array-items-bounded with document, 1024, file-tracker-byte-limit
+    when parsed.is-error with nothing then give "[]" end when
+    value entries is parsed.unwrap with nothing
+    variable encoded as array of text is []
+    repeat for index from 0 to (entries.length with nothing)
+        value blocker is (entries.get with index).unwrap with nothing
+        append ("{" plus (json-field with "id", (nullable-prompt-field with (member-of with blocker, "id"))) plus "," plus
+            (json-field with "identifier", (nullable-prompt-field with (member-of with blocker, "identifier"))) plus "," plus
+            (json-field with "state", (nullable-prompt-field with (member-of with blocker, "state"))) plus "}") to encoded
+    end repeat
+    give "[" plus (nil.std.text::join with (nil.std.collections::vec-from with encoded), ",") plus "]"
+end paragraph
+
+public project-tracker-issue receives row as `Value`, id as text, identifier as text, title as text, label as text, priority as override double
+    returns Result of `Value`, text begin paragraph
+    value priority-json is when priority equals unknown-priority give "null" otherwise give ((priority becomes number) becomes text) end when
+    value encoded is "{" plus (json-field with "id", (json-text with id)) plus "," plus
+        (json-field with "identifier", (json-text with identifier)) plus "," plus
+        (json-field with "title", (json-text with title)) plus "," plus
+        (json-field with "description", (nullable-prompt-field with (member-of with row, "description"))) plus "," plus
+        (json-field with "priority", priority-json) plus "," plus (json-field with "state", (json-text with label)) plus "," plus
+        (json-field with "branchName", (nullable-prompt-field with (aliased-field with row, "branchName", "branch_name"))) plus "," plus
+        (json-field with "url", (nullable-prompt-field with (member-of with row, "url"))) plus "," plus
+        (json-field with "labels", (prompt-labels with (member-of with row, "labels"))) plus "," plus
+        (json-field with "blockedBy", (prompt-blockers with (aliased-field with row, "blockedBy", "blocked_by"))) plus "," plus
+        (json-field with "createdAt", (prompt-timestamp with row, "createdAt", "created_at")) plus "," plus
+        (json-field with "updatedAt", (prompt-timestamp with row, "updatedAt", "updated_at")) plus "}"
+    give from-json-bounded with encoded, file-tracker-byte-limit
+end paragraph
+
+public tracker-issue receives row as `Value`, label as text returns Option of File-tracker-issue begin paragraph
+    value id is row-text with row, "id", 160
+    value identifier is row-text with row, "identifier", 160
+    value title is row-text with row, "title", 512
+    value state is nil.std.text::trim with label
+    when id equals "" or identifier equals "" or title equals "" or state equals "" or (the length of state) is greater than 96 then
+        give Option.None
+    end when
+    value priority is issue-priority with row
+    value projected is project-tracker-issue with row, id, identifier, title, state, priority
+    when projected.is-error with nothing then give Option.None end when
+    give Option.Some holding (build File-tracker-issue with id being id, identifier being identifier, title being title, state being state,
+        priority being priority, created being (issue-created with row), prompt-issue being (projected.unwrap with nothing))
+end paragraph
+
+public finish-tracker-plan receives accepted as array of File-tracker-issue, blocked as array of File-tracker-issue, skipped as number
+    returns File-tracker-plan begin paragraph
+    give build File-tracker-plan with candidates being (sort-issues with accepted), blocked being (sort-issues with blocked), terminal being [], skipped being skipped
+end paragraph
+
+public plan-file-tracker receives source as text, active as array of text, terminal as array of text
+    returns Result of File-tracker-plan, text begin paragraph
+    value parsed is from-json-bounded with source, file-tracker-byte-limit
+    when parsed.is-error with nothing then give Result.Error holding "The local issue file must be valid UTF-8 JSON within 1 MiB." end when
+    value document is parsed.unwrap with nothing
+    value rows is when (shape-of with document) equals "array" give document otherwise give (member-of with document, "issues") end when
+    when (shape-of with rows) does not equal "array" then give Result.Error holding "The issue file must hold an array or an object with an issues array." end when
+    value opened is array-items-bounded with rows, issue-limit, file-tracker-byte-limit
+    when opened.is-error with nothing then give Result.Error holding "Could not read the local issue array." end when
+    value entries is opened.unwrap with nothing
+    when entries.total-length is greater than issue-limit then give Result.Error holding "The local issue file can hold up to 1,024 issues." end when
+    variable accepted as array of File-tracker-issue is []
+    variable blocked as array of File-tracker-issue is []
+    variable resolved as array of File-tracker-issue is []
+    variable skipped as number is 0
+    repeat for index from 0 to entries.total-length
+        value row is (entries.get with index).unwrap with nothing
+        value state is row-text with row, "state", 96
+        value normalized is tracker-issue with row, state
+        when normalized.is-none with nothing then
+            set skipped to skipped plus 1
+            continue repeating
+        end when
+        value key is normalize-state with state
+        value issue is normalized.unwrap with nothing
+        when state-listed with key, terminal then
+            append issue to resolved
+            continue repeating
+        end when
+        when not (state-listed with key, active) then continue repeating end when
+        value held is key equals "todo" and (blocked-todo with row, terminal)
+        when held then append issue to blocked otherwise append issue to accepted end when
+    end repeat
+    value plan is finish-tracker-plan with accepted, blocked, skipped
+    set plan.terminal to resolved
+    give Result.Ok holding plan
+end paragraph

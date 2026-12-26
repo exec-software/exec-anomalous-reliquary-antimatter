@@ -1,0 +1,149 @@
+book antimatter.notification_sound
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.io.file
+read nil.std.io.path
+read RootedDirectory from nil.std.io
+read everything from nil.std.text
+read member-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+
+constant maximum-bytes as number is 2097152
+constant sound-prefix as text is "notification-sound-"
+
+public Sound-copy begin record
+    field path as text
+    field name as text
+    field mime as text
+    field bytes as number
+end record
+
+public Sound-adoption begin record
+    field sound as Sound-copy
+    field directory as RootedDirectory
+    field created as boolean
+end record
+
+public Sound-audio begin record
+    field mime as text
+    field data as text
+end record
+
+public empty-sound returns Sound-copy begin paragraph
+    give build Sound-copy with path being "", name being "", mime being "", bytes being 0
+end paragraph
+
+mime-extension receives mime as text returns text begin paragraph
+    consider mime
+        when "audio/wav" then give "wav"
+        when "audio/mpeg" then give "mp3"
+        when "audio/ogg" then give "ogg"
+        when "audio/flac" then give "flac"
+        when "audio/mp4" then give "m4a"
+        otherwise give ""
+    end consider
+end paragraph
+
+detected-mime receives source as text returns text begin paragraph
+    when (starts-with with source, "RIFF") and (substring with source, 8, 4) equals "WAVE" then give "audio/wav" end when
+    when starts-with with source, "fLaC" then give "audio/flac" end when
+    when starts-with with source, "OggS" then give "audio/ogg" end when
+    when starts-with with source, "ID3" then give "audio/mpeg" end when
+    when (the length of source) is at least 2 then
+        value next is byte-at with source, 1
+        when (byte-at with source, 0) equals 255 and (next bitwise and 224) equals 224
+            and (next bitwise and 24) does not equal 8 and (next bitwise and 6) does not equal 0 then
+            give "audio/mpeg"
+        end when
+    end when
+    when (substring with source, 4, 4) equals "ftyp" then
+        value brand is substring with source, 8, 4
+        when (starts-with with brand, "M4A") or brand equals "mp42" or brand equals "isom" then give "audio/mp4" end when
+    end when
+    give ""
+end paragraph
+
+public sound-record-json receives sound as Sound-copy returns text begin paragraph
+    when sound.path equals "" then give "null" end when
+    give "{" plus (json-field with "path", (json-text with sound.path)) plus ","
+        plus (json-field with "name", (json-text with sound.name)) plus ","
+        plus (json-field with "mime", (json-text with sound.mime)) plus ","
+        plus (json-field with "bytes", (sound.bytes becomes text)) plus "}"
+end paragraph
+
+public stored-notification-sound receives input as `Value` returns Sound-copy begin paragraph
+    value path is (text-value with (member-of with input, "path")).unwrap-or with ""
+    value name is (text-value with (member-of with input, "name")).unwrap-or with ""
+    value mime is (text-value with (member-of with input, "mime")).unwrap-or with ""
+    value bytes is (as-i64 with (member-of with input, "bytes")).unwrap-or with 0
+    value suffix is mime-extension with mime
+    when suffix equals "" or bytes is less than 1 or bytes is greater than maximum-bytes or name equals ""
+        or (nil.std.text::prefix_utf16 with name, 120) does not equal name then give empty-sound with nothing end when
+    value pattern is compile-pattern with (sound-prefix plus "[a-f0-9]{64}[.]" plus suffix)
+    value matched is full-match with (pattern.unwrap with nothing), path
+    when matched.is-error with nothing or (matched.unwrap with nothing).is-none with nothing then give empty-sound with nothing end when
+    give build Sound-copy with path being path, name being name, mime being mime, bytes being bytes
+end paragraph
+
+public adopt-notification-sound receives state-root as text, chosen as text returns Result of Sound-adoption, text begin paragraph
+    when not (starts-with with chosen, "/") or (the length of chosen) is greater than 4096 then
+        give Result.Error holding "Choose a local notification sound file."
+    end when
+    value parent is nil.std.io::dirname with chosen
+    value folder is nil.std.io::inspect_rooted_directory with parent
+    when folder.is-error with nothing or (folder.unwrap with nothing).path does not equal parent then
+        give Result.Error holding "The chosen sound folder changed before the file could be read."
+    end when
+    value selected-root is folder.unwrap with nothing
+    value filename is nil.std.io::basename with chosen
+    value readout is nil.std.io::read_verified_rooted_snapshot with selected-root.path, selected-root.identity, filename, maximum-bytes
+    when readout.is-error with nothing then give Result.Error holding "Choose a regular local audio file of at most 2 MiB." end when
+    value snapshot is readout.unwrap with nothing
+    value content is from-bytes with snapshot.content
+    value mime is detected-mime with (substring with content, 0, 16)
+    when mime equals "" then give Result.Error holding "That file is not a WAV, MP3, Ogg, FLAC or M4A sound." end when
+    value suffix is mime-extension with mime
+    value destination is sound-prefix plus snapshot.sha256 plus "." plus suffix
+    value state is nil.std.io::inspect_rooted_directory with state-root
+    when state.is-error with nothing then give Result.Error holding "The private notification sound store is unavailable." end when
+    value directory is state.unwrap with nothing
+    value existing is nil.std.io::probe_verified_rooted_path with directory.path, directory.identity, destination
+    when existing.is-error with nothing then give Result.Error holding "The private notification sound store changed." end when
+    variable created as boolean is no
+    when (existing.unwrap with nothing) equals "missing" then
+        value written is nil.std.io::create_verified_rooted_file with directory.path, directory.identity, destination, snapshot.content, no
+        when written.is-error with nothing then give Result.Error holding (written.unwrap-error with nothing) end when
+        set created to yes
+    otherwise
+        value existing-sound is nil.std.io::read_verified_rooted_snapshot with directory.path, directory.identity, destination, maximum-bytes
+        when existing-sound.is-error with nothing or (existing-sound.unwrap with nothing).sha256 does not equal snapshot.sha256
+            or not ((nil.std.io::is_private_regular_file with (state-root plus "/" plus destination)).unwrap-or with no) then
+            give Result.Error holding "The private notification sound store changed."
+        end when
+    end when
+    value name is nil.std.text::prefix_utf16 with (trim with filename), 120
+    value sound is build Sound-copy with path being destination, name being (when name equals "" give ("sound." plus suffix) otherwise give name end when),
+        mime being mime, bytes being (the length of content)
+    give Result.Ok holding (build Sound-adoption with sound being sound, directory being directory, created being created)
+end paragraph
+
+public load-sound-audio receives state-root as text, sound as Sound-copy returns Option of Sound-audio begin paragraph
+    when sound.path equals "" then give Option.None end when
+    value folder is nil.std.io::inspect_rooted_directory with state-root
+    when folder.is-error with nothing then give Option.None end when
+    value directory is folder.unwrap with nothing
+    when not ((nil.std.io::is_private_regular_file with (state-root plus "/" plus sound.path)).unwrap-or with no) then give Option.None end when
+    value checked is nil.std.io::read_verified_rooted_snapshot with directory.path, directory.identity, sound.path, maximum-bytes
+    when checked.is-error with nothing then give Option.None end when
+    value captured is checked.unwrap with nothing
+    value data is from-bytes with captured.content
+    when (the length of data) does not equal sound.bytes or
+        sound.path does not equal (sound-prefix plus captured.sha256 plus "." plus (mime-extension with sound.mime))
+        or (detected-mime with (substring with data, 0, 16)) does not equal sound.mime then give Option.None end when
+    give Option.Some holding (build Sound-audio with mime being sound.mime, data being data)
+end paragraph
+
+public retire-notification-sound receives directory as RootedDirectory, sound as Sound-copy returns nothing begin paragraph
+    when sound.path does not equal "" then evaluate nil.std.io::remove_verified_rooted_entry with directory.path, directory.identity, sound.path end when
+end paragraph

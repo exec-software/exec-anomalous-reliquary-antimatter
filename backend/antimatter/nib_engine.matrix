@@ -1,0 +1,505 @@
+book antimatter.nib_engine
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read everything from nil.std.text
+read nil.std.datetime
+read nil.std.io.file
+read nil.std.process.process
+read member-of, shape-of, tool-fields-allowed from antimatter.preferences
+read json-field, json-text, bounded-text from antimatter.projects
+read new-uuid from antimatter.identifiers
+read Confirmed-root, relative-to-root from antimatter.workspace
+read everything from antimatter.nib_engine_manifest
+
+constant max-lines as number is 2000
+constant max-log as number is 262144
+
+Nib-rule begin record
+    field compiled as Pattern
+    field warning as boolean
+    field base as text
+    field file-index as number
+    field line-index as number
+    field column-index as number
+    field message-index as number
+end record
+
+Nib-run begin record
+    field id as text
+    field owner as Confirmed-root
+    field target as text
+    field what as text
+    field gate as boolean
+    field label as text
+    field phase as text
+    field started as number
+    field finished as number
+    field code as number
+    field error as text
+    field handle as number
+    field stopping as boolean
+    field cursor as number
+    field pending as text
+    field lines as array of text
+    field first as number
+    field count as number
+    field bytes as number
+    field truncated as boolean
+    field rules as array of Nib-rule
+    field diagnostics as array of text
+    field diagnostic-bytes as number
+    field warnings as number
+    field errors as number
+end record
+
+public Nib-engine begin record
+    field runs as array of Nib-run
+    field selection as text
+    field selected-root as text
+end record
+
+public make-nib-engine returns Nib-engine begin paragraph
+    give build Nib-engine with runs being [], selection being "", selected-root being ""
+end paragraph
+
+public nib-engine-active receives engine as Nib-engine returns boolean begin paragraph
+    give (the length of engine.runs) is greater than 0 and (engine.runs at 0).handle does not equal 0
+end paragraph
+
+owns-run receives workspace as Confirmed-root, job as Nib-run returns boolean begin paragraph
+    give workspace.root equals job.owner.root and workspace.identity equals job.owner.identity
+end paragraph
+
+rules-for receives document as `Value` returns Result of array of Nib-rule, text begin paragraph
+    variable rules as array of Nib-rule is []
+    repeat for each entry in (nib-rows with document, "diagnostics", 32)
+        value source is nib-text with entry, "pattern"
+        when (the length of source) is greater than 512 then give Result.Error holding "Nib diagnostic pattern exceeds 512 bytes." end when
+        !!! NIL byte patterns have no zero-width word boundary. The v1 warning
+        !!! suffix ends a literal word and captures the rest of that same line.
+        !!! Consume the separator as part of the suffix without adding captures.
+        variable compiled is compile-pattern with source
+        when compiled.is-error with nothing then
+            value slash is from-byte with 92
+            value compatible is replace with source, (slash plus "b.*"), ("(?:" plus slash plus "W.*|$)")
+            when compatible does not equal source then set compiled to compile-pattern with compatible end when
+        end when
+        when compiled.is-error with nothing then give Result.Error holding ("Invalid Nib diagnostic pattern: " plus (compiled.unwrap-error with nothing)) end when
+        append (build Nib-rule with compiled being (compiled.unwrap with nothing), warning being ((nib-text with entry, "severity") equals "warning"),
+            base being (nib-path with (nib-text with entry, "base")), file-index being (nib-number with entry, "file", 0),
+            line-index being (nib-number with entry, "line", 0), column-index being (nib-number with entry, "column", 0),
+            message-index being (nib-number with entry, "message", 0)) to rules
+    end repeat
+    give Result.Ok holding rules
+end paragraph
+
+capture receives found as PatternMatch, index as number returns text begin paragraph
+    when index is less than 1 or index is greater than 512 then give "" end when
+    give (capture-index with found, index).unwrap-or with ""
+end paragraph
+
+location-number receives found as PatternMatch, index as number returns text begin paragraph
+    value position is (Convert.try-to-i64 with (capture with found, index)).unwrap-or with -1
+    give when position is less than 0 give "null" otherwise give (position becomes text) end when
+end paragraph
+
+diagnose receives job as Nib-run, line as text begin paragraph
+    when (the length of line) is greater than 2000 or (the length of job.diagnostics) is at least 500 or job.diagnostic-bytes is at least 131072 then give nothing end when
+    repeat for each rule in job.rules
+        value matched is first-match with rule.compiled, line
+        when matched.is-error with nothing or (matched.unwrap with nothing).is-none with nothing then continue repeating end when
+        value found is (matched.unwrap with nothing).unwrap with nothing
+        value file is capture with found, rule.file-index
+        value path is when file equals "" give "" otherwise give (nib-join with rule.base, file) end when
+        value message is capture with found, rule.message-index
+        value severity is when rule.warning give "warning" otherwise give "error" end when
+        value row is "{" plus (json-field with "severity", (json-text with severity)) plus "," plus (json-field with "file", (nib-nullable with path))
+            plus "," plus (json-field with "line", (location-number with found, rule.line-index))
+            plus "," plus (json-field with "column", (location-number with found, rule.column-index))
+            plus "," plus (json-field with "message", (json-text with (bounded-text with (when message equals "" give line otherwise give message end when), 1000)))
+            plus "," plus (json-field with "raw", (json-text with line)) plus "}"
+        append row to job.diagnostics
+        set job.diagnostic-bytes to job.diagnostic-bytes plus (the length of row)
+        when rule.warning then set job.warnings to job.warnings plus 1 otherwise set job.errors to job.errors plus 1 end when
+        give nothing
+    end repeat
+end paragraph
+
+!!! A bounded ring keeps both the line limit and the serialized bridge budget.
+take-line receives job as Nib-run, line as text begin paragraph
+    evaluate diagnose with job, line
+    value bounded is bounded-text with line, 2000
+    when bounded does not equal line then set job.truncated to yes end when
+    value encoded is json-text with bounded
+    value width is the length of encoded
+    repeat while job.count is greater than 0 and (job.count is at least max-lines or job.bytes plus width is greater than max-log)
+        set job.bytes to job.bytes minus (the length of (job.lines at job.first))
+        set job.first to (job.first plus 1) remainder max-lines
+        set job.count to job.count minus 1
+        set job.truncated to yes
+    end repeat
+    value index is (job.first plus job.count) remainder max-lines
+    when index equals (the length of job.lines) then append encoded to job.lines
+    otherwise set job.lines at index to encoded end when
+    set job.count to job.count plus 1
+    set job.bytes to job.bytes plus width
+end paragraph
+
+take-output receives job as Nib-run, chunk as text begin paragraph
+    variable pending is job.pending plus chunk
+    variable pos is index-of with pending, newline
+    repeat while pos is at least 0
+        value end-index is when pos is greater than 0 and (byte-at with pending, (pos minus 1)) equals 13 give (pos minus 1) otherwise give pos end when
+        evaluate take-line with job, (substring with pending, 0, end-index)
+        set pending to substring with pending, (pos plus 1), ((the length of pending) minus pos minus 1)
+        set pos to index-of with pending, newline
+    end repeat
+    when (the length of pending) is greater than 16000 then
+        evaluate take-line with job, pending
+        set pending to ""
+    end when
+    set job.pending to pending
+end paragraph
+
+public stop-nib-engine receives engine as Nib-engine begin paragraph
+    when nib-engine-active with engine then
+        value job is engine.runs at 0
+        set job.stopping to yes
+        evaluate nil.std.process::cancel with job.handle
+    end when
+end paragraph
+
+public advance-nib-engine receives engine as Nib-engine begin paragraph
+    when not (nib-engine-active with engine) then give nothing end when
+    value job is engine.runs at 0
+    when job.gate and not job.stopping and (now in milliseconds) minus job.started is at least 15000 then
+        set job.error to "The version gate did not finish within 15 seconds."
+        evaluate stop-nib-engine with engine
+    end when
+    value readout is nil.std.process::read-background with job.handle, job.cursor, 16384
+    when readout.is-error with nothing then
+        set job.error to "Could not collect Nib command output."
+        evaluate nil.std.process::cancel with job.handle
+    otherwise
+        value chunk is readout.unwrap with nothing
+        when job.cursor does not equal chunk.start then set job.truncated to yes set job.pending to "" end when
+        set job.cursor to chunk.next
+        when chunk.data does not equal "" then evaluate take-output with job, chunk.data end when
+        when not chunk.finished or not chunk.drained then give nothing end when
+    end when
+    value status is nil.std.process::poll with job.handle
+    when status.is-ok with nothing and (status.unwrap with nothing).is-none with nothing then give nothing end when
+    when job.pending does not equal "" then evaluate take-line with job, job.pending set job.pending to "" end when
+    set job.handle to 0
+    set job.finished to now in milliseconds
+    set job.phase to "failed"
+    when status.is-ok with nothing then
+        value exit is (status.unwrap with nothing).unwrap with nothing
+        set job.code to when exit.signal equals 0 give (exit.exit-code becomes number) otherwise give (128 plus (exit.signal becomes number)) end when
+        when job.stopping or exit.cancelled then set job.phase to "cancelled"
+        otherwise when job.code equals 0 and job.error equals "" then set job.phase to "done"
+        otherwise when job.error equals "" then set job.error to "Exited with code " plus (job.code becomes text) plus "." end when
+    otherwise
+        set job.error to "The Nib command could not be reaped."
+    end when
+end paragraph
+
+run-lines receives job as Nib-run, offset as number, ending as number returns text begin paragraph
+    variable rows as array of text is []
+    repeat for index from offset to ending
+        append (job.lines at ((job.first plus index) remainder max-lines)) to rows
+    end repeat
+    give nib-array with rows
+end paragraph
+
+run-summary receives job as Nib-run, detailed as boolean returns text begin paragraph
+    value ended is job.handle equals 0
+    value finish is when ended give (json-text with (nib-time with job.finished)) otherwise give "null" end when
+    value code is when ended give (job.code becomes text) otherwise give "null" end when
+    variable payload is "{" plus (json-field with "id", (json-text with job.id))
+        plus "," plus (json-field with "targetId", (json-text with job.target))
+        plus "," plus (json-field with "what", (json-text with job.what))
+        plus "," plus (json-field with "label", (json-text with job.label))
+        plus "," plus (json-field with "phase", (json-text with job.phase))
+        plus "," plus (json-field with "startedAt", (json-text with (nib-time with job.started)))
+        plus "," plus (json-field with "finishedAt", finish)
+        plus "," plus (json-field with "exitCode", code)
+        plus "," plus (json-field with "error", (nib-nullable with job.error))
+        plus "," plus (json-field with "errors", (job.errors becomes text))
+        plus "," plus (json-field with "warnings", (job.warnings becomes text))
+        plus "," plus (json-field with "outputLines", (job.count becomes text))
+        plus "," plus (json-field with "outputTruncated", (when job.truncated give "true" otherwise give "false" end when))
+    when detailed then
+        set payload to payload plus "," plus (json-field with "diagnostics", (nib-array with job.diagnostics))
+            plus "," plus (json-field with "output", (run-lines with job, 0, job.count))
+    end when
+    give payload plus "}"
+end paragraph
+
+pipeline-state receives engine as Nib-engine, workspace as Confirmed-root, display as boolean returns text begin paragraph
+    variable active is "null"
+    variable recent as array of text is []
+    repeat for each job in engine.runs
+        when not (owns-run with workspace, job) then continue repeating end when
+        when job.handle does not equal 0 then
+            set active to run-summary with job, display
+        otherwise when (the length of recent) is less than 10 then
+            append (run-summary with job, no) to recent
+        end when
+    end repeat
+    value blocked is when nib-engine-active with engine give (json-text with "A Nib job is running. Let it finish or cancel it before starting another.") otherwise give "null" end when
+    give "{" plus (json-field with "active", active) plus "," plus (json-field with "recent", (nib-array with recent))
+        plus "," plus (json-field with "blocked", blocked) plus "}"
+end paragraph
+
+option-arguments receives declaration as `Value`, input as `Value` returns Result of array of text, text begin paragraph
+    variable environment as array of text is []
+    value options is member-of with input, "options"
+    repeat for each item in (nib-rows with declaration, "options", 8)
+        value name is nib-text with item, "name"
+        when name equals "" or (the length of name) is greater than 32 then give Result.Error holding "Invalid build option name." end when
+        repeat for index from 0 to (the length of name)
+            value octet is byte-at with name, index
+            when not ((octet is at least 65 and octet is at most 90) or (index is greater than 0 and
+                ((octet is at least 48 and octet is at most 57) or octet equals 95))) then give Result.Error holding "Invalid build option name." end when
+        end repeat
+        value minimum is nib-number with item, "minimum", 1
+        value maximum is nib-number with item, "maximum", 16
+        value fallback is nib-number with item, "value", minimum
+        value setting is nib-number with options, name, fallback
+        when minimum is less than 0 or maximum is greater than 1024 or maximum is less than minimum
+           or fallback is less than minimum or fallback is greater than maximum
+           or setting is less than minimum or setting is greater than maximum then
+            give Result.Error holding (name plus " must be a whole number in the declared range.")
+        end when
+        append (name plus "=" plus (setting becomes text)) to environment
+    end repeat
+    give Result.Ok holding environment
+end paragraph
+
+start-command receives engine as Nib-engine, manifest as Nib-manifest, input as `Value`, channel as text returns Result of text, text begin paragraph
+    when nib-engine-active with engine then give Result.Error holding "A Nib command is already running." end when
+    value folder is manifest.folder
+    when (nib-text with input, "digest") does not equal manifest.digest or (nib-text with input, "root") does not equal folder.root then
+        give Result.Error holding "The Nib manifest changed. Reload it before running a command."
+    end when
+    value id is nib-text with input, "targetId"
+    value selected is nib-find with (nib-rows with manifest.document, "targets", 32), id
+    when id equals "" or selected.is-none with nothing then give Result.Error holding "This workspace declares no such target." end when
+    value target is selected.unwrap with nothing
+    value launching is channel equals "nib-engine:launch"
+    value gate is channel equals "nib-engine:version-gate"
+    variable what is "version-gate"
+    variable label is "Version gate"
+    variable declaration is target
+    variable cwd is nib-path with (nib-text with target, "directory")
+    variable command-key is "versionGate"
+    when not gate then
+        value alternatives is when launching give (nib-rows with target, "launches", 24) otherwise give (nib-stages with manifest.document, target) end when
+        value selector is when launching give "launchId" otherwise give "stageId" end when
+        value requested is nib-text with input, selector
+        value declared-step is nib-find with alternatives, requested
+        when requested equals "" or declared-step.is-none with nothing then give Result.Error holding "No such stage or launch is declared for this target." end when
+        set declaration to declared-step.unwrap with nothing
+        set command-key to "command"
+        set what to when launching give ("launch:" plus requested) otherwise give requested end when
+        set label to nib-label with declaration, "label"
+        set cwd to when (object-has with declaration, "cwd").unwrap-or with no give (nib-path with (nib-text with declaration, "cwd")) otherwise give "." end when
+    end when
+    value parts is nib-rows with declaration, command-key, 32
+    when (the length of parts) equals 0 then give Result.Error holding "No valid command is declared for this action." end when
+    value program is nib-path with ((text-value with (parts at 0)).unwrap-or with "")
+    when cwd equals "" or program equals "" then give Result.Error holding "The program and working directory must be workspace-relative." end when
+    value script is nil.std.io::stat_verified_rooted_path with folder.root, folder.identity, program
+    value full is nib-join with folder.root, program
+    when script.is-error with nothing or (script.unwrap with nothing).kind does not equal "file" or not (nil.std.io::is_executable with full) then
+        give Result.Error holding (program plus " must be an executable regular file in this workspace.")
+    end when
+    value directory is nil.std.io::stat_verified_rooted_path with folder.root, folder.identity, (nib-relative with cwd)
+    value absolute is nib-join with folder.root, cwd
+    value inspected is nil.std.io::inspect_rooted_directory with absolute
+    when directory.is-error with nothing or (directory.unwrap with nothing).kind does not equal "directory"
+        or inspected.is-error with nothing or (inspected.unwrap with nothing).path does not equal absolute
+        or (cwd equals "." and (inspected.unwrap with nothing).identity does not equal folder.identity) then
+        give Result.Error holding "The declared Nib working directory is not available."
+    end when
+    variable executable is full
+    variable arguments as array of text is []
+    when not launching and not gate then
+        value options is option-arguments with declaration, input
+        when options.is-error with nothing then give Result.Error holding (options.unwrap-error with nothing) end when
+        set arguments to options.unwrap with nothing
+        when (the length of arguments) is greater than 0 then
+            set executable to "/usr/bin/env"
+            append full to arguments
+        end when
+    end when
+    repeat for index from 1 to (the length of parts)
+        value token is (text-value with (parts at index)).unwrap-or with ""
+        when token equals "" or (the length of token) is greater than 1024 or (contains with token, (from-byte with 0)) then
+            give Result.Error holding "A declared Nib command argument is invalid."
+        end when
+        append token to arguments
+    end repeat
+    when launching and ((object-has with input, "arguments").unwrap-or with no) then
+        value extra is member-of with input, "arguments"
+        when (shape-of with extra) does not equal "array" or ((nil.std.nildata::size with extra).unwrap-or with 65) is greater than 64 then
+            give Result.Error holding "Expected at most 64 launch arguments."
+        end when
+        repeat for each item in (nib-rows with input, "arguments", 64)
+            when not ((bool-value with (member-of with declaration, "acceptsArguments")).unwrap-or with no) then
+                give Result.Error holding "This launch does not accept additional arguments."
+            end when
+            value plain is text-value with item
+            when plain.is-error with nothing or (the length of (plain.unwrap with nothing)) is greater than 1024
+                or (contains with (plain.unwrap with nothing), (from-byte with 0)) then give Result.Error holding "Invalid launch argument." end when
+            append (plain.unwrap with nothing) to arguments
+        end repeat
+    end when
+    value rules is rules-for with manifest.document
+    when rules.is-error with nothing then give Result.Error holding (rules.unwrap-error with nothing) end when
+    value generated is new-uuid with nothing
+    when generated.is-error with nothing then give generated end when
+    value receipt is "run-" plus (generated.unwrap with nothing)
+    value launched is nil.std.process::start_background_verified with absolute, (inspected.unwrap with nothing).identity, executable, arguments, 262144
+    when launched.is-error with nothing then give Result.Error holding (launched.unwrap-error with nothing) end when
+    value job is build Nib-run with id being receipt, owner being manifest.opened, target being id, what being what, gate being gate,
+        label being ((nib-label with target, "name") plus " · " plus label), phase being "running", started being (now in milliseconds),
+        finished being 0, code being 0, error being "", handle being (launched.unwrap with nothing).job, stopping being no,
+        cursor being 0, pending being "", lines being [], first being 0, count being 0, bytes being 0,
+        truncated being no, rules being (rules.unwrap with nothing), diagnostics being [], diagnostic-bytes being 0, warnings being 0, errors being 0
+    variable recent as array of Nib-run is [job]
+    repeat for each past in engine.runs
+        when (the length of recent) is at least 11 then stop repeating end when
+        append past to recent
+    end repeat
+    set engine.runs to recent
+    give Result.Ok holding (json-text with receipt)
+end paragraph
+
+public nib-engine-request receives channel as text, workspace as Confirmed-root, input as `Value`, state-root as text,
+    engine as Nib-engine returns Result of text, text begin paragraph
+    when channel equals "nib-engine:state" then give Result.Ok holding (pipeline-state with engine, workspace, yes) end when
+    when channel equals "nib-engine:cancel" then
+        when not (nib-engine-active with engine) or not (owns-run with workspace, (engine.runs at 0))
+            or (engine.runs at 0).id does not equal (nib-text with input, "runId") then give Result.Ok holding "false" end when
+        evaluate stop-nib-engine with engine
+        give Result.Ok holding "true"
+    end when
+    when channel equals "nib-engine:run" then
+        repeat for each job in engine.runs
+            when (owns-run with workspace, job) and job.id equals (nib-text with input, "runId") then
+                give Result.Ok holding (run-summary with job, yes)
+            end when
+        end repeat
+        give Result.Ok holding "null"
+    end when
+    when channel equals "nib-engine:open-diagnostic" then
+        value relative is relative-to-root with workspace.root, (nib-text with input, "file"), no
+        when relative.is-error with nothing then give relative end when
+        value checked is nil.std.io::stat_verified_rooted_path with workspace.root, workspace.identity, (relative.unwrap with nothing)
+        when checked.is-error with nothing or (checked.unwrap with nothing).kind does not equal "file" then give Result.Error holding "The diagnostic file is outside the current Code workspace or no longer available." end when
+        give Result.Ok holding (json-text with (relative.unwrap with nothing))
+    end when
+    value found is nib-discover with workspace, state-root
+    when found.is-error with nothing then give Result.Error holding (found.unwrap-error with nothing) end when
+    when (found.unwrap with nothing).is-none with nothing then
+        when channel equals "nib-engine:workspace" then give Result.Ok holding "null" end when
+        give Result.Error holding "Open and confirm a Nib workspace in Code first."
+    end when
+    value manifest is (found.unwrap with nothing).unwrap with nothing
+    when channel equals "nib-engine:workspace" then
+        value selected is when engine.selected-root equals workspace.identity give engine.selection otherwise give "" end when
+        give nib-report with manifest, yes, "", selected
+    end when
+    when channel equals "nib-engine:select" then
+        value id is nib-text with input, "targetId"
+        when id does not equal "" and (nib-find with (nib-rows with manifest.document, "targets", 32), id).is-none with nothing then give Result.Error holding "This target is not declared." end when
+        set engine.selection to id
+        set engine.selected-root to workspace.identity
+        give Result.Ok holding "true"
+    end when
+    when channel equals "nib-engine:build" or channel equals "nib-engine:launch" or channel equals "nib-engine:version-gate" then
+        give start-command with engine, manifest, input, channel
+    end when
+    give Result.Error holding "Unknown Nib Engine operation."
+end paragraph
+
+constant nib-definitions as text is begin text
+    {"type":"function","function":{"name":"nib_workspace_status","description":"Read the confirmed Nib workspace, its targets, versions, stages, freshness and blockers. Builds and launches require a click in the Nib Engine panel.","parameters":{"type":"object","properties":{},"additionalProperties":false}}},
+    {"type":"function","function":{"name":"nib_target_status","description":"Read one target's directory, version, shared and target stages, commands, prerequisites, artifacts, source paths and launches.","parameters":{"type":"object","properties":{"targetId":{"type":"string"}},"required":["targetId"],"additionalProperties":false}}},
+    {"type":"function","function":{"name":"nib_pipeline_state","description":"Read the current workspace's active and recent Nib jobs, exit codes and diagnostic counts. This cannot start or stop jobs.","parameters":{"type":"object","properties":{},"additionalProperties":false}}},
+    {"type":"function","function":{"name":"nib_run_output","description":"Read a Nib job's captured diagnostics and output in the current workspace. Defaults to the latest job and its last 120 lines.","parameters":{"type":"object","properties":{"runId":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":400},"diagnosticsOnly":{"type":"boolean"}},"additionalProperties":false}}}
+end text
+
+public nib-engine-tool-definitions returns text begin paragraph
+    give nib-definitions
+end paragraph
+
+public nib-engine-tool-name receives name as text returns boolean begin paragraph
+    give name equals "nib_workspace_status" or name equals "nib_target_status" or name equals "nib_pipeline_state" or name equals "nib_run_output"
+end paragraph
+
+public nib-engine-tool-arguments receives name as text, arguments as text returns Result of `Value`, text begin paragraph
+    value parsed is from-json with arguments
+    when not (nib-engine-tool-name with name) or parsed.is-error with nothing or (shape-of with (parsed.unwrap with nothing)) does not equal "object" then
+        give Result.Error holding "Expected a read-only Nib Engine tool and a JSON argument object."
+    end when
+    value args is parsed.unwrap with nothing
+    variable fields as array of text is []
+    when name equals "nib_target_status" then
+        set fields to ["targetId"]
+        value id is nib-text with args, "targetId"
+        when id equals "" or (the length of id) is greater than 48 then give Result.Error holding "Supply a targetId from nib_workspace_status." end when
+    otherwise when name equals "nib_run_output" then
+        set fields to ["runId", "offset", "limit", "diagnosticsOnly"]
+        value limit is nib-number with args, "limit", 120
+        when limit is less than 1 or limit is greater than 400 or (nib-number with args, "offset", 0) is less than 0
+            or (((object-has with args, "diagnosticsOnly").unwrap with nothing) and (bool-value with (member-of with args, "diagnosticsOnly")).is-error with nothing)
+            or (((object-has with args, "runId").unwrap with nothing) and (nib-text with args, "runId") equals "") then
+            give Result.Error holding "Use a runId, non-negative offset, limit from 1 through 400 and boolean diagnosticsOnly."
+        end when
+    end when
+    when not (tool-fields-allowed with args, fields) then give Result.Error holding "Unexpected Nib Engine tool fields." end when
+    give parsed
+end paragraph
+
+public nib-engine-tool receives name as text, workspace as Confirmed-root, input as `Value`, state-root as text,
+    engine as Nib-engine returns Result of text, text begin paragraph
+    when not (nib-engine-tool-name with name) then give Result.Error holding "Unknown Nib read tool." end when
+    when name equals "nib_pipeline_state" then give Result.Ok holding (pipeline-state with engine, workspace, no) end when
+    when name equals "nib_run_output" then
+        value requested is nib-text with input, "runId"
+        repeat for each job in engine.runs
+            when not (owns-run with workspace, job) or (requested does not equal "" and requested does not equal job.id) then continue repeating end when
+            variable output is "{" plus (json-field with "run", (run-summary with job, no)) plus "," plus (json-field with "diagnostics", (nib-array with job.diagnostics))
+            when not ((bool-value with (member-of with input, "diagnosticsOnly")).unwrap-or with no) then
+                value limit is nib-number with input, "limit", 120
+                variable start is nib-number with input, "offset", (job.count minus limit)
+                when start is less than 0 then set start to 0 end when
+                when start is greater than job.count then set start to job.count end when
+                when limit is less than 1 or limit is greater than 400 then give Result.Error holding "Invalid output limit." end when
+                value ending is when start plus limit is greater than job.count give job.count otherwise give (start plus limit) end when
+                value fragment is "{" plus (json-field with "from", (start becomes text)) plus "," plus (json-field with "to", (ending becomes text))
+                    plus "," plus (json-field with "total", (job.count becomes text))
+                    plus "," plus (json-field with "truncated", (when job.truncated give "true" otherwise give "false" end when))
+                    plus "," plus (json-field with "lines", (run-lines with job, start, ending)) plus "}"
+                set output to output plus "," plus (json-field with "output", fragment)
+            end when
+            give Result.Ok holding (output plus "}")
+        end repeat
+        give Result.Error holding "No matching Nib job in this workspace."
+    end when
+    value found is nib-discover with workspace, state-root
+    when found.is-error with nothing then give Result.Error holding (found.unwrap-error with nothing) end when
+    when (found.unwrap with nothing).is-none with nothing then
+        value missing is begin text
+            {"workspace":null,"reason":"No nib.workspace.nildata in the open folder or its confirmed ancestors. Open the checkout root in Code."}
+        end text
+        give Result.Ok holding missing
+    end when
+    value target is when name equals "nib_target_status" give (nib-text with input, "targetId") otherwise give "" end when
+    value selected is when engine.selected-root equals workspace.identity give engine.selection otherwise give "" end when
+    give nib-report with ((found.unwrap with nothing).unwrap with nothing), no, target, selected
+end paragraph

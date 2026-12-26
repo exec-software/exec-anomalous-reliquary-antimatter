@@ -1,0 +1,111 @@
+book antimatter.chat_images
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.image.raster
+read nil.std.io.file
+read RootedDirectory from nil.std.io
+read nil.std.text
+read chat-json-items, chat-member from antimatter.chat_json
+read new-uuid from antimatter.identifiers
+read Inspected-image-preview from antimatter.image_preview
+read json-field, json-text from antimatter.projects
+read private-profile-directory from antimatter.remote_settings
+read workspace-thread from antimatter.threads
+
+public constant chat-image-prefix as text is "chat-image:"
+public constant chat-image-byte-limit as number is 16777216
+constant chat-image-edge as number is 1920
+constant chat-image-pixels as number is 3686400
+constant unavailable-image as text is "The screenshot attachment is unavailable. Paste it again to restore it."
+constant unavailable-store as text is "The private chat image directory is unavailable."
+constant digest-pattern is (nil.std.text::compile-pattern with "[a-f0-9]{64}").unwrap with nothing
+
+public valid-chat-image-id receives id as text returns boolean begin paragraph
+    give (the length of id) equals 64 and ((nil.std.text::full-match with digest-pattern, id).unwrap-or with Option.None).is-some with nothing
+end paragraph
+
+chat-image-directory receives state-root as text, create as boolean returns Result of RootedDirectory, text begin paragraph
+    value opened is nil.std.io::inspect_rooted_directory with state-root
+    when opened.is-error with nothing or not ((nil.std.io::is-private-directory with state-root).unwrap-or with no) then
+        give Result.Error holding unavailable-store
+    end when
+    give private-profile-directory with (opened.unwrap with nothing), "chat-images", create, unavailable-store
+end paragraph
+
+public inspect-chat-image receives body as text returns Result of text, text begin paragraph
+    when body equals "" or (the length of body) is greater than chat-image-byte-limit then
+        give Result.Error holding "Choose a PNG or JPEG image up to 16 MiB."
+    end when
+    value parsed is nil.std.image::inspect_png_jpeg with (nil.std.text::to_bytes with body), 16384, 40000000
+    when parsed.is-error with nothing then give Result.Error holding (parsed.unwrap-error with nothing) end when
+    give Result.Ok holding (json-text with (parsed.unwrap with nothing).media-type)
+end paragraph
+
+public save-chat-image receives state-root as text, body as text returns Result of text, text begin paragraph
+    when body equals "" or (the length of body) is greater than chat-image-byte-limit then
+        give Result.Error holding "The encoded screenshot exceeds 16 MiB."
+    end when
+    value bytes is nil.std.text::to_bytes with body
+    value measured is nil.std.image::inspect_png_jpeg with bytes, chat-image-edge, chat-image-pixels
+    when measured.is-error with nothing or (measured.unwrap with nothing).media-type does not equal "image/png" then
+        give Result.Error holding "The screenshot could not be encoded as a bounded PNG."
+    end when
+    value fingerprint is nil.std.io::sha256_hex with bytes
+    value attachment is new-uuid with nothing
+    when fingerprint.is-error with nothing or attachment.is-error with nothing then give Result.Error holding unavailable-store end when
+    value asset is fingerprint.unwrap with nothing
+    value opened is chat-image-directory with state-root, yes
+    when opened.is-error with nothing then give Result.Error holding unavailable-store end when
+    value directory is opened.unwrap with nothing
+    value filename is asset plus ".png"
+    value written is nil.std.io::create_verified_rooted_file with directory.path, directory.identity, filename, bytes, no
+    when written.is-error with nothing then
+        value existing is nil.std.io::read_verified_rooted_snapshot_with_permissions with directory.path, directory.identity, filename, chat-image-byte-limit
+        when existing.is-error with nothing or (existing.unwrap with nothing).permissions does not equal 384
+            or (existing.unwrap with nothing).sha256 does not equal asset then give Result.Error holding unavailable-store end when
+    end when
+    give Result.Ok holding ("{" plus (json-field with "id", (json-text with (attachment.unwrap with nothing)))
+        plus "," plus (json-field with "size", ((the length of bytes) becomes text))
+        plus "," plus (json-field with "content", (json-text with "")) plus "," plus (json-field with "imageAssetId", (json-text with asset)) plus "}")
+end paragraph
+
+public read-chat-image receives state-root as text, id as text returns Result of Inspected-image-preview, text begin paragraph
+    when not (valid-chat-image-id with id) then give Result.Error holding unavailable-image end when
+    value opened is chat-image-directory with state-root, no
+    when opened.is-error with nothing or (opened.unwrap with nothing).identity equals "" then give Result.Error holding unavailable-image end when
+    value directory is opened.unwrap with nothing
+    value snapshot is nil.std.io::read_verified_rooted_snapshot_with_permissions with directory.path, directory.identity, (id plus ".png"), chat-image-byte-limit
+    when snapshot.is-error with nothing then give Result.Error holding unavailable-image end when
+    value file is snapshot.unwrap with nothing
+    when file.permissions does not equal 384 or file.sha256 does not equal id then give Result.Error holding unavailable-image end when
+    value dimensions is nil.std.image::inspect_png_jpeg with file.content, chat-image-edge, chat-image-pixels
+    when dimensions.is-error with nothing or (dimensions.unwrap with nothing).media-type does not equal "image/png" then
+        give Result.Error holding unavailable-image
+    end when
+    value image is dimensions.unwrap with nothing
+    give Result.Ok holding (build Inspected-image-preview with relative being "the chat screenshot",
+        mime being image.media-type, width being image.width, height being image.height, content being file.content)
+end paragraph
+
+public thread-has-chat-image receives state-root as text, thread-id as text, id as text returns boolean begin paragraph
+    when thread-id equals "" or (id does not equal "" and not (valid-chat-image-id with id)) then give no end when
+    value loaded is workspace-thread with state-root, thread-id
+    when loaded.is-error with nothing then give no end when
+    value rows is chat-json-items with (chat-member with (loaded.unwrap with nothing), "messages"), 10000
+    when rows.is-error with nothing then give no end when
+    value messages is rows.unwrap with nothing
+    repeat for offset from 0 to (messages.length with nothing)
+        value row is (messages.get with offset).unwrap with nothing
+        when ((text-value with (chat-member with row, "role")).unwrap-or with "") does not equal "user" then continue repeating end when
+        value found is chat-json-items with (chat-member with row, "attachments"), 1024
+        when found.is-error with nothing then continue repeating end when
+        value attachments is found.unwrap with nothing
+        repeat for index from 0 to (attachments.length with nothing)
+            value item is (attachments.get with index).unwrap with nothing
+            value asset is (text-value with (chat-member with item, "imageAssetId")).unwrap-or with ""
+            when (id equals "" or id equals asset) and (valid-chat-image-id with asset) then give yes end when
+        end repeat
+    end repeat
+    give no
+end paragraph

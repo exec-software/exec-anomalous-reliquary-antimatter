@@ -1,0 +1,249 @@
+book antimatter.workspace_preview_capture
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read nil.std.image.raster
+read nil.std.io
+read nil.std.text
+read everything from antimatter.preview_capture_exchange
+read observation-command-result from antimatter.preview_exchange
+read member-of from antimatter.preferences
+read standing-screen-capture from antimatter.screen_capture_permission
+read require-editor-root from antimatter.thread_workspace
+read load from antimatter.threads
+read Confirmed-root, relative-to-root from antimatter.workspace
+
+constant workspace-changed as text is "The current conversation or its confirmed workspace changed before the image was saved."
+constant destination-changed as text is "The PNG destination changed or is no longer writable. Inspect it before retrying."
+constant capture-invalid as text is "The native capture did not return the verified PNG."
+
+Preview-destination begin record
+    field relative as text
+    field sha as text
+    field revision as text
+end record
+
+Preview-png begin record
+    field proof as Preview-capture-proof
+    field content as array of override byte
+end record
+
+public Workspace-preview-capture begin record
+    field lease as Preview-lease
+    field destination as Preview-destination
+    field workspace as Confirmed-root
+    field png as Option of Preview-png
+end record
+
+public Prepared-window-screenshot begin record
+    field destination as Preview-destination
+    field workspace as Confirmed-root
+    field authority as text
+    field generation as text
+    field target as text
+    field named-request as Option of Named-screenshot-request
+    field title as text
+    field native-owned as boolean
+end record
+
+public Captured-preview-image begin record
+    field relative as text
+    field width as number
+    field height as number
+end record
+
+workspace-current receives state-root as text, thread as text, remembered as Confirmed-root returns boolean begin paragraph
+    value loaded is load with state-root
+    when loaded.is-error with nothing then give no end when
+    value conversations is from-json with (loaded.unwrap with nothing)
+    when conversations.is-error with nothing then give no end when
+    value actual is (text-value with (member-of with (conversations.unwrap with nothing), "activeThreadId")).unwrap-or with ""
+    give actual equals thread and (require-editor-root with state-root, remembered.root, thread, remembered.identity).is-ok with nothing
+end paragraph
+
+private-subpath receives path as text, root as text returns boolean begin paragraph
+    give root does not equal "" and (path equals root or (nil.std.text::starts-with with path, (root plus "/")))
+end paragraph
+
+prepare-capture-destination receives state-root as text, exchange as text, workspace as Confirmed-root, requested as text
+    returns Result of Preview-destination, text begin paragraph
+    value relative is relative-to-root with workspace.root, requested, no
+    when relative.is-error with nothing then give Result.Error holding (relative.unwrap-error with nothing) end when
+    value name is relative.unwrap with nothing
+    when not (nil.std.text::ends-with with (nil.std.text::to-lower with name), ".png") then
+        give Result.Error holding "Choose a .png path in the confirmed workspace."
+    end when
+    value profile is nil.std.io::inspect-rooted-directory with state-root
+    when profile.is-error with nothing then give Result.Error holding workspace-changed end when
+    value absolute is (when workspace.root equals "/" give "/" otherwise give (workspace.root plus "/") end when) plus name
+    when (private-subpath with absolute, (profile.unwrap with nothing).path) or (private-subpath with absolute, exchange) then
+        give Result.Error holding "The private Antimatter profile or session is unavailable as a capture destination."
+    end when
+    value expected is nil.std.io::probe-verified-rooted-path with workspace.root, workspace.identity, name
+    when expected.is-error with nothing then give Result.Error holding "Choose an ordinary workspace PNG path." end when
+    value entry is expected.unwrap with nothing
+    when entry equals "missing" then
+        value revision is nil.std.io::capture-rooted-missing-revision with workspace.root, workspace.identity, name
+        when revision.is-error with nothing then give Result.Error holding destination-changed end when
+        give Result.Ok holding (build Preview-destination with relative being name, sha being "", revision being (revision.unwrap with nothing))
+    end when
+    when entry does not equal "file" then give Result.Error holding "Choose an ordinary workspace PNG path." end when
+    value existing is nil.std.io::read-versioned-rooted-snapshot with workspace.root, workspace.identity, name, maximum-preview-capture
+    when existing.is-error with nothing then give Result.Error holding "Choose a new PNG path or a readable existing PNG within 16 MiB." end when
+    value found is existing.unwrap with nothing
+    value image is nil.std.image::inspect-png-jpeg with found.content, 16384, 40000000
+    when image.is-error with nothing or (image.unwrap with nothing).media-type does not equal "image/png" then
+        give Result.Error holding "The destination already contains a file that is not a valid PNG."
+    end when
+    give Result.Ok holding (build Preview-destination with relative being name, sha being found.sha256, revision being found.revision)
+end paragraph
+
+public prepare-window-screenshot receives state-root as text, exchange as text, authority as text, thread as text,
+    workspace as Confirmed-root, path as text, target as text, query as text returns Result of Prepared-window-screenshot, text begin paragraph
+    when not (workspace-current with state-root, thread, workspace) then give Result.Error holding workspace-changed end when
+    value stamp is nil.std.datetime::monotonic-milliseconds with nothing
+    value generation is active-desktop-capture-generation with exchange, authority, target, stamp
+    when generation equals "" then give Result.Error holding window-capture-lost end when
+    value destination is prepare-capture-destination with state-root, exchange, workspace, path
+    when destination.is-error with nothing then give Result.Error holding (destination.unwrap-error with nothing) end when
+    variable request as Option of Named-screenshot-request is Option.None
+    when target equals "named" then
+        value opened is request-named-screenshot-selection with exchange, authority, generation, query, stamp
+        when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+        set request to Option.Some holding (opened.unwrap with nothing)
+    end when
+    give Result.Ok holding (build Prepared-window-screenshot with destination being (destination.unwrap with nothing), workspace being workspace,
+        authority being authority, generation being generation, target being target, named-request being request, title being "", native-owned being no)
+end paragraph
+
+public stop-prepared-window-screenshot receives prepared as Option of Prepared-window-screenshot returns nothing begin paragraph
+    when prepared.is-some with nothing then
+        value named is (prepared.unwrap with nothing).named-request
+        when named.is-some with nothing then evaluate release-named-screenshot-selection with (named.unwrap with nothing) end when
+    end when
+end paragraph
+
+public begin-approved-window-screenshot receives state-root as text, exchange as text, thread as text, plan as Prepared-window-screenshot,
+    authorization as text, standing-grant as text returns Result of Workspace-preview-capture, text begin paragraph
+    when not (workspace-current with state-root, thread, plan.workspace) then give Result.Error holding workspace-changed end when
+    value confirmed is prepare-capture-destination with state-root, exchange, plan.workspace, plan.destination.relative
+    when confirmed.is-error with nothing then give Result.Error holding destination-changed end when
+    value destination is confirmed.unwrap with nothing
+    when destination.sha does not equal plan.destination.sha or destination.revision does not equal plan.destination.revision then
+        give Result.Error holding destination-changed
+    end when
+    when plan.target equals "named" and (plan.named-request.is-none with nothing or plan.title equals "") then
+        give Result.Error holding window-capture-lost
+    end when
+    when authorization equals "standing" and (standing-screen-capture with state-root) does not equal standing-grant then
+        give Result.Error holding "Standing screen capture consent changed."
+    end when
+    when authorization equals "owned" and (plan.target does not equal "named" or not plan.native-owned) then
+        give Result.Error holding window-capture-lost
+    end when
+    value selection is when plan.named-request.is-some with nothing give (plan.named-request.unwrap with nothing).receipt otherwise give "" end when
+    value pending is request-window-capture-lease with exchange, plan.authority, plan.generation, plan.target,
+        selection, authorization, standing-grant, (nil.std.datetime::monotonic-milliseconds with nothing)
+    when pending.is-error with nothing then give Result.Error holding (pending.unwrap-error with nothing) end when
+    give Result.Ok holding (build Workspace-preview-capture with lease being (pending.unwrap with nothing),
+        destination being plan.destination, workspace being plan.workspace, png being Option.None)
+end paragraph
+
+public begin-workspace-preview-capture receives state-root as text, exchange as text, authority as text, thread as text,
+    workspace as Confirmed-root, path as text returns Result of Workspace-preview-capture, text begin paragraph
+    when not (workspace-current with state-root, thread, workspace) then give Result.Error holding workspace-changed end when
+    value destination is prepare-capture-destination with state-root, exchange, workspace, path
+    when destination.is-error with nothing then give Result.Error holding (destination.unwrap-error with nothing) end when
+    value pending is request-preview-lease with exchange, authority, "capture"
+    when pending.is-error with nothing then give Result.Error holding (pending.unwrap-error with nothing) end when
+    give Result.Ok holding (build Workspace-preview-capture with lease being (pending.unwrap with nothing),
+        destination being (destination.unwrap with nothing), workspace being workspace, png being Option.None)
+end paragraph
+
+public stop-workspace-preview-capture receives pending as Workspace-preview-capture returns nothing begin paragraph
+    evaluate write-preview-observation-signal with pending.lease, "release"
+    set pending.png to Option.None
+end paragraph
+
+verified-png receives lease as Preview-lease, proof as Preview-capture-proof returns Result of Preview-png, text begin paragraph
+    value obtained is nil.std.io::read-verified-rooted-snapshot-with-permissions with lease.exchange.path,
+        lease.exchange.identity, (preview-capture-filename with lease), proof.bytes
+    when obtained.is-error with nothing then give Result.Error holding capture-invalid end when
+    value snapshot is obtained.unwrap with nothing
+    when snapshot.permissions does not equal 384 or (the length of snapshot.content) does not equal proof.bytes or snapshot.sha256 does not equal proof.sha then
+        give Result.Error holding capture-invalid
+    end when
+    value image is nil.std.image::inspect-png-jpeg with snapshot.content, 4096, (preview-capture-pixel-limit with lease)
+    when image.is-error with nothing then give Result.Error holding capture-invalid end when
+    value dimensions is image.unwrap with nothing
+    when dimensions.media-type does not equal "image/png" or dimensions.width does not equal proof.width or dimensions.height does not equal proof.height then
+        give Result.Error holding capture-invalid
+    end when
+    give Result.Ok holding (build Preview-png with proof being proof, content being snapshot.content)
+end paragraph
+
+write-preview-png receives pending as Workspace-preview-capture, png as Preview-png returns Result of boolean, text begin paragraph
+    value root is pending.workspace
+    value path is pending.destination
+    when path.sha equals "" then
+        give nil.std.io::create-versioned-rooted-file with root.root, root.identity, path.relative, path.revision, png.content, maximum-preview-capture
+    end when
+    value replaced is nil.std.io::replace-versioned-rooted-snapshot with root.root, root.identity, path.relative,
+        path.sha, path.revision, png.content, maximum-preview-capture
+    when replaced.is-error with nothing then give Result.Error holding (replaced.unwrap-error with nothing) end when
+    give Result.Ok holding yes
+end paragraph
+
+publish-preview-png receives pending as Workspace-preview-capture, png as Preview-png returns Result of Captured-preview-image, text begin paragraph
+    value reported is write-preview-png with pending, png
+    when reported.is-error with nothing then
+        when nil.std.text::ends-with with (reported.unwrap-error with nothing), ": publication durability uncertain" then
+            give Result.Error holding "The PNG may have been saved. Verify the file before retrying."
+        end when
+        give Result.Error holding destination-changed
+    end when
+    when not (reported.unwrap with nothing) then give Result.Error holding destination-changed end when
+    give Result.Ok holding (build Captured-preview-image with relative being pending.destination.relative, width being png.proof.width, height being png.proof.height)
+end paragraph
+
+same-proof receives earlier as Preview-capture-proof, current as Preview-capture-proof returns boolean begin paragraph
+    give earlier.width equals current.width and earlier.height equals current.height and earlier.bytes equals current.bytes and earlier.sha equals current.sha
+end paragraph
+
+!!! Prepare the complete verified payload before requesting a fresh native
+!!! permit, then publish only against the original destination generation.
+public poll-workspace-preview-capture receives pending as Workspace-preview-capture, state-root as text, thread as text
+    returns Option of Result of Captured-preview-image, text begin paragraph
+    value lease is pending.lease
+    value stamp is nil.std.datetime::monotonic-milliseconds with nothing
+    value loss is capture-lease-loss with lease
+    when not (screenshot-authorization-current with lease, state-root) then
+        give Option.Some holding (Result.Error holding "Standing screen capture consent changed.")
+    end when
+    when not (preview-lease-current with lease, stamp) then give Option.Some holding (Result.Error holding loss) end when
+    value returned is observation-command-result with lease.exchange.path, lease.action, lease.receipt
+    when returned.code does not equal 200 then give Option.Some holding (Result.Error holding returned.body) end when
+    value observed is read-preview-capture-proof with lease
+    when observed.is-none with nothing then give Option.None end when
+    value proof is observed.unwrap with nothing
+    when pending.png.is-none with nothing then
+        when proof.phase does not equal "ready" then give Option.Some holding (Result.Error holding capture-invalid) end when
+        value png is verified-png with lease, proof
+        when png.is-error with nothing then give Option.Some holding (Result.Error holding (png.unwrap-error with nothing)) end when
+        when not (workspace-current with state-root, thread, pending.workspace) then give Option.Some holding (Result.Error holding workspace-changed) end when
+        when not (preview-lease-current with lease, (nil.std.datetime::monotonic-milliseconds with nothing))
+            or not (write-preview-observation-signal with lease, "confirm") then give Option.Some holding (Result.Error holding loss) end when
+        set pending.png to Option.Some holding (png.unwrap with nothing)
+        give Option.None
+    end when
+    when proof.phase does not equal "permitted" then give Option.None end when
+    value png is pending.png.unwrap with nothing
+    when not (same-proof with png.proof, proof) then give Option.Some holding (Result.Error holding capture-invalid) end when
+    when not (workspace-current with state-root, thread, pending.workspace) then give Option.Some holding (Result.Error holding workspace-changed) end when
+    when not (preview-lease-current with lease, (nil.std.datetime::monotonic-milliseconds with nothing)) then give Option.Some holding (Result.Error holding loss) end when
+    when not (screenshot-authorization-current with lease, state-root) then
+        give Option.Some holding (Result.Error holding "Standing screen capture consent changed.")
+    end when
+    give Option.Some holding (publish-preview-png with pending, png)
+end paragraph

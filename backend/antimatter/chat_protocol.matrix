@@ -1,0 +1,536 @@
+book antimatter.chat_protocol
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read everything from antimatter.chat_json
+read member-of, shape-of from antimatter.preferences
+read thinking-fields, reply-limit-field from antimatter.chat_thinking
+read nil.std.text
+
+public json-string receives item as text returns text begin paragraph
+    value encoded is (chat-json-string with item).unwrap with nothing
+    give encoded.encoded
+end paragraph
+
+public string-member receives document as `Value`, key as text returns text begin paragraph
+    value decoded is chat-json-text with (chat-member with document, key)
+    when decoded.is-ok with nothing then give decoded.unwrap with nothing end when
+    give ""
+end paragraph
+
+public reported-completion-model receives document as `Value`, protocol as text returns text begin paragraph
+    value event is string-member with document, "type"
+    value envelope is consider protocol
+        when "openai-responses" give (when event equals "" give document otherwise give (member-of with document, "response") end when)
+        when "anthropic-messages" give (when event equals "message_start" give (member-of with document, "message") otherwise give document end when)
+        otherwise give document
+    end consider
+    value name is nil.std.text::trim with (string-member with envelope, "model")
+    when (the length of name) is greater than 1024 then give "" end when
+    give name
+end paragraph
+
+comparable-completion-model receives model as text returns text begin paragraph
+    value normalized is nil.std.text::to_lower with (nil.std.text::trim with model)
+    value slash is nil.std.text::last_index_of with normalized, "/"
+    value backslash is nil.std.text::last_index_of with normalized, (nil.std.text::from_byte with 92)
+    value start is (when slash is greater than backslash give slash otherwise give backslash end when) plus 1
+    value finish is (the length of normalized) minus (when (nil.std.text::ends_with with normalized, ".gguf") give 5 otherwise give 0 end when)
+    variable identifier as text is ""
+    repeat for offset from start to finish
+        value octet is nil.std.text::byte_at with normalized, offset
+        when (octet is at least 48 and octet is at most 57) or (octet is at least 97 and octet is at most 122) then
+            set identifier to identifier plus (nil.std.text::from_byte with octet)
+        end when
+    end repeat
+    give identifier
+end paragraph
+
+public completion-model-agrees receives requested as text, served as text returns boolean begin paragraph
+    when served equals "" then give yes end when
+    value selected is comparable-completion-model with requested
+    value reported is comparable-completion-model with served
+    !!! Aliases and checkpoint variants commonly contain the selected identifier.
+    when (the length of selected) is less than 3 or (the length of reported) is less than 3 then give yes end when
+    give (nil.std.text::contains with selected, reported) or (nil.std.text::contains with reported, selected)
+end paragraph
+
+public valid-turn-id receives identifier as text returns boolean begin paragraph
+    value width is the length of identifier
+    when width equals 0 or width is greater than 128 then give no end when
+    repeat for offset from 0 to width
+        value octet is nil.std.text::byte_at with identifier, offset
+        when not ((octet is at least 48 and octet is at most 57) or
+            (octet is at least 65 and octet is at most 90) or
+            (octet is at least 97 and octet is at most 122) or octet equals 45 or octet equals 95) then
+            give no
+        end when
+    end repeat
+    give yes
+end paragraph
+
+wire-message receives role as text, content as text, text-blocks as boolean returns text begin paragraph
+    value encoded is when text-blocks give ("[" plus content plus "]") otherwise give (json-string with content) end when
+    give "{" plus quote plus "role" plus quote plus ":" plus (json-string with role)
+        plus "," plus quote plus "content" plus quote plus ":" plus encoded plus "}"
+end paragraph
+
+public wire-text-block receives content as text returns text begin paragraph
+    give "{" plus quote plus "type" plus quote plus ":" plus (json-string with "text")
+        plus "," plus quote plus "text" plus quote plus ":" plus (json-string with content) plus "}"
+end paragraph
+
+public chat-wire-text receives protocol as text, role as text, content as text returns text begin paragraph
+    when protocol equals "anthropic-messages" then give wire-message with role, (wire-text-block with content), yes end when
+    give wire-message with role, content, no
+end paragraph
+
+append-json-item receives items as text, entry as text returns text begin paragraph
+    when items equals "" then give entry end when
+    give items plus "," plus entry
+end paragraph
+
+join-content receives previous as text, incoming as text returns text begin paragraph
+    when previous equals "" then give incoming end when
+    when incoming equals "" then give previous end when
+    give previous plus newline plus newline plus incoming
+end paragraph
+
+public encode-chat-request receives request as `Value`, model as text, protocol as text returns Result of text, text begin paragraph
+    give encode-chat-request-with-context with request, model, protocol, ""
+end paragraph
+
+public encode-chat-request-with-context receives request as `Value`, model as text, protocol as text,
+    standing-context as text returns Result of text, text begin paragraph
+    give encode-chat-request-with-settings with request, model, protocol, standing-context, 0, "", "default"
+end paragraph
+
+public encode-chat-request-with-settings receives request as `Value`, model as text, protocol as text,
+    standing-context as text, reply-cap as number, source-kind as text, thinking as text returns Result of text, text begin paragraph
+    give encode-chat-request-with-history with request, model, protocol, standing-context, reply-cap, source-kind, thinking, no
+end paragraph
+
+public encode-chat-request-with-history receives request as `Value`, model as text, protocol as text,
+    standing-context as text, reply-cap as number, source-kind as text, thinking as text, expanded as boolean returns Result of text, text begin paragraph
+    value limit is when expanded give expanded-history-limit otherwise give 256 end when
+    value loaded is chat-json-items with (chat-member with request, "messages"), limit
+    when loaded.is-error with nothing then
+        give nil.std.core::Result.Error holding "Expected a list of conversation messages."
+    end when
+    value messages is loaded.unwrap with nothing
+    value count is messages.total-length
+    when count equals 0 or count is greater than limit then
+        give nil.std.core::Result.Error holding "A local turn requires 1–256 conversation messages."
+    end when
+    value tools is chat-member with request, "tools"
+    when (chat-shape with tools) does not equal "null" and ((chat-shape with tools) does not equal "array" or (chat-json-size with tools).unwrap with nothing is greater than 0) then
+        give nil.std.core::Result.Error holding "Local text turns cannot offer tools."
+    end when
+
+    value anthropic is protocol equals "anthropic-messages"
+    variable wire as text is ""
+    variable system-text as text is standing-context
+    variable previous-role as text is ""
+    variable previous-content as text is ""
+    variable has-user as boolean is no
+    repeat for index from 0 to count
+        value message is (messages.get with index).unwrap with nothing
+        value role is string-member with message, "role"
+        when role does not equal "user" and role does not equal "assistant" and role does not equal "system" then
+            give nil.std.core::Result.Error holding "Local text turns support user, assistant and system messages."
+        end when
+        value decoded is chat-json-text with (chat-member with message, "content")
+        when decoded.is-error with nothing then give nil.std.core::Result.Error holding "Each conversation message needs readable text content." end when
+        value content is decoded.unwrap with nothing
+        value tool-calls is chat-member with message, "toolCalls"
+        when (chat-shape with tool-calls) does not equal "null" and ((chat-shape with tool-calls) does not equal "array" or (chat-json-size with tool-calls).unwrap with nothing is greater than 0) then
+            give nil.std.core::Result.Error holding "Local text turns cannot replay tool calls."
+        end when
+        when role equals "system" then
+            when not anthropic or (nil.std.text::trim with content) does not equal "" then
+                set system-text to join-content with system-text, content
+            end when
+            continue repeating
+        end when
+        when content equals "" and (anthropic or role equals "assistant") then continue repeating end when
+        when role equals "user" then set has-user to yes end when
+        value item is when anthropic give (wire-text-block with content) otherwise give content end when
+        when role equals previous-role then
+            set previous-content to when anthropic
+                give (append-json-item with previous-content, item)
+                otherwise give (join-content with previous-content, item)
+            end when
+            continue repeating
+        end when
+        when previous-role does not equal "" then
+            set wire to append-json-item with wire, (wire-message with previous-role, previous-content, anthropic)
+        end when
+        set previous-role to role
+        set previous-content to item
+        when (the length of wire) is greater than chat-model-json-limit then give nil.std.core::Result.Error holding "The local conversation is too large to send." end when
+    end repeat
+    when not has-user then give nil.std.core::Result.Error holding "Include a user message in the local turn." end when
+    set wire to append-json-item with wire, (wire-message with previous-role, previous-content, anthropic)
+    variable system-field as text is ""
+    when system-text does not equal "" then
+        when anthropic then
+            set system-field to "," plus quote plus "system" plus quote plus ":" plus (json-string with system-text)
+        otherwise
+            set wire to (wire-message with "system", system-text, no) plus "," plus wire
+        end when
+    end when
+    when (the length of wire) plus (the length of system-field) is greater than chat-model-json-limit then
+        give nil.std.core::Result.Error holding "The local conversation is too large to send."
+    end when
+
+    !!! A resolved profile can raise the connector's standalone fallback.
+    value ceiling is when reply-cap is greater than 4096 give reply-cap otherwise give 4096 end when
+    variable max-tokens as number is ceiling
+    value requested is chat-member with request, "maxTokens"
+    when (chat-shape with requested) does not equal "null" then
+        value parsed is as-i64 with requested
+        when parsed.is-error with nothing then give nil.std.core::Result.Error holding "Output token limit must be an integer." end when
+        set max-tokens to parsed.unwrap with nothing
+        when max-tokens is less than 1 or max-tokens is greater than ceiling then
+            give nil.std.core::Result.Error holding ("Choose a local output token limit between 1 and " plus (ceiling becomes text) plus ".")
+        end when
+    end when
+    when reply-cap is greater than 0 and max-tokens is greater than reply-cap then set max-tokens to reply-cap end when
+    variable sampling as text is ""
+    value temperature is chat-member with request, "temperature"
+    when (chat-shape with temperature) does not equal "null" then
+        value limit is when anthropic give 1.0 otherwise give 2.0 end when
+        value temperature-error is when anthropic give "Messages temperature must be between 0 and 1."
+            otherwise give "Temperature must be between 0 and 2." end when
+        value literal is numeric-text with temperature
+        when literal.is-error with nothing then give nil.std.core::Result.Error holding temperature-error end when
+        value encoded is literal.unwrap with nothing
+        value parsed is Convert.try_to_f64 with encoded
+        when parsed.is-error with nothing then give nil.std.core::Result.Error holding temperature-error end when
+        value amount is parsed.unwrap with nothing
+        when amount is less than 0.0 or amount is greater than limit then give nil.std.core::Result.Error holding temperature-error end when
+        set sampling to "," plus quote plus "temperature" plus quote plus ":" plus encoded
+    end when
+    value input-key is when protocol equals "openai-responses" give "input" otherwise give "messages" end when
+    value cap-key is reply-limit-field with source-kind, protocol, model
+    value storage is when protocol equals "openai-responses" give ("," plus quote plus "store" plus quote plus ":false") otherwise give "" end when
+    value controls is thinking-fields with source-kind, protocol, model, (string-member with request, "thinkingLevel"), thinking, max-tokens
+    when controls.is-error with nothing then give controls end when
+    value engine is controls.unwrap with nothing
+    give nil.std.core::Result.Ok holding ("{" plus quote plus "model" plus quote plus ":" plus (json-string with model)
+        plus "," plus quote plus input-key plus quote plus ":[" plus wire plus "]"
+        plus "," plus quote plus "stream" plus quote plus ":true"
+        plus "," plus quote plus cap-key plus quote plus ":" plus (max-tokens becomes text) plus sampling plus storage plus system-field plus engine plus "}")
+end paragraph
+
+public Chat-tool-call begin record
+    field identifier as text
+    field name as text
+    field arguments as text
+end record
+
+public Chat-packet begin record
+    field content as text
+    field reasoning as text
+    field finished as boolean
+    field terminal-reason as text
+    field tools-finished as boolean
+    field tools-from-message as boolean
+    field tool-parts as array of `Value`
+    field native-frame as Option of `Value`
+end record
+
+public completion-document receives payload as text, protocol as text returns Result of `Value`, text begin paragraph
+    value parsed is chat-json-parse with payload
+    when parsed.is-ok with nothing then give parsed end when
+    value failure is consider protocol
+        when "openai-responses" give "Model server sent invalid Responses JSON."
+        when "anthropic-messages" give "Model server sent invalid Messages JSON."
+        otherwise give "Model server sent invalid completion JSON."
+    end consider
+    give nil.std.core::Result.Error holding failure
+end paragraph
+
+public constant default-tool-batch-buffer as number is 4
+!!! Keep a complete bounded surplus so the optional turn budget can check
+!!! all offered calls before deciding whether an admitted prefix may run.
+public constant native-tool-batch-buffer as number is 160
+
+public decode-chat-packet receives payload as text, allow-tools as boolean returns Result of Chat-packet, text begin paragraph
+    value parsed is completion-document with payload, "openai-chat"
+    when parsed.is-error with nothing then give nil.std.core::Result.Error holding (parsed.unwrap-error with nothing) end when
+    give decode-chat-document with (parsed.unwrap with nothing), allow-tools, default-tool-batch-buffer
+end paragraph
+
+public decode-chat-document receives packet as `Value`, allow-tools as boolean, maximum-tools as number returns Result of Chat-packet, text begin paragraph
+    when (shape-of with packet) does not equal "object" or (shape-of with (member-of with packet, "error")) does not equal "null" then
+        give nil.std.core::Result.Error holding "Model server reported an inference error."
+    end when
+    value choices is member-of with packet, "choices"
+    when (shape-of with choices) does not equal "array" then give nil.std.core::Result.Error holding "Model completion has no choices array." end when
+    variable content as text is ""
+    variable reasoning as text is ""
+    variable finished as boolean is no
+    variable terminal-reason as text is ""
+    variable tools-finished as boolean is no
+    variable tools-from-message as boolean is no
+    variable fragments as array of `Value` is []
+    consider (array-get with choices, 0).unwrap with nothing
+        when Option.Some holding selected then begin block
+            when (shape-of with selected) does not equal "object" then give nil.std.core::Result.Error holding "Invalid model completion choice." end when
+            variable delta is member-of with selected, "delta"
+            when (shape-of with delta) equals "null" then
+                set delta to member-of with selected, "message"
+                set tools-from-message to yes
+            end when
+            value why is string-member with selected, "finish_reason"
+            value calls is member-of with delta, "tool_calls"
+            when (shape-of with calls) does not equal "null" then
+                value items is array-items with calls, maximum-tools
+                when items.is-error with nothing or (items.unwrap with nothing).total-length is greater than maximum-tools then
+                    value problem is when maximum-tools equals default-tool-batch-buffer
+                        give "The model returned an invalid tool array or exceeded four calls in one reply."
+                        otherwise give "The model returned an invalid tool array or exceeded the tool reply buffer." end when
+                    give nil.std.core::Result.Error holding problem
+                end when
+                value found is items.unwrap with nothing
+                repeat for index from 0 to (found.length with nothing)
+                    append ((found.get with index).unwrap with nothing) to fragments
+                end repeat
+            end when
+            when not allow-tools and (why equals "tool_calls" or (the length of fragments) is greater than 0) then
+                give nil.std.core::Result.Error holding "Model server returned an unavailable tool call."
+            end when
+            set tools-finished to why equals "tool_calls"
+            set finished to why does not equal ""
+            when why equals "length" or why equals "stop" then set terminal-reason to why end when
+            set content to string-member with delta, "content"
+            set reasoning to string-member with delta, "reasoning_content"
+            when reasoning equals "" then set reasoning to string-member with delta, "reasoning" end when
+        end block
+        otherwise begin block end block
+    end consider
+    give nil.std.core::Result.Ok holding (build Chat-packet with content being content, reasoning being reasoning, finished being finished, terminal-reason being terminal-reason,
+        tools-finished being tools-finished, tools-from-message being tools-from-message, tool-parts being fragments, native-frame being Option.None)
+end paragraph
+
+marked-response-packet receives content as text, reasoning as text, finished as boolean, terminal-reason as text returns Result of Chat-packet, text begin paragraph
+    give nil.std.core::Result.Ok holding (build Chat-packet with content being content, reasoning being reasoning, finished being finished, terminal-reason being terminal-reason,
+        tools-finished being no, tools-from-message being no, tool-parts being [], native-frame being Option.None)
+end paragraph
+
+response-packet receives content as text, reasoning as text, finished as boolean returns Result of Chat-packet, text begin paragraph
+    give marked-response-packet with content, reasoning, finished, ""
+end paragraph
+
+response-list receives document as `Value`, key as text returns array of `Value` begin paragraph
+    value raw is member-of with document, key
+    variable items as array of `Value` is []
+    when (shape-of with raw) does not equal "array" then give items end when
+    value count is (size with raw).unwrap with nothing
+    value opened is array-items with raw, count
+    when opened.is-error with nothing then give items end when
+    value batch is opened.unwrap with nothing
+    repeat for index from 0 to (batch.length with nothing)
+        append ((batch.get with index).unwrap with nothing) to items
+    end repeat
+    give items
+end paragraph
+
+complete-response-packet receives document as `Value`, emitted-text as boolean, emitted-reasoning as boolean,
+    allow-tools as boolean returns Result of Chat-packet, text begin paragraph
+    value status is string-member with document, "status"
+    when status does not equal "completed" and status does not equal "incomplete" then
+        give nil.std.core::Result.Error holding "The Responses provider did not complete the answer."
+    end when
+    when (shape-of with (member-of with document, "error")) does not equal "null" then
+        give nil.std.core::Result.Error holding "The Responses provider reported an inference error."
+    end when
+    variable answer as text is ""
+    variable reasoning as text is ""
+    variable saw-call as boolean is no
+    repeat for each item in (response-list with document, "output")
+        value kind-name is string-member with item, "type"
+        when (kind-name equals "function_call" and not allow-tools) or kind-name equals "custom_tool_call" then
+            give nil.std.core::Result.Error holding "Model server returned an unavailable tool call."
+        end when
+        when kind-name equals "function_call" then set saw-call to yes end when
+        when kind-name equals "message" and not emitted-text then
+            repeat for each block-item in (response-list with item, "content")
+                value block-kind is string-member with block-item, "type"
+                when block-kind equals "output_text" or block-kind equals "text" then
+                    set answer to answer plus (string-member with block-item, "text")
+                otherwise when block-kind equals "refusal" then
+                    set answer to answer plus (string-member with block-item, "refusal")
+                end when
+            end repeat
+        end when
+        when kind-name equals "reasoning" and not emitted-reasoning then
+            repeat for each summary in (response-list with item, "summary")
+                set reasoning to reasoning plus (string-member with summary, "text")
+            end repeat
+        end when
+    end repeat
+    when answer equals "" and not emitted-text then set answer to string-member with document, "output_text" end when
+    when saw-call then
+        give nil.std.core::Result.Ok holding (build Chat-packet with content being answer, reasoning being reasoning, finished being yes, terminal-reason being "",
+            tools-finished being yes, tools-from-message being no, tool-parts being [], native-frame being (Option.Some holding document))
+    end when
+    value incomplete is string-member with (member-of with document, "incomplete_details"), "reason"
+    value terminal-reason is when status equals "completed" give "stop" otherwise when incomplete equals "max_output_tokens" give "length" otherwise give "" end when
+    give marked-response-packet with answer, reasoning, yes, terminal-reason
+end paragraph
+
+public decode-responses-packet receives payload as text, emitted-text as boolean,
+    emitted-reasoning as boolean returns Result of Chat-packet, text begin paragraph
+    give decode-responses-memory-packet with payload, emitted-text, emitted-reasoning, no
+end paragraph
+
+response-tool-notice receives document as `Value` returns Result of Chat-packet, text begin paragraph
+    give nil.std.core::Result.Ok holding (build Chat-packet with content being "", reasoning being "", finished being no, terminal-reason being "",
+        tools-finished being no, tools-from-message being no, tool-parts being [], native-frame being (Option.Some holding document))
+end paragraph
+
+public decode-responses-memory-packet receives payload as text, emitted-text as boolean,
+    emitted-reasoning as boolean, allow-tools as boolean returns Result of Chat-packet, text begin paragraph
+    value parsed is completion-document with payload, "openai-responses"
+    when parsed.is-error with nothing then give nil.std.core::Result.Error holding (parsed.unwrap-error with nothing) end when
+    give decode-responses-memory-document with (parsed.unwrap with nothing), emitted-text, emitted-reasoning, allow-tools
+end paragraph
+
+public decode-responses-memory-document receives document as `Value`, emitted-text as boolean,
+    emitted-reasoning as boolean, allow-tools as boolean returns Result of Chat-packet, text begin paragraph
+    when (shape-of with document) does not equal "object" then give nil.std.core::Result.Error holding "Invalid Responses event." end when
+    value kind-name is string-member with document, "type"
+    value delta is string-member with document, "delta"
+    consider kind-name
+        when "" then give complete-response-packet with document, emitted-text, emitted-reasoning, allow-tools
+        when "response.completed" then give complete-response-packet with (member-of with document, "response"), emitted-text, emitted-reasoning, allow-tools
+        when "response.incomplete" then give complete-response-packet with (member-of with document, "response"), emitted-text, emitted-reasoning, allow-tools
+        when "response.output_text.delta" then give response-packet with delta, "", no
+        when "response.refusal.delta" then give response-packet with delta, "", no
+        when "response.reasoning_text.delta" then give response-packet with "", delta, no
+        when "response.reasoning_summary_text.delta" then give response-packet with "", delta, no
+        when "response.failed" then give nil.std.core::Result.Error holding "The Responses provider reported an inference error."
+        when "error" then give nil.std.core::Result.Error holding "The Responses provider reported an inference error."
+        otherwise begin block end block
+    end consider
+    value output-kind is string-member with (member-of with document, "item"), "type"
+    value function-event is output-kind equals "function_call" or (nil.std.text::starts_with with kind-name, "response.function_call_arguments.")
+    when function-event and allow-tools then give response-tool-notice with document end when
+    when function-event or output-kind equals "custom_tool_call" or (nil.std.text::starts_with with kind-name, "response.custom_tool_call_input.") then
+        give nil.std.core::Result.Error holding "Model server returned an unavailable tool call."
+    end when
+    give response-packet with "", "", no
+end paragraph
+
+anthropic-tool-block receives kind-name as text returns boolean begin paragraph
+    give kind-name equals "tool_use" or kind-name equals "tool_result"
+        or (nil.std.text::ends_with with kind-name, "_tool_use")
+        or (nil.std.text::ends_with with kind-name, "_tool_result")
+end paragraph
+
+anthropic-stop-error receives document as `Value`, allow-tools as boolean returns text begin paragraph
+    value reason is string-member with document, "stop_reason"
+    when (reason equals "tool_use" or reason equals "tool_calls") and not allow-tools then
+        give "Model server returned an unavailable tool call."
+    end when
+    when reason equals "pause_turn" then give "The Messages response requires a resumed request." end when
+    give ""
+end paragraph
+
+anthropic-terminal-reason receives document as `Value` returns text begin paragraph
+    value reason is string-member with document, "stop_reason"
+    when reason equals "max_tokens" or reason equals "model_context_window_exceeded" then give "length" end when
+    when reason equals "end_turn" or reason equals "stop_sequence" then give "stop" end when
+    give when reason equals "" give "" otherwise give "other" end when
+end paragraph
+
+anthropic-block-packet receives block-item as `Value`, allow-tools as boolean returns Result of Chat-packet, text begin paragraph
+    value kind-name is string-member with block-item, "type"
+    when kind-name equals "text" then give response-packet with (string-member with block-item, "text"), "", no end when
+    when kind-name equals "thinking" then give response-packet with "", (string-member with block-item, "thinking"), no end when
+    when kind-name equals "refusal" then give response-packet with (string-member with block-item, "refusal"), "", no end when
+    when kind-name equals "tool_use" and allow-tools then give response-packet with "", "", no end when
+    when anthropic-tool-block with kind-name then give nil.std.core::Result.Error holding "Model server returned an unavailable tool call." end when
+    give response-packet with "", "", no
+end paragraph
+
+complete-anthropic-packet receives document as `Value`, emitted-text as boolean,
+    emitted-reasoning as boolean, allow-tools as boolean returns Result of Chat-packet, text begin paragraph
+    when (shape-of with (member-of with document, "content")) does not equal "array" then
+        give nil.std.core::Result.Error holding "The Messages response has no content array."
+    end when
+    value stop-error is anthropic-stop-error with document, allow-tools
+    when stop-error does not equal "" then give nil.std.core::Result.Error holding stop-error end when
+    variable answer as text is ""
+    variable reasoning as text is ""
+    repeat for each block-item in (response-list with document, "content")
+        value decoded is anthropic-block-packet with block-item, allow-tools
+        when decoded.is-error with nothing then give nil.std.core::Result.Error holding (decoded.unwrap-error with nothing) end when
+        value packet is decoded.unwrap with nothing
+        when not emitted-text then set answer to answer plus packet.content end when
+        when not emitted-reasoning then set reasoning to reasoning plus packet.reasoning end when
+    end repeat
+    give marked-response-packet with answer, reasoning, yes, (anthropic-terminal-reason with document)
+end paragraph
+
+anthropic-delta-packet receives delta as `Value`, allow-tools as boolean returns Result of Chat-packet, text begin paragraph
+    consider string-member with delta, "type"
+        when "text_delta" then give response-packet with (string-member with delta, "text"), "", no
+        when "refusal_delta" then give response-packet with (string-member with delta, "refusal"), "", no
+        when "thinking_delta" then give response-packet with "", (string-member with delta, "thinking"), no
+        when "input_json_delta" then begin block
+            when not allow-tools then give nil.std.core::Result.Error holding "Model server returned an unavailable tool call." end when
+        end block
+        otherwise give response-packet with "", "", no
+    end consider
+    give response-packet with "", "", no
+end paragraph
+
+decode-anthropic-document receives document as `Value`, emitted-text as boolean,
+    emitted-reasoning as boolean, allow-tools as boolean returns Result of Chat-packet, text begin paragraph
+    when (shape-of with document) does not equal "object" then give nil.std.core::Result.Error holding "Invalid Messages event." end when
+    value kind-name is string-member with document, "type"
+    when kind-name equals "error" or (shape-of with (member-of with document, "error")) does not equal "null" then
+        give nil.std.core::Result.Error holding "The Messages provider reported an inference error."
+    end when
+    consider kind-name
+        when "" then give complete-anthropic-packet with document, emitted-text, emitted-reasoning, allow-tools
+        when "message" then give complete-anthropic-packet with document, emitted-text, emitted-reasoning, allow-tools
+        when "content_block_start" then give anthropic-block-packet with (member-of with document, "content_block"), allow-tools
+        when "content_block_delta" then give anthropic-delta-packet with (member-of with document, "delta"), allow-tools
+        when "message_delta" then begin block
+            value tail is member-of with document, "delta"
+            value stop-error is anthropic-stop-error with tail, allow-tools
+            when stop-error does not equal "" then give nil.std.core::Result.Error holding stop-error end when
+            give marked-response-packet with "", "", no, (anthropic-terminal-reason with tail)
+        end block
+        when "message_stop" then give response-packet with "", "", yes
+        !!! Content snapshots, signatures, redacted thinking, and future
+        !!! metadata events do not add visible text to an incremental stream.
+        otherwise begin block end block
+    end consider
+    give response-packet with "", "", no
+end paragraph
+
+public decode-anthropic-packet receives payload as text, emitted-text as boolean,
+    emitted-reasoning as boolean returns Result of Chat-packet, text begin paragraph
+    give decode-anthropic-memory-packet with payload, emitted-text, emitted-reasoning, no
+end paragraph
+
+public decode-anthropic-memory-packet receives payload as text, emitted-text as boolean,
+    emitted-reasoning as boolean, allow-tools as boolean returns Result of Chat-packet, text begin paragraph
+    value parsed is completion-document with payload, "anthropic-messages"
+    when parsed.is-error with nothing then give nil.std.core::Result.Error holding (parsed.unwrap-error with nothing) end when
+    give decode-anthropic-memory-document with (parsed.unwrap with nothing), emitted-text, emitted-reasoning, allow-tools
+end paragraph
+
+public decode-anthropic-memory-document receives document as `Value`, emitted-text as boolean,
+    emitted-reasoning as boolean, allow-tools as boolean returns Result of Chat-packet, text begin paragraph
+    value decoded is decode-anthropic-document with document, emitted-text, emitted-reasoning, allow-tools
+    when decoded.is-error with nothing or not allow-tools then give decoded end when
+    value packet is decoded.unwrap with nothing
+    set packet.native-frame to Option.Some holding document
+    give nil.std.core::Result.Ok holding packet
+end paragraph

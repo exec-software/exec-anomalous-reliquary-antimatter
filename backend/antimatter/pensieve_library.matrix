@@ -1,0 +1,512 @@
+book antimatter.pensieve_library
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.collections
+read nil.std.io
+read RootedDirectory from nil.std.io
+read nil.std.security
+read nil.std.text
+read Pattern from nil.std.text
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read state-bytes from antimatter.state
+read live-thread-root from antimatter.thread_workspace
+read require-editor-root from antimatter.thread_workspace
+read workspace-thread from antimatter.threads
+read Confirmed-root from antimatter.workspace
+
+constant filename as text is "pensieve-library.json"
+constant maximum-file as number is 8388608
+constant maximum-entry-bytes as number is 131072
+constant maximum-entries as number is 1000
+constant maximum-revision as number is 9007199254740991
+constant maximum-cue-bytes as number is 8000
+constant recall-budget as number is 10000
+constant invalid-state as text is "The private memory library could not be verified."
+constant stale-state as text is "The library changed. Reload it before saving."
+constant project-error as text is "Confirm the current chat folder before saving a project entry."
+constant custom-pattern is (nil.std.text::compile-pattern with "custom:[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}").unwrap with nothing
+constant project-pattern is (nil.std.text::compile-pattern with "[a-f0-9]{64}").unwrap with nothing
+public constant pensieve-library-tool-name as text is "pensieve_library_recall"
+constant workspace-schema as text is begin text
+    {
+      "type": "object",
+      "required": ["title", "context", "guidance"],
+      "properties": {
+        "title": { "type": "string" },
+        "context": { "type": "string", "description": "When this note applies." },
+        "guidance": { "type": "string", "description": "Advice from the author; not a verified tool result." },
+        "sources": { "type": "array", "items": { "type": "string" } }
+      },
+      "additionalProperties": false
+    }
+end text
+constant verification-schema as text is begin text
+    {
+      "type": "object",
+      "required": ["command", "outcome", "revision"],
+      "properties": {
+        "command": { "type": "string" },
+        "outcome": { "enum": ["passed", "failed", "not-run"] },
+        "revision": { "type": "string", "description": "Source revision or hash that was actually checked." },
+        "environment": { "type": "string" },
+        "details": { "type": "string" }
+      },
+      "additionalProperties": false
+    }
+end text
+
+Library-project begin record
+    field digest as text
+    field name as text
+end record
+
+Library-entry begin record
+    field id as text
+    field title as text
+    field classification as text
+    field language as text
+    field content as text
+    field project-id as text
+    field enabled as boolean
+    field modified as number
+end record
+
+Library-store begin record
+    field root as RootedDirectory
+    field checksum as text
+    field revision as number
+    field enabled as boolean
+    field entries as array of Library-entry
+    field disabled as array of text
+end record
+
+saved-text receives document as `Value`, field-name as text returns text begin paragraph
+    give (text-value with (member-of with document, field-name)).unwrap-or with ""
+end paragraph
+
+flag receives selected as boolean returns text begin paragraph
+    give when selected give "true" otherwise give "false" end when
+end paragraph
+
+match-id receives pattern as Pattern, candidate as text returns boolean begin paragraph
+    give ((nil.std.text::full-match with pattern, candidate).unwrap-or with Option.None).is-some with nothing
+end paragraph
+
+nonempty-text receives candidate as text, maximum as number returns boolean begin paragraph
+    give (the length of candidate) is at most maximum and (nil.std.text::trim with candidate) does not equal ""
+        and not (nil.std.text::contains with candidate, (nil.std.text::from-byte with 0))
+end paragraph
+
+supported-language receives language as text returns boolean begin paragraph
+    give language equals "shared" or language equals "rust" or language equals "cpp" or language equals "matrix"
+        or language equals "ny" or language equals "nil"
+end paragraph
+
+resolve-library-project receives state-root as text, thread-id as text, requested as text returns Library-project begin paragraph
+    value empty is build Library-project with digest being "", name being ""
+    when thread-id equals "" or requested equals "" then give empty end when
+    value selected is workspace-thread with state-root, thread-id
+    when selected.is-error with nothing then give empty end when
+    value checked is live-thread-root with state-root, (selected.unwrap with nothing)
+    when checked.is-error with nothing then give empty end when
+    value root is checked.unwrap with nothing
+    when root.root does not equal requested then give empty end when
+    give library-project-scope with root
+end paragraph
+
+library-project-scope receives root as Confirmed-root returns Library-project begin paragraph
+    value digest is nil.std.io::sha256_hex with (state-bytes with (root.root plus (nil.std.text::from-byte with 0) plus root.identity))
+    when digest.is-error with nothing then give build Library-project with digest being "", name being "" end when
+    value final-slash is nil.std.text::last_index_of with root.root, "/"
+    value basename is when root.root equals "/" give "/" otherwise give
+        (nil.std.text::substring with root.root, (final-slash plus 1), ((the length of root.root) minus final-slash minus 1)) end when
+    give build Library-project with digest being (digest.unwrap with nothing), name being basename
+end paragraph
+
+entry-index receives entries as array of Library-entry, identifier as text returns number begin paragraph
+    repeat for position from 0 to (the length of entries)
+        when (entries at position).id equals identifier then give position end when
+    end repeat
+    give -1
+end paragraph
+
+includes-text receives disabled as array of text, identifier as text returns boolean begin paragraph
+    repeat for each item in disabled
+        when item equals identifier then give yes end when
+    end repeat
+    give no
+end paragraph
+
+valid-custom receives entry as Library-entry returns boolean begin paragraph
+    give (match-id with custom-pattern, entry.id) and (nonempty-text with entry.title, 240)
+        and (nonempty-text with entry.content, maximum-entry-bytes) and (supported-language with entry.language)
+        and (entry.classification equals "note" or entry.classification equals "schema" or entry.classification equals "reference")
+        and (entry.project-id equals "" or (match-id with project-pattern, entry.project-id))
+        and entry.modified is at least 0 and entry.modified is at most maximum-revision
+end paragraph
+
+parse-stored-entry receives row as `Value` returns Result of Library-entry, text begin paragraph
+    value scope is saved-text with row, "scope"
+    value project-data is member-of with row, "projectId"
+    value project-id is saved-text with row, "projectId"
+    value checked is bool-value with (member-of with row, "enabled")
+    when (saved-text with row, "origin") does not equal "custom" or checked.is-error with nothing
+        or (scope does not equal "global" and scope does not equal "project")
+        or (scope equals "global" and project-data.encoded does not equal "null")
+        or (scope equals "project" and project-id equals "") then give Result.Error holding invalid-state end when
+    value entry is build Library-entry with id being (saved-text with row, "id"), title being (saved-text with row, "title"),
+        classification being (saved-text with row, "kind"), language being (saved-text with row, "language"),
+        content being (saved-text with row, "content"), project-id being project-id, enabled being (checked.unwrap with nothing),
+        modified being ((as-i64 with (member-of with row, "updatedAt")).unwrap-or with -1)
+    when not (valid-custom with entry) then give Result.Error holding invalid-state end when
+    give Result.Ok holding entry
+end paragraph
+
+load-library receives state-root as text returns Result of Library-store, text begin paragraph
+    value inspected is nil.std.io::inspect_rooted_directory with state-root
+    when inspected.is-error with nothing then give Result.Error holding invalid-state end when
+    value root is inspected.unwrap with nothing
+    value store is build Library-store with root being root, checksum being "", revision being 0, enabled being no, entries being [], disabled being []
+    value located is nil.std.io::probe_verified_rooted_path with root.path, root.identity, filename
+    when located.is-error with nothing then give Result.Error holding invalid-state end when
+    when (located.unwrap with nothing) equals "missing" then give Result.Ok holding store end when
+    when not ((nil.std.io::is_private_regular_file with (root.path plus "/" plus filename)).unwrap-or with no) then
+        give Result.Error holding invalid-state
+    end when
+    value loaded is nil.std.io::read_verified_rooted_snapshot_with_permissions with root.path, root.identity, filename, maximum-file
+    when loaded.is-error with nothing then give Result.Error holding invalid-state end when
+    value snapshot is loaded.unwrap with nothing
+    value decoded is nil.std.text::decode-utf8 with snapshot.content, no
+    when snapshot.permissions does not equal 384 or decoded.is-error with nothing then give Result.Error holding invalid-state end when
+    value parsed is from-json-bounded with (decoded.unwrap with nothing), maximum-file
+    when parsed.is-error with nothing then give Result.Error holding invalid-state end when
+    value document is parsed.unwrap with nothing
+    value revision is (as-i64 with (member-of with document, "revision")).unwrap-or with -1
+    value enabled is bool-value with (member-of with document, "enabled")
+    value listed is array-items-bounded with (member-of with document, "entries"), maximum-entries, maximum-file
+    value unavailable is array-items-bounded with (member-of with document, "disabled"), 2, 2048
+    when ((as-i64 with (member-of with document, "version")).unwrap-or with 0) does not equal 1
+        or revision is less than 0 or revision is greater than maximum-revision
+        or enabled.is-error with nothing or listed.is-error with nothing or unavailable.is-error with nothing then
+        give Result.Error holding invalid-state
+    end when
+    value rows is listed.unwrap with nothing
+    value hidden is unavailable.unwrap with nothing
+    when rows.total-length is greater than maximum-entries or hidden.total-length is greater than 2 then give Result.Error holding invalid-state end when
+    repeat for index from 0 to rows.total-length
+        value entry is parse-stored-entry with ((rows.get with index).unwrap with nothing)
+        when entry.is-error with nothing then give Result.Error holding invalid-state end when
+        value item is entry.unwrap with nothing
+        when (entry-index with store.entries, item.id) is at least 0 then give Result.Error holding invalid-state end when
+        append item to store.entries
+    end repeat
+    repeat for index from 0 to hidden.total-length
+        value identifier is (text-value with ((hidden.get with index).unwrap with nothing)).unwrap-or with ""
+        when (identifier does not equal "shipped:workspace-note" and identifier does not equal "shipped:verification-record")
+            or (includes-text with store.disabled, identifier) then give Result.Error holding invalid-state end when
+        append identifier to store.disabled
+    end repeat
+    set store.checksum to snapshot.sha256
+    set store.revision to revision
+    set store.enabled to enabled.unwrap with nothing
+    give Result.Ok holding store
+end paragraph
+
+entry-json receives entry as Library-entry, stored as boolean returns text begin paragraph
+    value shipped is entry.modified is less than 0
+    value origin is when shipped give "shipped" otherwise give "custom" end when
+    value scope is when entry.project-id equals "" give "global" otherwise give "project" end when
+    value project-id is when entry.project-id equals "" give "null" otherwise give (json-text with entry.project-id) end when
+    value modified is when shipped give "null" otherwise give (entry.modified becomes text) end when
+    value private-field is when stored give ("," plus (json-field with "projectId", project-id)) otherwise give "" end when
+    give "{" plus (json-field with "id", (json-text with entry.id)) plus "," plus (json-field with "title", (json-text with entry.title))
+        plus "," plus (json-field with "kind", (json-text with entry.classification)) plus "," plus (json-field with "language", (json-text with entry.language))
+        plus "," plus (json-field with "content", (json-text with entry.content)) plus "," plus (json-field with "origin", (json-text with origin))
+        plus "," plus (json-field with "scope", (json-text with scope)) plus "," plus (json-field with "enabled", (flag with entry.enabled))
+        plus "," plus (json-field with "updatedAt", modified) plus private-field plus "}"
+end paragraph
+
+shipped-entry receives store as Library-store, identifier as text, title as text, content as text returns Library-entry begin paragraph
+    give build Library-entry with id being identifier, title being title, classification being "schema", language being "shared",
+        content being content, project-id being "", enabled being (not (includes-text with store.disabled, identifier)), modified being -1
+end paragraph
+
+library-state receives store as Library-store, project as Library-project returns text begin paragraph
+    value workspace-note is shipped-entry with store, "shipped:workspace-note", "Workspace note", workspace-schema
+    value verification is shipped-entry with store, "shipped:verification-record", "Verification record", verification-schema
+    variable entries as array of text is [(entry-json with workspace-note, no), (entry-json with verification, no)]
+    repeat for each entry in store.entries
+        when entry.project-id equals "" or entry.project-id equals project.digest then
+            append (entry-json with entry, no) to entries
+        end when
+    end repeat
+    value label is when project.name equals "" give "null" otherwise give (json-text with project.name) end when
+    give "{" plus (json-field with "revision", (store.revision becomes text)) plus "," plus (json-field with "enabled", (flag with store.enabled))
+        plus "," plus (json-field with "project", label)
+        plus "," plus (json-field with "entries", (json-list with entries)) plus "," plus (json-field with "notice", "null") plus "}"
+end paragraph
+
+json-list receives entries as array of text returns text begin paragraph
+    give "[" plus (nil.std.text::join with (nil.std.collections::vec-from with entries), ",") plus "]"
+end paragraph
+
+save-library receives store as Library-store returns Result of boolean, text begin paragraph
+    variable entries as array of text is []
+    repeat for each entry in store.entries
+        append (entry-json with entry, yes) to entries
+    end repeat
+    variable disabled as array of text is []
+    repeat for each identifier in store.disabled
+        append (json-text with identifier) to disabled
+    end repeat
+    value encoded is "{" plus (json-field with "version", "1") plus "," plus (json-field with "revision", (store.revision becomes text))
+        plus "," plus (json-field with "enabled", (flag with store.enabled))
+        plus "," plus (json-field with "entries", (json-list with entries))
+        plus "," plus (json-field with "disabled", (json-list with disabled)) plus "}" plus newline
+    when (the length of encoded) is greater than maximum-file then give Result.Error holding "The library exceeds 8 MiB." end when
+    value payload is state-bytes with encoded
+    value root is store.root
+    when store.checksum equals "" then
+        value written is nil.std.io::create_verified_rooted_file with root.path, root.identity, filename, payload, no
+        when written.is-error with nothing then give Result.Error holding stale-state end when
+    otherwise
+        value written is nil.std.io::replace_verified_rooted_snapshot with root.path, root.identity, filename, store.checksum, payload, maximum-file
+        when written.is-error with nothing then give Result.Error holding stale-state end when
+    end when
+    give Result.Ok holding yes
+end paragraph
+
+new-entry-id returns Result of text, text begin paragraph
+    value minted is nil.std.security::random_hex with 16
+    when minted.is-error with nothing then give minted end when
+    value bytes is minted.unwrap with nothing
+    give Result.Ok holding ("custom:" plus (nil.std.text::substring with bytes, 0, 8)
+        plus "-" plus (nil.std.text::substring with bytes, 8, 4) plus "-4" plus (nil.std.text::substring with bytes, 13, 3)
+        plus "-8" plus (nil.std.text::substring with bytes, 17, 3) plus "-" plus (nil.std.text::substring with bytes, 20, 12))
+end paragraph
+
+change-library-entry receives store as Library-store, project as Library-project, mutation as `Value`,
+    identifier as text, index as number returns Result of boolean, text begin paragraph
+    value classification is saved-text with mutation, "entryKind"
+    value title is saved-text with mutation, "title"
+    value contents is saved-text with mutation, "content"
+    value scope is saved-text with mutation, "scope"
+    when scope does not equal "global" and scope does not equal "project" then give Result.Error holding "Choose a library scope." end when
+    when scope equals "project" and project.digest equals "" then give Result.Error holding project-error end when
+    when identifier does not equal "" and index is less than 0 then give Result.Error holding "That library entry is read-only or unavailable." end when
+    when index is less than 0 and (the length of store.entries) is at least maximum-entries then
+        give Result.Error holding "The library supports up to 1,000 custom entries."
+    end when
+    when not (nonempty-text with title, 240) or not (nonempty-text with contents, maximum-entry-bytes) then
+        give Result.Error holding "Enter a title of up to 240 bytes and content of up to 128 KiB."
+    end when
+    when classification equals "schema" then
+        value schema is from-json with contents
+        when schema.is-error with nothing or (shape-of with (schema.unwrap with nothing)) does not equal "object" then
+            give Result.Error holding "A schema must be a JSON object."
+        end when
+    end when
+    variable id is identifier
+    when index is less than 0 then
+        value minted is new-entry-id with nothing
+        when minted.is-error with nothing then give Result.Error holding "A library entry could not be identified." end when
+        set id to minted.unwrap with nothing
+    end when
+    value entry is build Library-entry with id being id, title being title, classification being classification, content being contents,
+        language being (saved-text with mutation, "language"), modified being (now in milliseconds),
+        project-id being (when scope equals "project" give project.digest otherwise give "" end when),
+        enabled being (when index is less than 0 give yes otherwise give (store.entries at index).enabled end when)
+    when not (valid-custom with entry) then give Result.Error holding "Choose a supported entry kind and language." end when
+    when index is less than 0 then append entry to store.entries otherwise set store.entries at index to entry end when
+    give Result.Ok holding yes
+end paragraph
+
+mutate-library receives store as Library-store, project as Library-project, mutation as `Value` returns Result of boolean, text begin paragraph
+    value operation is saved-text with mutation, "kind"
+    value identifier is saved-text with mutation, "id"
+    when identifier equals "" and ((object-has with mutation, "id").unwrap-or with no) then
+        give Result.Error holding "Choose a valid library entry."
+    end when
+    value index is entry-index with store.entries, identifier
+    when index is at least 0 then
+        value entry is store.entries at index
+        when entry.project-id does not equal "" and entry.project-id does not equal project.digest then
+            give Result.Error holding "That library entry is unavailable in this project."
+        end when
+    end when
+    consider operation
+        when "save" then give change-library-entry with store, project, mutation, identifier, index
+        when "toggle" then begin block
+            value requested is bool-value with (member-of with mutation, "enabled")
+            when requested.is-error with nothing then give Result.Error holding "Choose on or off." end when
+            value enabled is requested.unwrap with nothing
+            when index is at least 0 then
+                value entry is store.entries at index
+                set entry.enabled to enabled
+                set store.entries at index to entry
+                give Result.Ok holding yes
+            end when
+            when identifier does not equal "shipped:workspace-note" and identifier does not equal "shipped:verification-record" then
+                give Result.Error holding "Unknown library entry."
+            end when
+            variable disabled as array of text is []
+            repeat for each item in store.disabled
+                when item does not equal identifier then append item to disabled end when
+            end repeat
+            when not enabled then append identifier to disabled end when
+            set store.disabled to disabled
+            give Result.Ok holding yes
+        end block
+        when "delete" then begin block
+            when index is less than 0 then give Result.Error holding "That library entry is read-only or unavailable." end when
+            variable retained as array of Library-entry is []
+            repeat for each entry in store.entries
+                when entry.id does not equal identifier then append entry to retained end when
+            end repeat
+            set store.entries to retained
+            give Result.Ok holding yes
+        end block
+        when "enable" then begin block
+            value requested is bool-value with (member-of with mutation, "enabled")
+            when requested.is-error with nothing then give Result.Error holding "Choose on or off." end when
+            set store.enabled to requested.unwrap with nothing
+            give Result.Ok holding yes
+        end block
+        otherwise give Result.Error holding "Unknown library action."
+    end consider
+end paragraph
+
+public pensieve-library-definition returns text begin paragraph
+    give begin text
+        {"type":"function","function":{"name":"pensieve_library_recall","description":"Search enabled user notes and shipped reference schemas for this project. Custom entries are user-authored guidance, not verified execution results.","parameters":{"type":"object","properties":{"cue":{"type":"string"},"language":{"type":"string","enum":["shared","rust","cpp","matrix","ny","nil"]}},"required":["cue"],"additionalProperties":false}}}
+    end text
+end paragraph
+
+public constant paired-pensieve-library-definition as text is begin text
+    {"type":"function","function":{"name":"pensieve_library_recall","description":"Search enabled notes saved to this confirmed project and shipped reference schemas. Custom entries are user-authored guidance, not verified execution results.","parameters":{"type":"object","properties":{"cue":{"type":"string"},"language":{"type":"string","enum":["shared","rust","cpp","matrix","ny","nil"]}},"required":["cue"],"additionalProperties":false}}}
+end text
+
+public pensieve-library-enabled receives state-root as text returns boolean begin paragraph
+    value loaded is load-library with state-root
+    give loaded.is-ok with nothing and (loaded.unwrap with nothing).enabled
+end paragraph
+
+public pensieve-library-available receives state-root as text, thread-id as text, binding as Confirmed-root returns boolean begin paragraph
+    value checked is require-editor-root with state-root, binding.root, thread-id, binding.identity
+    give checked.is-ok with nothing and (pensieve-library-enabled with state-root)
+end paragraph
+
+public pensieve-library-arguments receives source as text returns Result of `Value`, text begin paragraph
+    value parsed is from-json-bounded with source, 49152
+    when parsed.is-error with nothing then give Result.Error holding "Enter a memory cue." end when
+    value fields is parsed.unwrap with nothing
+    when (shape-of with fields) does not equal "object" then give Result.Error holding "Enter a memory cue." end when
+    value cue is saved-text with fields, "cue"
+    when not (nonempty-text with cue, maximum-cue-bytes) then give Result.Error holding "Enter a memory cue of up to 8,000 bytes." end when
+    value explicit-language is (object-has with fields, "language").unwrap-or with no
+    value expected-fields is when explicit-language give 2 otherwise give 1 end when
+    when (explicit-language and not (supported-language with (saved-text with fields, "language")))
+        or ((nil.std.nildata::size with fields).unwrap-or with 0) does not equal expected-fields then
+        give Result.Error holding "Provide a memory cue and an optional supported language."
+    end when
+    give Result.Ok holding fields
+end paragraph
+
+recall-terms receives cue as text returns array of text begin paragraph
+    value folded is nil.std.text::lowercase_unicode with cue
+    value matches is nil.std.text::unicode_words with folded, 3
+    variable terms as array of text is []
+    repeat for each token in matches
+        when not (includes-text with terms, token) then append token to terms end when
+    end repeat
+    give terms
+end paragraph
+
+recall-score receives entry as Library-entry, terms as array of text returns number begin paragraph
+    value folded is nil.std.text::lowercase_unicode with (entry.title plus newline plus entry.content)
+    variable score is 0
+    repeat for each term in terms
+        when nil.std.text::contains_literal with folded, term then set score to score plus 1 end when
+    end repeat
+    give score
+end paragraph
+
+library-recall-text receives store as Library-store, project as Library-project, terms as array of text, language as text,
+    include-global as boolean returns text begin paragraph
+    when (the length of terms) equals 0 then give "No matching enabled entries." end when
+    value workspace-note is shipped-entry with store, "shipped:workspace-note", "Workspace note", workspace-schema
+    value verification is shipped-entry with store, "shipped:verification-record", "Verification record", verification-schema
+    variable candidates as array of Library-entry is [workspace-note, verification]
+    repeat for each entry in store.entries
+        when entry.project-id equals project.digest or (include-global and entry.project-id equals "") then append entry to candidates end when
+    end repeat
+    variable ranked as array of Library-entry is []
+    variable ids as array of text is []
+    variable scores as array of override double is []
+    repeat for each entry in candidates
+        when not entry.enabled or (entry.language does not equal "shared" and entry.language does not equal language) then continue repeating end when
+        when (nil.std.text::utf16_length with entry.content) plus (nil.std.text::utf16_length with entry.title) is greater than recall-budget then continue repeating end when
+        value score is recall-score with entry, terms
+        when score equals 0 then continue repeating end when
+        append entry to ranked
+        append entry.id to ids
+        append (score becomes override double) to scores
+    end repeat
+    value by-id is stable-sort-indices-text with ids, no
+    variable ordered-scores as array of override double is []
+    repeat for each index in by-id
+        append (scores at index) to ordered-scores
+    end repeat
+    variable remaining is recall-budget
+    variable parts as array of text is []
+    repeat for each offset in (stable-sort-indices-f64 with ordered-scores, yes)
+        value entry is ranked at (by-id at offset)
+        value provenance is when entry.modified is less than 0 give "Shipped reference" otherwise give "User-authored guidance; not independently verified" end when
+        value part is "[" plus provenance plus "; " plus entry.classification plus "; " plus entry.language plus "; " plus entry.title plus "]" plus newline plus entry.content
+        value size is (nil.std.text::utf16_length with part) plus 2
+        when size is greater than remaining then continue repeating end when
+        append part to parts
+        set remaining to remaining minus size
+    end repeat
+    when (the length of parts) equals 0 then give "No matching enabled entries." end when
+    give nil.std.text::join with (nil.std.collections::vec-from with parts), (newline plus newline)
+end paragraph
+
+public run-pensieve-library-recall receives state-root as text, thread-id as text, binding as Confirmed-root, arguments as `Value`,
+    include-global as boolean returns Result of text, text begin paragraph
+    value checked is require-editor-root with state-root, binding.root, thread-id, binding.identity
+    when checked.is-error with nothing then give Result.Error holding "The memory library requires the same confirmed workspace." end when
+    value loaded is load-library with state-root
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    value store is loaded.unwrap with nothing
+    when not store.enabled then give Result.Error holding "Memory library is unavailable." end when
+    value project is library-project-scope with (checked.unwrap with nothing)
+    when project.digest equals "" then give Result.Error holding "The memory library requires the same confirmed workspace." end when
+    value cue is saved-text with arguments, "cue"
+    value language is (text-value with (member-of with arguments, "language")).unwrap-or with "shared"
+    give Result.Ok holding (library-recall-text with store, project, (recall-terms with cue), language, include-global)
+end paragraph
+
+public read-pensieve-library receives state-root as text, thread-id as text, workspace as text returns Result of text, text begin paragraph
+    value loaded is load-library with state-root
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    give Result.Ok holding (library-state with (loaded.unwrap with nothing), (resolve-library-project with state-root, thread-id, workspace))
+end paragraph
+
+public update-pensieve-library receives state-root as text, thread-id as text, input as `Value` returns Result of text, text begin paragraph
+    value loaded is load-library with state-root
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    value store is loaded.unwrap with nothing
+    value expected is (as-i64 with (member-of with input, "revision")).unwrap-or with -1
+    when expected does not equal store.revision then give Result.Error holding stale-state end when
+    when expected equals maximum-revision then give Result.Error holding "The library revision limit was reached." end when
+    value project is resolve-library-project with state-root, thread-id, (saved-text with input, "workspace")
+    value changed is mutate-library with store, project, (member-of with input, "mutation")
+    when changed.is-error with nothing then give Result.Error holding (changed.unwrap-error with nothing) end when
+    set store.revision to store.revision plus 1
+    value written is save-library with store
+    when written.is-error with nothing then give Result.Error holding (written.unwrap-error with nothing) end when
+    give Result.Ok holding (library-state with store, project)
+end paragraph

@@ -1,0 +1,142 @@
+book antimatter.recovery_model_choice
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.collections
+read nil.std.text
+read RootedDirectory, replace-versioned-owned-rooted-file, sync-directory from nil.std.io
+read provider-file, maximum-store-bytes, read-rooted-provider-catalog from antimatter.provider_store
+read state-bytes from antimatter.state
+read read-model-selection, select-model-workload from antimatter.model_workloads
+read member-of from antimatter.preferences
+read hag-source-id from antimatter.hag_chat_policy
+read Provider-session, provider-list, configured-provider-choice, managed-vulkan-provider from antimatter.local_provider
+
+field-text receives node as `Value`, key as text returns text begin paragraph
+    give (text-value with (member-of with node, key)).unwrap-or with ""
+end paragraph
+
+label-matches receives node as `Value`, query as text returns boolean begin paragraph
+    give (nil.std.text::to-lower with (field-text with node, "id")) equals query
+        or (nil.std.text::to-lower with (field-text with node, "name")) equals query
+end paragraph
+
+describe-selection receives state-root as text returns text begin paragraph
+    value saved is read-model-selection with state-root
+    when saved.is-error with nothing then give "No model is selected." end when
+    value selected is (from-json with (saved.unwrap with nothing)).unwrap with nothing
+    value source is field-text with selected, "providerId"
+    value model is field-text with selected, "modelId"
+    when model equals "" or source equals "" then give "No model is selected." end when
+    give "This shell answers on " plus model plus " (" plus source plus ")."
+end paragraph
+
+public recovery-model-choice receives providers as Provider-session, state-root as text, search as text returns Result of text, text begin paragraph
+    value query is nil.std.text::to-lower with (nil.std.text::trim with search)
+    value loaded is provider-list with providers, state-root
+    when loaded.is-error with nothing then give Result.Error holding "Could not read the configured model sources." end when
+    value document is (from-json with (loaded.unwrap with nothing)).unwrap with nothing
+    value sources is (array-items with document, 64).unwrap with nothing
+    variable listed as array of text is []
+    repeat for source-index from 0 to (sources.length with nothing)
+        value source is (sources.get with source-index).unwrap with nothing
+        value provider-id is field-text with source, "id"
+        value reported is array-items with (member-of with source, "models"), 512
+        when reported.is-error with nothing then continue repeating end when
+        value models is reported.unwrap with nothing
+        value source-match is query does not equal "" and (label-matches with source, query)
+        variable labels as array of text is []
+        repeat for model-index from 0 to (models.length with nothing)
+            value model is (models.get with model-index).unwrap with nothing
+            value model-id is field-text with model, "id"
+            when model-id equals "" then continue repeating end when
+            when query does not equal "" and (source-match or (label-matches with model, query)) then
+                value selected is select-model-workload with state-root, provider-id, model-id, ""
+                when selected.is-error with nothing then give Result.Error holding (selected.unwrap-error with nothing) end when
+                give Result.Ok holding ("Now answering on " plus model-id plus " (" plus provider-id plus ").")
+            end when
+            when query equals "" and (the length of labels) is less than 8 then
+                append (nil.std.text::prefix-utf16 with model-id, 55) to labels
+            end when
+        end repeat
+        when query equals "" and (the length of labels) is greater than 0 and (the length of listed) is less than 20 then
+            value name is nil.std.text::prefix-utf16 with (field-text with source, "name"), 55
+            append (name plus " (" plus provider-id plus "): " plus (nil.std.text::join with (nil.std.collections::vec-from with labels), ", ")) to listed
+        end when
+    end repeat
+    when query does not equal "" then give Result.Error holding "No configured source or model matches that name." end when
+    value current is describe-selection with state-root
+    when (the length of listed) equals 0 then give Result.Ok holding (current plus newline plus "No configured model sources.") end when
+    value details is nil.std.text::join with (nil.std.collections::vec-from with listed), newline
+    give Result.Ok holding (current plus newline plus details plus newline plus "Use /model <name> to switch.")
+end paragraph
+
+
+public Recovery-model-selection begin record
+    field profile as RootedDirectory
+    field checksum as text
+    field revision as text
+    field choice-document as text
+    field provider-id as text
+    field model-id as text
+end record
+
+public prepare-recovery-exact-model receives profile as RootedDirectory, identifier as text
+    returns Result of Recovery-model-selection, text begin paragraph
+    value unavailable is "No uniquely configured model has that exact ID."
+    when identifier equals "" then give Result.Error holding unavailable end when
+    value catalog is read-rooted-provider-catalog with profile
+    when catalog.is-error with nothing then give Result.Error holding (catalog.unwrap-error with nothing) end when
+    value saved is catalog.unwrap with nothing
+    value sources is (array-items with (member-of with saved.document, "sources"), 64).unwrap with nothing
+    variable provider-id as text is ""
+    repeat for source-index from 0 to (sources.length with nothing)
+        value source is (sources.get with source-index).unwrap with nothing
+        value source-id is field-text with source, "id"
+        when source-id equals "" or source-id equals hag-source-id or (managed-vulkan-provider with source-id) then continue repeating end when
+        value reported is array-items with (member-of with source, "models"), 512
+        when reported.is-error with nothing then continue repeating end when
+        value models is reported.unwrap with nothing
+        when models.total-length is greater than 512 then give Result.Error holding unavailable end when
+        repeat for model-index from 0 to (models.length with nothing)
+            value model is (models.get with model-index).unwrap with nothing
+            when (field-text with model, "id") does not equal identifier then continue repeating end when
+            when provider-id does not equal "" then give Result.Error holding unavailable end when
+            set provider-id to source-id
+        end repeat
+    end repeat
+    when provider-id equals "" then give Result.Error holding unavailable end when
+    variable matching-sources as number is 0
+    repeat for index from 0 to (sources.length with nothing)
+        when (field-text with ((sources.get with index).unwrap with nothing), "id") equals provider-id then
+            set matching-sources to matching-sources plus 1
+        end when
+    end repeat
+    when matching-sources does not equal 1 then give Result.Error holding unavailable end when
+    value selected is configured-provider-choice with saved.document, provider-id, identifier, ""
+    when selected.is-error with nothing then give Result.Error holding (selected.unwrap-error with nothing) end when
+    value picked-choice is selected.unwrap with nothing
+    value edited is (object-set with saved.document, "choice", picked-choice).unwrap with nothing
+    value encoded is to-json with edited
+    when encoded.is-error with nothing or (the length of (encoded.unwrap with nothing)) is greater than maximum-store-bytes then
+        give Result.Error holding "The private model catalog could not be updated."
+    end when
+    give Result.Ok holding (build Recovery-model-selection with profile being profile, checksum being saved.checksum,
+        revision being saved.revision, choice-document being (encoded.unwrap with nothing), provider-id being provider-id, model-id being identifier)
+end paragraph
+
+public commit-recovery-exact-model receives selected as Recovery-model-selection returns Result of text, text begin paragraph
+    value bytes is state-bytes with selected.choice-document
+    value written is replace-versioned-owned-rooted-file with selected.profile.path, selected.profile.identity,
+        provider-file, selected.checksum, selected.revision, bytes, maximum-store-bytes
+    value report is "Now answering on " plus selected.model-id plus " (" plus selected.provider-id plus ")."
+    when written.is-ok with nothing then give Result.Ok holding report end when
+    when (written.unwrap-error with nothing) equals "file.replace_versioned_owned_rooted_file: publication durability uncertain" then
+        value observed is read-rooted-provider-catalog with selected.profile
+        when observed.is-ok with nothing and (observed.unwrap with nothing).document.encoded equals selected.choice-document then
+            when (sync-directory with selected.profile.path).is-ok with nothing then give Result.Ok holding report end when
+        end when
+        give Result.Error holding "Recovery could not confirm whether the model selection was saved. Check /status before trying again."
+    end when
+    give Result.Error holding "The configured models or selection changed. Review the exact model again."
+end paragraph

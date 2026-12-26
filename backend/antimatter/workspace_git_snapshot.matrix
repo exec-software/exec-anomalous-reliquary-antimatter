@@ -1,0 +1,262 @@
+book antimatter.workspace_git_snapshot
+
+read everything from nil.std.core
+read RootedDirectory from nil.std.io
+read nil.std.io
+read nil.std.security.random
+read nil.std.text
+read Confirmed-root from antimatter.workspace
+read Workspace-git-layout from antimatter.workspace_git_layout
+
+constant unavailable as text is "Could not prepare a read-only view of the confirmed Git repository."
+constant text-limit as number is 1048576
+constant index-limit as number is 16777216
+constant shared-index-limit as number is 4194304
+constant head-limit as number is 4096
+constant hash-pattern is (nil.std.text::compile-pattern with "[a-f0-9]{40}([a-f0-9]{24})?").unwrap with nothing
+constant shared-index-pattern is (nil.std.text::compile-pattern with "sharedindex[.][a-f0-9]{40}([a-f0-9]{24})?").unwrap with nothing
+constant remote-pattern is (nil.std.text::compile-pattern with "[A-Za-z0-9._-]{1,128}").unwrap with nothing
+constant ref-pattern is (nil.std.text::compile-pattern with "[A-Za-z0-9._/-]+").unwrap with nothing
+
+public Git-query-snapshot begin record
+    field parent as RootedDirectory
+    field directory as RootedDirectory
+    field suffix as text
+    field branch as text
+    field packed-ref as text
+    field config-source as text
+end record
+
+Git-head begin record
+    field contents as text
+    field branch as text
+    field packed-ref as text
+end record
+
+valid-object-id receives value-text as text returns boolean begin paragraph
+    give ((nil.std.text::full-match with hash-pattern, value-text).unwrap-or with Option.None).is-some with nothing
+end paragraph
+
+plain-file receives root as Confirmed-root, relative as text, limit as number returns Result of text, text begin paragraph
+    value opened is nil.std.io::read_verified_rooted_snapshot with root.root, root.identity, relative, limit
+    when opened.is-error with nothing then give Result.Error holding unavailable end when
+    value bytes is (opened.unwrap with nothing).content
+    when not (nil.std.text::is_valid_utf8 with bytes, no) then give Result.Error holding unavailable end when
+    give Result.Ok holding (nil.std.text::from_bytes with bytes)
+end paragraph
+
+head-reference receives repository as Confirmed-root, reference-path as text returns Result of text, text begin paragraph
+    value entry is (nil.std.io::probe_verified_rooted_path with repository.root, repository.identity, reference-path).unwrap-or with ""
+    when entry equals "file" then
+        value opened is plain-file with repository, reference-path, head-limit
+        when opened.is-error with nothing then give opened end when
+        value object-id is nil.std.text::trim with (opened.unwrap with nothing)
+        when not (valid-object-id with object-id) then give Result.Error holding unavailable end when
+        give Result.Ok holding object-id
+    end when
+    when entry does not equal "missing" then give Result.Error holding unavailable end when
+    value packed is (nil.std.io::probe_verified_rooted_path with repository.root, repository.identity, "packed-refs").unwrap-or with ""
+    when packed equals "missing" then give Result.Ok holding "" end when
+    when packed does not equal "file" then give Result.Error holding unavailable end when
+    value opened is plain-file with repository, "packed-refs", text-limit
+    when opened.is-error with nothing then give opened end when
+    repeat for each row in (nil.std.text::split-lines with (opened.unwrap with nothing))
+        value delimiter is nil.std.text::index-of with row, " "
+        when delimiter is less than 0 then continue repeating end when
+        value name is nil.std.text::substring with row, (delimiter plus 1), ((the length of row) minus delimiter minus 1)
+        when name equals reference-path then
+            value object-id is nil.std.text::substring with row, 0, delimiter
+            when not (valid-object-id with object-id) then give Result.Error holding unavailable end when
+            give Result.Ok holding object-id
+        end when
+    end repeat
+    give Result.Ok holding ""
+end paragraph
+
+read-head receives admin as Confirmed-root, common as Confirmed-root returns Result of Git-head, text begin paragraph
+    value opened is plain-file with admin, "HEAD", head-limit
+    when opened.is-error with nothing then give Result.Error holding unavailable end when
+    value content is nil.std.text::trim with (opened.unwrap with nothing)
+    when valid-object-id with content then
+        give Result.Ok holding (build Git-head with contents being (content plus newline), branch being "HEAD", packed-ref being "")
+    end when
+    value prefix is "ref: refs/heads/"
+    when not (nil.std.text::starts-with with content, prefix) then give Result.Error holding unavailable end when
+    value branch is nil.std.text::remove-prefix with content, prefix
+    when branch equals "" or (the length of branch) is greater than 1024 then give Result.Error holding unavailable end when
+    repeat for offset from 0 to (the length of branch)
+        value octet is nil.std.text::byte-at with branch, offset
+        when octet is less than 33 or octet equals 127 or octet equals 92 then give Result.Error holding unavailable end when
+    end repeat
+    value path is "refs/heads/" plus branch
+    value resolved is head-reference with common, path
+    when resolved.is-error with nothing then give Result.Error holding unavailable end when
+    value oid is resolved.unwrap with nothing
+    value packed is when oid equals "" give "" otherwise give (oid plus " " plus path plus newline) end when
+    give Result.Ok holding (build Git-head with contents being (content plus newline), branch being branch, packed-ref being packed)
+end paragraph
+
+private-text receives directory as RootedDirectory, name as text, content as text returns boolean begin paragraph
+    give (nil.std.io::create_verified_rooted_file with directory.path, directory.identity, name,
+        (nil.std.text::to-bytes with content), no).is-ok with nothing
+end paragraph
+
+copy-metadata receives repository as Confirmed-root, directory as RootedDirectory, source as text, dest as text, limit as number
+    returns Result of boolean, text begin paragraph
+    value entry is (nil.std.io::probe_verified_rooted_path with repository.root, repository.identity, source).unwrap-or with ""
+    when entry equals "missing" then give Result.Ok holding no end when
+    when entry does not equal "file" then give Result.Error holding unavailable end when
+    value opened is nil.std.io::read_verified_rooted_snapshot with repository.root, repository.identity, source, limit
+    when opened.is-error with nothing then give Result.Error holding unavailable end when
+    value copied is nil.std.io::create_verified_rooted_file with directory.path, directory.identity, dest, (opened.unwrap with nothing).content, no
+    when copied.is-error with nothing then give Result.Error holding unavailable end when
+    give Result.Ok holding yes
+end paragraph
+
+public close-git-query-snapshot receives snapshot as Git-query-snapshot returns nothing begin paragraph
+    value inspected is nil.std.io::inspect_rooted_directory with snapshot.directory.path
+    when inspected.is-ok with nothing and (inspected.unwrap with nothing).identity equals snapshot.directory.identity then
+        evaluate nil.std.io::remove_verified_rooted_entry with snapshot.parent.path, snapshot.parent.identity, snapshot.suffix
+    end when
+end paragraph
+
+populate-snapshot receives repository as Workspace-git-layout, snapshot as Git-query-snapshot, head as Git-head, working as boolean returns Result of boolean, text begin paragraph
+    value root is snapshot.directory
+    repeat for each name in ["refs", "objects", "info"]
+        when (nil.std.io::create_verified_rooted_private_directory with root.path, root.identity, name).is-error with nothing then
+            give Result.Error holding unavailable
+        end when
+    end repeat
+    when not (private-text with root, "HEAD", head.contents) then give Result.Error holding unavailable end when
+    when not working then
+        give copy-metadata with repository.common, root, "shallow", "shallow", text-limit
+    end when
+    value admin is repository.admin
+    value staged is copy-metadata with admin, root, "index", "index", index-limit
+    when staged.is-error with nothing then give staged end when
+    value entries is nil.std.io::list_verified_rooted_directory with admin.root, admin.identity, "", 4096
+    when entries.is-error with nothing then give Result.Error holding unavailable end when
+    variable shared-count as number is 0
+    repeat for each entry in (entries.unwrap with nothing)
+        when ((nil.std.text::full-match with shared-index-pattern, entry.name).unwrap-or with Option.None).is-some with nothing then
+            set shared-count to shared-count plus 1
+            when shared-count is greater than 8 then give Result.Error holding unavailable end when
+            value copied is copy-metadata with admin, root, entry.name, entry.name, shared-index-limit
+            when copied.is-error with nothing then give copied end when
+        end when
+    end repeat
+    repeat for each name in ["info/exclude", "info/attributes"]
+        value copied is copy-metadata with repository.common, root, name, name, text-limit
+        when copied.is-error with nothing then give copied end when
+    end repeat
+    give Result.Ok holding yes
+end paragraph
+
+read-config-source receives repository as Confirmed-root returns Result of text, text begin paragraph
+    value entry is (nil.std.io::probe_verified_rooted_path with repository.root, repository.identity, "config").unwrap-or with ""
+    when entry equals "missing" then give Result.Ok holding "" end when
+    when entry does not equal "file" then give Result.Error holding unavailable end when
+    give plain-file with repository, "config", text-limit
+end paragraph
+
+public make-git-query-snapshot receives state-root as text, repository as Workspace-git-layout, working as boolean returns Result of Git-query-snapshot, text begin paragraph
+    value parent is nil.std.io::inspect_rooted_directory with state-root
+    value head is read-head with repository.admin, repository.common
+    value config is read-config-source with repository.common
+    value entropy is nil.std.security::random_hex with 16
+    when parent.is-error with nothing or head.is-error with nothing or config.is-error with nothing or entropy.is-error with nothing then
+        give Result.Error holding unavailable
+    end when
+    value root is parent.unwrap with nothing
+    value name is "chat-git-query-" plus (entropy.unwrap with nothing)
+    value created is nil.std.io::create_verified_rooted_private_directory with root.path, root.identity, name
+    when created.is-error with nothing then give Result.Error holding unavailable end when
+    value captured is head.unwrap with nothing
+    value snapshot is build Git-query-snapshot with parent being root, directory being (created.unwrap with nothing),
+        suffix being name, branch being captured.branch, packed-ref being captured.packed-ref, config-source being (config.unwrap with nothing)
+    value populated is populate-snapshot with repository, snapshot, captured, working
+    when populated.is-error with nothing then
+        evaluate close-git-query-snapshot with snapshot
+        give Result.Error holding unavailable
+    end when
+    give Result.Ok holding snapshot
+end paragraph
+
+Git-tracking-config begin record
+    field settings as text
+    field target as text
+end record
+
+!!! Import direct local and conventional remote-tracking refs without their remote endpoints.
+tracking-config receives snapshot as Git-query-snapshot, source as text, remote as text, merge as text returns Git-tracking-config begin paragraph
+    value absent is build Git-tracking-config with settings being "", target being ""
+    when snapshot.branch equals "HEAD" or (the length of merge) is greater than 1024 or not (nil.std.text::starts-with with merge, "refs/heads/")
+        or not (((nil.std.text::full-match with ref-pattern, merge).unwrap-or with Option.None).is-some with nothing)
+        or not (((nil.std.text::full-match with ref-pattern, snapshot.branch).unwrap-or with Option.None).is-some with nothing)
+        or not (((nil.std.text::full-match with remote-pattern, remote).unwrap-or with Option.None).is-some with nothing) then give absent end when
+    value branch-settings is "[branch " plus quote plus snapshot.branch plus quote plus "]" plus newline
+        plus "    remote = " plus remote plus newline plus "    merge = " plus merge plus newline
+    when remote equals "." then give build Git-tracking-config with settings being branch-settings, target being merge end when
+    value mapped is "refs/remotes/" plus remote plus "/"
+    value refspec is "+refs/heads/*:" plus mapped plus "*"
+    value fetch-key is "remote." plus remote plus ".fetch" plus newline plus refspec
+    repeat for each entry in (nil.std.text::split with source, (nil.std.text::from-byte with 0))
+        when entry equals fetch-key then
+            value settings is branch-settings plus "[remote " plus quote plus remote plus quote plus "]" plus newline plus "    fetch = " plus refspec plus newline
+            give build Git-tracking-config with settings being settings, target being (mapped plus (nil.std.text::remove-prefix with merge, "refs/heads/"))
+        end when
+    end repeat
+    give absent
+end paragraph
+
+!!! The real configuration is parsed only from a snapshot with includes disabled.
+!!! These scalar options have no pathname, command or executable interpretation.
+public write-git-query-config receives snapshot as Git-query-snapshot, repository as Confirmed-root, source as text returns boolean begin paragraph
+    value nul is nil.std.text::from-byte with 0
+    variable config as text is "[core]" plus newline plus "    bare = false" plus newline
+    variable object-format as text is ""
+    variable remote as text is ""
+    variable merge as text is ""
+    repeat for each entry in (nil.std.text::split with source, nul)
+        value split-at is nil.std.text::index-of with entry, newline
+        when split-at is less than 1 then continue repeating end when
+        value key is nil.std.text::substring with entry, 0, split-at
+        value raw is nil.std.text::substring with entry, (split-at plus 1), ((the length of entry) minus split-at minus 1)
+        value setting is nil.std.text::to-lower with raw
+        when key equals "extensions.objectformat" then
+            set object-format to setting
+        otherwise when key equals "extensions.refstorage" and setting does not equal "files" then
+            give no
+        otherwise when key equals ("branch." plus snapshot.branch plus ".remote") then
+            set remote to raw
+        otherwise when key equals ("branch." plus snapshot.branch plus ".merge") then
+            set merge to raw
+        otherwise when key equals "core.filemode" or key equals "core.ignorecase" or key equals "core.symlinks" or key equals "core.trustctime" then
+            when setting equals "true" or setting equals "false" then
+                set config to config plus "    " plus (nil.std.text::remove-prefix with key, "core.") plus " = " plus setting plus newline
+            end when
+        otherwise when key equals "core.autocrlf" then
+            when setting equals "true" or setting equals "false" or setting equals "input" then
+                set config to config plus "    autocrlf = " plus setting plus newline
+            end when
+        otherwise when key equals "core.eol" then
+            when setting equals "lf" or setting equals "crlf" or setting equals "native" then
+                set config to config plus "    eol = " plus setting plus newline
+            end when
+        end when
+    end repeat
+    when object-format equals "sha256" then
+        set config to config plus "    repositoryformatversion = 1" plus newline plus "[extensions]" plus newline plus "    objectformat = sha256" plus newline
+    otherwise when object-format does not equal "" and object-format does not equal "sha1" then give no
+    end when
+    value tracking is tracking-config with snapshot, source, remote, merge
+    variable packed is snapshot.packed-ref
+    when tracking.target does not equal "" and tracking.target does not equal ("refs/heads/" plus snapshot.branch) then
+        value upstream is head-reference with repository, tracking.target
+        when upstream.is-error with nothing then give no end when
+        value oid is upstream.unwrap with nothing
+        when oid does not equal "" then set packed to packed plus oid plus " " plus tracking.target plus newline end when
+    end when
+    when packed does not equal "" and not (private-text with snapshot.directory, "packed-refs", packed) then give no end when
+    give private-text with snapshot.directory, "config", (config plus tracking.settings)
+end paragraph

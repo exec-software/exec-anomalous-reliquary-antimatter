@@ -1,0 +1,150 @@
+book antimatter.workspace_git_layout
+
+read everything from nil.std.core
+read nil.std.io
+read everything from nil.std.text
+read Confirmed-root, inspect-workspace-folder, relative-to-root from antimatter.workspace
+
+constant unrecognized as text is "Select a workspace with its own Git directory or a verified linked Git worktree to read its history."
+constant external-store as text is "This workspace’s Git history uses an external object store."
+
+public Workspace-git-layout begin record
+    field admin as Confirmed-root
+    field common as Confirmed-root
+    field objects as Confirmed-root
+    field linked as boolean
+end record
+
+entry-kind receives directory as Confirmed-root, relative as text returns text begin paragraph
+    give (nil.std.io::probe_verified_rooted_path with directory.root, directory.identity, relative).unwrap-or with ""
+end paragraph
+
+open-directory receives absolute as text returns Result of Confirmed-root, text begin paragraph
+    value opened is inspect-workspace-folder with absolute
+    when opened.is-error with nothing or (opened.unwrap with nothing).root does not equal absolute then
+        give Result.Error holding unrecognized
+    end when
+    give opened
+end paragraph
+
+read-link-line receives directory as Confirmed-root, filename as text returns Result of text, text begin paragraph
+    value opened is nil.std.io::read_verified_rooted_snapshot with directory.root, directory.identity, filename, 8192
+    when opened.is-error with nothing then give Result.Error holding unrecognized end when
+    value bytes is (opened.unwrap with nothing).content
+    when not (is-valid-utf8 with bytes, no) then give Result.Error holding unrecognized end when
+    value line is remove-suffix with (from-bytes with bytes), newline
+    when line equals "" or (contains with line, newline) or (contains with line, (from-byte with 13)) then
+        give Result.Error holding unrecognized
+    end when
+    give Result.Ok holding line
+end paragraph
+
+parent-directory receives path as text returns text begin paragraph
+    value separator is last-index-of with path, "/"
+    when separator is at most 0 then give "" end when
+    give substring with path, 0, separator
+end paragraph
+
+!!! Git emits absolute links by default. Its relative links can begin with
+!!! parent steps. Only those prefix steps are interpreted; directory identity
+!!! and no-follow opens still govern each resulting canonical path.
+resolve-git-link receives base as text, link as text returns text begin paragraph
+    when starts-with with link, "/" then give link end when
+    variable directory is base
+    variable destination is remove-prefix with link, "./"
+    repeat while destination equals ".." or (starts-with with destination, "../")
+        when directory equals "" then give "" end when
+        set directory to parent-directory with directory
+        when destination equals ".." then give directory end when
+        set destination to remove-prefix with destination, "../"
+    end repeat
+    when destination equals "" then give "" end when
+    give (remove-suffix with directory, "/") plus "/" plus destination
+end paragraph
+
+open-layout receives admin as Confirmed-root, common as Confirmed-root, linked as boolean returns Result of Workspace-git-layout, text begin paragraph
+    when (entry-kind with common, "objects") does not equal "directory" or (entry-kind with common, "commondir") does not equal "missing" then
+        give Result.Error holding external-store
+    end when
+    value opened is open-directory with (common.root plus "/objects")
+    when opened.is-error with nothing then give Result.Error holding external-store end when
+    value objects is opened.unwrap with nothing
+    when (entry-kind with objects, "info/alternates") does not equal "missing"
+        or (entry-kind with objects, "info/http-alternates") does not equal "missing" then
+        give Result.Error holding external-store
+    end when
+    when linked then
+        value pack is entry-kind with objects, "pack"
+        when pack does not equal "missing" and pack does not equal "directory" then
+            give Result.Error holding external-store
+        end when
+    end when
+    give Result.Ok holding (build Workspace-git-layout with admin being admin, common being common, objects being objects, linked being linked)
+end paragraph
+
+public verified-workspace-git-layout receives workspace as Confirmed-root returns Result of Workspace-git-layout, text begin paragraph
+    give verified-git-layout with workspace, Option.None
+end paragraph
+
+public verified-granted-git-layout receives workspace as Confirmed-root, allowed as Confirmed-root returns Result of Workspace-git-layout, text begin paragraph
+    give verified-git-layout with workspace, (Option.Some holding allowed)
+end paragraph
+
+verified-git-layout receives workspace as Confirmed-root, allowed as Option of Confirmed-root returns Result of Workspace-git-layout, text begin paragraph
+    value workspace-gitfile is (remove-suffix with workspace.root, "/") plus "/.git"
+    value kind is entry-kind with workspace, ".git"
+    when kind equals "directory" then
+        value opened is open-directory with workspace-gitfile
+        when opened.is-error with nothing then give Result.Error holding "The workspace Git directory changed." end when
+        value repository is opened.unwrap with nothing
+        give open-layout with repository, repository, no
+    end when
+    when kind does not equal "file" then give Result.Error holding unrecognized end when
+    value linked-entry is read-link-line with workspace, ".git"
+    when linked-entry.is-error with nothing or not (starts-with with (linked-entry.unwrap with nothing), "gitdir: ") then
+        give Result.Error holding unrecognized
+    end when
+    value admin-path is resolve-git-link with workspace.root, (remove-prefix with (linked-entry.unwrap with nothing), "gitdir: ")
+    value worktrees is parent-directory with admin-path
+    when not (ends-with with worktrees, "/worktrees") then give Result.Error holding unrecognized end when
+    value common-path is parent-directory with worktrees
+    value common-directory as Result of Confirmed-root, text is when allowed.is-some with nothing
+        give (open-granted-git-directory with (allowed.unwrap with nothing), common-path)
+        otherwise give (open-directory with common-path) end when
+    when common-directory.is-error with nothing then give Result.Error holding unrecognized end when
+    value common is common-directory.unwrap with nothing
+    value relative is (remove-prefix with admin-path, (common.root plus "/"))
+    when (entry-kind with common, relative) does not equal "directory" then give Result.Error holding unrecognized end when
+    value opened is open-directory with admin-path
+    when opened.is-error with nothing then give Result.Error holding unrecognized end when
+    value admin is opened.unwrap with nothing
+    value backlink is read-link-line with admin, "gitdir"
+    value link is read-link-line with admin, "commondir"
+    when backlink.is-error with nothing or link.is-error with nothing
+        or (resolve-git-link with admin.root, (backlink.unwrap with nothing)) does not equal workspace-gitfile
+        or (resolve-git-link with admin.root, (link.unwrap with nothing)) does not equal common.root
+        or (entry-kind with common, "HEAD") does not equal "file" then
+        give Result.Error holding unrecognized
+    end when
+    give open-layout with admin, common, yes
+end paragraph
+
+open-granted-git-directory receives allowed as Confirmed-root, absolute as text returns Result of Confirmed-root, text begin paragraph
+    value relative is relative-to-root with allowed.root, absolute, yes
+    when relative.is-error with nothing then give Result.Error holding external-store end when
+    when (relative.unwrap with nothing) equals "" then give Result.Ok holding allowed end when
+    value opened is nil.std.io::inspect-verified-rooted-directory with allowed.root, allowed.identity, (relative.unwrap with nothing)
+    when opened.is-error with nothing or (opened.unwrap with nothing).path does not equal absolute then
+        give Result.Error holding external-store
+    end when
+    give Result.Ok holding (build Confirmed-root with root being absolute, identity being (opened.unwrap with nothing).identity)
+end paragraph
+
+same-directory receives expected as Confirmed-root, current as Confirmed-root returns boolean begin paragraph
+    give current.root equals expected.root and current.identity equals expected.identity
+end paragraph
+
+public same-workspace-git-layout receives expected as Workspace-git-layout, current as Workspace-git-layout returns boolean begin paragraph
+    give current.linked equals expected.linked and (same-directory with expected.admin, current.admin)
+        and (same-directory with expected.common, current.common) and (same-directory with expected.objects, current.objects)
+end paragraph

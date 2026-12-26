@@ -1,0 +1,206 @@
+book antimatter.node_engine_exchange
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.text
+read nil.std.security.keyring
+read add-field from nilweb.http.headers
+read Local-exchange, close-exchange, open-pinned-exchange, poll-exchange from antimatter.local_exchange
+read Node-peer, node-keyring-account, node-keyring-application from antimatter.node_controller_store
+read valid-node-bearer, has-node-scope from antimatter.node_pair_protocol
+read Cluster-local-action, engine-management-scope from antimatter.cluster_engines
+read supervised-server-id from antimatter.inference_servers
+read RootedDirectory from nil.std.io
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+
+constant document-limit as number is 65536
+constant keyring-timeout as number is 4000
+constant inventory-timeout as number is 4000
+constant action-timeout as number is 22000
+constant credential-error as text is "Unlock the system keyring or pair this box again to read its engines."
+constant unavailable as text is "That box did not answer the engine request."
+constant semantic-error as text is "That box returned an invalid engine list."
+public constant engines-scope-error as text is "Pair this box again with engine management permission."
+public constant engines-trust-error as text is "That box no longer trusts this one. Pair it again from the other side."
+
+public Node-engine-job begin record
+    field action as Option of Cluster-local-action
+    field handle as number
+    field keep-alive as boolean
+    field lookup as number
+    field lookup-until as number
+    field exchange as Option of Local-exchange
+    field bearer as text
+    field status as number
+    field body as text
+end record
+
+public Node-engine-outcome begin record
+    field status as number
+    field body as text
+end record
+
+public Node-engine-answer begin record
+    field handle as number
+    field keep-alive as boolean
+    field key as text
+    field action as Cluster-local-action
+    field outcome as Node-engine-outcome
+end record
+
+public engine-outcome receives status as number, body as text returns Node-engine-outcome begin paragraph
+    give build Node-engine-outcome with status being status, body being body
+end paragraph
+
+action-document receives action as Cluster-local-action returns text begin paragraph
+    give "{" plus (json-field with "requestId", (json-text with action.id)) plus ","
+        plus (json-field with "serverId", (json-text with action.server-id)) plus ","
+        plus (json-field with "action", (json-text with action.operation))
+        plus "," plus (json-field with "force", (when action.force give "true" otherwise give "false" end when)) plus "}"
+end paragraph
+
+displayable receives candidate as text, maximum as number returns boolean begin paragraph
+    when (the length of candidate) is greater than maximum then give no end when
+    repeat for index from 0 to (the length of candidate)
+        value octet is nil.std.text::byte-at with candidate, index
+        when octet is less than 32 or octet equals 127 then give no end when
+    end repeat
+    give yes
+end paragraph
+
+valid-engine-id receives candidate as text returns boolean begin paragraph
+    when candidate equals supervised-server-id or candidate equals "bundled-llama-vulkan" then give yes end when
+    when not (nil.std.text::starts-with with candidate, "engine:") or (the length of candidate) is at most 7 then give no end when
+    give displayable with candidate, 1031
+end paragraph
+
+read-engine-row receives row as `Value` returns Result of text, text begin paragraph
+    value id is (text-value with (member-of with row, "id")).unwrap-or with ""
+    value name is text-value with (member-of with row, "name")
+    value ownership is member-of with row, "ownership"
+    value owned-by is (text-value with ownership).unwrap-or with ""
+    when (shape-of with row) does not equal "object" or not (valid-engine-id with id) or name.is-error with nothing or
+        not (displayable with (name.unwrap with nothing), 480) or
+        ((shape-of with ownership) does not equal "null" and owned-by does not equal "app" and owned-by does not equal "external") or
+        not ((object-has with row, "ownership").unwrap-or with no) then
+        give Result.Error holding semantic-error
+    end when
+    variable fields as array of text is [(json-field with "id", (json-text with id)),
+        (json-field with "name", (json-text with (name.unwrap with nothing))), (json-field with "ownership", ownership.encoded)]
+    repeat for each field-name in ["running", "ready", "busy", "startable"]
+        value flag is member-of with row, field-name
+        when (bool-value with flag).is-error with nothing then give Result.Error holding semantic-error end when
+        append (json-field with field-name, flag.encoded) to fields
+    end repeat
+    give Result.Ok holding ("{" plus (nil.std.text::join with (nil.std.collections::vec-from with fields), ",") plus "}")
+end paragraph
+
+public read-paired-engine-inventory receives body as text, bearer as text, scopes as array of text, expected-engine as text
+    returns Result of text, text begin paragraph
+    value document is from-json-bounded with body, document-limit
+    when document.is-error with nothing then give Result.Error holding semantic-error end when
+    value read-list is array-items with (member-of with (document.unwrap with nothing), "engines"), 128
+    when read-list.is-error with nothing then give Result.Error holding semantic-error end when
+    value items is read-list.unwrap with nothing
+    when items.total-length is greater than 128 then give Result.Error holding semantic-error end when
+    variable rows as array of text is []
+    variable ids as array of text is []
+    repeat for index from 0 to (items.length with nothing)
+        value entry is (items.get with index).unwrap with nothing
+        value id is (text-value with (member-of with entry, "id")).unwrap-or with ""
+        when id equals "" then give Result.Error holding semantic-error end when
+        when not (has-node-scope with scopes, (engine-management-scope with id)) then continue repeating end when
+        value readout is read-engine-row with entry
+        when readout.is-error with nothing then give readout end when
+        repeat for each prior in ids
+            when id equals prior then give Result.Error holding semantic-error end when
+        end repeat
+        append id to ids
+        append (readout.unwrap with nothing) to rows
+    end repeat
+    when expected-engine does not equal "" and not (has-node-scope with ids, expected-engine) then
+        give Result.Error holding semantic-error
+    end when
+    value encoded is "[" plus (nil.std.text::join with (nil.std.collections::vec-from with rows), ",") plus "]"
+    when bearer does not equal "" and (nil.std.text::contains with encoded, bearer) then give Result.Error holding semantic-error end when
+    give Result.Ok holding encoded
+end paragraph
+
+public start-node-engine-job receives root as RootedDirectory, peer as Node-peer, action as Option of Cluster-local-action,
+    handle as number, keep-alive as boolean, present as number returns Result of Node-engine-job, text begin paragraph
+    value account is node-keyring-account with root, peer.key-ref
+    value lookup is nil.std.security::keyring_lookup_begin with node-keyring-application, account
+    when lookup.is-error with nothing then give Result.Error holding credential-error end when
+    give Result.Ok holding (build Node-engine-job with action being action, handle being handle, keep-alive being keep-alive,
+        lookup being (lookup.unwrap with nothing), lookup-until being (present plus keyring-timeout), exchange being Option.None,
+        bearer being "", status being 0, body being "")
+end paragraph
+
+public close-node-engine-job receives job as Node-engine-job returns nothing begin paragraph
+    when job.lookup does not equal 0 then evaluate nil.std.security::keyring_cancel with job.lookup end when
+    when job.exchange.is-some with nothing then evaluate close-exchange with (job.exchange.unwrap with nothing) end when
+    set job.lookup to 0
+    set job.exchange to Option.None
+    set job.bearer to ""
+    set job.body to ""
+end paragraph
+
+open-node-engine-exchange receives job as Node-engine-job, peer as Node-peer, present as number returns Option of Node-engine-outcome begin paragraph
+    value checked is nil.std.security::keyring_poll with job.lookup
+    when checked.is-error with nothing then give Option.Some holding (engine-outcome with 503, credential-error) end when
+    value reply is checked.unwrap with nothing
+    when reply.status equals "pending" then
+        give when present is at least job.lookup-until give (Option.Some holding (engine-outcome with 503, credential-error)) otherwise give Option.None end when
+    end when
+    set job.lookup to 0
+    when reply.status does not equal "ready" or not (valid-node-bearer with reply.secret) then
+        give Option.Some holding (engine-outcome with 503, credential-error)
+    end when
+    variable headers is add-field with (add-field with [], "Accept", "application/json"), "Authorization", ("Bearer " plus reply.secret)
+    value mutating is job.action.is-some with nothing
+    when mutating then set headers to add-field with headers, "Content-Type", "application/json" end when
+    value method is when mutating give "POST" otherwise give "GET" end when
+    value route is when mutating give "/v1/engines/action" otherwise give "/v1/engines" end when
+    value body is when mutating give (action-document with (job.action.unwrap with nothing)) otherwise give "" end when
+    value timeout is when mutating give action-timeout otherwise give inventory-timeout end when
+    value endpoint is peer.endpoint
+    value opened is open-pinned-exchange with endpoint.host, endpoint.port, method, route, headers, body, peer.pin, timeout, document-limit
+    when opened.is-error with nothing then give Option.Some holding (engine-outcome with 503, unavailable) end when
+    set job.bearer to reply.secret
+    set job.exchange to Option.Some holding (opened.unwrap with nothing)
+    give Option.None
+end paragraph
+
+engine-error receives status as number, body as text returns Node-engine-outcome begin paragraph
+    when status equals 401 then give engine-outcome with 401, engines-trust-error end when
+    value document is from-json-bounded with body, document-limit
+    value code is when document.is-ok with nothing
+        give ((text-value with (member-of with (document.unwrap with nothing), "error")).unwrap-or with "") otherwise give "" end when
+    when status equals 403 and code equals "SCOPE_REQUIRED" then give engine-outcome with 403, engines-scope-error end when
+    when status equals 403 then give engine-outcome with 403, "That box refused this engine action. Check whether Antimatter owns the listener there." end when
+    when status equals 409 then give engine-outcome with 409, "That box could not accept this action. Refresh Cluster and check for active or pending work." end when
+    when status equals 429 then give engine-outcome with 429, "That box has too many engine requests. Try again when they finish." end when
+    value safe-status is when status equals 400 or status equals 422 give 422 otherwise give 503 end when
+    give engine-outcome with safe-status, "That box could not complete the engine request. Check its Inference Servers."
+end paragraph
+
+public advance-node-engine-job receives job as Node-engine-job, peer as Node-peer, present as number returns Option of Node-engine-outcome begin paragraph
+    when job.exchange.is-none with nothing then give open-node-engine-exchange with job, peer, present end when
+    value observed is poll-exchange with (job.exchange.unwrap with nothing)
+    when observed.is-error with nothing then
+        value detail is observed.unwrap-error with nothing
+        value issue is when nil.std.text::contains with detail, "certificate does not match"
+            give "That box presented a different certificate. Pair it again only if you know why it changed." otherwise give unavailable end when
+        give Option.Some holding (engine-outcome with 503, issue)
+    end when
+    value packet is observed.unwrap with nothing
+    when packet.head-ready then set job.status to packet.status end when
+    set job.body to job.body plus packet.body
+    when not packet.complete then give Option.None end when
+    when job.status does not equal 200 then give Option.Some holding (engine-error with job.status, job.body) end when
+    value expected is when job.action.is-some with nothing give (job.action.unwrap with nothing).server-id otherwise give "" end when
+    value result is read-paired-engine-inventory with job.body, job.bearer, peer.scopes, expected
+    give Option.Some holding (when result.is-ok with nothing give (engine-outcome with 200, (result.unwrap with nothing))
+        otherwise give (engine-outcome with 502, (result.unwrap-error with nothing)) end when)
+end paragraph

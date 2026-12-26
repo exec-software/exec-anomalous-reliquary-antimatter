@@ -1,0 +1,623 @@
+book antimatter.llama_vulkan
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read RootedDirectory from nil.std.io
+read nil.std.io.file
+read nil.std.io.path
+read nil.std.net.socket
+read nil.std.process.process
+read nil.std.text
+read random-hex from nil.std.security
+read start-client, start-client-bounded from nilweb.http.client
+read no-headers, add-field from nilweb.http.headers
+read response-batch, make-response-decoder from nilweb.http.response_framing
+read Local-exchange, poll-exchange, close-exchange from antimatter.local_exchange
+read exit-signal from antimatter.beholdd
+read Provider-target, provider-probe-target, vulkan-provider-id, vulkan-model-id, qwen4-vulkan-model-id,
+    full-offload-vulkan-source from antimatter.local_provider
+read member-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+
+public constant llama-vulkan-id as text is vulkan-provider-id
+constant title as text is "llama.cpp router (Vulkan)"
+constant model-id as text is vulkan-model-id
+constant source-name as text is "llama.cpp compatibility (Vulkan)"
+constant loopback as text is "127.0.0.1"
+constant model-file as text is "Qwen3-Coder-30B-A3B-Instruct-Q8_0.gguf"
+constant startup-budget as number is 15000
+constant probe-delay as number is 100
+constant probe-budget as number is 750
+constant response-limit as number is 262144
+constant unavailable as text is "Install llama-server and configure the Qwen3-Coder compatibility checkpoint to start the Vulkan router."
+constant lost-router as text is "The owned Vulkan router changed or stopped before completing this turn."
+
+public Vulkan-action begin record
+    field downstream as number
+    field keep-alive as boolean
+end record
+
+public Vulkan-answer begin record
+    field action as Vulkan-action
+    field failure as text
+end record
+
+public Vulkan-model begin record
+    field source-id as text
+    field model-id as text
+    field source-name as text
+    field model-name as text
+    field path as text
+    field context-window as number
+    field fit-window as number
+    field quantization as text
+    field witnesses as array of number
+    field projector-path as text
+    field rpc as text
+end record
+
+Vulkan-run begin record
+    field private-root as RootedDirectory
+    field directory as RootedDirectory
+    field name as text
+    field key as text
+    field model as Vulkan-model
+end record
+
+Vulkan-probe begin record
+    field exchange as Local-exchange
+    field connected as boolean
+    field body as text
+end record
+
+public Llama-vulkan begin record
+    field executable as text
+    field model as text
+    field port as number
+    field profile-path as text
+    field job as number
+    field pid as number
+    field started-at as number
+    field ready as boolean
+    field run as Option of Vulkan-run
+    field next-model as Option of Vulkan-model
+    field mode as text
+    field action as Option of Vulkan-action
+    field answers as array of Vulkan-answer
+    field probe as Option of Vulkan-probe
+    field probe-count as number
+    field next-probe as number
+    field deadline as number
+    field failure as text
+    field last-exit as text
+    field logs as array of text
+end record
+
+public Vulkan-chat-lease begin record
+    field router as Llama-vulkan
+    field job as number
+end record
+
+absolute-path receives path as text returns boolean begin paragraph
+    when not (nil.std.text::starts-with with path, "/") or (the length of path) is greater than 4096 then give no end when
+    repeat for index from 0 to (the length of path)
+        value octet is nil.std.text::byte-at with path, index
+        when octet is less than 32 or octet equals 127 then give no end when
+    end repeat
+    give yes
+end paragraph
+
+installed-file-parent receives selected as text returns Result of RootedDirectory, text begin paragraph
+    when not (absolute-path with selected) then give Result.Error holding unavailable end when
+    value parent is nil.std.io::parent with selected
+    value leaf is nil.std.io::basename with selected
+    value result is nil.std.io::inspect_rooted_directory with parent
+    when result.is-error with nothing then give Result.Error holding unavailable end when
+    value opened is result.unwrap with nothing
+    value status is nil.std.io::probe_verified_rooted_path with opened.path, opened.identity, leaf
+    when opened.path does not equal parent or (status.unwrap-or with "") does not equal "file" then give Result.Error holding unavailable end when
+    give result
+end paragraph
+
+executable-root receives service as Llama-vulkan returns Result of RootedDirectory, text begin paragraph
+    when not (nil.std.io::is_executable with service.executable) or not (nil.std.io::is_executable with "/usr/bin/env") then
+        give Result.Error holding unavailable
+    end when
+    give installed-file-parent with service.executable
+end paragraph
+
+public make-llama-vulkan receives vendor as text, binary as text, checkpoint as text, configured-port as text, state-root as text
+    returns Llama-vulkan begin paragraph
+    value executable is when binary equals "" give (vendor plus "/runtime/llama-server") otherwise give binary end when
+    value model is when checkpoint equals "" give (vendor plus "/models/" plus model-file) otherwise give checkpoint end when
+    value requested is when configured-port equals "" give 6769 otherwise give ((Convert.try_to_i64 with configured-port).unwrap-or with 0) end when
+    value port is when requested is greater than 0 and requested is at most 65535 give requested otherwise give 0 end when
+    give build Llama-vulkan with executable being executable, model being model, port being port, profile-path being state-root,
+        job being 0, pid being 0, started-at being 0, ready being no, run being Option.None, next-model being Option.None, mode being "", action being Option.None,
+        answers being [], probe being Option.None, probe-count being 0, next-probe being 0, deadline being 0, failure being "", last-exit being "null", logs being []
+end paragraph
+
+private-child receives parent as RootedDirectory, relative as text returns Result of RootedDirectory, text begin paragraph
+    value status is nil.std.io::probe_verified_rooted_path with parent.path, parent.identity, relative
+    value opened is when (status.unwrap-or with "") equals "missing"
+        give (nil.std.io::create_verified_rooted_private_directory with parent.path, parent.identity, relative)
+        otherwise give (nil.std.io::inspect_verified_rooted_directory with parent.path, parent.identity, relative) end when
+    when opened.is-error with nothing or not ((nil.std.io::is_private_directory with (opened.unwrap with nothing).path).unwrap-or with no) then
+        give Result.Error holding "The private Vulkan router directory is unavailable."
+    end when
+    give opened
+end paragraph
+
+new-run receives service as Llama-vulkan, model as Vulkan-model returns Result of Vulkan-run, text begin paragraph
+    value profile is nil.std.io::inspect_rooted_directory with service.profile-path
+    value problem is "The private Vulkan router directory is unavailable."
+    when profile.is-error with nothing then give Result.Error holding problem end when
+    value root is profile.unwrap with nothing
+    when not ((nil.std.io::is_private_directory with root.path).unwrap-or with no) then give Result.Error holding problem end when
+    value prepared is private-child with root, "llama-vulkan"
+    when prepared.is-error with nothing then give Result.Error holding problem end when
+    value folder is prepared.unwrap with nothing
+    when (private-child with folder, "cache").is-error with nothing or (private-child with folder, "config").is-error with nothing then
+        give Result.Error holding problem
+    end when
+    value random is random-hex with 32
+    when random.is-error with nothing then give Result.Error holding "Could not create private Vulkan router credentials." end when
+    value key is random.unwrap with nothing
+    value generation is random-hex with 12
+    when generation.is-error with nothing then give Result.Error holding problem end when
+    value name is "run-" plus (generation.unwrap with nothing)
+    value projector is when model.projector-path equals "" give "" otherwise give ("mmproj = " plus model.projector-path plus newline) end when
+    !!! Qwen4's per-layer embeddings need on-demand mapping to avoid an 11.5 GB resident copy.
+    value loading is when model.model-id equals qwen4-vulkan-model-id
+        give ("load-mode = mmap" plus newline plus "lazy-mode = on" plus newline) otherwise give "" end when
+    value remote is when model.rpc equals "" give "" otherwise give ("rpc = " plus model.rpc plus newline) end when
+    !!! A fixed device would exclude remote GPUs from adaptive placement.
+    value placement is when full-offload-vulkan-source with model.source-id
+        give ("n-gpu-layers = 999" plus newline)
+        otherwise when model.rpc does not equal "" give ("fit = on" plus newline)
+        otherwise give ("device = Vulkan0" plus newline plus "fit = on" plus newline) end when
+    value preset is "version = 1" plus newline plus newline plus "[*]" plus newline plus "stop-timeout = 10" plus newline plus newline
+        plus "[" plus model.model-id plus "]" plus newline plus "model = " plus model.path plus newline plus projector
+        plus remote plus placement plus "fit-ctx = " plus (model.fit-window becomes text) plus newline
+        plus "ctx-size = " plus (model.context-window becomes text) plus newline
+        plus "parallel = 1" plus newline plus loading plus "load-on-startup = false" plus newline
+    value directory is nil.std.io::create_verified_rooted_private_directory with folder.path, folder.identity, name
+    when directory.is-error with nothing then give Result.Error holding problem end when
+    value run is directory.unwrap with nothing
+    value configured is nil.std.io::create_verified_rooted_file with run.path, run.identity, "models.ini",
+        (nil.std.text::to-bytes with preset), no
+    value credential is nil.std.io::create_verified_rooted_file with run.path, run.identity, "api-key",
+        (nil.std.text::to-bytes with (key plus newline)), no
+    when configured.is-error with nothing or credential.is-error with nothing then
+        evaluate nil.std.io::remove_owned_rooted_directory with folder.path, folder.identity, name, run.identity
+        give Result.Error holding "Could not prepare the private Vulkan router configuration."
+    end when
+    give Result.Ok holding (build Vulkan-run with private-root being folder, directory being run, name being name, key being key, model being model)
+end paragraph
+
+retire-run receives service as Llama-vulkan returns nothing begin paragraph
+    when service.run.is-none with nothing then give nothing end when
+    value run is service.run.unwrap with nothing
+    set run.key to ""
+    evaluate nil.std.io::remove_owned_rooted_directory with run.private-root.path, run.private-root.identity, run.name, run.directory.identity
+    set service.run to Option.None
+end paragraph
+
+finish-action receives service as Llama-vulkan, failure as text returns nothing begin paragraph
+    when service.action.is-some with nothing then
+        append (build Vulkan-answer with action being (service.action.unwrap with nothing), failure being failure) to service.answers
+    end when
+    set service.action to Option.None
+    set service.next-model to Option.None
+    set service.mode to ""
+    set service.failure to ""
+end paragraph
+
+public llama-vulkan-owns-listener receives service as Llama-vulkan returns boolean begin paragraph
+    give service.job is greater than 0 and ((nil.std.process::owns_ipv4_loopback_listener with service.job, service.port).unwrap-or with no)
+end paragraph
+
+public llama-vulkan-compatibility-model receives service as Llama-vulkan returns Vulkan-model begin paragraph
+    give build Vulkan-model with source-id being llama-vulkan-id, model-id being model-id, source-name being source-name,
+        model-name being "Qwen3-Coder 30B A3B Instruct Q8_0", path being service.model, fit-window being 8192,
+        context-window being 32768, quantization being "", witnesses being [], projector-path being "", rpc being ""
+end paragraph
+
+asset-current receives model as Vulkan-model returns boolean begin paragraph
+    when (the length of model.witnesses) equals 0 then give (installed-file-parent with model.path).is-ok with nothing end when
+    when model.projector-path does not equal "" and not (absolute-path with model.projector-path) then give no end when
+    repeat for each identifier in model.witnesses
+        when not ((nil.std.io::check-rooted-file-witness with identifier).unwrap-or with no) then give no end when
+    end repeat
+    give yes
+end paragraph
+
+matching-witnesses receives current as Vulkan-model, selected as Vulkan-model returns boolean begin paragraph
+    when (the length of current.witnesses) does not equal (the length of selected.witnesses) then give no end when
+    repeat for index from 0 to (the length of current.witnesses)
+        when (current.witnesses at index) does not equal (selected.witnesses at index) then give no end when
+    end repeat
+    give yes
+end paragraph
+
+public vulkan-model-available receives service as Llama-vulkan, model as Vulkan-model returns boolean begin paragraph
+    give service.port is greater than 0 and (executable-root with service).is-ok with nothing and
+        (absolute-path with model.path) and (asset-current with model)
+end paragraph
+
+public llama-vulkan-source receives service as Llama-vulkan, selected as Vulkan-model returns `Value` begin paragraph
+    value quantization is when selected.quantization equals "" give "" otherwise
+        give ("," plus (json-field with "quantization", (json-text with selected.quantization))) end when
+    value vision is when selected.projector-path equals "" give "" otherwise give ("," plus (json-field with "vision", "true")) end when
+    value model is "{" plus (json-field with "id", (json-text with selected.model-id)) plus "," plus
+        (json-field with "name", (json-text with selected.model-name)) plus "," plus
+        (json-field with "contextWindow", (selected.fit-window becomes text)) plus quantization plus vision plus "}"
+    value origin is "http://" plus loopback plus ":" plus (service.port becomes text) plus "/v1"
+    value spec is "{" plus (json-field with "id", (json-text with selected.source-id)) plus "," plus
+        (json-field with "name", (json-text with selected.source-name)) plus "," plus (json-field with "kind", (json-text with "llama-cpp")) plus "," plus
+        (json-field with "protocol", (json-text with "openai-chat")) plus "," plus (json-field with "baseUrl", (json-text with origin)) plus "," plus
+        (json-field with "models", ("[" plus model plus "]")) plus "," plus
+        (json-field with "supportsStreaming", "true") plus "," plus (json-field with "requiresCredential", "false") plus "," plus
+        (json-field with "credentialConfigured", "false") plus "," plus (json-field with "credentialStorage", (json-text with "none")) plus "," plus
+        (json-field with "createdAt", "0") plus "}"
+    give (from-json with spec).unwrap with nothing
+end paragraph
+
+public llama-vulkan-ready-for receives service as Llama-vulkan, selected as Vulkan-model returns boolean begin paragraph
+    when not service.ready or service.run.is-none with nothing then give no end when
+    value current is (service.run.unwrap with nothing).model
+    give current.source-id equals selected.source-id and current.model-id equals selected.model-id and current.path equals selected.path
+        and current.rpc equals selected.rpc and current.projector-path equals selected.projector-path and (matching-witnesses with current, selected)
+        and (llama-vulkan-owns-listener with service)
+end paragraph
+
+public llama-vulkan-running-model receives service as Llama-vulkan returns Option of Vulkan-model begin paragraph
+    when service.run.is-none with nothing then give Option.None end when
+    give Option.Some holding (service.run.unwrap with nothing).model
+end paragraph
+
+public admit-vulkan-chat receives service as Llama-vulkan, selected as Vulkan-model returns Result of Vulkan-chat-lease, text begin paragraph
+    when not (vulkan-model-available with service, selected) then give Result.Error holding unavailable end when
+    when not (llama-vulkan-ready-for with service, selected) then give Result.Error holding lost-router end when
+    give Result.Ok holding (build Vulkan-chat-lease with router being service, job being service.job)
+end paragraph
+
+public vulkan-chat-current receives lease as Vulkan-chat-lease returns boolean begin paragraph
+    give lease.router.job equals lease.job and lease.router.ready and lease.router.run.is-some with nothing
+end paragraph
+
+public vulkan-chat-target receives lease as Vulkan-chat-lease returns Result of Provider-target, text begin paragraph
+    when not (vulkan-chat-current with lease) then give Result.Error holding lost-router end when
+    value model is (lease.router.run.unwrap with nothing).model
+    value catalog is llama-vulkan-source with lease.router, model
+    value parsed is provider-probe-target with catalog
+    when parsed.is-error with nothing then give parsed end when
+    value target is parsed.unwrap with nothing
+    set target.provider-id to model.source-id
+    set target.source-snapshot to catalog.encoded
+    give parsed
+end paragraph
+
+public open-vulkan-chat-round receives lease as Vulkan-chat-lease, body as text, maximum as number returns Result of Local-exchange, text begin paragraph
+    value service is lease.router
+    when not (vulkan-chat-current with lease) or not (llama-vulkan-owns-listener with service) then give Result.Error holding lost-router end when
+    value run is service.run.unwrap with nothing
+    when (the length of run.model.witnesses) is greater than 0 and not (asset-current with run.model) then give Result.Error holding lost-router end when
+    variable headers is add-field with (no-headers with nothing), "Content-Type", "application/json"
+    set headers to add-field with headers, "Accept", "text/event-stream, application/json"
+    set headers to add-field with headers, "Authorization", ("Bearer " plus run.key)
+    value opened is start-client-bounded with service.port, "POST", "/v1/chat/completions", headers, body, 300000, maximum
+    when opened.is-error with nothing then give Result.Error holding "Could not open the owned Vulkan router." end when
+    give Result.Ok holding (build Local-exchange with upstream being (opened.unwrap with nothing), decoder being (make-response-decoder with 4194304))
+end paragraph
+
+public active-vulkan-vision receives service as Llama-vulkan returns Option of Vulkan-chat-lease begin paragraph
+    when not service.ready or service.action.is-some with nothing or service.run.is-none with nothing then give Option.None end when
+    value model is (service.run.unwrap with nothing).model
+    when model.projector-path equals "" or (the length of model.witnesses) is less than 2
+        or not (asset-current with model) or not (llama-vulkan-owns-listener with service) then give Option.None end when
+    give Option.Some holding (build Vulkan-chat-lease with router being service, job being service.job)
+end paragraph
+
+public vulkan-vision-current receives lease as Vulkan-chat-lease returns boolean begin paragraph
+    when not (vulkan-chat-current with lease) then give no end when
+    value current is active-vulkan-vision with lease.router
+    give current.is-some with nothing and (current.unwrap with nothing).job equals lease.job
+end paragraph
+
+public vulkan-vision-protected-text receives lease as Vulkan-chat-lease, fragment as text returns boolean begin paragraph
+    when not (vulkan-chat-current with lease) then give yes end when
+    give nil.std.text::contains with fragment, (lease.router.run.unwrap with nothing).key
+end paragraph
+
+open-owned-vision-exchange receives lease as Vulkan-chat-lease, method as text, path as text, body as text,
+    timeout-ms as number, request-limit as number, byte-limit as number returns Result of Local-exchange, text begin paragraph
+    when not (vulkan-vision-current with lease) then give Result.Error holding lost-router end when
+    value run is lease.router.run.unwrap with nothing
+    variable headers is add-field with (no-headers with nothing), "Accept", "application/json"
+    when method equals "POST" then set headers to add-field with headers, "Content-Type", "application/json" end when
+    set headers to add-field with headers, "Authorization", ("Bearer " plus run.key)
+    value opened is start-client-bounded with lease.router.port, method, path, headers, body, timeout-ms, request-limit
+    when opened.is-error with nothing then give Result.Error holding "Could not open the owned Vulkan router for an image look." end when
+    give Result.Ok holding (build Local-exchange with upstream being (opened.unwrap with nothing), decoder being (make-response-decoder with byte-limit))
+end paragraph
+
+public open-vulkan-vision-probe receives lease as Vulkan-chat-lease, props as boolean returns Result of Local-exchange, text begin paragraph
+    when not (vulkan-chat-current with lease) then give Result.Error holding lost-router end when
+    value target is when props give ("/props?model=" plus (lease.router.run.unwrap with nothing).model.model-id) otherwise give "/v1/models" end when
+    give open-owned-vision-exchange with lease, "GET", target, "", 4000, 1048576, response-limit
+end paragraph
+
+public open-vulkan-vision-look receives lease as Vulkan-chat-lease, body as text returns Result of Local-exchange, text begin paragraph
+    !!! A chat attachment is at most 16 MiB before base64, plus the request envelope.
+    give open-owned-vision-exchange with lease, "POST", "/v1/chat/completions", body, 180000, 23068672, 2097152
+end paragraph
+
+public poll-vulkan-chat-round receives lease as Vulkan-chat-lease, exchange as Local-exchange returns Result of response-batch, text begin paragraph
+    when not (vulkan-chat-current with lease) then give Result.Error holding lost-router end when
+    when exchange.upstream.connecting then
+        value connected is nil.std.net::poll_connect with exchange.upstream.handle
+        when connected.is-error with nothing then give Result.Error holding lost-router end when
+        when (connected.unwrap with nothing) equals 0 then
+            give Result.Ok holding (build response-batch with head-ready being no, status being 0, fields being [],
+                body being "", complete being no, surplus being "", failure being "")
+        end when
+        !!! No authorization bytes go out before the connected peer is verified.
+        when not (llama-vulkan-owns-listener with lease.router) then give Result.Error holding lost-router end when
+    end when
+    give poll-exchange with exchange
+end paragraph
+
+public begin-vulkan-chat-preflight receives service as Llama-vulkan, model as Vulkan-model returns Result of boolean, text begin paragraph
+    give request-llama-vulkan with service, model, "start", 0, no
+end paragraph
+
+public cancel-vulkan-chat-preflight receives service as Llama-vulkan returns nothing begin paragraph
+    when service.action.is-some with nothing and (service.action.unwrap with nothing).downstream equals 0 then
+        set service.action to Option.None
+        when service.job is greater than 0 then evaluate stop-owned with service, "stopping" end when
+    end when
+end paragraph
+
+launch-router receives service as Llama-vulkan, now-ms as number returns nothing begin paragraph
+    value selected is service.next-model.unwrap with nothing
+    set service.next-model to Option.None
+    value executable is executable-root with service
+    when executable.is-error with nothing or not (absolute-path with selected.path) or not (asset-current with selected) then
+        evaluate finish-action with service, unavailable give nothing
+    end when
+    when service.port equals 0 then evaluate finish-action with service, "Choose a valid Vulkan router loopback port." give nothing end when
+    value socket is nil.std.net::listen with loopback, (service.port becomes override integer), 1
+    when socket.is-error with nothing then
+        evaluate finish-action with service, "The Vulkan router loopback port is already in use."
+        give nothing
+    end when
+    evaluate nil.std.net::close with (socket.unwrap with nothing)
+    value prepared is new-run with service, selected
+    when prepared.is-error with nothing then evaluate finish-action with service, (prepared.unwrap-error with nothing) give nothing end when
+    value run is prepared.unwrap with nothing
+    set service.run to Option.Some holding run
+    when (the length of selected.witnesses) is greater than 0 and not (asset-current with selected) then
+        evaluate retire-run with service
+        evaluate finish-action with service, "The prepared Vulkan checkpoint changed before launch."
+        give nothing
+    end when
+    value cwd is executable.unwrap with nothing
+    value arguments as array of text is ["-i", "PATH=/usr/bin:/bin", ("HOME=" plus run.private-root.path), "LANG=C.UTF-8",
+        ("LLAMA_CACHE=" plus run.private-root.path plus "/cache"), ("XDG_CONFIG_HOME=" plus run.private-root.path plus "/config"),
+        service.executable, "--models-preset", (run.directory.path plus "/models.ini"), "--models-max", "1", "--models-autoload",
+        "--host", loopback, "--port", (service.port becomes text), "--api-key-file", (run.directory.path plus "/api-key"),
+        "--cors-origins", "localhost", "--no-webui"]
+    value started is nil.std.process::start_background_verified with cwd.path, cwd.identity, "/usr/bin/env", arguments, 65536
+    when started.is-error with nothing then
+        evaluate retire-run with service
+        evaluate finish-action with service, "Could not start the installed Vulkan router."
+        give nothing
+    end when
+    value process is started.unwrap with nothing
+    set service.job to process.job
+    set service.pid to process.pid
+    set service.started-at to (now in milliseconds)
+    set service.ready to no
+    set service.mode to "starting"
+    set service.deadline to now-ms plus startup-budget
+    set service.next-probe to now-ms plus probe-delay
+    set service.probe-count to 0
+    set service.last-exit to "null"
+    set service.logs to ["Starting the Vulkan compatibility router."]
+end paragraph
+
+close-probe receives service as Llama-vulkan returns nothing begin paragraph
+    when service.probe.is-some with nothing then evaluate close-exchange with (service.probe.unwrap with nothing).exchange end when
+    set service.probe to Option.None
+end paragraph
+
+stop-owned receives service as Llama-vulkan, mode as text returns nothing begin paragraph
+    evaluate close-probe with service
+    set service.ready to no
+    set service.mode to mode
+    evaluate nil.std.process::cancel with service.job
+end paragraph
+
+public cancel-llama-vulkan-action receives service as Llama-vulkan, downstream as number, reason as text returns nothing begin paragraph
+    when service.action.is-none with nothing or (service.action.unwrap with nothing).downstream does not equal downstream then
+        give nothing
+    end when
+    !!! Cancel a pending start or discard the new launch in an admitted restart.
+    !!! Stopping an owned process already requested before revocation can finish.
+    set service.next-model to Option.None
+    set service.failure to reason
+    when service.mode equals "starting" then
+        evaluate stop-owned with service, "stopping"
+    otherwise when service.mode equals "restarting" then
+        set service.mode to "stopping"
+    end when
+end paragraph
+
+public request-llama-vulkan receives service as Llama-vulkan, model as Vulkan-model, operation as text, downstream as number, keep-alive as boolean
+    returns Result of boolean, text begin paragraph
+    when service.action.is-some with nothing then give Result.Error holding "A Vulkan router lifecycle action is already in progress." end when
+    when operation does not equal "start" and operation does not equal "stop" and operation does not equal "restart" then
+        give Result.Error holding "Unknown Vulkan router lifecycle action."
+    end when
+    when (operation equals "stop" and service.job equals 0) or
+        (operation equals "start" and (llama-vulkan-ready-for with service, model)) then give Result.Ok holding no end when
+    when operation does not equal "stop" then
+        when not (vulkan-model-available with service, model) then give Result.Error holding unavailable end when
+        set service.next-model to Option.Some holding model
+    end when
+    set service.action to Option.Some holding (build Vulkan-action with downstream being downstream, keep-alive being keep-alive)
+    when service.job is greater than 0 then
+        value mode is when operation equals "stop" give "stopping" otherwise give "restarting" end when
+        evaluate stop-owned with service, mode
+    otherwise
+        evaluate launch-router with service, (nil.std.datetime::monotonic_milliseconds with nothing)
+    end when
+    give Result.Ok holding yes
+end paragraph
+
+open-probe receives service as Llama-vulkan returns nothing begin paragraph
+    value run is service.run.unwrap with nothing
+    variable headers is add-field with (no-headers with nothing), "Accept", "application/json"
+    set headers to add-field with headers, "Authorization", ("Bearer " plus run.key)
+    value opened is start-client with service.port, "GET", "/v1/models", headers, "", probe-budget
+    when opened.is-error with nothing then give nothing end when
+    value exchange is build Local-exchange with upstream being (opened.unwrap with nothing), decoder being (make-response-decoder with response-limit)
+    set service.probe to Option.Some holding (build Vulkan-probe with exchange being exchange, connected being no, body being "")
+end paragraph
+
+expected-model receives body as text, id as text returns boolean begin paragraph
+    value parsed is from-json-bounded with body, response-limit
+    when parsed.is-error with nothing then give no end when
+    value opened is array-items-bounded with (member-of with (parsed.unwrap with nothing), "data"), 32, response-limit
+    when opened.is-error with nothing then give no end when
+    value rows is opened.unwrap with nothing
+    when rows.total-length is greater than 32 then give no end when
+    repeat for index from 0 to rows.total-length
+        value row is (rows.get with index).unwrap with nothing
+        when ((text-value with (member-of with row, "id")).unwrap-or with "") equals id then give yes end when
+    end repeat
+    give no
+end paragraph
+
+retry-probe receives service as Llama-vulkan, now-ms as number returns nothing begin paragraph
+    evaluate close-probe with service
+    set service.probe-count to 0
+    set service.next-probe to now-ms plus probe-delay
+end paragraph
+
+advance-probe receives service as Llama-vulkan, now-ms as number returns nothing begin paragraph
+    value probe is service.probe.unwrap with nothing
+    when not probe.connected then
+        value progress is nil.std.net::poll_connect with probe.exchange.upstream.handle
+        when progress.is-error with nothing then evaluate retry-probe with service, now-ms give nothing end when
+        when (progress.unwrap with nothing) equals 0 then give nothing end when
+        set probe.connected to yes
+    end when
+    !!! The connection is open and no HTTP headers have been sent yet.
+    when not (llama-vulkan-owns-listener with service) then evaluate retry-probe with service, now-ms give nothing end when
+    value progress is poll-exchange with probe.exchange
+    when progress.is-error with nothing then evaluate retry-probe with service, now-ms give nothing end when
+    value packet is progress.unwrap with nothing
+    when packet.head-ready and packet.status does not equal 200 then evaluate retry-probe with service, now-ms give nothing end when
+    set probe.body to probe.body plus packet.body
+    when not packet.complete then give nothing end when
+    when not (expected-model with probe.body, (service.run.unwrap with nothing).model.model-id) or not (llama-vulkan-owns-listener with service) then
+        evaluate retry-probe with service, now-ms
+        give nothing
+    end when
+    evaluate close-probe with service
+    set service.next-probe to now-ms plus probe-delay
+    set service.probe-count to service.probe-count plus 1
+    when service.probe-count is less than 2 then give nothing end when
+    set service.ready to yes
+    append "Vulkan compatibility router is ready. The checkpoint loads on demand." to service.logs
+    evaluate finish-action with service, ""
+end paragraph
+
+reap-router receives service as Llama-vulkan, now-ms as number returns nothing begin paragraph
+    when service.job equals 0 then give nothing end when
+    value polled is nil.std.process::poll with service.job
+    when polled.is-ok with nothing and (polled.unwrap with nothing).is-none with nothing then give nothing end when
+    variable code is "null"
+    variable signal is "null"
+    when polled.is-ok with nothing then
+        value result is (polled.unwrap with nothing).unwrap with nothing
+        when result.signal equals 0 then set code to result.exit-code becomes text
+        otherwise set signal to json-text with (exit-signal with result.signal) end when
+    end when
+    set service.last-exit to "{" plus (json-field with "code", code) plus "," plus (json-field with "signal", signal)
+        plus "," plus (json-field with "at", ((now in milliseconds) becomes text)) plus "}"
+    append "Vulkan compatibility router stopped." to service.logs
+    set service.job to 0
+    set service.pid to 0
+    set service.started-at to 0
+    set service.ready to no
+    evaluate close-probe with service
+    evaluate retire-run with service
+    when service.mode equals "restarting" then evaluate launch-router with service, now-ms give nothing end when
+    value failure is when service.mode equals "starting" give "The Vulkan router exited before becoming ready." otherwise give service.failure end when
+    evaluate finish-action with service, failure
+end paragraph
+
+public advance-llama-vulkan receives service as Llama-vulkan returns array of Vulkan-answer begin paragraph
+    value now-ms is nil.std.datetime::monotonic_milliseconds with nothing
+    evaluate reap-router with service, now-ms
+    when service.job is greater than 0 and (service.ready or service.mode equals "starting") and service.run.is-some with nothing then
+        value selected is (service.run.unwrap with nothing).model
+        when (the length of selected.witnesses) is greater than 0 and not (asset-current with selected) then
+            set service.failure to "The prepared Vulkan checkpoint changed before it could be served."
+            evaluate stop-owned with service, "stopping"
+        end when
+    end when
+    when service.mode equals "starting" then
+        when now-ms is at least service.deadline then
+            set service.failure to "The owned Vulkan router did not advertise the compatibility model within 15 seconds."
+            evaluate stop-owned with service, "stopping"
+        otherwise when service.probe.is-some with nothing then
+            evaluate advance-probe with service, now-ms
+        otherwise when now-ms is at least service.next-probe then
+            set service.next-probe to now-ms plus probe-delay
+            when llama-vulkan-owns-listener with service then evaluate open-probe with service
+            otherwise set service.probe-count to 0 end when
+        end when
+    end when
+    value answers is service.answers
+    set service.answers to []
+    give answers
+end paragraph
+
+public shutdown-llama-vulkan receives service as Llama-vulkan returns nothing begin paragraph
+    set service.action to Option.None
+    when service.job is greater than 0 then evaluate stop-owned with service, "stopping" end when
+end paragraph
+
+flag receives yes-no as boolean returns text begin paragraph
+    give when yes-no give "true" otherwise give "false" end when
+end paragraph
+
+public llama-vulkan-dashboard-row receives service as Llama-vulkan, preferred as Vulkan-model, busy as boolean returns text begin paragraph
+    value running is service.job is greater than 0
+    value ready is service.ready and (llama-vulkan-owns-listener with service)
+    value model is when service.run.is-some with nothing give (service.run.unwrap with nothing).model otherwise give preferred end when
+    value startable is vulkan-model-available with service, model
+    variable logs is "["
+    repeat for each line in service.logs
+        when logs does not equal "[" then set logs to logs plus "," end when
+        set logs to logs plus (json-text with line)
+    end repeat
+    give "{" plus (json-field with "id", (json-text with llama-vulkan-id)) plus "," plus (json-field with "name", (json-text with title))
+        plus "," plus (json-field with "role", (json-text with "Serves the Qwen3-Coder compatibility checkpoint on a local Vulkan router."))
+        plus "," plus (json-field with "endpoint", (when service.port is greater than 0 give (json-text with ("http://" plus loopback plus ":" plus (service.port becomes text))) otherwise give "null" end when))
+        plus "," plus (json-field with "detail", (when startable give (json-text with model.path) otherwise give "null" end when))
+        plus "," plus (json-field with "running", (flag with running)) plus "," plus (json-field with "ready", (flag with ready))
+        plus "," plus (json-field with "ownership", (when running give (json-text with "app") otherwise give "null" end when))
+        plus "," plus (json-field with "pid", (when running give (service.pid becomes text) otherwise give "null" end when))
+        plus "," plus (json-field with "startedAt", (when running give (service.started-at becomes text) otherwise give "null" end when))
+        plus "," plus (json-field with "sourceId", (when ready give (json-text with model.source-id) otherwise give "null" end when))
+        plus "," plus (json-field with "sourceName", (when ready give (json-text with model.source-name) otherwise give "null" end when))
+        plus "," plus (json-field with "busy", (flag with (running and busy))) plus "," plus (json-field with "startable", (flag with startable))
+        plus "," plus (json-field with "lastExit", service.last-exit) plus "," plus (json-field with "logs", (logs plus "]"))
+        plus "," plus (json-field with "statusError", "null") plus "}"
+end paragraph

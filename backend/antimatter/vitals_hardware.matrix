@@ -1,0 +1,207 @@
+book antimatter.vitals_hardware
+
+read everything from nil.std.core
+read nil.std.datetime
+read nil.std.io.file
+read nil.std.text
+read json-field, json-text from antimatter.projects
+
+constant hwmon-root as text is "/sys/class/hwmon/"
+constant drm-root as text is "/sys/class/drm/"
+constant chip-pattern is (nil.std.text::compile_pattern with "hwmon[0-9]+").unwrap with nothing
+constant card-pattern is (nil.std.text::compile_pattern with "card[0-9]+").unwrap with nothing
+constant sensor-pattern is (nil.std.text::compile_pattern with "(temp[0-9]+)_input").unwrap with nothing
+constant driver-pattern is (nil.std.text::compile_pattern with "^DRIVER=([^\\r\\n ]+)").unwrap with nothing
+
+Temperature-sensor begin record
+    field path as text
+    field label as text
+    field source as text
+    field critical as text
+end record
+
+public Hardware-sampler begin record
+    field observed as number
+    field scanned as number
+    field temperatures as text
+    field accelerators as text
+    field devices as text
+    field gtt-limit as text
+    field measured-at as number
+    field sensors as array of Temperature-sensor
+end record
+
+public make-hardware returns Hardware-sampler begin paragraph
+    give build Hardware-sampler with observed being 0, scanned being 0, temperatures being "[]",
+        accelerators being "[]", devices being "[]", gtt-limit being "null", measured-at being 0, sensors being []
+end paragraph
+
+public read-kernel-text receives path as text, limit as number returns text begin paragraph
+    value bytes is nil.std.io::read_regular_stream with path, limit
+    when bytes.is-error with nothing then give "" end when
+    give (nil.std.text::decode_utf8 with (bytes.unwrap with nothing), no).unwrap-or with ""
+end paragraph
+
+attribute receives path as text returns text begin paragraph
+    give nil.std.text::trim with (read-kernel-text with path, 4096)
+end paragraph
+
+metric receives path as text returns Option of number begin paragraph
+    value parsed is Convert.try_to_i64 with (attribute with path)
+    when parsed.is-ok with nothing then give Option.Some holding (parsed.unwrap with nothing) end when
+    give Option.None
+end paragraph
+
+encode-metric receives metric-value as Option of number returns text begin paragraph
+    when metric-value.is-none with nothing then give "null" end when
+    give (metric-value.unwrap with nothing) becomes text
+end paragraph
+
+scale-metric receives metric-value as Option of number, divisor as floating returns text begin paragraph
+    when metric-value.is-none with nothing then give "null" end when
+    give Convert.f64_to_text with (((metric-value.unwrap with nothing) becomes floating) over divisor)
+end paragraph
+
+add-entry receives members as text, item as text returns text begin paragraph
+    give when members equals "" give item otherwise give (members plus "," plus item) end when
+end paragraph
+
+sensor-source receives driver as text returns text begin paragraph
+    when (nil.std.text::starts_with with driver, "k10temp") or (nil.std.text::starts_with with driver, "coretemp")
+        or (nil.std.text::starts_with with driver, "zenpower") or (nil.std.text::starts_with with driver, "cpu_thermal") then give "cpu" end when
+    when (nil.std.text::starts_with with driver, "amdgpu") or (nil.std.text::starts_with with driver, "nouveau")
+        or (nil.std.text::starts_with with driver, "radeon") or (nil.std.text::starts_with with driver, "nvidia") then give "gpu" end when
+    when (nil.std.text::starts_with with driver, "nvme") or (nil.std.text::starts_with with driver, "drivetemp") then give "drive" end when
+    when (nil.std.text::starts_with with driver, "iwlwifi") or (nil.std.text::starts_with with driver, "mt79")
+        or (nil.std.text::starts_with with driver, "ath1") then give "wireless" end when
+    when (nil.std.text::starts_with with driver, "BAT") or (nil.std.text::starts_with with driver, "bat") then give "battery" end when
+    when (nil.std.text::starts_with with driver, "acpitz") or (nil.std.text::starts_with with driver, "pch")
+        or (nil.std.text::starts_with with driver, "soc") then give "board" end when
+    give "other"
+end paragraph
+
+find-sensors returns array of Temperature-sensor begin paragraph
+    variable sensors as array of Temperature-sensor is []
+    value chips is (nil.std.io::directory_names with hwmon-root, 256).unwrap-or with []
+    repeat for each chip in chips
+        when ((nil.std.text::full_match with chip-pattern, chip).unwrap-or with Option.None).is-none with nothing then continue repeating end when
+        value path is hwmon-root plus chip plus "/"
+        value identifier is attribute with (path plus "name")
+        value driver is when identifier equals "" give chip otherwise give identifier end when
+        value source is sensor-source with driver
+        value files is (nil.std.io::directory_names with path, 4096).unwrap-or with []
+        repeat for each file-name in files
+            value found is (nil.std.text::full_match with sensor-pattern, file-name).unwrap-or with Option.None
+            when found.is-none with nothing then continue repeating end when
+            value base-name is (nil.std.text::capture_index with (found.unwrap with nothing), 1).unwrap-or with ""
+            value supplied-label is attribute with (path plus base-name plus "_label")
+            value label is when supplied-label equals "" give driver otherwise give (driver plus " " plus supplied-label) end when
+            variable threshold is metric with (path plus base-name plus "_crit")
+            when threshold.is-none with nothing then set threshold to metric with (path plus base-name plus "_max") end when
+            value limit is threshold.unwrap-or with 0
+            value critical is when limit is greater than 0 and limit is less than 200000 give (scale-metric with threshold, 1000.0) otherwise give "null" end when
+            append (build Temperature-sensor with path being (path plus file-name), label being label, source being source, critical being critical) to sensors
+            when (the length of sensors) is at least 512 then give sensors end when
+        end repeat
+    end repeat
+    give sensors
+end paragraph
+
+read-temperatures receives sensors as array of Temperature-sensor returns text begin paragraph
+    variable output as text is ""
+    repeat for each sensor in sensors
+        value observed is metric with sensor.path
+        when observed.is-none with nothing then continue repeating end when
+        set output to add-entry with output, ("{" plus (json-field with "label", (json-text with sensor.label))
+            plus "," plus (json-field with "source", (json-text with sensor.source))
+            plus "," plus (json-field with "celsius", (scale-metric with observed, 1000.0))
+            plus "," plus (json-field with "critical", sensor.critical) plus "}")
+    end repeat
+    give "[" plus output plus "]"
+end paragraph
+
+card-driver receives path as text returns text begin paragraph
+    value info is read-kernel-text with (path plus "uevent"), 4096
+    value found is (nil.std.text::first_match with driver-pattern, info).unwrap-or with Option.None
+    when found.is-none with nothing then give "" end when
+    give (nil.std.text::capture_index with (found.unwrap with nothing), 1).unwrap-or with ""
+end paragraph
+
+first-gpu-sensor receives device as text returns text begin paragraph
+    value root is device plus "hwmon/"
+    value sensors is (nil.std.io::directory_names with root, 128).unwrap-or with []
+    repeat for each sensor in sensors
+        when ((nil.std.text::full_match with chip-pattern, sensor).unwrap-or with Option.None).is-some with nothing then
+            give root plus sensor plus "/"
+        end when
+    end repeat
+    give ""
+end paragraph
+
+read-accelerators receives sampler as Hardware-sampler returns nothing begin paragraph
+    variable accelerators as text is ""
+    variable memories as text is ""
+    value cards is (nil.std.io::directory_names with drm-root, 1024).unwrap-or with []
+    repeat for each card in cards
+        when ((nil.std.text::full_match with card-pattern, card).unwrap-or with Option.None).is-none with nothing then continue repeating end when
+        value device is drm-root plus card plus "/device/"
+        value busy is metric with (device plus "gpu_busy_percent")
+        value vram-total is metric with (device plus "mem_info_vram_total")
+        value gtt-total is metric with (device plus "mem_info_gtt_total")
+        when busy.is-none with nothing and vram-total.is-none with nothing and gtt-total.is-none with nothing then continue repeating end when
+        value vram-used is encode-metric with (metric with (device plus "mem_info_vram_used"))
+        value encoded-vram-total is encode-metric with vram-total
+        variable name as text is attribute with (device plus "product_name")
+        when name equals "" then set name to attribute with (device plus "label") end when
+        value driver is when name equals "" give (card-driver with device) otherwise give "" end when
+        when vram-total.is-some with nothing or gtt-total.is-some with nothing then
+            value label is when name does not equal "" give name otherwise give driver end when
+            value gtt-used is encode-metric with (metric with (device plus "mem_info_gtt_used"))
+            set memories to add-entry with memories, ("{" plus (json-field with "card", (json-text with card))
+                plus "," plus (json-field with "name", (when label equals "" give "null" otherwise give (json-text with label) end when))
+                plus "," plus (json-field with "vramUsed", vram-used) plus "," plus (json-field with "vramTotal", encoded-vram-total)
+                plus "," plus (json-field with "gttUsed", gtt-used) plus "," plus (json-field with "gttTotal", (encode-metric with gtt-total)) plus "}")
+        end when
+        when busy.is-none with nothing then continue repeating end when
+        when name equals "" then set name to (when driver equals "" give "AMD" otherwise give driver end when) plus " " plus card end when
+        value sensor-path is first-gpu-sensor with device
+        variable celsius as text is "null"
+        variable watts as text is "null"
+        when sensor-path does not equal "" then
+            set celsius to scale-metric with (metric with (sensor-path plus "temp1_input")), 1000.0
+            set watts to scale-metric with (metric with (sensor-path plus "power1_average")), 1000000.0
+        end when
+        set accelerators to add-entry with accelerators, ("{" plus (json-field with "name", (json-text with name))
+            plus "," plus (json-field with "usage", (scale-metric with busy, 100.0))
+            plus "," plus (json-field with "memoryUsed", vram-used) plus "," plus (json-field with "memoryTotal", encoded-vram-total)
+            plus "," plus (json-field with "celsius", celsius) plus "," plus (json-field with "watts", watts) plus "}")
+    end repeat
+    value pages is metric with "/sys/module/ttm/parameters/pages_limit"
+    !!! AMD TTM reports base pages. The standalone x86-64 Linux runtime uses 4096-byte base pages.
+    value gtt-limit is when pages.is-none with nothing give "null" otherwise give (((pages.unwrap with nothing) times 4096) becomes text) end when
+    value sampled-at is nil.std.datetime::now with nothing
+    set sampler.accelerators to "[" plus accelerators plus "]"
+    set sampler.devices to "[" plus memories plus "]"
+    set sampler.gtt-limit to gtt-limit
+    set sampler.measured-at to sampled-at
+end paragraph
+
+public refresh-hardware receives sampler as Hardware-sampler returns nothing begin paragraph
+    value current is nil.std.datetime::monotonic_milliseconds with nothing
+    when sampler.measured-at does not equal 0 and (current minus sampler.observed) is less than 2000 then give nothing end when
+    when sampler.scanned equals 0 or (current minus sampler.scanned) is at least 60000 then
+        set sampler.sensors to find-sensors with nothing
+        set sampler.scanned to current
+    end when
+    set sampler.temperatures to read-temperatures with sampler.sensors
+    evaluate read-accelerators with sampler
+    set sampler.observed to current
+end paragraph
+
+public device-memory-json receives sampler as Hardware-sampler, clients as text returns text begin paragraph
+    give "{" plus (json-field with "supported", "true")
+        plus "," plus (json-field with "devices", sampler.devices)
+        plus "," plus (json-field with "gttLimit", sampler.gtt-limit)
+        plus "," plus (json-field with "clients", clients) plus "," plus (json-field with "cgroups", "[]")
+        plus "," plus (json-field with "sampledAt", (sampler.measured-at becomes text)) plus "}"
+end paragraph

@@ -1,0 +1,901 @@
+book antimatter.movie_render
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read nil.std.io
+read nil.std.text
+read Beholdd-media-request, beholdd-media-target, begin-beholdd-media, stage-beholdd-video, submit-beholdd-media,
+    advance-beholdd-media, cancel-beholdd-media, reject-beholdd-media, abandon-beholdd-media from antimatter.beholdd_media_transport
+read new-uuid from antimatter.identifiers
+read matches-inference-origin from antimatter.inference_servers
+read Provider-session, Provider-target from antimatter.local_provider
+read Movie-clip-stage, make-movie-clip-stage, open-movie-clip-stage, append-movie-clip-stage, discard-movie-clip-stage,
+    movie-clip-byte-limit from antimatter.movie_clip_stage
+read Comfy-workflow-location, default-comfy-video-binding, normalize-comfy-video-binding, capture-comfy-workflow,
+    prepare-configured-comfy-workflow from antimatter.movie_comfy_settings
+read wan-comfy-generator-id from antimatter.movie_comfy_workflow
+read Comfy-video-request, comfy-loopback-target, begin-comfy-video, advance-comfy-video, cancel-comfy-video from antimatter.movie_comfy_transport
+read video-endpoint-generator-id, default-video-endpoint-binding, normalize-video-endpoint-binding, capture-video-endpoint
+    from antimatter.movie_endpoint_settings
+read Video-endpoint-order, Video-endpoint-job, begin-video-endpoint, advance-video-endpoint, cancel-video-endpoint from antimatter.movie_video_endpoint
+read Movie-media, Movie-stage-target, Movie-queue-snapshot, movie-one-offs, read-movie-queue, save-movie-queue, remove-movie-one-off,
+    prepare-movie-stage-target, validate-movie-render-destination, publish-staged-movie-one-off, publish-staged-movie-shot-take from antimatter.movie_media
+read Movie-render-plan, default-wan-video-binding, wan-video-generator-id, wan-video-model-id, normalize-wan-video-binding, plan-wan-video-order, plan-comfy-video-order,
+    plan-video-endpoint-order, new-movie-render-job, wan-video-post-body, restore-movie-render-jobs, movie-notes-json,
+    v55-movie-queue-limit from antimatter.movie_generation_schema
+read member-of from antimatter.preferences
+read json-field from antimatter.projects
+read read-bounded-state, store-state from antimatter.state
+
+constant binding-file as text is "movie-generator-binding.json"
+constant comfy-binding-file as text is "movie-comfy-binding.json"
+constant endpoint-binding-file as text is "movie-video-endpoint-binding.json"
+constant active-job-limit as number is 200
+constant finished-job-limit as number is 200
+
+Movie-render-ticket begin record
+    field id as text
+    field plan as Movie-render-plan
+    field target as Provider-target
+    field trust-file as text
+    field workflow as Option of Comfy-workflow-location
+    field model as text
+end record
+
+Movie-render-task begin record
+    field ticket as Movie-render-ticket
+    field row as `Value`
+    field wan as Option of Beholdd-media-request
+    field comfy as Option of Comfy-video-request
+    field endpoint as Option of Video-endpoint-job
+    field output-target as Movie-stage-target
+    field clip as Movie-clip-stage
+    field settlement as Option of `Value`
+    field retry-at as number
+    field retry-until as number
+end record
+
+Render-publication begin record
+    field unsettled as Option of `Value`
+end record
+
+Streamed-movie-batch begin record
+    field fragment as text
+    field mime as text
+    field received as number
+    field terminal as text
+    field problem as text
+    field activity as text
+    field progress as text
+end record
+
+public Movie-render begin record
+    field binding as `Value`
+    field comfy-binding as `Value`
+    field comfy-problem as text
+    field endpoint-binding as `Value`
+    field endpoint-problem as text
+    field pending as array of Movie-render-ticket
+    field active as Option of Movie-render-task
+    field stopping as boolean
+    field revision as number
+    field problem as text
+end record
+
+movie-member-text receives document as `Value`, key as text returns text begin paragraph
+    give (text-value with (member-of with document, key)).unwrap-or with ""
+end paragraph
+
+put-movie-text receives document as `Value`, key as text, content as text returns `Value` begin paragraph
+    give (object-set with document, key, ((string-value with content).unwrap with nothing)).unwrap with nothing
+end paragraph
+
+put-movie-value receives document as `Value`, key as text, encoded as text returns `Value` begin paragraph
+    give (object-set with document, key, ((from-json with encoded).unwrap with nothing)).unwrap with nothing
+end paragraph
+
+movie-queue-member receives document as `Value`, key as text returns `Value` begin paragraph
+    value empty is (null-value with nothing).unwrap with nothing
+    give ((object-get-bounded with document, key, v55-movie-queue-limit).unwrap-or with Option.None).unwrap-or with empty
+end paragraph
+
+movie-job-active receives item as `Value` returns boolean begin paragraph
+    value status is movie-member-text with item, "state"
+    give status equals "queued" or status equals "running"
+end paragraph
+
+save-movie-jobs receives state-root as text, snapshot as Movie-queue-snapshot, jobs as array of `Value` returns Result of boolean, text begin paragraph
+    value parsed is from-json-bounded with (movie-job-list with jobs), v55-movie-queue-limit
+    when parsed.is-error with nothing then give Result.Error holding "The Movie queue is full." end when
+    value updated is object-set-bounded with snapshot.document, "jobs", (parsed.unwrap with nothing), v55-movie-queue-limit
+    when updated.is-error with nothing then give Result.Error holding "The Movie queue is full." end when
+    value saved is save-movie-queue with state-root, snapshot, (updated.unwrap with nothing)
+    when saved.is-error with nothing then give Result.Error holding (saved.unwrap-error with nothing) end when
+    give Result.Ok holding yes
+end paragraph
+
+load-comfy-binding receives service as Movie-render, state-root as text returns nothing begin paragraph
+    value saved is read-bounded-state with state-root, comfy-binding-file, service.comfy-binding.encoded, 16384
+    when saved.is-error with nothing then
+        set service.comfy-problem to (saved.unwrap-error with nothing)
+        give nothing
+    end when
+    value binding is from-json with (saved.unwrap with nothing)
+    when binding.is-error with nothing then
+        set service.comfy-problem to "ComfyUI Movie settings are unreadable."
+        give nothing
+    end when
+    value normalized is normalize-comfy-video-binding with service.comfy-binding, (binding.unwrap with nothing)
+    when normalized.is-error with nothing then
+        set service.comfy-problem to (normalized.unwrap-error with nothing)
+    otherwise set service.comfy-binding to normalized.unwrap with nothing end when
+end paragraph
+
+load-endpoint-binding receives service as Movie-render, state-root as text returns nothing begin paragraph
+    value saved is read-bounded-state with state-root, endpoint-binding-file, service.endpoint-binding.encoded, 16384
+    when saved.is-error with nothing then
+        set service.endpoint-problem to (saved.unwrap-error with nothing)
+        give nothing
+    end when
+    value binding is from-json with (saved.unwrap with nothing)
+    when binding.is-error with nothing then
+        set service.endpoint-problem to "Movie video endpoint settings are unreadable."
+        give nothing
+    end when
+    value normalized is normalize-video-endpoint-binding with service.endpoint-binding, (binding.unwrap with nothing)
+    when normalized.is-error with nothing then
+        set service.endpoint-problem to (normalized.unwrap-error with nothing)
+    otherwise set service.endpoint-binding to normalized.unwrap with nothing end when
+end paragraph
+
+public make-movie-render receives state-root as text returns Movie-render begin paragraph
+    value initial is default-wan-video-binding with nothing
+    value service is build Movie-render with binding being initial, comfy-binding being (default-comfy-video-binding with nothing),
+        comfy-problem being "", endpoint-binding being (default-video-endpoint-binding with nothing), endpoint-problem being "",
+        pending being [], active being Option.None,
+        stopping being no, revision being 0, problem being ""
+    value saved is read-bounded-state with state-root, binding-file, initial.encoded, 4096
+    when saved.is-error with nothing then
+        set service.problem to (saved.unwrap-error with nothing)
+        give service
+    end when
+    value binding is from-json with (saved.unwrap with nothing)
+    when binding.is-error with nothing then
+        set service.problem to "Movie generator settings are unreadable."
+        give service
+    end when
+    value canonical is normalize-wan-video-binding with initial, (binding.unwrap with nothing)
+    when canonical.is-error with nothing then
+        set service.problem to (canonical.unwrap-error with nothing)
+        give service
+    end when
+    set service.binding to canonical.unwrap with nothing
+    evaluate load-comfy-binding with service, state-root
+    evaluate load-endpoint-binding with service, state-root
+    value loaded is read-movie-queue with state-root
+    when loaded.is-error with nothing then
+        set service.problem to (loaded.unwrap-error with nothing)
+        give service
+    end when
+    value snapshot is loaded.unwrap with nothing
+    value restored is restore-movie-render-jobs with snapshot.document, (now in milliseconds)
+    when restored.is-error with nothing then
+        set service.problem to (restored.unwrap-error with nothing)
+        give service
+    end when
+    value existing is movie-jobs with snapshot.document
+    when existing.is-error with nothing then
+        set service.problem to (existing.unwrap-error with nothing)
+        give service
+    end when
+    variable changed as boolean is no
+    variable jobs as array of `Value` is []
+    value recovered is restored.unwrap with nothing
+    repeat for each prior in (existing.unwrap with nothing)
+        value index is job-position with recovered, (movie-member-text with prior, "id")
+        when index is at least 0 and (movie-job-active with prior) then
+            append (recovered at index) to jobs
+            set changed to yes
+        otherwise
+            append prior to jobs
+        end when
+    end repeat
+    when changed then
+        value written is save-movie-jobs with state-root, snapshot, jobs
+        when written.is-error with nothing then set service.problem to (written.unwrap-error with nothing) end when
+    end when
+    give service
+end paragraph
+
+movie-job-list receives jobs as array of `Value` returns text begin paragraph
+    variable parts as array of text is []
+    repeat for each item in jobs
+        append item.encoded to parts
+    end repeat
+    give "[" plus (nil.std.text::join with (nil.std.collections::vec-from with parts), ",") plus "]"
+end paragraph
+
+public movie-render-binding receives service as Movie-render returns Result of text, text begin paragraph
+    when service.problem does not equal "" then give Result.Error holding service.problem end when
+    give Result.Ok holding service.binding.encoded
+end paragraph
+
+public movie-render-bindings receives service as Movie-render returns Result of text, text begin paragraph
+    when service.problem does not equal "" then give Result.Error holding service.problem end when
+    give Result.Ok holding ("[" plus service.binding.encoded plus "," plus service.comfy-binding.encoded plus "," plus service.endpoint-binding.encoded plus "]")
+end paragraph
+
+configure-comfy-render receives service as Movie-render, state-root as text, patch as `Value` returns Result of text, text begin paragraph
+    when service.comfy-problem does not equal "" then give Result.Error holding service.comfy-problem end when
+    value checked is normalize-comfy-video-binding with service.comfy-binding, patch
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    value binding is checked.unwrap with nothing
+    value endpoint is movie-member-text with binding, "endpoint"
+    when endpoint does not equal "" then
+        value target is comfy-loopback-target with endpoint
+        when target.is-error with nothing then give Result.Error holding (target.unwrap-error with nothing) end when
+    end when
+    value workflow is movie-member-text with binding, "workflow"
+    when workflow does not equal "" and not (nil.std.io::is_absolute with workflow) then
+        give Result.Error holding "Enter the absolute path of your ComfyUI API workflow."
+    end when
+    value saved is store-state with state-root, comfy-binding-file, binding.encoded
+    when saved.is-error with nothing then give Result.Error holding "Could not save ComfyUI Movie settings." end when
+    set service.comfy-binding to binding
+    give Result.Ok holding binding.encoded
+end paragraph
+
+configure-endpoint-render receives service as Movie-render, state-root as text, patch as `Value` returns Result of text, text begin paragraph
+    when service.endpoint-problem does not equal "" then give Result.Error holding service.endpoint-problem end when
+    value checked is normalize-video-endpoint-binding with service.endpoint-binding, patch
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    value binding is checked.unwrap with nothing
+    value saved is store-state with state-root, endpoint-binding-file, binding.encoded
+    when saved.is-error with nothing then give Result.Error holding "Could not save Movie video endpoint settings." end when
+    set service.endpoint-binding to binding
+    give Result.Ok holding binding.encoded
+end paragraph
+
+public configure-movie-render receives service as Movie-render, providers as Provider-session, state-root as text,
+    id as text, patch as `Value` returns Result of text, text begin paragraph
+    when service.problem does not equal "" then give Result.Error holding service.problem end when
+    when id equals wan-comfy-generator-id then give configure-comfy-render with service, state-root, patch end when
+    when id equals video-endpoint-generator-id then give configure-endpoint-render with service, state-root, patch end when
+    when id does not equal wan-video-generator-id then give Result.Error holding "Choose a supported Movie generator." end when
+    value checked is normalize-wan-video-binding with service.binding, patch
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    value binding is checked.unwrap with nothing
+    value source is movie-member-text with binding, "sourceId"
+    when source does not equal "" then
+        value admitted is beholdd-media-target with providers, state-root, source
+        when admitted.is-error with nothing then give Result.Error holding (admitted.unwrap-error with nothing) end when
+    end when
+    value written is store-state with state-root, binding-file, binding.encoded
+    when written.is-error with nothing then give Result.Error holding "Could not save Movie generator settings." end when
+    set service.binding to binding
+    give movie-render-binding with service
+end paragraph
+
+public movie-render-state receives service as Movie-render, state-root as text returns Result of text, text begin paragraph
+    when service.problem does not equal "" then give Result.Error holding service.problem end when
+    value loaded is read-movie-queue with state-root
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    value loaded-library is movie-one-offs with state-root
+    when loaded-library.is-error with nothing then give loaded-library end when
+    value library-data is from-json-bounded with (loaded-library.unwrap with nothing), v55-movie-queue-limit
+    when library-data.is-error with nothing then give Result.Error holding "The Movie library is too large." end when
+    value snapshot is loaded.unwrap with nothing
+    value listed is movie-jobs with snapshot.document
+    when listed.is-error with nothing then give Result.Error holding (listed.unwrap-error with nothing) end when
+    variable visible as array of `Value` is []
+    repeat for each job in (listed.unwrap with nothing)
+        value request is member-of with job, "request"
+        when (movie-member-text with job, "id") does not equal "" and (movie-member-text with request, "prompt") does not equal "" then
+            append job to visible
+        end when
+    end repeat
+    give Result.Ok holding ("{" plus (json-field with "revision", (service.revision becomes text)) plus ","
+        plus (json-field with "jobs", (movie-job-list with visible)) plus ","
+        plus (json-field with "oneOffs", (movie-queue-member with (library-data.unwrap with nothing), "oneOffs").encoded) plus "}")
+end paragraph
+
+public enqueue-movie-render receives service as Movie-render, providers as Provider-session, state-root as text,
+    trust-file as text, order as `Value` returns Result of text, text begin paragraph
+    when service.problem does not equal "" then give Result.Error holding service.problem end when
+    value running-count is when service.active.is-some with nothing give 1 otherwise give 0 end when
+    when (the length of service.pending) plus running-count is at least active-job-limit then
+        give Result.Error holding "The Movie render queue is full."
+    end when
+    value generator is movie-member-text with order, "generatorId"
+    value comfy is generator equals wan-comfy-generator-id
+    value endpoint is generator equals video-endpoint-generator-id
+    when comfy and service.comfy-problem does not equal "" then give Result.Error holding service.comfy-problem end when
+    variable endpoint-choice as Option of Provider-target is Option.None
+    when endpoint then
+        when service.endpoint-problem does not equal "" then give Result.Error holding service.endpoint-problem end when
+        when not ((bool-value with (member-of with service.endpoint-binding, "enabled")).unwrap-or with no) then
+            give Result.Error holding "Enable the video endpoint generator in Movie settings."
+        end when
+        value captured is capture-video-endpoint with service.endpoint-binding
+        when captured.is-error with nothing then give Result.Error holding (captured.unwrap-error with nothing) end when
+        set endpoint-choice to Option.Some holding (captured.unwrap with nothing)
+    end when
+    value request is when comfy give (plan-comfy-video-order with order, service.comfy-binding)
+        otherwise when endpoint give (plan-video-endpoint-order with order, ((endpoint-choice.unwrap with nothing).host equals "api.openai.com"))
+        otherwise give (plan-wan-video-order with order, service.binding) end when
+    when request.is-error with nothing then give Result.Error holding (request.unwrap-error with nothing) end when
+    value plan is request.unwrap with nothing
+    when plan.production-id does not equal "" then
+        value destination is validate-movie-render-destination with state-root, plan.production-id, plan.shot-id
+        when destination.is-error with nothing then give Result.Error holding (destination.unwrap-error with nothing) end when
+    end when
+    value target is when comfy give (comfy-loopback-target with (movie-member-text with service.comfy-binding, "endpoint"))
+        otherwise when endpoint give (Result.Ok holding (endpoint-choice.unwrap with nothing))
+        otherwise give (beholdd-media-target with providers, state-root, (movie-member-text with service.binding, "sourceId")) end when
+    when target.is-error with nothing then give Result.Error holding (target.unwrap-error with nothing) end when
+    variable workflow as Option of Comfy-workflow-location is Option.None
+    when comfy then
+        value captured is capture-comfy-workflow with (movie-member-text with service.comfy-binding, "workflow")
+        when captured.is-error with nothing then give Result.Error holding (captured.unwrap-error with nothing) end when
+        set workflow to Option.Some holding (captured.unwrap with nothing)
+    end when
+    value stored is read-movie-queue with state-root
+    when stored.is-error with nothing then give Result.Error holding (stored.unwrap-error with nothing) end when
+    value snapshot is stored.unwrap with nothing
+    when plan.production-id equals "" then
+        value library-count is array-items-bounded with (movie-queue-member with snapshot.document, "oneOffs"), 0, v55-movie-queue-limit
+        when library-count.is-error with nothing then give Result.Error holding "The Movie one-off library is unreadable." end when
+        variable reserved is (library-count.unwrap with nothing).total-length
+        repeat for each ticket in service.pending
+            when ticket.plan.production-id equals "" then set reserved to reserved plus 1 end when
+        end repeat
+        when service.active.is-some with nothing and (service.active.unwrap with nothing).ticket.plan.production-id equals "" then
+            set reserved to reserved plus 1
+        end when
+        when reserved is at least 500 then give Result.Error holding "The Movie one-off library is full." end when
+    end when
+    value minted is new-uuid with nothing
+    when minted.is-error with nothing then give minted end when
+    value id is "job-" plus (minted.unwrap with nothing)
+    value created is new-movie-render-job with id, plan, (now in milliseconds)
+    value current is movie-jobs with snapshot.document
+    when current.is-error with nothing then give Result.Error holding (current.unwrap-error with nothing) end when
+    variable rows as array of `Value` is [created]
+    variable history as array of `Value` is []
+    repeat for each row in (current.unwrap with nothing)
+        when movie-job-active with row then
+            append row to rows
+            continue repeating
+        end when
+        when (the length of history) is less than finished-job-limit then append row to history end when
+    end repeat
+    repeat for each row in history
+        append row to rows
+    end repeat
+    value written is save-movie-jobs with state-root, snapshot, rows
+    when written.is-error with nothing then give Result.Error holding (written.unwrap-error with nothing) end when
+    value model is when endpoint give (movie-member-text with service.endpoint-binding, "model")
+        otherwise when comfy give (movie-member-text with service.comfy-binding, "model") otherwise give "" end when
+    append (build Movie-render-ticket with id being id, plan being plan, target being (target.unwrap with nothing), trust-file being trust-file,
+        workflow being workflow, model being model) to service.pending
+    set service.revision to service.revision plus 1
+    give movie-render-state with service, state-root
+end paragraph
+
+movie-jobs receives document as `Value` returns Result of array of `Value`, text begin paragraph
+    value listed is array-items-bounded with (movie-queue-member with document, "jobs"), (active-job-limit plus finished-job-limit), v55-movie-queue-limit
+    when listed.is-error with nothing then give Result.Error holding "The Movie job history is unreadable." end when
+    value selected is listed.unwrap with nothing
+    when selected.total-length is greater than active-job-limit plus finished-job-limit then
+        give Result.Error holding "The Movie job history is full."
+    end when
+    variable rows as array of `Value` is []
+    repeat for index from 0 to selected.total-length
+        append ((selected.get with index).unwrap with nothing) to rows
+    end repeat
+    give Result.Ok holding rows
+end paragraph
+
+job-position receives rows as array of `Value`, id as text returns number begin paragraph
+    repeat for index from 0 to (the length of rows)
+        when (movie-member-text with (rows at index), "id") equals id then give index end when
+    end repeat
+    give -1
+end paragraph
+
+settle-movie-job receives row as `Value`, state as text, detail as text returns `Value` begin paragraph
+    variable settled is put-movie-text with row, "state", state
+    set settled to put-movie-value with settled, "finishedAt", ((now in milliseconds) becomes text)
+    set settled to (object-remove with settled, "activity").unwrap with nothing
+    when detail does not equal "" then set settled to put-movie-text with settled, "error", detail end when
+    give settled
+end paragraph
+
+replace-movie-job receives service as Movie-render, state-root as text, expected as `Value`, next as `Value` returns Result of boolean, text begin paragraph
+    when expected.encoded equals next.encoded then give Result.Ok holding yes end when
+    value loaded is read-movie-queue with state-root
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    value snapshot is loaded.unwrap with nothing
+    value listed is movie-jobs with snapshot.document
+    when listed.is-error with nothing then give Result.Error holding (listed.unwrap-error with nothing) end when
+    variable rows is listed.unwrap with nothing
+    value offset is job-position with rows, (movie-member-text with expected, "id")
+    when offset is less than 0 or (rows at offset).encoded does not equal expected.encoded then
+        give Result.Error holding "The Movie render job changed."
+    end when
+    set rows at offset to next
+    value written is save-movie-jobs with state-root, snapshot, rows
+    when written.is-error with nothing then give Result.Error holding (written.unwrap-error with nothing) end when
+    set service.revision to service.revision plus 1
+    give Result.Ok holding yes
+end paragraph
+
+record-movie-job receives service as Movie-render, state-root as text, task as Movie-render-task, row as `Value` returns nothing begin paragraph
+    value written is replace-movie-job with service, state-root, task.row, row
+    when written.is-ok with nothing then set task.row to row end when
+end paragraph
+
+remove-pending-movie-job receives service as Movie-render, id as text, starting as boolean returns nothing begin paragraph
+    variable remaining as array of Movie-render-ticket is []
+    repeat for each ticket in service.pending
+        when ticket.id does not equal id then append ticket to remaining
+        otherwise when not starting then set ticket.target.credential to "" end when
+    end repeat
+    set service.pending to remaining
+end paragraph
+
+cancel-streamed-movie-task receives task as Movie-render-task returns nothing begin paragraph
+    when task.endpoint.is-some with nothing then evaluate cancel-video-endpoint with (task.endpoint.unwrap with nothing)
+    otherwise evaluate cancel-comfy-video with (task.comfy.unwrap with nothing) end when
+    evaluate discard-movie-clip-stage with task.clip
+end paragraph
+
+cancel-movie-task receives task as Movie-render-task returns nothing begin paragraph
+    when task.settlement.is-some with nothing then give nothing end when
+    when task.wan.is-some with nothing then evaluate cancel-beholdd-media with (task.wan.unwrap with nothing)
+    otherwise evaluate cancel-streamed-movie-task with task end when
+end paragraph
+
+close-movie-task receives task as Movie-render-task returns nothing begin paragraph
+    when task.wan.is-some with nothing then evaluate abandon-beholdd-media with (task.wan.unwrap with nothing)
+    otherwise evaluate cancel-streamed-movie-task with task end when
+end paragraph
+
+public cancel-movie-render receives service as Movie-render, state-root as text, id as text returns Result of text, text begin paragraph
+    when service.active.is-some with nothing then
+        value task is service.active.unwrap with nothing
+        when task.ticket.id equals id then
+            evaluate cancel-movie-task with task
+            give movie-render-state with service, state-root
+        end when
+    end when
+    value loaded is read-movie-queue with state-root
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    value listed is movie-jobs with (loaded.unwrap with nothing).document
+    when listed.is-error with nothing then give Result.Error holding (listed.unwrap-error with nothing) end when
+    value rows is listed.unwrap with nothing
+    value offset is job-position with rows, id
+    when offset is at least 0 then
+        value row is rows at offset
+        when (movie-member-text with row, "state") equals "queued" then
+            value settled is settle-movie-job with row, "cancelled", "Cancelled before it started."
+            value saved is replace-movie-job with service, state-root, row, settled
+            when saved.is-error with nothing then give Result.Error holding (saved.unwrap-error with nothing) end when
+            evaluate remove-pending-movie-job with service, id, no
+        end when
+    end when
+    give movie-render-state with service, state-root
+end paragraph
+
+public clear-finished-movie-renders receives service as Movie-render, state-root as text returns Result of text, text begin paragraph
+    value loaded is read-movie-queue with state-root
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    value snapshot is loaded.unwrap with nothing
+    value listed is movie-jobs with snapshot.document
+    when listed.is-error with nothing then give Result.Error holding (listed.unwrap-error with nothing) end when
+    variable retained as array of `Value` is []
+    repeat for each row in (listed.unwrap with nothing)
+        when movie-job-active with row then append row to retained end when
+    end repeat
+    value written is save-movie-jobs with state-root, snapshot, retained
+    when written.is-error with nothing then give Result.Error holding (written.unwrap-error with nothing) end when
+    set service.revision to service.revision plus 1
+    give movie-render-state with service, state-root
+end paragraph
+
+public remove-movie-render-clip receives service as Movie-render, state-root as text, id as text returns Result of text, text begin paragraph
+    value removed is remove-movie-one-off with state-root, id
+    when removed.is-error with nothing then give Result.Error holding (removed.unwrap-error with nothing) end when
+    set service.revision to service.revision plus 1
+    give movie-render-state with service, state-root
+end paragraph
+
+open-movie-render-task receives ticket as Movie-render-ticket, row as `Value`, target as Movie-stage-target, providers as Provider-session,
+    state-root as text returns Result of Movie-render-task, text begin paragraph
+    value clip is make-movie-clip-stage with target.root.path, target.root.identity, target.relative-stem
+    value task is build Movie-render-task with ticket being ticket, row being row, wan being Option.None, comfy being Option.None,
+        endpoint being Option.None, output-target being target, clip being clip, settlement being Option.None, retry-at being 0, retry-until being 0
+    value request is ticket.plan.request
+    when (movie-member-text with request, "generatorId") equals video-endpoint-generator-id then
+        value order is build Video-endpoint-order with model being ticket.model, prompt being (movie-member-text with request, "prompt"),
+            width being ((as-i64 with (member-of with request, "width")).unwrap-or with 0),
+            height being ((as-i64 with (member-of with request, "height")).unwrap-or with 0),
+            seconds being ((as-i64 with (member-of with request, "seconds")).unwrap-or with 0)
+        value opened is begin-video-endpoint with ticket.target, order, ticket.trust-file, movie-clip-byte-limit
+        when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+        set task.endpoint to Option.Some holding (opened.unwrap with nothing)
+        give Result.Ok holding task
+    end when
+    when ticket.workflow.is-some with nothing then
+        value prepared is prepare-configured-comfy-workflow with (ticket.workflow.unwrap with nothing), request, ticket.model
+        when prepared.is-error with nothing then give Result.Error holding (prepared.unwrap-error with nothing) end when
+        value opened is begin-comfy-video with ticket.target, (prepared.unwrap with nothing), movie-clip-byte-limit
+        when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+        set task.comfy to Option.Some holding (opened.unwrap with nothing)
+        give Result.Ok holding task
+    end when
+    value existing is beholdd-media-target with providers, state-root, ticket.target.provider-id
+    when existing.is-error with nothing or (existing.unwrap with nothing).base-url does not equal ticket.target.base-url then
+        give Result.Error holding "The saved Beholdd connection changed."
+    end when
+    value opened is begin-beholdd-media with ticket.target, "video", wan-video-model-id, ticket.trust-file
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    value remote is opened.unwrap with nothing
+    when not (stage-beholdd-video with remote, clip) then
+        evaluate abandon-beholdd-media with remote
+        give Result.Error holding "Could not prepare the private Movie clip."
+    end when
+    set task.wan to Option.Some holding remote
+    give Result.Ok holding task
+end paragraph
+
+start-next-movie-job receives service as Movie-render, providers as Provider-session, state-root as text returns nothing begin paragraph
+    when (the length of service.pending) equals 0 then give nothing end when
+    value ticket is service.pending at 0
+    value loaded is read-movie-queue with state-root
+    when loaded.is-error with nothing then give nothing end when
+    value listed is movie-jobs with (loaded.unwrap with nothing).document
+    when listed.is-error with nothing then give nothing end when
+    value rows is listed.unwrap with nothing
+    value offset is job-position with rows, ticket.id
+    when offset is less than 0 then
+        evaluate remove-pending-movie-job with service, ticket.id, no
+        give nothing
+    end when
+    value previous is rows at offset
+    when (movie-member-text with previous, "state") does not equal "queued" then
+        evaluate remove-pending-movie-job with service, ticket.id, no
+        give nothing
+    end when
+    variable running is put-movie-text with previous, "state", "running"
+    set running to put-movie-value with running, "startedAt", ((now in milliseconds) becomes text)
+    value generator is movie-member-text with ticket.plan.request, "generatorId"
+    value activity is when ticket.workflow.is-some with nothing give "Submitting workflow"
+        otherwise when generator equals video-endpoint-generator-id give "Submitting render" otherwise give "Waiting for Beholdd" end when
+    set running to put-movie-text with running, "activity", activity
+    value saved is replace-movie-job with service, state-root, previous, running
+    when saved.is-error with nothing then give nothing end when
+    evaluate remove-pending-movie-job with service, ticket.id, yes
+    when ticket.plan.production-id does not equal "" then
+        value destination is validate-movie-render-destination with state-root, ticket.plan.production-id, ticket.plan.shot-id
+        when destination.is-error with nothing then
+            set ticket.target.credential to ""
+            evaluate replace-movie-job with service, state-root, running, (settle-movie-job with running, "failed", (destination.unwrap-error with nothing))
+            give nothing
+        end when
+    end when
+    value destination is prepare-movie-stage-target with state-root, running
+    when destination.is-error with nothing then
+        set ticket.target.credential to ""
+        evaluate replace-movie-job with service, state-root, running, (settle-movie-job with running, "failed", (destination.unwrap-error with nothing))
+        give nothing
+    end when
+    value opened is open-movie-render-task with ticket, running, (destination.unwrap with nothing), providers, state-root
+    set ticket.target.credential to ""
+    when opened.is-error with nothing then
+        evaluate replace-movie-job with service, state-root, running, (settle-movie-job with running, "failed", (opened.unwrap-error with nothing))
+        give nothing
+    end when
+    value task is opened.unwrap with nothing
+    when task.comfy.is-some with nothing then
+        value remote is task.comfy.unwrap with nothing
+        variable row is put-movie-value with task.row, "notes", (movie-render-notes with ticket.plan.notes, remote.notes)
+        when remote.actual-seed.is-some with nothing then
+            set row to put-movie-value with row, "seed", ((remote.actual-seed.unwrap with nothing) becomes text)
+        end when
+        evaluate record-movie-job with service, state-root, task, row
+    end when
+    set service.active to Option.Some holding task
+end paragraph
+
+movie-render-notes receives request-notes as array of text, reported-notes as array of text returns text begin paragraph
+    variable notes is request-notes
+    repeat for each reported in reported-notes
+        when (the length of notes) is at least 20 then stop repeating end when
+        variable present as boolean is no
+        repeat for each existing in notes
+            when existing equals reported then set present to yes end when
+        end repeat
+        when not present then append reported to notes end when
+    end repeat
+    give movie-notes-json with notes
+end paragraph
+
+movie-render-activity receives phase as text returns text begin paragraph
+    give consider phase
+        when "loading" give "Loading Wan 2.2"
+        when "generating" give "Generating frames"
+        when "decoding" give "Decoding frames"
+        when "exporting" give "Saving video"
+        when "downloading" give "Video ready"
+        when "cancelling" give "Cancelling"
+        otherwise give "Waiting for Beholdd"
+    end consider
+end paragraph
+
+publish-movie-video receives state-root as text, task as Movie-render-task, finished as `Value`, mime as text
+    returns Result of Render-publication, text begin paragraph
+    value clip is task.clip
+    value head is build Movie-media with mime being mime, bytes being (nil.std.text::to-bytes with clip.prefix)
+    when task.ticket.plan.production-id equals "" then
+        value stored is publish-staged-movie-one-off with state-root, task.row, finished, task.output-target, clip.token, clip.offset, head
+        when stored.is-error with nothing then give Result.Error holding (stored.unwrap-error with nothing) end when
+    otherwise
+        value stored is publish-staged-movie-shot-take with state-root, task.row, finished, task.output-target, clip.token, clip.offset, head
+        when stored.is-error with nothing then give Result.Error holding (stored.unwrap-error with nothing) end when
+        value attached is stored.unwrap with nothing
+        when not attached.queue-synced then
+            value settled is put-movie-text with finished, "outputPath", attached.output-path
+            give Result.Ok holding (build Render-publication with unsettled being (Option.Some holding settled))
+        end when
+    end when
+    give Result.Ok holding (build Render-publication with unsettled being Option.None)
+end paragraph
+
+settle-active-movie-render receives service as Movie-render, state-root as text, task as Movie-render-task, terminal as text, problem as text
+    returns nothing begin paragraph
+    value detail is when terminal does not equal "cancelled" give problem
+        otherwise when service.stopping give "Antimatter stopped before this render finished."
+        otherwise give "Cancelled. The backend may still be finishing this render on its own." end when
+    evaluate close-movie-task with task
+    evaluate record-movie-job with service, state-root, task, (settle-movie-job with task.row, terminal, detail)
+    set service.active to Option.None
+end paragraph
+
+complete-movie-render receives service as Movie-render, state-root as text, task as Movie-render-task, finished as `Value`, mime as text
+    returns nothing begin paragraph
+    value stored is publish-movie-video with state-root, task, finished, mime
+    when stored.is-error with nothing then
+        evaluate settle-active-movie-render with service, state-root, task, "failed", (stored.unwrap-error with nothing)
+        give nothing
+    end when
+    evaluate close-movie-task with task
+    value settlement is (stored.unwrap with nothing).unsettled
+    when settlement.is-some with nothing then
+        !!! The owned take is already committed. Retry only its queue receipt.
+        set task.settlement to settlement
+        value tick is nil.std.datetime::monotonic-milliseconds with nothing
+        set task.retry-at to tick
+        set task.retry-until to tick plus 10000
+        give nothing
+    end when
+    set service.active to Option.None
+    set service.revision to service.revision plus 1
+end paragraph
+
+receive-wan-video receives service as Movie-render, state-root as text, task as Movie-render-task, remote as Beholdd-media-request
+    returns nothing begin paragraph
+    when remote.video-output.is-none with nothing then
+        evaluate settle-active-movie-render with service, state-root, task, "failed", "Beholdd did not report the generated video dimensions and timing."
+        give nothing
+    end when
+    value output is remote.video-output.unwrap with nothing
+    value output-json is "{" plus (json-field with "width", (output.width becomes text)) plus ","
+        plus (json-field with "height", (output.height becomes text)) plus "," plus (json-field with "frames", (output.frames becomes text)) plus ","
+        plus (json-field with "fps", (output.fps becomes text)) plus "," plus (json-field with "seconds", (output.seconds becomes text)) plus ","
+        plus (json-field with "audio", (when output.audio give "true" otherwise give "false" end when)) plus "}"
+    variable finished is settle-movie-job with task.row, "done", ""
+    set finished to put-movie-value with finished, "progress", "1"
+    set finished to put-movie-value with finished, "outputInfo", output-json
+    set finished to put-movie-value with finished, "notes", (movie-render-notes with task.ticket.plan.notes, remote.video-notes)
+    when remote.seed is at least 0 then set finished to put-movie-value with finished, "seed", (remote.seed becomes text) end when
+    evaluate complete-movie-render with service, state-root, task, finished, remote.content-type
+end paragraph
+
+advance-wan-movie-render receives service as Movie-render, state-root as text, task as Movie-render-task returns nothing begin paragraph
+    value remote is task.wan.unwrap with nothing
+    evaluate advance-beholdd-media with remote
+    consider remote.stage
+        when "admitted" then begin block
+            value body is wan-video-post-body with task.ticket.plan.request, remote.advertised
+            when body.is-error with nothing then evaluate reject-beholdd-media with remote, (body.unwrap-error with nothing)
+            otherwise evaluate submit-beholdd-media with remote, (body.unwrap with nothing) end when
+        end block
+        when "received" then evaluate receive-wan-video with service, state-root, task, remote
+        when "finished" then evaluate settle-active-movie-render with service, state-root, task, remote.terminal, remote.problem
+        otherwise begin block
+            value progress is (Convert.try-to-f64 with remote.progress).unwrap-or with -1.0
+            value fraction is when progress is less than 0.0 give -1.0 otherwise give (progress over 100.0) end when
+            value row is put-movie-value with (put-movie-text with task.row, "activity", (movie-render-activity with remote.phase)), "progress", (fraction becomes text)
+            evaluate record-movie-job with service, state-root, task, row
+        end block
+    end consider
+end paragraph
+
+advance-movie-stream receives task as Movie-render-task returns Streamed-movie-batch begin paragraph
+    when task.endpoint.is-some with nothing then
+        value remote is task.endpoint.unwrap with nothing
+        value fragment is advance-video-endpoint with remote
+        value activity is when remote.phase equals "downloading" give "Importing clip"
+            otherwise when remote.phase equals "rendering" give "Rendering video"
+            otherwise when remote.phase equals "queued" give "Waiting for video endpoint" otherwise give "Submitting render" end when
+        give build Streamed-movie-batch with fragment being fragment, mime being remote.content-type, received being remote.received,
+            terminal being remote.terminal, problem being remote.problem, activity being activity, progress being remote.progress
+    end when
+    value remote is task.comfy.unwrap with nothing
+    value fragment is advance-comfy-video with remote
+    value activity is when remote.phase equals "downloading" give "Importing clip"
+        otherwise when remote.phase equals "rendering" give "Running workflow" otherwise give "Submitting workflow" end when
+    give build Streamed-movie-batch with fragment being fragment, mime being remote.content-type, received being remote.received,
+        terminal being remote.terminal, problem being remote.problem, activity being activity, progress being "-1"
+end paragraph
+
+advance-streamed-movie-render receives service as Movie-render, state-root as text, task as Movie-render-task returns nothing begin paragraph
+    value clip is task.clip
+    variable activity as text is ""
+    variable progress as text is "-1"
+    repeat for packet from 0 to 8
+        value batch is advance-movie-stream with task
+        value fragment is batch.fragment
+        set activity to batch.activity
+        set progress to batch.progress
+        when fragment does not equal "" then
+            when clip.token equals 0 then
+                value opened is open-movie-clip-stage with clip, batch.mime
+                when opened.is-error with nothing then
+                    evaluate settle-active-movie-render with service, state-root, task, "failed", (opened.unwrap-error with nothing)
+                    give nothing
+                end when
+            end when
+            value appended is append-movie-clip-stage with clip, fragment
+            when appended.is-error with nothing then
+                evaluate settle-active-movie-render with service, state-root, task, "failed", (appended.unwrap-error with nothing)
+                give nothing
+            end when
+        end when
+        when batch.terminal equals "done" then
+            when clip.offset does not equal batch.received then
+                evaluate settle-active-movie-render with service, state-root, task, "failed", "The complete video did not match its staged size."
+                give nothing
+            end when
+            variable finished is settle-movie-job with task.row, "done", ""
+            when task.endpoint.is-some with nothing then
+                set finished to put-movie-value with finished, "progress", "1"
+            otherwise
+                value remote is task.comfy.unwrap with nothing
+                set finished to put-movie-value with finished, "notes", (movie-render-notes with task.ticket.plan.notes, remote.notes)
+                when remote.actual-seed.is-some with nothing then
+                    set finished to put-movie-value with finished, "seed", ((remote.actual-seed.unwrap with nothing) becomes text)
+                end when
+            end when
+            evaluate complete-movie-render with service, state-root, task, finished, batch.mime
+            give nothing
+        end when
+        when batch.terminal does not equal "" then
+            evaluate settle-active-movie-render with service, state-root, task, batch.terminal, batch.problem
+            give nothing
+        end when
+        when fragment equals "" then stop repeating end when
+    end repeat
+    variable row is task.row
+    when (movie-member-text with row, "activity") does not equal activity then set row to put-movie-text with row, "activity", activity end when
+    when task.endpoint.is-some with nothing then
+        value amount is (Convert.try-to-f64 with progress).unwrap-or with -1.0
+        value fraction is when amount is less than 0.0 give -1.0 otherwise give (amount over 100.0) end when
+        value previous is (Convert.try-to-f64 with ((numeric-text with (member-of with row, "progress")).unwrap-or with "")).unwrap-or with -1.0
+        when previous does not equal fraction then set row to put-movie-value with row, "progress", (fraction becomes text) end when
+    end when
+    evaluate record-movie-job with service, state-root, task, row
+end paragraph
+
+public advance-movie-render receives service as Movie-render, providers as Provider-session, state-root as text, can-start as boolean returns nothing begin paragraph
+    when service.active.is-none with nothing then
+        when can-start and service.problem equals "" then evaluate start-next-movie-job with service, providers, state-root end when
+        give nothing
+    end when
+    value task is service.active.unwrap with nothing
+    when task.settlement.is-some with nothing then
+        value tick is nil.std.datetime::monotonic-milliseconds with nothing
+        when tick is at least task.retry-at then
+            value written is replace-movie-job with service, state-root, task.row, (task.settlement.unwrap with nothing)
+            when written.is-ok with nothing then
+                set service.active to Option.None
+            otherwise when tick is at least task.retry-until then
+                set service.problem to "The Movie take was saved, but its render history could not be updated. Reopen Antimatter to reload the queue."
+                set service.active to Option.None
+            otherwise
+                set task.retry-at to tick plus 250
+            end when
+        end when
+        give nothing
+    end when
+    when task.wan.is-some with nothing then evaluate advance-wan-movie-render with service, state-root, task
+    otherwise evaluate advance-streamed-movie-render with service, state-root, task end when
+end paragraph
+
+public movie-render-pending receives service as Movie-render returns boolean begin paragraph
+    give service.problem equals "" and (the length of service.pending) is greater than 0
+end paragraph
+
+public movie-render-next-port receives service as Movie-render returns number begin paragraph
+    when not (movie-render-pending with service) then give 0 end when
+    value next is service.pending at 0
+    give when (movie-member-text with next.plan.request, "generatorId") equals wan-video-generator-id give next.target.port otherwise give 0 end when
+end paragraph
+
+public movie-render-next-at-loopback-port receives service as Movie-render, port as number returns boolean begin paragraph
+    when port equals 0 or not (movie-render-pending with service) then give no end when
+    value next is service.pending at 0
+    give not next.target.secure and next.target.host equals "127.0.0.1" and next.target.port equals port
+end paragraph
+
+public movie-render-at-origin receives service as Movie-render, origin as text returns boolean begin paragraph
+    when service.active.is-none with nothing then give no end when
+    value task is service.active.unwrap with nothing
+    give (task.wan.is-some with nothing) and (task.settlement.is-none with nothing) and (matches-inference-origin with task.ticket.target.base-url, origin)
+end paragraph
+
+public stop-movie-render receives service as Movie-render returns nothing begin paragraph
+    when service.active.is-none with nothing then give nothing end when
+    value task is service.active.unwrap with nothing
+    evaluate cancel-movie-task with task
+end paragraph
+
+settle-queued-movie-jobs receives service as Movie-render, state-root as text, production-id as text, reason as text returns nothing begin paragraph
+    variable retained as array of Movie-render-ticket is []
+    repeat for each ticket in service.pending
+        when production-id does not equal "" and ticket.plan.production-id does not equal production-id then append ticket to retained
+        otherwise set ticket.target.credential to "" end when
+    end repeat
+    when (the length of retained) equals (the length of service.pending) then give nothing end when
+    set service.pending to retained
+    value loaded is read-movie-queue with state-root
+    when loaded.is-error with nothing then give nothing end when
+    value snapshot is loaded.unwrap with nothing
+    value listed is movie-jobs with snapshot.document
+    when listed.is-error with nothing then give nothing end when
+    variable rows is listed.unwrap with nothing
+    repeat for index from 0 to (the length of rows)
+        value row is rows at index
+        when (movie-member-text with row, "state") equals "queued"
+            and (production-id equals "" or (movie-member-text with row, "productionId") equals production-id) then
+            set rows at index to settle-movie-job with row, "cancelled", reason
+        end when
+    end repeat
+    value saved is save-movie-jobs with state-root, snapshot, rows
+    when saved.is-ok with nothing then set service.revision to service.revision plus 1 end when
+end paragraph
+
+public cancel-movie-production receives service as Movie-render, state-root as text, production-id as text returns nothing begin paragraph
+    when service.active.is-some with nothing and (service.active.unwrap with nothing).ticket.plan.production-id equals production-id then
+        evaluate stop-movie-render with service
+    end when
+    evaluate settle-queued-movie-jobs with service, state-root, production-id, "The Movie production was removed before this render started."
+end paragraph
+
+public stop-movie-queue receives service as Movie-render, state-root as text returns nothing begin paragraph
+    set service.stopping to yes
+    evaluate stop-movie-render with service
+    evaluate settle-queued-movie-jobs with service, state-root, "", "Antimatter stopped before this render finished."
+end paragraph
+
+public abandon-movie-render receives service as Movie-render, state-root as text returns nothing begin paragraph
+    when service.active.is-none with nothing then give nothing end when
+    value task is service.active.unwrap with nothing
+    evaluate close-movie-task with task
+    value final-row is when task.settlement.is-some with nothing give (task.settlement.unwrap with nothing)
+        otherwise give (settle-movie-job with task.row, "cancelled", "Antimatter stopped before this render finished.") end when
+    evaluate record-movie-job with service, state-root, task, final-row
+    set service.active to Option.None
+end paragraph

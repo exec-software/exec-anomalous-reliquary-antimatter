@@ -1,0 +1,216 @@
+book antimatter.audio_generation
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read nil.std.text
+read Audio-generation-destination, prepare-audio-generation, attach-generated-audio from antimatter.audio_documents
+read audio-number from antimatter.audio_document_schema
+read audio-generation-history-file, audio-generation-history-limit, default-audio-generation-profiles,
+    checked-audio-generation-profile, checked-audio-generation-request, load-audio-generation-history, audio-generation-json,
+    new-audio-generation-job, audio-generation-post-body, audio-generation-maximum-seconds from antimatter.audio_generation_schema
+read Beholdd-media-request, beholdd-media-target, begin-beholdd-media, advance-beholdd-media, submit-beholdd-media,
+    cancel-beholdd-media, reject-beholdd-media, abandon-beholdd-media from antimatter.beholdd_media_transport
+read new-uuid from antimatter.identifiers
+read matches-inference-origin from antimatter.inference_servers
+read Provider-session from antimatter.local_provider
+read member-of from antimatter.preferences
+read store-state from antimatter.state
+
+Audio-generation-task begin record
+    field id as text
+    field request as `Value`
+    field profile as `Value`
+    field destination as Audio-generation-destination
+    field remote as Beholdd-media-request
+    field endpoint as text
+end record
+
+public Audio-generation begin record
+    field profiles as `Value`
+    field jobs as array of `Value`
+    field active as Option of Audio-generation-task
+    field problem as text
+end record
+
+member-text receives document as `Value`, key as text returns text begin paragraph
+    give (text-value with (member-of with document, key)).unwrap-or with ""
+end paragraph
+
+with-text receives document as `Value`, key as text, content as text returns `Value` begin paragraph
+    give (object-set with document, key, ((string-value with content).unwrap with nothing)).unwrap with nothing
+end paragraph
+
+with-number receives document as `Value`, key as text, encoded as text returns `Value` begin paragraph
+    value parsed is from-json with encoded
+    when parsed.is-error with nothing then give document end when
+    give (object-set with document, key, (parsed.unwrap with nothing)).unwrap with nothing
+end paragraph
+
+public make-audio-generation receives state-root as text returns Audio-generation begin paragraph
+    value stored is load-audio-generation-history with state-root
+    when stored.is-error with nothing then
+        give build Audio-generation with profiles being (default-audio-generation-profiles with nothing), jobs being [],
+            active being Option.None, problem being (stored.unwrap-error with nothing)
+    end when
+    value data is stored.unwrap with nothing
+    give build Audio-generation with profiles being data.profiles, jobs being data.jobs, active being Option.None, problem being ""
+end paragraph
+
+public audio-generation-state receives service as Audio-generation returns Result of text, text begin paragraph
+    when service.problem does not equal "" then give Result.Error holding service.problem end when
+    give Result.Ok holding (audio-generation-json with service.profiles, service.jobs)
+end paragraph
+
+public configure-audio-generation receives service as Audio-generation, providers as Provider-session, state-root as text,
+    input as `Value` returns Result of text, text begin paragraph
+    when service.problem does not equal "" then give Result.Error holding service.problem end when
+    value checked is checked-audio-generation-profile with input
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    value profile is checked.unwrap with nothing
+    value source-id is member-text with profile, "sourceId"
+    when source-id does not equal "" then
+        value selected is beholdd-media-target with providers, state-root, source-id
+        when selected.is-error with nothing then give Result.Error holding (selected.unwrap-error with nothing) end when
+    end when
+    value profiles is (object-set with service.profiles, (member-text with profile, "kind"), profile).unwrap with nothing
+    value data is audio-generation-json with profiles, service.jobs
+    when (the length of data) is greater than audio-generation-history-limit then give Result.Error holding "The Audio generation history is full." end when
+    value saved is store-state with state-root, audio-generation-history-file, data
+    when saved.is-error with nothing then give Result.Error holding "Could not save the Audio generation profile." end when
+    set service.profiles to profiles
+    give Result.Ok holding data
+end paragraph
+
+public start-audio-generation receives service as Audio-generation, providers as Provider-session, state-root as text,
+    trust-file as text, input as `Value` returns Result of text, text begin paragraph
+    when service.problem does not equal "" then give Result.Error holding service.problem end when
+    when service.active.is-some with nothing then give Result.Error holding "Wait for the current Audio generation to finish." end when
+    value checked is checked-audio-generation-request with input
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    value request is checked.unwrap with nothing
+    value profile is member-of with service.profiles, (member-text with request, "kind")
+    value start is audio-number with (member-of with request, "start")
+    when start plus (audio-generation-maximum-seconds with profile) is greater than 7200.0 then
+        give Result.Error holding "The generated audio would extend beyond the session timeline."
+    end when
+    value destination is prepare-audio-generation with state-root, (member-text with request, "documentId"),
+        (member-text with request, "trackId"), start
+    when destination.is-error with nothing then give Result.Error holding (destination.unwrap-error with nothing) end when
+    value target is beholdd-media-target with providers, state-root, (member-text with profile, "sourceId")
+    when target.is-error with nothing then give Result.Error holding (target.unwrap-error with nothing) end when
+    value identity is new-uuid with nothing
+    when identity.is-error with nothing then give identity end when
+    value id is identity.unwrap with nothing
+    value created is (nil.std.datetime::format_utc_iso8601 with (now in milliseconds)).unwrap-or with "1970-01-01T00:00:00.000Z"
+    variable jobs as array of `Value` is [new-audio-generation-job with id, request, profile, created]
+    repeat for each prior in service.jobs
+        when (the length of jobs) is at least 30 then stop repeating end when
+        append prior to jobs
+    end repeat
+    value data is audio-generation-json with service.profiles, jobs
+    when (the length of data) is greater than audio-generation-history-limit then give Result.Error holding "The Audio generation history is full." end when
+    value endpoint is target.unwrap with nothing
+    value remote is begin-beholdd-media with endpoint, "audio", (member-text with profile, "model"), trust-file
+    when remote.is-error with nothing then give Result.Error holding (remote.unwrap-error with nothing) end when
+    value request-state is remote.unwrap with nothing
+    value saved is store-state with state-root, audio-generation-history-file, data
+    when saved.is-error with nothing then
+        evaluate abandon-beholdd-media with request-state
+        give Result.Error holding "Could not save the Audio generation job."
+    end when
+    set service.jobs to jobs
+    set service.active to Option.Some holding (build Audio-generation-task with id being id, request being request,
+        profile being profile, destination being (destination.unwrap with nothing), remote being request-state, endpoint being endpoint.base-url)
+    give Result.Ok holding data
+end paragraph
+
+update-active-job receives service as Audio-generation, state-root as text, row as `Value` returns nothing begin paragraph
+    value current is service.jobs at 0
+    when row.encoded equals current.encoded then give nothing end when
+    set service.jobs at 0 to row
+    evaluate store-state with state-root, audio-generation-history-file, (audio-generation-json with service.profiles, service.jobs)
+end paragraph
+
+received-audio receives service as Audio-generation, task as Audio-generation-task, state-root as text returns nothing begin paragraph
+    value medium is member-text with task.request, "kind"
+    value rate is when medium equals "speech" give 24000 otherwise give 48000 end when
+    value channels is when medium equals "music" give 2 otherwise give 1 end when
+    value remote is task.remote
+    value attached is attach-generated-audio with state-root, task.destination, (nil.std.text::to-bytes with remote.content),
+        (member-text with task.request, "prompt"), rate, channels, (audio-generation-maximum-seconds with task.profile)
+    when attached.is-error with nothing then
+        evaluate reject-beholdd-media with remote, (attached.unwrap-error with nothing)
+        give nothing
+    end when
+    value clip is attached.unwrap with nothing
+    variable row is with-text with (service.jobs at 0), "state", "completed"
+    set row to with-text with row, "phase", "completed"
+    set row to with-text with row, "clipId", clip.clip-id
+    set row to with-number with row, "seconds", (clip.duration becomes text)
+    set row to with-number with row, "progress", "100"
+    when medium does not equal "speech" and remote.seed is at least 0 then
+        set row to with-number with row, "seed", (remote.seed becomes text)
+    end when
+    evaluate update-active-job with service, state-root, row
+    set service.active to Option.None
+end paragraph
+
+public advance-audio-generation receives service as Audio-generation, state-root as text returns nothing begin paragraph
+    when service.active.is-none with nothing then give nothing end when
+    value task is service.active.unwrap with nothing
+    value remote is task.remote
+    evaluate advance-beholdd-media with remote
+    consider remote.stage
+        when "admitted" then begin block
+            value body is audio-generation-post-body with task.request, task.profile, remote.advertised
+            when body.is-error with nothing then
+                evaluate reject-beholdd-media with remote, (body.unwrap-error with nothing)
+            otherwise
+                evaluate submit-beholdd-media with remote, (body.unwrap with nothing)
+            end when
+        end block
+        when "received" then evaluate received-audio with service, task, state-root
+        when "finished" then begin block
+            variable row is with-text with (service.jobs at 0), "state", remote.terminal
+            set row to with-text with row, "phase", remote.terminal
+            when remote.problem does not equal "" then set row to with-text with row, "error", remote.problem end when
+            evaluate update-active-job with service, state-root, row
+            set service.active to Option.None
+        end block
+        otherwise begin block
+            value row is with-number with (with-text with (service.jobs at 0), "phase", remote.phase), "progress", remote.progress
+            evaluate update-active-job with service, state-root, row
+        end block
+    end consider
+end paragraph
+
+public cancel-audio-generation receives service as Audio-generation, id as text returns Result of text, text begin paragraph
+    when service.active.is-some with nothing then
+        value pending is service.active.unwrap with nothing
+        when pending.id equals id then evaluate cancel-beholdd-media with pending.remote end when
+    end when
+    give audio-generation-state with service
+end paragraph
+
+public cancel-audio-generation-document receives service as Audio-generation, id as text returns nothing begin paragraph
+    when service.active.is-some with nothing then
+        value pending is service.active.unwrap with nothing
+        when pending.destination.document-id equals id then evaluate cancel-beholdd-media with pending.remote end when
+    end when
+end paragraph
+
+public audio-generation-at-origin receives service as Audio-generation, origin as text returns boolean begin paragraph
+    give service.active.is-some with nothing and (matches-inference-origin with (service.active.unwrap with nothing).endpoint, origin)
+end paragraph
+
+public stop-audio-generation receives service as Audio-generation returns nothing begin paragraph
+    when service.active.is-some with nothing then evaluate cancel-beholdd-media with (service.active.unwrap with nothing).remote end when
+end paragraph
+
+public abandon-audio-generation receives service as Audio-generation, state-root as text returns nothing begin paragraph
+    when service.active.is-some with nothing then
+        evaluate abandon-beholdd-media with (service.active.unwrap with nothing).remote
+        evaluate advance-audio-generation with service, state-root
+    end when
+end paragraph

@@ -1,0 +1,492 @@
+book antimatter.image_generation
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.collections
+read nil.std.datetime
+read nil.std.security
+read nil.std.text
+read nil.std.threading
+read everything from nilweb.http.headers
+read everything from antimatter.local_exchange
+read everything from antimatter.beholdd_media_transport
+read Provider-session, Provider-target, provider-source-target from antimatter.local_provider
+read attach-generated-raster, image-document-action from antimatter.image_documents
+read valid-image-id from antimatter.image_document_schema
+read new-uuid from antimatter.identifiers
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read read-bounded-state, store-state from antimatter.state
+
+constant filename as text is "image-generation.json"
+constant history-limit as number is 1048576
+constant response-limit as number is 25165824
+constant base64-limit as number is 22369624
+constant generation-timeout as number is 1800000
+constant default-profile as text is begin text
+    {"sourceId":"","adapter":"beholdd","model":"Tongyi-MAI/Z-Image-Turbo","width":1024,"height":1024,"steps":9}
+end text
+constant shutdown-drain as number is 4000
+constant bad-history as text is "Image generation settings or job history could not be loaded."
+
+Image-request begin record
+    field exchange as Option of Local-exchange
+    field remote-job as Option of Beholdd-media-request
+    field endpoint as text
+    field submission as text
+    field id as text
+    field document-id as text
+    field created as text
+    field label as text
+    field deadline as number
+    field chunks as array of text
+end record
+
+public Image-generation begin record
+    field profile as `Value`
+    field jobs as array of `Value`
+    field active as Option of Image-request
+    field problem as text
+end record
+
+member-text receives item as `Value`, key as text returns text begin paragraph
+    give (text-value with (member-of with item, key)).unwrap-or with ""
+end paragraph
+
+member-integer receives item as `Value`, key as text returns number begin paragraph
+    give (as-i64 with (member-of with item, key)).unwrap-or with (minus 1)
+end paragraph
+
+checked-profile receives input as `Value` returns Result of `Value`, text begin paragraph
+    value source-result is text-value with (member-of with input, "sourceId")
+    value model is member-text with input, "model"
+    value adapter is member-text with input, "adapter"
+    when source-result.is-error with nothing or (nil.std.text::prefix_utf16 with (source-result.unwrap with nothing), 200) does not equal (source-result.unwrap with nothing)
+        or (adapter does not equal "openai" and adapter does not equal "beholdd")
+        or (nil.std.text::trim with model) equals "" or (nil.std.text::prefix_utf16 with model, 200) does not equal model then
+        give Result.Error holding "Choose an image connection and model."
+    end when
+    value width is member-integer with input, "width"
+    value height is member-integer with input, "height"
+    repeat for each dimension in [width, height]
+        when dimension is less than 256 or dimension is greater than 1536 or (dimension remainder 16) does not equal 0 then
+            give Result.Error holding "Image dimensions must be multiples of 16 from 256 to 1536."
+        end when
+    end repeat
+    value steps is member-integer with input, "steps"
+    when steps is less than 1 or steps is greater than 50 then give Result.Error holding "Sampling steps must be from 1 to 50." end when
+    when adapter equals "beholdd" and (steps is less than 2 or steps is greater than 20) then
+        give Result.Error holding "Beholdd image sampling steps must be from 2 to 20."
+    end when
+    give from-json with ("{" plus (json-field with "sourceId", (json-text with (source-result.unwrap with nothing)))
+        plus "," plus (json-field with "adapter", (json-text with adapter)) plus "," plus (json-field with "model", (json-text with (nil.std.text::trim with model)))
+        plus "," plus (json-field with "width", (width becomes text)) plus "," plus (json-field with "height", (height becomes text))
+        plus "," plus (json-field with "steps", (steps becomes text)) plus "}")
+end paragraph
+
+job-status receives job as `Value`, status as text, problem as text, layer as text returns `Value` begin paragraph
+    value state is (string-value with status).unwrap with nothing
+    variable next is (object-set with job, "state", state).unwrap with nothing
+    set next to (object-set with next, "phase", state).unwrap with nothing
+    when problem does not equal "" then
+        set next to (object-set with next, "error", ((string-value with problem).unwrap with nothing)).unwrap with nothing
+    end when
+    when layer does not equal "" then
+        set next to (object-set with next, "layerId", ((string-value with layer).unwrap with nothing)).unwrap with nothing
+        set next to (object-set with next, "progress", ((integer-value with "100").unwrap with nothing)).unwrap with nothing
+    end when
+    give next
+end paragraph
+
+restore-job receives job as `Value` returns Result of `Value`, text begin paragraph
+    value id is member-text with job, "id"
+    value document is member-text with job, "documentId"
+    value status is member-text with job, "state"
+    value detail is member-text with job, "error"
+    value prompt is member-text with job, "prompt"
+    value profile is checked-profile with (member-of with job, "profile")
+    value seed is as-i64 with (member-of with job, "seed")
+    value has-seed is (object-has with job, "seed").unwrap-or with no
+    value layer is member-text with job, "layerId"
+    when not (valid-image-id with id) or not (valid-image-id with document) or profile.is-error with nothing
+        or (status does not equal "running" and status does not equal "completed" and status does not equal "failed" and status does not equal "cancelled")
+        or prompt equals "" or (nil.std.text::prefix_utf16 with prompt, 16000) does not equal prompt
+        or (the length of (member-text with job, "createdAt")) is greater than 64
+        or (the length of detail) is greater than 400
+        or (layer does not equal "" and not (valid-image-id with layer))
+        or (has-seed and (seed.is-error with nothing or (seed.unwrap with nothing) is less than 0 or (seed.unwrap with nothing) is greater than 4294967295)) then
+        give Result.Error holding bad-history
+    end when
+    value progress is when status equals "completed" give "100" otherwise give "0" end when
+    value seed-field is when has-seed give ("," plus (json-field with "seed", ((seed.unwrap with nothing) becomes text))) otherwise give "" end when
+    value layer-field is when layer does not equal "" give ("," plus (json-field with "layerId", (json-text with layer))) otherwise give "" end when
+    value error-field is when detail does not equal "" give ("," plus (json-field with "error", (json-text with detail))) otherwise give "" end when
+    value normalized is (from-json with ("{" plus (json-field with "id", (json-text with id)) plus "," plus (json-field with "documentId", (json-text with document))
+        plus "," plus (json-field with "profile", (profile.unwrap with nothing).encoded) plus "," plus (json-field with "prompt", (json-text with prompt))
+        plus "," plus (json-field with "createdAt", (json-text with (member-text with job, "createdAt")))
+        plus "," plus (json-field with "state", (json-text with status)) plus "," plus (json-field with "phase", (json-text with status))
+        plus "," plus (json-field with "progress", progress) plus seed-field plus layer-field plus error-field plus "}")).unwrap with nothing
+    when status equals "running" then
+        give Result.Ok holding (job-status with normalized, "failed", "Image generation was interrupted when Antimatter closed.", "")
+    end when
+    give Result.Ok holding normalized
+end paragraph
+
+public make-image-generation receives state-root as text returns Image-generation begin paragraph
+    value initial is (from-json with default-profile).unwrap with nothing
+    value state is build Image-generation with profile being initial, jobs being [], active being Option.None, problem being ""
+    value stored is read-bounded-state with state-root, filename, "", history-limit
+    when stored.is-error with nothing then
+        set state.problem to bad-history
+        give state
+    end when
+    when (stored.unwrap with nothing) equals "" then give state end when
+    value decoded is from-json with (stored.unwrap with nothing)
+    when decoded.is-error with nothing then
+        set state.problem to bad-history
+        give state
+    end when
+    value document is decoded.unwrap with nothing
+    value profile is checked-profile with (member-of with document, "profile")
+    value rows is array-items with (member-of with document, "jobs"), 30
+    when profile.is-error with nothing or rows.is-error with nothing or (rows.unwrap with nothing).total-length is greater than 30 then
+        set state.problem to bad-history
+        give state
+    end when
+    variable jobs as array of `Value` is []
+    value entries is rows.unwrap with nothing
+    repeat for index from 0 to entries.total-length
+        value job is restore-job with ((entries.get with index).unwrap with nothing)
+        when job.is-error with nothing then
+            set state.problem to bad-history
+            give state
+        end when
+        append (job.unwrap with nothing) to jobs
+    end repeat
+    set state.profile to profile.unwrap with nothing
+    set state.jobs to jobs
+    give state
+end paragraph
+
+generation-json receives profile as `Value`, jobs as array of `Value` returns text begin paragraph
+    variable parts as array of text is []
+    repeat for each item in jobs
+        append item.encoded to parts
+    end repeat
+    value listed is "[" plus (nil.std.text::join with (nil.std.collections::vec-from with parts), ",") plus "]"
+    give "{" plus (json-field with "profile", profile.encoded) plus "," plus (json-field with "jobs", listed) plus "}"
+end paragraph
+
+public image-generation-state receives service as Image-generation returns Result of text, text begin paragraph
+    when service.problem does not equal "" then give Result.Error holding service.problem end when
+    give Result.Ok holding (generation-json with service.profile, service.jobs)
+end paragraph
+
+connection-for receives profile as `Value`, providers as Provider-session, state-root as text returns Result of Provider-target, text begin paragraph
+    value id is member-text with profile, "sourceId"
+    when id equals "" then give Result.Error holding "Choose a saved inference connection for image generation." end when
+    when (member-text with profile, "adapter") equals "beholdd" then give beholdd-media-target with providers, state-root, id end when
+    value resolved is provider-source-target with providers, state-root, id
+    when resolved.is-error with nothing then give resolved end when
+    value target is resolved.unwrap with nothing
+    when target.protocol does not equal "openai-chat" and target.protocol does not equal "openai-responses" then
+        give Result.Error holding "Choose an OpenAI-compatible image connection."
+    end when
+    give resolved
+end paragraph
+
+public configure-image-generation receives service as Image-generation, providers as Provider-session, state-root as text,
+    input as `Value` returns Result of text, text begin paragraph
+    when service.problem does not equal "" then give Result.Error holding service.problem end when
+    value normalized is checked-profile with input
+    when normalized.is-error with nothing then give Result.Error holding (normalized.unwrap-error with nothing) end when
+    value profile is normalized.unwrap with nothing
+    when (member-text with profile, "sourceId") does not equal "" then
+        value resolved is connection-for with profile, providers, state-root
+        when resolved.is-error with nothing then give Result.Error holding (resolved.unwrap-error with nothing) end when
+    end when
+    value data is generation-json with profile, service.jobs
+    when (the length of data) is greater than history-limit then give Result.Error holding "Image generation history exceeds 1 MiB." end when
+    value written is store-state with state-root, filename, data
+    when written.is-error with nothing then give Result.Error holding "Could not save the image generation profile." end when
+    set service.profile to profile
+    give Result.Ok holding data
+end paragraph
+
+image-post-body receives profile as `Value`, prompt as text returns text begin paragraph
+    value model is member-text with profile, "model"
+    value size is ((member-integer with profile, "width") becomes text) plus "x" plus ((member-integer with profile, "height") becomes text)
+    value recent is (nil.std.text::starts-with with model, "gpt-image") or (nil.std.text::starts-with with model, "chatgpt-image")
+    value encoding is when recent give (json-field with "output_format", (json-text with "png"))
+        otherwise give (json-field with "response_format", (json-text with "b64_json")) end when
+    give "{" plus (json-field with "model", (json-text with model)) plus "," plus (json-field with "prompt", (json-text with prompt))
+        plus "," plus (json-field with "n", "1") plus "," plus (json-field with "size", (json-text with size)) plus "," plus encoding plus "}"
+end paragraph
+
+beholdd-post-body receives profile as `Value`, prompt as text, seed-field as text returns text begin paragraph
+    give "{" plus (json-field with "model", (member-of with profile, "model").encoded)
+        plus "," plus (json-field with "prompt", (json-text with prompt)) plus "," plus (json-field with "width", (member-of with profile, "width").encoded)
+        plus "," plus (json-field with "height", (member-of with profile, "height").encoded)
+        plus "," plus (json-field with "steps", (member-of with profile, "steps").encoded) plus seed-field plus "}"
+end paragraph
+
+settle-generation receives service as Image-generation, state-root as text, status as text, problem as text, layer as text returns nothing begin paragraph
+    value first is service.jobs at 0
+    set service.jobs at 0 to job-status with first, status, problem, layer
+    set service.active to Option.None
+    evaluate store-state with state-root, filename, (generation-json with service.profile, service.jobs)
+end paragraph
+
+public start-image-generation receives service as Image-generation, providers as Provider-session, state-root as text, trust-file as text,
+    input as `Value` returns Result of text, text begin paragraph
+    when service.problem does not equal "" then give Result.Error holding service.problem end when
+    when service.active.is-some with nothing then give Result.Error holding "An image is already generating. Wait or cancel it first." end when
+    value document-id is member-text with input, "documentId"
+    value raw is member-text with input, "prompt"
+    value prompt is nil.std.text::trim with raw
+    when not (valid-image-id with document-id) or prompt equals "" or (nil.std.text::prefix_utf16 with raw, 16000) does not equal raw then
+        give Result.Error holding "Choose an image document and enter a prompt of at most 16,000 characters."
+    end when
+    value beholdd is (member-text with service.profile, "adapter") equals "beholdd"
+    when beholdd and (nil.std.text::prefix_utf16 with prompt, 4000) does not equal prompt then
+        give Result.Error holding "Beholdd image prompts must contain at most 4,000 characters."
+    end when
+    value seed is member-integer with input, "seed"
+    value has-seed is (object-has with input, "seed").unwrap-or with no
+    when has-seed and (seed is less than 0 or seed is greater than 4294967295) then
+        give Result.Error holding "Seed must be a whole number from 0 to 4294967295."
+    end when
+    value document is image-document-action with state-root, "read", document-id, 0, ((null-value with nothing).unwrap with nothing)
+    when document.is-error with nothing then give document end when
+    value document-view is (from-json with (document.unwrap with nothing)).unwrap with nothing
+    value created is member-text with (member-of with document-view, "document"), "createdAt"
+    value endpoint is connection-for with service.profile, providers, state-root
+    when endpoint.is-error with nothing then give Result.Error holding (endpoint.unwrap-error with nothing) end when
+    value minted is new-uuid with nothing
+    when minted.is-error with nothing then give minted end when
+    value id is "image-" plus (minted.unwrap with nothing)
+    value stamp is (nil.std.datetime::format_utc_iso8601 with (now in milliseconds)).unwrap-or with "1970-01-01T00:00:00.000Z"
+    value seed-field is when has-seed give ("," plus (json-field with "seed", (seed becomes text))) otherwise give "" end when
+    value phase is when beholdd give "connecting" otherwise give "generating" end when
+    value job is (from-json with ("{" plus (json-field with "id", (json-text with id)) plus "," plus (json-field with "documentId", (json-text with document-id))
+        plus "," plus (json-field with "prompt", (json-text with prompt)) plus "," plus (json-field with "profile", service.profile.encoded)
+        plus "," plus (json-field with "state", (json-text with "running")) plus "," plus (json-field with "phase", (json-text with phase))
+        plus "," plus (json-field with "progress", "0") plus "," plus (json-field with "createdAt", (json-text with stamp)) plus seed-field plus "}")).unwrap with nothing
+    variable jobs as array of `Value` is [job]
+    variable bytes as number is (the length of job.encoded) plus (the length of service.profile.encoded) plus 1024
+    repeat for each prior in service.jobs
+        set bytes to bytes plus (the length of prior.encoded) plus 1
+        when (the length of jobs) is at least 30 or bytes is greater than history-limit then stop repeating end when
+        append prior to jobs
+    end repeat
+    value queued is generation-json with service.profile, jobs
+    value written is store-state with state-root, filename, queued
+    when written.is-error with nothing then give Result.Error holding "Image generation could not be queued because its history could not be saved." end when
+    set service.jobs to jobs
+
+    variable label is nil.std.text::prefix_utf16 with prompt, 100
+    repeat for index from 1 to 32
+        set label to nil.std.text::replace with label, (nil.std.text::from-byte with index), " "
+    end repeat
+    set label to nil.std.text::replace with label, (nil.std.text::from-byte with 127), " "
+    set label to nil.std.text::trim with label
+    when label equals "" then set label to "Generated image" end when
+    value target is endpoint.unwrap with nothing
+    value active is build Image-request with exchange being Option.None, remote-job being Option.None, endpoint being target.base-url, submission being "", id being id,
+        document-id being document-id, created being created, label being label,
+        deadline being ((nil.std.datetime::monotonic-milliseconds with nothing) plus generation-timeout), chunks being []
+    when beholdd then
+        value opened is begin-beholdd-media with target, "image", (member-text with service.profile, "model"), trust-file
+        when opened.is-error with nothing then
+            evaluate settle-generation with service, state-root, "failed", (opened.unwrap-error with nothing), ""
+            give image-generation-state with service
+        end when
+        set active.remote-job to Option.Some holding (opened.unwrap with nothing)
+        set active.submission to beholdd-post-body with service.profile, prompt, seed-field
+    otherwise
+        value fields is add-field with (add-field with (no-headers with nothing), "Content-Type", "application/json"), "Accept", "application/json"
+        value opened is open-exchange with target, "POST", "/images/generations", fields,
+            (image-post-body with service.profile, prompt), trust-file, generation-timeout, response-limit
+        when opened.is-error with nothing then
+            evaluate settle-generation with service, state-root, "failed", "The image server request failed.", ""
+            give image-generation-state with service
+        end when
+        set active.exchange to Option.Some holding (opened.unwrap with nothing)
+    end when
+    set service.active to Option.Some holding active
+    give Result.Ok holding queued
+end paragraph
+
+response-field receives encoded as text, key as text, expected as text returns text begin paragraph
+    value inspected is json-object-fields with encoded, response-limit, 128
+    when inspected.is-error with nothing then give "" end when
+    value fields is inspected.unwrap with nothing
+    repeat for index from 0 to (fields.length with nothing)
+        value item is (fields.get with index).unwrap with nothing
+        when item.name equals key and item.kind equals expected then give item.contents end when
+    end repeat
+    give ""
+end paragraph
+
+returned-image receives content as text returns Result of array of override byte, text begin paragraph
+    value data is response-field with content, "data", "array"
+    when data equals "" then give Result.Error holding "The image server returned an invalid image response." end when
+    value array-value is build `Value` with encoded being data
+    value items is array-items-bounded with array-value, 1, response-limit
+    when items.is-error with nothing or (items.unwrap with nothing).total-length is less than 1 then
+        give Result.Error holding "The image server returned no image."
+    end when
+    value entry is ((items.unwrap with nothing).get with 0).unwrap with nothing
+    value base64 is response-field with entry.encoded, "b64_json", "string"
+    when base64 equals "" then give Result.Error holding "This image endpoint must return base64 image data (b64_json)." end when
+    when (the length of base64) is greater than base64-limit then give Result.Error holding "The generated image exceeds 16 MiB." end when
+    value decoded is nil.std.security::decode_base64_bytes with base64
+    when decoded.is-error with nothing then give Result.Error holding "The image server returned invalid base64 image data." end when
+    give decoded
+end paragraph
+
+update-beholdd-progress receives service as Image-generation, state-root as text, remote as Beholdd-media-request returns nothing begin paragraph
+    value prior is service.jobs at 0
+    value phase is (string-value with remote.phase).unwrap with nothing
+    value progress is (from-json with remote.progress).unwrap with nothing
+    variable updated is (object-set with prior, "phase", phase).unwrap with nothing
+    set updated to (object-set with updated, "progress", progress).unwrap with nothing
+    when remote.seed is at least 0 then
+        set updated to (object-set with updated, "seed", ((integer-value with (remote.seed becomes text)).unwrap with nothing)).unwrap with nothing
+    end when
+    when prior.encoded does not equal updated.encoded then
+        set service.jobs at 0 to updated
+        evaluate store-state with state-root, filename, (generation-json with service.profile, service.jobs)
+    end when
+end paragraph
+
+advance-remote-image receives service as Image-generation, state-root as text, active as Image-request,
+    remote as Beholdd-media-request returns nothing begin paragraph
+    evaluate advance-beholdd-media with remote
+    when remote.stage equals "admitted" then
+        evaluate submit-beholdd-media with remote, active.submission
+        set active.submission to ""
+    end when
+    when remote.stage equals "finished" then
+        evaluate settle-generation with service, state-root, remote.terminal, remote.problem, ""
+        give nothing
+    end when
+    evaluate update-beholdd-progress with service, state-root, remote
+    when remote.stage equals "received" then
+        value attached is attach-generated-raster with state-root, active.document-id, active.created, active.label,
+            (nil.std.text::to-bytes with remote.content)
+        when attached.is-error with nothing then
+            evaluate reject-beholdd-media with remote, (attached.unwrap-error with nothing)
+        otherwise
+            evaluate settle-generation with service, state-root, "completed", "", (attached.unwrap with nothing)
+        end when
+    end when
+end paragraph
+
+public advance-image-generation receives service as Image-generation, state-root as text returns nothing begin paragraph
+    when service.active.is-none with nothing then give nothing end when
+    value active is service.active.unwrap with nothing
+    when active.remote-job.is-some with nothing then
+        evaluate advance-remote-image with service, state-root, active, (active.remote-job.unwrap with nothing)
+        give nothing
+    end when
+    value exchange is active.exchange.unwrap with nothing
+    when (nil.std.datetime::monotonic-milliseconds with nothing) is at least active.deadline then
+        evaluate close-exchange with exchange
+        evaluate settle-generation with service, state-root, "failed", "Image generation timed out.", ""
+        give nothing
+    end when
+    repeat for packet from 0 to 8
+        value polled is poll-exchange with exchange
+        when polled.is-error with nothing then
+            evaluate close-exchange with exchange
+            evaluate settle-generation with service, state-root, "failed", "The image server request failed or its response exceeded 24 MiB.", ""
+            give nothing
+        end when
+        value batch is polled.unwrap with nothing
+        when batch.head-ready and (batch.status is less than 200 or batch.status is greater than 299) then
+            evaluate close-exchange with exchange
+            evaluate settle-generation with service, state-root, "failed", ("Image server returned HTTP " plus (batch.status becomes text) plus "."), ""
+            give nothing
+        end when
+        when batch.body does not equal "" then append batch.body to active.chunks end when
+        when batch.complete then
+            value content is nil.std.text::join with (nil.std.collections::vec-from with active.chunks), ""
+            value image is returned-image with content
+            when image.is-error with nothing then
+                evaluate settle-generation with service, state-root, "failed", (image.unwrap-error with nothing), ""
+                give nothing
+            end when
+            value attached is attach-generated-raster with state-root, active.document-id, active.created, active.label, (image.unwrap with nothing)
+            when attached.is-error with nothing then
+                evaluate settle-generation with service, state-root, "failed", (attached.unwrap-error with nothing), ""
+                give nothing
+            end when
+            evaluate settle-generation with service, state-root, "completed", "", (attached.unwrap with nothing)
+            give nothing
+        end when
+        when not batch.head-ready and batch.body equals "" then give nothing end when
+    end repeat
+end paragraph
+
+public cancel-image-generation receives service as Image-generation, state-root as text, id as text returns Result of text, text begin paragraph
+    when service.active.is-some with nothing and (service.active.unwrap with nothing).id equals id then
+        value active is service.active.unwrap with nothing
+        when active.remote-job.is-some with nothing then
+            evaluate cancel-beholdd-media with (active.remote-job.unwrap with nothing)
+            evaluate advance-image-generation with service, state-root
+        otherwise
+            evaluate close-exchange with (active.exchange.unwrap with nothing)
+            evaluate settle-generation with service, state-root, "cancelled", "", ""
+        end when
+    end when
+    give image-generation-state with service
+end paragraph
+
+public cancel-image-document receives service as Image-generation, state-root as text, id as text returns nothing begin paragraph
+    when service.active.is-some with nothing and (service.active.unwrap with nothing).document-id equals id then
+        evaluate cancel-image-generation with service, state-root, (service.active.unwrap with nothing).id
+    end when
+end paragraph
+
+public image-generation-at-origin receives service as Image-generation, origin as text returns boolean begin paragraph
+    when service.active.is-none with nothing then give no end when
+    value endpoint is (service.active.unwrap with nothing).endpoint
+    give endpoint equals origin or endpoint equals (origin plus "/v1")
+end paragraph
+
+abandon-image-generation receives service as Image-generation, state-root as text returns nothing begin paragraph
+    value active is service.active.unwrap with nothing
+    when active.remote-job.is-some with nothing then
+        evaluate abandon-beholdd-media with (active.remote-job.unwrap with nothing)
+    otherwise
+        evaluate close-exchange with (active.exchange.unwrap with nothing)
+    end when
+    evaluate settle-generation with service, state-root, "cancelled", "", ""
+end paragraph
+
+!!! The owning process is being explicitly stopped. Do not direct cleanup
+!!! traffic to a listener that might already have replaced it on that port.
+public interrupt-image-origin receives service as Image-generation, state-root as text, origin as text returns nothing begin paragraph
+    when image-generation-at-origin with service, origin then evaluate abandon-image-generation with service, state-root end when
+end paragraph
+
+public begin-stop-image-generation receives service as Image-generation, state-root as text returns nothing begin paragraph
+    when service.active.is-some with nothing then
+        evaluate cancel-image-generation with service, state-root, (service.active.unwrap with nothing).id
+    end when
+end paragraph
+
+public finish-stop-image-generation receives service as Image-generation, state-root as text returns nothing begin paragraph
+    when service.active.is-some with nothing then evaluate abandon-image-generation with service, state-root end when
+end paragraph
+
+public stop-image-generation receives service as Image-generation, state-root as text returns nothing begin paragraph
+    evaluate begin-stop-image-generation with service, state-root
+    value stop-by is (nil.std.datetime::monotonic-milliseconds with nothing) plus shutdown-drain
+    repeat while (service.active.is-some with nothing) and (nil.std.datetime::monotonic-milliseconds with nothing) is less than stop-by
+        evaluate advance-image-generation with service, state-root
+        evaluate nil.std.threading::sleep-ms with 10
+    end repeat
+    evaluate finish-stop-image-generation with service, state-root
+end paragraph

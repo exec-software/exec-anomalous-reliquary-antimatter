@@ -1,0 +1,302 @@
+book antimatter.bot_chat_mentions
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.collections
+read nil.std.datetime
+read nil.std.io
+read nil.std.text
+read Bot-store, save-bot-store, string-field, number-field, bool-field, id-valid, store-limit, message-limit from antimatter.bot_chat
+read Bot-actor, Bot-mention-recipient, current-bot-mention-recipients, bot-mention-model-envelope from antimatter.bot_chat_participants
+read bot-mention-rows, replace-bot-message-mentions, rebuild-bot-message-rows, bot-has-mention-field,
+    remove-bot-mention-lease, dismiss-bot-mention from antimatter.bot_chat_mention_records
+read member-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read Journal-process, current-journal-process, owns-journal-lease, journal-lease-is-live, attach-journal-lease from antimatter.journal_process_lease
+
+constant maximum-claims as number is 8
+constant maximum-intake as number is 32768
+constant invalid-history as text is "Public Bot chat mention history is unavailable."
+constant stale-lease as text is "That public mention is no longer reserved for this turn."
+constant save-failed as text is "Public Bot chat could not be saved. Reload and try again."
+
+public Bot-mention-claim begin record
+    field id as text
+    field content as text
+end record
+
+Bot-claim-state begin record
+    field actor as Bot-actor
+    field lease as Journal-process
+    field recipients as array of Bot-mention-recipient
+    field open-channels as array of text
+    field owned-id as text
+end record
+
+Bot-claim-row begin record
+    field row as `Value`
+    field message as Option of Bot-mention-claim
+    field full as boolean
+end record
+
+Bot-mention-edits begin record
+    field count as number
+    field row as `Value`
+end record
+
+mention-history receives store as Bot-store returns Result of ArrayItems, text begin paragraph
+    value rows is array-items-bounded with store.messages, message-limit, store-limit
+    when rows.is-error with nothing or (rows.unwrap with nothing).total-length is greater than message-limit then give Result.Error holding invalid-history end when
+    give rows
+end paragraph
+
+persist-mentions receives store as Bot-store, document as array of text, changed as boolean returns Result of text, text begin paragraph
+    when not changed then give Result.Ok holding "null" end when
+    value edited is rebuild-bot-message-rows with document
+    when edited.is-error with nothing then give Result.Error holding save-failed end when
+    value next is build Bot-store with root being store.root, revision being store.revision, sha being store.sha, enabled being store.enabled,
+        generation being store.generation, sequence being store.sequence, channels being store.channels,
+        participants being store.participants, messages being (edited.unwrap with nothing), active-runs being store.active-runs
+    when not (save-bot-store with next) then give Result.Error holding save-failed end when
+    give Result.Ok holding "null"
+end paragraph
+
+open-channel-ids receives store as Bot-store returns array of text begin paragraph
+    value opened is array-items-bounded with store.channels, 100, store-limit
+    when opened.is-error with nothing then give [] end when
+    value channels is opened.unwrap with nothing
+    variable ids as array of text is []
+    repeat for index from 0 to (channels.length with nothing)
+        value row is (channels.get with index).unwrap with nothing
+        when not (bool-field with row, "archived") then append (string-field with row, "id") to ids end when
+    end repeat
+    give ids
+end paragraph
+
+owner-participant receives recipients as array of Bot-mention-recipient, thread-id as text returns text begin paragraph
+    repeat for each item in recipients
+        when item.thread-id equals thread-id then give item.participant-id end when
+    end repeat
+    give ""
+end paragraph
+
+
+claim-state receives store as Bot-store, actor as Bot-actor returns Result of Bot-claim-state, text begin paragraph
+    value live is current-bot-mention-recipients with store, actor
+    when live.is-error with nothing then give Result.Error holding (live.unwrap-error with nothing) end when
+    value witnessed is current-journal-process with nothing
+    when witnessed.is-error with nothing then give Result.Error holding (witnessed.unwrap-error with nothing) end when
+    value recipients is live.unwrap with nothing
+    give Result.Ok holding (build Bot-claim-state with actor being actor, lease being (witnessed.unwrap with nothing), recipients being recipients,
+        open-channels being (open-channel-ids with store), owned-id being (owner-participant with recipients, actor.thread-id))
+end paragraph
+
+open-message receives state as Bot-claim-state, row as `Value` returns boolean begin paragraph
+    give not (bot-has-mention-field with row, "redactedAt")
+        and ((nil.std.collections::vec-from with state.open-channels).contains with (string-field with row, "channelId"))
+end paragraph
+
+reconcile-claim receives state as Bot-claim-state, visible as boolean, prior as `Value` returns Result of `Value`, text begin paragraph
+    when (string-field with prior, "status") does not equal "queued" then give Result.Ok holding prior end when
+    value receiver is string-field with prior, "threadId"
+    value enrolled is owner-participant with state.recipients, receiver
+    when not visible or enrolled equals "" or enrolled does not equal (string-field with prior, "participantId") then
+        give dismiss-bot-mention with prior
+    end when
+    value lease is string-field with prior, "leaseRunId"
+    when receiver equals state.actor.thread-id and lease does not equal "" then
+        when not (journal-lease-is-live with state.lease, prior)
+            or ((owns-journal-lease with state.lease, prior) and lease does not equal state.actor.run-id) then
+            give remove-bot-mention-lease with prior
+        end when
+    end when
+    give Result.Ok holding prior
+end paragraph
+
+claim-one-row receives state as Bot-claim-state, row as `Value`, remaining as number returns Result of Bot-claim-row, text begin paragraph
+    value opened is bot-mention-rows with row
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    value mentions is opened.unwrap with nothing
+    value visible is open-message with state, row
+    value id is string-field with row, "id"
+    variable updated as array of text is []
+    variable changed as boolean is no
+    variable message as Option of Bot-mention-claim is Option.None
+    variable full as boolean is no
+    repeat for index from 0 to (mentions.length with nothing)
+        value prior is (mentions.get with index).unwrap with nothing
+        value cleaned is reconcile-claim with state, visible, prior
+        when cleaned.is-error with nothing then give Result.Error holding (cleaned.unwrap-error with nothing) end when
+        variable next is cleaned.unwrap with nothing
+        when remaining is greater than 0 and state.owned-id does not equal "" and message.is-none with nothing
+            and (string-field with next, "threadId") equals state.actor.thread-id
+            and (string-field with next, "participantId") equals state.owned-id
+            and (string-field with next, "status") equals "queued" and not (bot-has-mention-field with next, "leaseRunId") then
+            value envelope is bot-mention-model-envelope with row, state.actor.thread-id
+            when envelope.is-error with nothing then give Result.Error holding (envelope.unwrap-error with nothing) end when
+            value content is envelope.unwrap with nothing
+            when (the length of content) is at most remaining then
+                value held is attach-journal-lease with state.lease, state.actor.run-id, next, store-limit
+                when held.is-error with nothing then give Result.Error holding save-failed end when
+                set next to held.unwrap with nothing
+                set message to Option.Some holding (build Bot-mention-claim with id being id, content being content)
+            otherwise set full to yes end when
+        end when
+        set changed to changed or next.encoded does not equal prior.encoded
+        append next.encoded to updated
+    end repeat
+    when not changed then give Result.Ok holding (build Bot-claim-row with row being row, message being message, full being full) end when
+    value edited is replace-bot-message-mentions with row, updated
+    when edited.is-error with nothing then give Result.Error holding (edited.unwrap-error with nothing) end when
+    give Result.Ok holding (build Bot-claim-row with row being (edited.unwrap with nothing), message being message, full being full)
+end paragraph
+
+public claim-bot-mentions receives store as Bot-store, actor as Bot-actor, limit as number, max-bytes as number, excluding as array of text
+    returns Result of array of Bot-mention-claim, text begin paragraph
+    when limit is less than 1 or max-bytes is less than 1 or (the length of excluding) is greater than 64 then
+        give Result.Error holding "The requested public mention window is invalid."
+    end when
+    value bound is when limit is greater than maximum-claims give maximum-claims otherwise give limit end when
+    value checked is claim-state with store, actor
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    value state is checked.unwrap with nothing
+    value opened is mention-history with store
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    value rows is opened.unwrap with nothing
+    variable keys as array of floating is []
+    variable original as array of text is []
+    repeat for index from 0 to (rows.length with nothing)
+        value row is (rows.get with index).unwrap with nothing
+        append ((number-field with row, "sequence") becomes override double) to keys
+        append row.encoded to original
+    end repeat
+    value skip is nil.std.collections::vec-from with excluding
+    value order is stable-sort-indices-f64 with keys, no
+    variable remaining is when max-bytes is greater than maximum-intake give maximum-intake otherwise give max-bytes end when
+    variable claimed as array of Bot-mention-claim is []
+    variable changed as boolean is no
+    repeat for each index in order
+        value row is (rows.get with index).unwrap with nothing
+        value id is string-field with row, "id"
+        value available is when (the length of claimed) is less than bound and not (skip.contains with id) give remaining otherwise give 0 end when
+        value edited is claim-one-row with state, row, available
+        when edited.is-error with nothing then give Result.Error holding (edited.unwrap-error with nothing) end when
+        value next is edited.unwrap with nothing
+        when next.message.is-some with nothing then
+            value claim is next.message.unwrap with nothing
+            append claim to claimed
+            set remaining to remaining minus (the length of claim.content)
+        end when
+        when next.full then set remaining to 0 end when
+        set changed to changed or row.encoded does not equal next.row.encoded
+        set original at index to next.row.encoded
+    end repeat
+    value saved is persist-mentions with store, original, changed
+    when saved.is-error with nothing then give Result.Error holding (saved.unwrap-error with nothing) end when
+    give Result.Ok holding claimed
+end paragraph
+
+ack-one-row receives state as Bot-claim-state, row as `Value`, stamp as number returns Result of Bot-mention-edits, text begin paragraph
+    when not (open-message with state, row) or state.owned-id equals "" then give Result.Error holding stale-lease end when
+    value opened is bot-mention-rows with row
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    value mentions is opened.unwrap with nothing
+    variable updated as array of text is []
+    variable count as number is 0
+    repeat for index from 0 to (mentions.length with nothing)
+        variable next is (mentions.get with index).unwrap with nothing
+        when (string-field with next, "threadId") equals state.actor.thread-id
+            and (string-field with next, "participantId") equals state.owned-id
+            and (string-field with next, "status") equals "queued"
+            and (string-field with next, "leaseRunId") equals state.actor.run-id and (owns-journal-lease with state.lease, next) then
+            value cleared is remove-bot-mention-lease with next
+            when cleared.is-error with nothing then give Result.Error holding save-failed end when
+            value fields is "{" plus (json-field with "status", (json-text with "delivered"))
+                plus "," plus (json-field with "deliveredAt", (stamp becomes text)) plus "}"
+            value edited is object-set-fields-bounded with (cleared.unwrap with nothing), ((from-json with fields).unwrap with nothing), store-limit
+            when edited.is-error with nothing then give Result.Error holding save-failed end when
+            set next to edited.unwrap with nothing
+            set count to count plus 1
+        end when
+        append next.encoded to updated
+    end repeat
+    when count does not equal 1 then give Result.Error holding stale-lease end when
+    value result is replace-bot-message-mentions with row, updated
+    when result.is-error with nothing then give Result.Error holding (result.unwrap-error with nothing) end when
+    give Result.Ok holding (build Bot-mention-edits with count being count, row being (result.unwrap with nothing))
+end paragraph
+
+public ack-bot-mentions receives store as Bot-store, actor as Bot-actor, ids as array of text returns Result of text, text begin paragraph
+    when (the length of ids) is greater than 64 then give Result.Error holding "The mention acknowledgement is invalid." end when
+    variable identifiers as array of text is []
+    repeat for each id in ids
+        when not (id-valid with id) then give Result.Error holding "The mention acknowledgement is invalid." end when
+        when not ((nil.std.collections::vec-from with identifiers).contains with id) then append id to identifiers end when
+    end repeat
+    value validated is claim-state with store, actor
+    when validated.is-error with nothing then give Result.Error holding (validated.unwrap-error with nothing) end when
+    value state is validated.unwrap with nothing
+    when (the length of identifiers) equals 0 then give Result.Ok holding "null" end when
+    value opened is mention-history with store
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    value rows is opened.unwrap with nothing
+    value requested is nil.std.collections::vec-from with identifiers
+    value stamp is now in milliseconds
+    variable edited as array of text is []
+    variable applied as number is 0
+    repeat for index from 0 to (rows.length with nothing)
+        value row is (rows.get with index).unwrap with nothing
+        when not (requested.contains with (string-field with row, "id")) then
+            append row.encoded to edited
+            continue repeating
+        end when
+        value patched is ack-one-row with state, row, stamp
+        when patched.is-error with nothing then give Result.Error holding (patched.unwrap-error with nothing) end when
+        value next is patched.unwrap with nothing
+        set applied to applied plus next.count
+        append next.row.encoded to edited
+    end repeat
+    when applied does not equal (the length of identifiers) then give Result.Error holding stale-lease end when
+    give persist-mentions with store, edited, yes
+end paragraph
+
+release-one-row receives row as `Value`, run-id as text, witness as Journal-process returns Result of `Value`, text begin paragraph
+    value opened is bot-mention-rows with row
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    value mentions is opened.unwrap with nothing
+    variable updated as array of text is []
+    variable changed as boolean is no
+    repeat for index from 0 to (mentions.length with nothing)
+        variable next is (mentions.get with index).unwrap with nothing
+        when (string-field with next, "leaseRunId") equals run-id and (owns-journal-lease with witness, next) then
+            value released is remove-bot-mention-lease with next
+            when released.is-error with nothing then give released end when
+            set next to released.unwrap with nothing
+            set changed to yes
+        end when
+        append next.encoded to updated
+    end repeat
+    when not changed then give Result.Ok holding row end when
+    give replace-bot-message-mentions with row, updated
+end paragraph
+
+public release-bot-mentions receives store as Bot-store, run-id as text returns Result of text, text begin paragraph
+    when not (id-valid with run-id) then give Result.Error holding "The public mention owner is invalid." end when
+    value witnessed is current-journal-process with nothing
+    when witnessed.is-error with nothing then give Result.Error holding (witnessed.unwrap-error with nothing) end when
+    value witness is witnessed.unwrap with nothing
+    value opened is mention-history with store
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    value rows is opened.unwrap with nothing
+    variable updated as array of text is []
+    variable changed as boolean is no
+    repeat for index from 0 to (rows.length with nothing)
+        value row is (rows.get with index).unwrap with nothing
+        value released is release-one-row with row, run-id, witness
+        when released.is-error with nothing then give Result.Error holding (released.unwrap-error with nothing) end when
+        value next is released.unwrap with nothing
+        set changed to changed or next.encoded does not equal row.encoded
+        append next.encoded to updated
+    end repeat
+    give persist-mentions with store, updated, changed
+end paragraph

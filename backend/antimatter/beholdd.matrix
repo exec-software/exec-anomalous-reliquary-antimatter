@@ -1,0 +1,838 @@
+book antimatter.beholdd
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read RootedDirectory from nil.std.io
+read nil.std.io.file
+read nil.std.io.path
+read nil.std.net.socket
+read nil.std.process.process
+read everything from nil.std.text
+read everything from nilweb.http.client
+read everything from nilweb.http.headers
+read everything from nilweb.http.response_framing
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read Beholdd-overlay, Beholdd-overlay-candidate, Beholdd-served-entry, beholdd-overlay-eligible,
+    prepare-beholdd-overlay, write-beholdd-overlay from antimatter.beholdd_overlay
+
+constant loopback as text is "127.0.0.1"
+constant listener-port as number is 6768
+constant config-limit as number is 1048576
+constant startup-budget as number is 15000
+constant probe-budget as number is 500
+constant probe-delay as number is 100
+constant retained-log-count as number is 200
+constant catalog-reload-delay as number is 500
+constant catalog-scan-interval as number is 250
+public constant beholdd-internal-request as number is -1
+constant lf as text is from-byte with 10
+
+Engine-target begin record
+    field port as number
+    field configuration as text
+end record
+
+Launch-config begin record
+    field path as text
+    field notice as text
+    field served as array of Beholdd-served-entry
+end record
+
+Engine-probe begin record
+    field connection as http-client
+    field decoder as response-decoder
+    field port as number
+    field action as text
+    field status as number
+    field body as text
+end record
+
+public Engine-request begin record
+    field dashboard as boolean
+    field cluster-view as text
+    field cluster-authority as text
+    field root-identity as text
+    field downstream as number
+    field keep-alive as boolean
+end record
+
+public Engine-answer begin record
+    field request as Engine-request
+    field result as Result of text, text
+end record
+
+public Beholdd-service begin record
+    field default-config as text
+    field default-port as number
+    field executable as text
+    field manifest as text
+    field example-config as text
+    field working-root as text
+    field ownership as text
+    field target as Engine-target
+    field last-owned as Engine-target
+    field desired as Engine-target
+    field launch-models as array of Beholdd-overlay-candidate
+    field owned-models as array of Beholdd-served-entry
+    field observed-models as array of Beholdd-served-entry
+    field applied-catalog as text
+    field requested-catalog as text
+    field reload-after as number
+    field next-catalog-scan as number
+    field sync-catalog-source as boolean
+    field catalog-inventory-key as text
+    field pending-catalog-inventory as Option of `Value`
+    field effective-config as text
+    field job as number
+    field pid as number
+    field started-at as number
+    field ready as boolean
+    field last-exit as text
+    field logs as array of text
+    field fragment as text
+    field cursor as number
+    field probe as Option of Engine-probe
+    field next-probe as number
+    field startup-by as number
+    field mode as text
+    field mutation as Option of Engine-request
+    field status-requests as array of Engine-request
+    field answers as array of Engine-answer
+end record
+
+absolute-path receives selected as text returns boolean begin paragraph
+    when not (starts-with with selected, "/") or (the length of selected) is greater than 4096 then give no end when
+    repeat for index from 0 to (the length of selected)
+        value octet is byte-at with selected, index
+        when octet is less than 32 or octet equals 127 then give no end when
+    end repeat
+    give yes
+end paragraph
+
+join-path receives parent as text, leaf as text returns text begin paragraph
+    give (remove-suffix with parent, "/") plus "/" plus leaf
+end paragraph
+
+find-beholdd receives configured as text, vendor as text, path as text returns text begin paragraph
+    when configured does not equal "" then give configured end when
+    value bundled is join-path with vendor, "bin/beholdd"
+    when nil.std.io::is_executable with bundled then give bundled end when
+    variable begin-at as number is 0
+    repeat while begin-at is less than (the length of path)
+        value separator is index-of-from with path, ":", begin-at
+        value ending is when separator is less than 0 give (the length of path) otherwise give separator end when
+        value root is substring with path, begin-at, (ending minus begin-at)
+        when absolute-path with root then
+            value candidate is join-path with root, "beholdd"
+            when nil.std.io::is_executable with candidate then give candidate end when
+        end when
+        set begin-at to ending plus 1
+    end repeat
+    give bundled
+end paragraph
+
+installed receives service as Beholdd-service returns boolean begin paragraph
+    give (absolute-path with service.executable) and (nil.std.io::is_executable with service.executable)
+end paragraph
+
+public make-beholdd-service receives vendor as text, executable as text, searching as text, home as text, config-home as text,
+    configured-port as text, state-root as text returns Beholdd-service begin paragraph
+    value selected is find-beholdd with executable, vendor, searching
+    value root is when (absolute-path with config-home) give config-home
+        otherwise when (absolute-path with home) give (join-path with home, ".beholdd")
+        otherwise give (join-path with state-root, "beholdd") end when
+    value versioned is join-path with root, "config.v2.yaml"
+    value default-config is when (nil.std.io::exists with versioned) give versioned otherwise give (join-path with root, "config.yaml") end when
+    value bin-directory is nil.std.io::dirname with selected
+    value distribution is when (nil.std.io::basename with bin-directory) equals "bin" give (nil.std.io::dirname with bin-directory)
+        otherwise give vendor end when
+    variable manifest as text is "null"
+    value readout is nil.std.io::read_regular_bytes with (join-path with distribution, "manifest.json"), 65536
+    when readout.is-ok with nothing then
+        value decoded is from-json with (from-bytes with (readout.unwrap with nothing))
+        when decoded.is-ok with nothing and (shape-of with (decoded.unwrap with nothing)) equals "object" then
+            set manifest to (decoded.unwrap with nothing).encoded
+        end when
+    end when
+    value example is join-path with distribution, "share/config.example.yaml"
+    value port-number is (Convert.try_to_i64 with configured-port).unwrap-or with 0
+    value port is when port-number is at least 1 and port-number is at most 65535 give port-number otherwise give listener-port end when
+    value target is build Engine-target with port being port, configuration being default-config
+    give build Beholdd-service with default-config being default-config, default-port being port,
+        executable being selected, manifest being manifest, example-config being (when (nil.std.io::exists with example) give example otherwise give "" end when),
+        working-root being state-root, ownership being "", target being target, last-owned being target, desired being target,
+        launch-models being [], owned-models being [], observed-models being [], effective-config being "",
+        applied-catalog being "", requested-catalog being "", reload-after being 0, next-catalog-scan being 0,
+        sync-catalog-source being no, catalog-inventory-key being "", pending-catalog-inventory being Option.None,
+        job being 0, pid being 0, started-at being 0, ready being no, last-exit being "null", logs being [],
+        fragment being "", cursor being 0, probe being Option.None, next-probe being 0,
+        startup-by being 0, mode being "", mutation being Option.None, status-requests being [], answers being []
+end paragraph
+
+flag-json receives flag as boolean returns text begin paragraph
+    give when flag give "true" otherwise give "false" end when
+end paragraph
+
+public beholdd-info receives service as Beholdd-service returns text begin paragraph
+    give "{" plus (json-field with "binaryPath", (json-text with service.executable)) plus ","
+        plus (json-field with "installed", (flag-json with (installed with service))) plus ","
+        plus (json-field with "manifest", service.manifest) plus ","
+        plus (json-field with "defaultConfigPath", (json-text with service.default-config)) plus ","
+        plus (json-field with "exampleConfigPath", (json-text with service.example-config)) plus ","
+        plus (json-field with "defaultHost", (json-text with loopback)) plus ","
+        plus (json-field with "defaultPort", (service.default-port becomes text)) plus "}"
+end paragraph
+
+public beholdd-port receives service as Beholdd-service returns number begin paragraph
+    give service.target.port
+end paragraph
+
+public beholdd-startable receives service as Beholdd-service, candidates as array of Beholdd-overlay-candidate returns boolean begin paragraph
+    when not (installed with service) then give no end when
+    when (validate-configuration with service.default-config).is-ok with nothing then give yes end when
+    when (the length of candidates) equals 0 then give no end when
+    value plan is overlay-for-base with service.default-config, candidates
+    give plan.is-ok with nothing and (plan.unwrap with nothing).configuration.is-some with nothing
+end paragraph
+
+public beholdd-owns-current-listener receives service as Beholdd-service returns boolean begin paragraph
+    when service.job equals 0 then give no end when
+    value owned-listener is nil.std.process::owns_ipv4_loopback_listener with service.job, service.target.port
+    give owned-listener.unwrap-or with no
+end paragraph
+
+!!! Report only configured download models the app-owned listener advertised.
+public beholdd-served-models receives service as Beholdd-service returns array of Beholdd-served-entry begin paragraph
+    when service.ready and service.ownership equals "app" then give service.observed-models end when
+    give []
+end paragraph
+
+public beholdd-catalog-offered receives service as Beholdd-service, identity as text returns boolean begin paragraph
+    give contains with ("," plus service.applied-catalog), ("," plus identity plus ",")
+end paragraph
+
+public retry-beholdd-catalog receives service as Beholdd-service returns nothing begin paragraph
+    when service.ready and service.ownership equals "app" and service.job is greater than 0 and service.mode equals "" then
+        set service.reload-after to (nil.std.datetime::monotonic_milliseconds with nothing) plus catalog-reload-delay
+    end when
+end paragraph
+
+public beholdd-changing-port receives service as Beholdd-service, port as number returns boolean begin paragraph
+    give (service.mutation.is-some with nothing)
+        and (service.desired.port equals port or (service.job is greater than 0 and service.target.port equals port))
+end paragraph
+
+public beholdd-status receives service as Beholdd-service returns text begin paragraph
+    value running is service.ownership does not equal ""
+    value managed is service.ownership equals "app"
+    variable logs as text is "["
+    repeat for each line in service.logs
+        when logs does not equal "[" then set logs to logs plus "," end when
+        set logs to logs plus (json-text with line)
+    end repeat
+    give "{" plus (json-field with "running", (flag-json with running)) plus ","
+        plus (json-field with "ready", (flag-json with service.ready)) plus ","
+        plus (json-field with "ownership", (when running give (json-text with service.ownership) otherwise give "null" end when)) plus ","
+        plus (json-field with "pid", (when managed give (service.pid becomes text) otherwise give "null" end when)) plus ","
+        plus (json-field with "startedAt", (when managed give (service.started-at becomes text) otherwise give "null" end when)) plus ","
+        plus (json-field with "host", (when running give (json-text with loopback) otherwise give "null" end when)) plus ","
+        plus (json-field with "port", (when running give (service.target.port becomes text) otherwise give "null" end when)) plus ","
+        plus (json-field with "configPath", (when managed give (json-text with service.effective-config) otherwise give "null" end when)) plus ","
+        plus (json-field with "lastExit", service.last-exit) plus "," plus (json-field with "logs", (logs plus "]")) plus "}"
+end paragraph
+
+retain-logs receives service as Beholdd-service returns nothing begin paragraph
+    value length is the length of service.logs
+    when length is at most retained-log-count then give nothing end when
+    variable newest as array of text is []
+    repeat for index from (length minus retained-log-count) to length
+        append (service.logs at index) to newest
+    end repeat
+    set service.logs to newest
+end paragraph
+
+retain-log receives service as Beholdd-service, line as text returns nothing begin paragraph
+    when (trim with line) equals "" then give nothing end when
+    append (nil.std.text::prefix_utf16 with (trim-end with line), 1024) to service.logs
+end paragraph
+
+collect-logs receives service as Beholdd-service, data as text, start as number, next as number, finished as boolean returns nothing begin paragraph
+    when start is greater than service.cursor then
+        set service.fragment to ""
+        evaluate retain-log with service, "Earlier server output was trimmed."
+    end when
+    value combined is service.fragment plus data
+    variable offset as number is 0
+    repeat while offset is less than (the length of combined)
+        value ending is index-of-from with combined, lf, offset
+        when ending is less than 0 then stop repeating end when
+        evaluate retain-log with service, (substring with combined, offset, (ending minus offset))
+        set offset to ending plus 1
+    end repeat
+    set service.fragment to nil.std.text::prefix_utf16 with (substring with combined, offset, ((the length of combined) minus offset)), 1024
+    when finished then
+        evaluate retain-log with service, service.fragment
+        set service.fragment to ""
+    end when
+    set service.cursor to next
+    evaluate retain-logs with service
+end paragraph
+
+response-with receives service as Beholdd-service, request as Engine-request, result as Result of text, text returns nothing begin paragraph
+    append (build Engine-answer with request being request, result being result) to service.answers
+end paragraph
+
+finish-status-requests receives service as Beholdd-service returns nothing begin paragraph
+    value status is beholdd-status with service
+    repeat for each request in service.status-requests
+        evaluate response-with with service, request, (nil.std.core::Result.Ok holding status)
+    end repeat
+    set service.status-requests to []
+end paragraph
+
+finish-mutation receives service as Beholdd-service, failure as text returns nothing begin paragraph
+    when service.mutation.is-some with nothing then
+        value request is service.mutation.unwrap with nothing
+        when request.downstream equals beholdd-internal-request then
+            when failure does not equal "" then evaluate retain-log with service, failure end when
+        otherwise
+            value result is when failure equals "" give (nil.std.core::Result.Ok holding (beholdd-status with service))
+                otherwise give (nil.std.core::Result.Error holding failure) end when
+            evaluate response-with with service, request, result
+        end when
+    end when
+    set service.mutation to Option.None
+    set service.launch-models to []
+    set service.mode to ""
+end paragraph
+
+open-probe receives service as Beholdd-service, action as text, port as number returns boolean begin paragraph
+    value headers is add-field with (no-headers with nothing), "Accept", "application/json"
+    value opened is start-client with port, "GET", "/v1/models", headers, "", probe-budget
+    when opened.is-error with nothing then give no end when
+    set service.probe to Option.Some holding (build Engine-probe with connection being (opened.unwrap with nothing),
+        decoder being (make-response-decoder with config-limit), port being port, action being action, status being 0, body being "")
+    give yes
+end paragraph
+
+retire-probe receives service as Beholdd-service returns nothing begin paragraph
+    when service.probe.is-some with nothing then
+        evaluate cancel-client with (service.probe.unwrap with nothing).connection
+        set service.probe to Option.None
+    end when
+end paragraph
+
+validate-configuration receives configuration as text returns Result of boolean, text begin paragraph
+    when not (absolute-path with configuration) then give nil.std.core::Result.Error holding "Choose an absolute local Beholdd configuration file." end when
+    value loaded is nil.std.io::read_regular_bytes with configuration, config-limit
+    when loaded.is-error with nothing then
+        give nil.std.core::Result.Error holding "Choose a readable regular Beholdd configuration file of at most 1 MiB."
+    end when
+    value contents is from-bytes with (loaded.unwrap with nothing)
+    when (trim with contents) equals "" or (contains with contents, (from-byte with 0)) then
+        give nil.std.core::Result.Error holding "The Beholdd configuration must be a nonempty text file."
+    end when
+    give nil.std.core::Result.Ok holding yes
+end paragraph
+
+overlay-for-base receives configuration as text, candidates as array of Beholdd-overlay-candidate returns Result of Beholdd-overlay, text begin paragraph
+    !!! Keep the caller's POSIX path components. For an absent configuration,
+    !!! admit the nearest existing ancestor and check the remaining rooted path.
+    variable slash is last-index-of with configuration, "/"
+    repeat while slash is at least 0
+        value directory is when slash equals 0 give "/" otherwise give (substring with configuration, 0, slash) end when
+        value inspected is nil.std.io::inspect_rooted_directory with directory
+        when inspected.is-ok with nothing then
+            value relative is substring with configuration, (slash plus 1), ((the length of configuration) minus slash minus 1)
+            give prepare-beholdd-overlay with (inspected.unwrap with nothing), relative, candidates
+        end when
+        set slash to last-index-of with (substring with configuration, 0, slash), "/"
+    end repeat
+    give Result.Error holding "The Beholdd configuration directory is unavailable."
+end paragraph
+
+select-launch-config receives base as text, profile as RootedDirectory, candidates as array of Beholdd-overlay-candidate returns Launch-config begin paragraph
+    when (the length of candidates) equals 0 then give build Launch-config with path being base, notice being "", served being [] end when
+    value prepared is overlay-for-base with base, candidates
+    when prepared.is-error with nothing then
+        give build Launch-config with path being base, notice being (prepared.unwrap-error with nothing), served being []
+    end when
+    value plan is prepared.unwrap with nothing
+    value written is write-beholdd-overlay with profile, plan
+    when written.is-error with nothing then
+        give build Launch-config with path being base, notice being (written.unwrap-error with nothing), served being []
+    end when
+    value generated is written.unwrap with nothing
+    give build Launch-config with path being (when generated equals "" give base otherwise give generated end when),
+        notice being "", served being plan.served
+end paragraph
+
+catalog-selection-key receives candidates as array of Beholdd-overlay-candidate returns text begin paragraph
+    variable stamp as text is ""
+    repeat for each candidate in candidates
+        when beholdd-overlay-eligible with candidate then set stamp to stamp plus candidate.download-id plus "," end when
+    end repeat
+    give stamp
+end paragraph
+
+start-owned receives service as Beholdd-service, present as number returns nothing begin paragraph
+    when not (installed with service) then
+        evaluate finish-mutation with service, "No Beholdd executable is available. Set ANTIMATTER_BEHOLDD_BINARY or install Beholdd on PATH."
+        give nothing
+    end when
+    value base is service.desired.configuration
+    value original is validate-configuration with base
+    when (the length of service.launch-models) equals 0 and original.is-error with nothing then
+        evaluate finish-mutation with service, (original.unwrap-error with nothing)
+        give nothing
+    end when
+    value available is nil.std.net::listen with loopback, (service.desired.port becomes override integer), 1
+    when available.is-error with nothing then
+        evaluate finish-mutation with service, "This loopback port is already in use. Choose another port or stop the other service."
+        give nothing
+    end when
+    evaluate nil.std.net::close with (available.unwrap with nothing)
+    value directory is nil.std.io::inspect_rooted_directory with service.working-root
+    when directory.is-error with nothing then
+        evaluate finish-mutation with service, "The private Beholdd working directory is unavailable."
+        give nothing
+    end when
+    value root is directory.unwrap with nothing
+    value expected-root is when service.mutation.is-some with nothing give (service.mutation.unwrap with nothing).root-identity
+        otherwise give "" end when
+    when expected-root does not equal "" and root.identity does not equal expected-root then
+        evaluate finish-mutation with service, "The local Cluster state folder changed before Beholdd could start."
+        give nothing
+    end when
+    value selected is select-launch-config with base, root, service.launch-models
+    value configuration is when selected.path equals base give original otherwise give (validate-configuration with selected.path) end when
+    when configuration.is-error with nothing then
+        value failure is configuration.unwrap-error with nothing
+        evaluate finish-mutation with service, (when selected.notice equals "" give failure otherwise give selected.notice plus " " plus failure end when)
+        give nothing
+    end when
+    value args as array of text is ["serve", "--config", selected.path, "--host", loopback, "--port", (service.desired.port becomes text)]
+    value launched is nil.std.process::start_background_verified with root.path, root.identity, service.executable, args, 131072
+    when launched.is-error with nothing then
+        evaluate finish-mutation with service, (launched.unwrap-error with nothing)
+        give nothing
+    end when
+    value process-state is launched.unwrap with nothing
+    set service.job to process-state.job
+    set service.pid to process-state.pid
+    set service.started-at to nil.std.datetime::now with nothing
+    set service.ownership to "app"
+    set service.ready to no
+    set service.target to service.desired
+    set service.effective-config to selected.path
+    set service.owned-models to selected.served
+    set service.observed-models to []
+    set service.applied-catalog to catalog-selection-key with service.launch-models
+    set service.requested-catalog to service.applied-catalog
+    set service.reload-after to 0
+    set service.sync-catalog-source to service.sync-catalog-source or (the length of selected.served) is greater than 0
+    set service.catalog-inventory-key to ""
+    set service.pending-catalog-inventory to Option.None
+    set service.last-exit to "null"
+    set service.logs to []
+    set service.fragment to ""
+    set service.cursor to 0
+    set service.startup-by to present plus startup-budget
+    set service.next-probe to present
+    set service.mode to "starting"
+    when selected.notice does not equal "" then
+        evaluate retain-log with service, ("Model downloads were left out of this start. " plus selected.notice)
+    end when
+    evaluate retain-log with service, ("Starting Beholdd at http://" plus loopback plus ":" plus (service.target.port becomes text))
+end paragraph
+
+resolve-probe receives service as Beholdd-service, action as text, port as number, ready as boolean, present as number returns nothing begin paragraph
+    when action equals "dashboard-stop" then
+        set service.ownership to when ready give "external" otherwise give "" end when
+        set service.ready to ready
+        evaluate finish-mutation with service, (when ready give "Beholdd is managed outside Antimatter and cannot be stopped here." otherwise give "" end when)
+        give nothing
+    end when
+    when action equals "admission" then
+        when ready then
+            set service.ownership to "external"
+            set service.owned-models to []
+            set service.ready to yes
+            set service.target to service.desired
+            set service.logs to []
+            set service.last-exit to "null"
+            evaluate retain-log with service, ("Using the existing listener at http://" plus loopback plus ":" plus (port becomes text))
+            value dashboard is service.mutation.is-some with nothing and (service.mutation.unwrap with nothing).dashboard
+            evaluate finish-mutation with service, (when dashboard give "Beholdd is managed outside Antimatter." otherwise give "" end when)
+        otherwise
+            set service.ownership to ""
+            set service.ready to no
+            evaluate start-owned with service, present
+        end when
+        give nothing
+    end when
+    set service.ready to no
+    when service.job is greater than 0 then
+        when ready then
+            value owner is nil.std.process::owns_ipv4_loopback_listener with service.job, port
+            when owner.is-error with nothing then
+                evaluate retain-log with service, (owner.unwrap-error with nothing)
+                when service.mode equals "starting" then
+                    set service.owned-models to []
+                    evaluate nil.std.process::cancel with service.job
+                    evaluate finish-mutation with service, "Could not establish ownership of the Beholdd listener."
+                end when
+            otherwise
+                set service.ready to owner.unwrap with nothing
+                when not service.ready and service.mode equals "starting" then
+                    set service.owned-models to []
+                    evaluate nil.std.process::cancel with service.job
+                    evaluate finish-mutation with service, "A different process answered the requested Beholdd port."
+                end when
+            end when
+        end when
+    otherwise
+        set service.ownership to (when ready give "external" otherwise give "" end when)
+        set service.ready to ready
+        when ready then set service.target.port to port end when
+    end when
+    when action equals "startup" and service.mode equals "starting" then
+        when service.ready then
+            set service.last-owned to service.target
+            evaluate retain-log with service, "Beholdd is ready."
+            evaluate finish-mutation with service, ""
+        otherwise
+            set service.next-probe to present plus probe-delay
+        end when
+    end when
+    evaluate finish-status-requests with service
+end paragraph
+
+retain-observed-models receives service as Beholdd-service, models as `Value` returns nothing begin paragraph
+    set service.observed-models to []
+    when not service.ready or service.ownership does not equal "app" or (the length of service.owned-models) equals 0 then give nothing end when
+    value available is array-items with models, 512
+    when available.is-error with nothing then give nothing end when
+    value entries is available.unwrap with nothing
+    repeat for each configured in service.owned-models
+        repeat for index from 0 to (entries.length with nothing)
+            value model is (entries.get with index).unwrap with nothing
+            value id is (text-value with (member-of with model, "id")).unwrap-or with ""
+            when id equals configured.model-id then
+                append configured to service.observed-models
+                stop repeating
+            end when
+        end repeat
+    end repeat
+end paragraph
+
+track-catalog-inventory receives service as Beholdd-service, document as `Value` returns nothing begin paragraph
+    when not service.ready or service.ownership does not equal "app" or not service.sync-catalog-source
+        or service.catalog-inventory-key equals document.encoded then give nothing end when
+    set service.catalog-inventory-key to document.encoded
+    set service.pending-catalog-inventory to Option.Some holding document
+end paragraph
+
+public take-beholdd-catalog-inventory receives service as Beholdd-service returns Option of `Value` begin paragraph
+    when not service.ready or service.ownership does not equal "app" then give Option.None end when
+    value pending is service.pending-catalog-inventory
+    set service.pending-catalog-inventory to Option.None
+    give pending
+end paragraph
+
+advance-probe receives service as Beholdd-service, present as number returns nothing begin paragraph
+    when service.probe.is-none with nothing then give nothing end when
+    value probe is service.probe.unwrap with nothing
+    value packet is poll-client with probe.connection
+    when packet.kind equals "pending" then give nothing end when
+    when packet.kind does not equal "bytes" and packet.kind does not equal "eof" then
+        evaluate retire-probe with service
+        evaluate resolve-probe with service, probe.action, probe.port, no, present
+        give nothing
+    end when
+    value batch is when packet.kind equals "bytes" give (feed-response with probe.decoder, packet.bytes)
+        otherwise give (finish-response with probe.decoder) end when
+    when batch.head-ready then set probe.status to batch.status end when
+    set probe.body to probe.body plus batch.body
+    when batch.failure does not equal "" or (probe.status is greater than 0 and (probe.status is less than 200 or probe.status is greater than 299)) then
+        evaluate retire-probe with service
+        evaluate resolve-probe with service, probe.action, probe.port, no, present
+        give nothing
+    end when
+    when not batch.complete then give nothing end when
+    evaluate retire-probe with service
+    value decoded is from-json with probe.body
+    variable healthy as boolean is no
+    when decoded.is-ok with nothing and batch.surplus equals "" then
+        value document is decoded.unwrap with nothing
+        set healthy to ((text-value with (member-of with document, "object")).unwrap-or with "") equals "list"
+            and (shape-of with (member-of with document, "data")) equals "array"
+    end when
+    evaluate resolve-probe with service, probe.action, probe.port, healthy, present
+    when healthy then
+        value document is decoded.unwrap with nothing
+        evaluate retain-observed-models with service, (member-of with document, "data")
+        evaluate track-catalog-inventory with service, document
+    end when
+end paragraph
+
+public exit-signal receives signal as number returns text begin paragraph
+    consider signal
+        when 1 then give "SIGHUP"
+        when 2 then give "SIGINT"
+        when 3 then give "SIGQUIT"
+        when 6 then give "SIGABRT"
+        when 9 then give "SIGKILL"
+        when 11 then give "SIGSEGV"
+        when 13 then give "SIGPIPE"
+        when 15 then give "SIGTERM"
+        otherwise give "SIG" plus (signal becomes text)
+    end consider
+end paragraph
+
+begin-admission receives service as Beholdd-service, present as number returns nothing begin paragraph
+    set service.mode to "admission"
+    when not (open-probe with service, "admission", service.desired.port) then
+        evaluate resolve-probe with service, "admission", service.desired.port, no, present
+    end when
+end paragraph
+
+reap-owned receives service as Beholdd-service, present as number returns nothing begin paragraph
+    when service.job equals 0 then give nothing end when
+    value readout is nil.std.process::read_background with service.job, service.cursor, 16384
+    when readout.is-ok with nothing then
+        value output is readout.unwrap with nothing
+        evaluate collect-logs with service, output.data, output.start, output.next, (output.finished and output.drained)
+        when not output.finished or not output.drained then give nothing end when
+    end when
+    value polled is nil.std.process::poll with service.job
+    when polled.is-ok with nothing and (polled.unwrap with nothing).is-none with nothing then give nothing end when
+    variable code as text is "null"
+    variable signal as text is "null"
+    when polled.is-ok with nothing then
+        value process-result is (polled.unwrap with nothing).unwrap with nothing
+        when process-result.signal equals 0 then
+            set code to process-result.exit-code becomes text
+        otherwise
+            set signal to json-text with (exit-signal with process-result.signal)
+        end when
+    end when
+    set service.last-exit to "{" plus (json-field with "code", code) plus "," plus (json-field with "signal", signal)
+        plus "," plus (json-field with "at", ((nil.std.datetime::now with nothing) becomes text)) plus "}"
+    evaluate retain-log with service, ("Beholdd exited (code " plus code plus ").")
+    evaluate retain-logs with service
+    set service.job to 0
+    set service.pid to 0
+    set service.started-at to 0
+    set service.effective-config to ""
+    set service.owned-models to []
+    set service.pending-catalog-inventory to Option.None
+    set service.ownership to ""
+    set service.ready to no
+    evaluate retire-probe with service
+    evaluate finish-status-requests with service
+    when service.mode equals "restarting" then
+        evaluate begin-admission with service, present
+    otherwise
+        evaluate finish-mutation with service, ""
+    end when
+end paragraph
+
+validated-target receives service as Beholdd-service, options as `Value` returns Result of Engine-target, text begin paragraph
+    value shape is shape-of with options
+    when shape does not equal "object" and shape does not equal "null" then give nil.std.core::Result.Error holding "Expected Beholdd startup options." end when
+    variable host as text is loopback
+    variable configuration as text is service.default-config
+    variable port as number is service.default-port
+    when shape equals "object" then
+        repeat for index from 0 to ((size with options).unwrap with nothing)
+            value key is ((object-key with options, index).unwrap with nothing).unwrap with nothing
+            value item is member-of with options, key
+            when key equals "port" then
+                set port to (as-i64 with item).unwrap-or with 0
+                continue repeating
+            end when
+            when key does not equal "host" and key does not equal "configPath" then
+                give nil.std.core::Result.Error holding "Unknown Beholdd startup option."
+            end when
+            value content is text-value with item
+            when content.is-error with nothing then give nil.std.core::Result.Error holding "Beholdd host and config path must be text." end when
+            when (content.unwrap with nothing) equals "" then continue repeating end when
+            when key equals "host" then
+                set host to content.unwrap with nothing
+            otherwise
+                set configuration to content.unwrap with nothing
+            end when
+        end repeat
+    end when
+    when host does not equal loopback or port is less than 1 or port is greater than 65535 then
+        give nil.std.core::Result.Error holding "Use Beholdd on 127.0.0.1 with a port from 1 through 65535."
+    end when
+    when not (absolute-path with configuration) then
+        give nil.std.core::Result.Error holding "Choose an absolute local Beholdd configuration file."
+    end when
+    give nil.std.core::Result.Ok holding (build Engine-target with port being port, configuration being configuration)
+end paragraph
+
+admit-beholdd-request receives service as Beholdd-service, operation as text, options as `Value`, request as Engine-request,
+    candidates as array of Beholdd-overlay-candidate returns Result of text, text begin paragraph
+    value dashboard is request.dashboard
+    value present is nil.std.datetime::monotonic_milliseconds with nothing
+    when operation equals "status" then
+        when service.mode does not equal "" or (the length of service.status-requests) is at least 8 then
+            give nil.std.core::Result.Ok holding (beholdd-status with service)
+        end when
+        append request to service.status-requests
+        when service.probe.is-none with nothing then
+            when not (open-probe with service, "health", service.target.port) then
+                evaluate resolve-probe with service, "health", service.target.port, no, present
+            end when
+        end when
+        give nil.std.core::Result.Ok holding ""
+    end when
+    when service.mutation.is-some with nothing then give nil.std.core::Result.Error holding "A Beholdd lifecycle action is already in progress." end when
+    when dashboard and service.ownership equals "external" then
+        give nil.std.core::Result.Error holding "Beholdd is managed outside Antimatter."
+    end when
+    when operation equals "stop" and service.job equals 0 and not dashboard then
+        when service.ownership equals "external" then evaluate retain-log with service, "The existing listener is managed outside Antimatter." end when
+        evaluate retain-logs with service
+        give nil.std.core::Result.Ok holding (beholdd-status with service)
+    end when
+    when operation equals "start" and service.job is greater than 0 then give nil.std.core::Result.Ok holding (beholdd-status with service) end when
+    when operation equals "restart" and service.ownership equals "external" then
+        evaluate retain-log with service, "The existing listener is managed outside Antimatter."
+        evaluate retain-logs with service
+        give nil.std.core::Result.Ok holding (beholdd-status with service)
+    end when
+    variable target is service.target
+    when dashboard and operation equals "restart" and service.job equals 0 then set target to service.last-owned end when
+    when operation does not equal "stop" and not (dashboard and operation equals "restart") then
+        value checked is validated-target with service, options
+        when checked.is-error with nothing then give nil.std.core::Result.Error holding (checked.unwrap-error with nothing) end when
+        set target to checked.unwrap with nothing
+    end when
+    variable launch-models as array of Beholdd-overlay-candidate is []
+    when operation equals "start" or operation equals "restart" then
+        repeat for each candidate in candidates
+            when beholdd-overlay-eligible with candidate then append candidate to launch-models end when
+        end repeat
+    end when
+    when operation equals "restart" and service.job is greater than 0 then
+        value checked is validate-configuration with target.configuration
+        when checked.is-error with nothing then
+            when (the length of launch-models) equals 0 then give Result.Error holding (checked.unwrap-error with nothing) end when
+            value proposed is overlay-for-base with target.configuration, launch-models
+            when proposed.is-error with nothing or (proposed.unwrap with nothing).configuration.is-none with nothing then
+                give Result.Error holding (checked.unwrap-error with nothing)
+            end when
+        end when
+        when not (installed with service) then give nil.std.core::Result.Error holding "The Beholdd executable is no longer available." end when
+    end when
+    set service.desired to target
+    set service.launch-models to launch-models
+    when operation equals "start" or operation equals "stop" then set service.sync-catalog-source to no end when
+    evaluate retire-probe with service
+    evaluate finish-status-requests with service
+    set service.mutation to Option.Some holding request
+    when service.job is greater than 0 then
+        set service.ready to no
+        set service.owned-models to []
+        set service.mode to when operation equals "restart" give "restarting" otherwise give "stopping" end when
+        evaluate nil.std.process::cancel with service.job
+    otherwise when operation equals "stop" then
+        set service.mode to "admission"
+        when not (open-probe with service, "dashboard-stop", service.target.port) then
+            evaluate resolve-probe with service, "dashboard-stop", service.target.port, no, present
+        end when
+    otherwise
+        evaluate begin-admission with service, present
+    end when
+    give nil.std.core::Result.Ok holding ""
+end paragraph
+
+!!! Callers supply only model downloads they verified in this app session.
+public request-beholdd-with-overlay receives service as Beholdd-service, operation as text, options as `Value`, dashboard as boolean,
+    downstream as number, keep-alive as boolean, candidates as array of Beholdd-overlay-candidate returns Result of text, text begin paragraph
+    value request is build Engine-request with dashboard being dashboard, cluster-view being "", cluster-authority being "", root-identity being "",
+        downstream being downstream, keep-alive being keep-alive
+    give admit-beholdd-request with service, operation, options, request, candidates
+end paragraph
+
+public request-cluster-beholdd receives service as Beholdd-service, operation as text, root-identity as text, cluster-authority as text,
+    downstream as number, keep-alive as boolean, candidates as array of Beholdd-overlay-candidate returns Result of text, text begin paragraph
+    value options is (null-value with nothing).unwrap with nothing
+    value response-view is when operation equals "status" give "snapshot" otherwise give "action" end when
+    value request is build Engine-request with dashboard being yes, cluster-view being response-view, cluster-authority being cluster-authority,
+        root-identity being root-identity, downstream being downstream, keep-alive being keep-alive
+    give admit-beholdd-request with service, operation, options, request, candidates
+end paragraph
+
+public request-peer-engine-status receives service as Beholdd-service, downstream as number returns Result of text, text begin paragraph
+    value request is build Engine-request with dashboard being yes, cluster-view being "peer-status", cluster-authority being "", root-identity being "",
+        downstream being downstream, keep-alive being no
+    give admit-beholdd-request with service, "status", ((null-value with nothing).unwrap with nothing), request, []
+end paragraph
+
+public request-beholdd receives service as Beholdd-service, operation as text, options as `Value`, dashboard as boolean,
+    downstream as number, keep-alive as boolean returns Result of text, text begin paragraph
+    give request-beholdd-with-overlay with service, operation, options, dashboard, downstream, keep-alive, []
+end paragraph
+
+public beholdd-catalog-scan-due receives service as Beholdd-service, present as number returns boolean begin paragraph
+    when not service.ready or service.ownership does not equal "app" or service.job equals 0
+        or service.mode does not equal "" or present is less than service.next-catalog-scan then give no end when
+    set service.next-catalog-scan to present plus catalog-scan-interval
+    give yes
+end paragraph
+
+public reload-beholdd-catalog receives service as Beholdd-service, candidates as array of Beholdd-overlay-candidate,
+    present as number, busy as boolean returns nothing begin paragraph
+    value stamp is catalog-selection-key with candidates
+    when stamp does not equal service.requested-catalog then
+        set service.requested-catalog to stamp
+        set service.reload-after to when stamp equals service.applied-catalog give 0 otherwise give (present plus catalog-reload-delay) end when
+    end when
+    when service.reload-after equals 0 or present is less than service.reload-after or busy then give nothing end when
+    set service.reload-after to 0
+    when not (beholdd-owns-current-listener with service) then give nothing end when
+    value options is (null-value with nothing).unwrap with nothing
+    value started is request-beholdd-with-overlay with service, "restart", options, yes, beholdd-internal-request, no, candidates
+    when started.is-error with nothing then evaluate retain-log with service, (started.unwrap-error with nothing) end when
+end paragraph
+
+public advance-beholdd receives service as Beholdd-service returns array of Engine-answer begin paragraph
+    value present is nil.std.datetime::monotonic_milliseconds with nothing
+    evaluate reap-owned with service, present
+    evaluate advance-probe with service, present
+    when service.mode equals "starting" then
+        when present is at least service.startup-by then
+            set service.owned-models to []
+            evaluate retire-probe with service
+            evaluate retain-log with service, "Beholdd is running but did not provide an owned model-list response within 15 seconds."
+            evaluate finish-mutation with service, ""
+        otherwise when service.probe.is-none with nothing and present is at least service.next-probe then
+            when not (open-probe with service, "startup", service.target.port) then set service.next-probe to present plus probe-delay end when
+        end when
+    end when
+    value ready is service.answers
+    set service.answers to []
+    give ready
+end paragraph
+
+public cancel-beholdd-admission receives service as Beholdd-service, complaint as text returns nothing begin paragraph
+    when service.mode does not equal "admission" then give nothing end when
+    evaluate retire-probe with service
+    evaluate finish-mutation with service, complaint
+end paragraph
+
+public beholdd-working receives service as Beholdd-service returns boolean begin paragraph
+    give service.mode does not equal "" or (service.probe.is-some with nothing)
+end paragraph
+
+public shutdown-beholdd receives service as Beholdd-service returns nothing begin paragraph
+    evaluate retire-probe with service
+    when service.job is greater than 0 then evaluate nil.std.process::cancel with service.job end when
+end paragraph

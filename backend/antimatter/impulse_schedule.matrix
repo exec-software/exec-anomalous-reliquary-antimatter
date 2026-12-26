@@ -1,0 +1,283 @@
+book antimatter.impulse_schedule
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read Impulse-manual, impulse-manual-active, scheduled-impulse-active, cancel-scheduled-impulse-beat, revoke-impulse-notification,
+    loopback-impulse-model, impulse-model-binding, start-local-impulse-beat from antimatter.impulse_manual
+read fresh-impulse-vitals from antimatter.impulse_gate
+read impulse-settings from antimatter.impulse_preferences
+read Local-chat from antimatter.local_chat
+read Provider-session from antimatter.local_provider
+read member-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read read-bounded-state, save-private-profile-record from antimatter.state
+read Vitals-sampler, sample-node-vitals from antimatter.vitals
+read window-authorized from antimatter.window_exchange
+
+!!! A v55 preference can enable the gate without authorizing background model requests.
+constant schedule-file as text is "impulse-schedule.json"
+constant schedule-limit as number is 256
+constant foreground-grace as number is 30000
+constant authority-check as number is 1000
+constant defer-interval as number is 5000
+constant max-extra-backoff as number is 300000
+
+public Impulse-schedule begin record
+    field binding as text
+    field notifications as boolean
+    field owner as text
+    field interval as number
+    field next-check as number
+    field due as number
+    field activity-until as number
+    field failures as number
+    field pending as boolean
+    field phase as text
+    field reason as text
+end record
+
+label receives node as `Value`, key as text returns text begin paragraph
+    give (text-value with (member-of with node, key)).unwrap-or with ""
+end paragraph
+
+enabled receives saved as `Value` returns boolean begin paragraph
+    give (bool-value with (member-of with saved, "enabled")).unwrap-or with no
+end paragraph
+
+scheduled-interval receives saved as `Value` returns number begin paragraph
+    give 1000 times ((as-i64 with (member-of with saved, "tickSeconds")).unwrap-or with 60)
+end paragraph
+
+read-grant receives state-root as text returns `Value` begin paragraph
+    value opened is read-bounded-state with state-root, schedule-file, "{}", schedule-limit
+    give (from-json with (opened.unwrap-or with "{}")).unwrap-or with ((from-json with "{}").unwrap with nothing)
+end paragraph
+
+grant-binding receives saved as `Value` returns text begin paragraph
+    when ((as-i64 with (member-of with saved, "version")).unwrap-or with 0) does not equal 1 then give "" end when
+    value binding is label with saved, "source"
+    give when (the length of binding) equals 64 give binding otherwise give "" end when
+end paragraph
+
+grant-notifications receives saved as `Value` returns boolean begin paragraph
+    give (bool-value with (member-of with saved, "notifications")).unwrap-or with no
+end paragraph
+
+write-binding receives state-root as text, binding as text, notifications as boolean returns boolean begin paragraph
+    value payload is "{" plus (json-field with "version", "1") plus "," plus (json-field with "source", (json-text with binding))
+        plus (when notifications give "," plus (json-field with "notifications", "true") otherwise give "" end when) plus "}"
+    give save-private-profile-record with state-root, schedule-file, payload, schedule-limit
+end paragraph
+
+public make-impulse-schedule receives state-root as text returns Impulse-schedule begin paragraph
+    value grant is read-grant with state-root
+    value binding is grant-binding with grant
+    give build Impulse-schedule with binding being binding, notifications being (binding does not equal "" and (grant-notifications with grant)),
+        owner being "", interval being 0, next-check being 0, due being 0, activity-until being 0, failures being 0, pending being no,
+        phase being (when binding equals "" give "off" otherwise give "waiting" end when), reason being ""
+end paragraph
+
+public impulse-notification-setting receives schedule as Impulse-schedule returns text begin paragraph
+    give when schedule.notifications give "true" otherwise give "false" end when
+end paragraph
+
+public set-impulse-notifications receives schedule as Impulse-schedule, manual as Impulse-manual, state-root as text,
+    enabled as boolean, elapsed as number returns Result of text, text begin paragraph
+    when schedule.binding equals "" then give Result.Error holding "Start scheduled Impulse beats to allow notifications." end when
+    value grant is read-grant with state-root
+    when schedule.binding does not equal (grant-binding with grant) then give Result.Error holding "The Impulse schedule changed." end when
+    when not (write-binding with state-root, schedule.binding, enabled) then give Result.Error holding "Could not save Impulse notification permission." end when
+    set schedule.notifications to enabled
+    when not enabled then evaluate revoke-impulse-notification with manual, elapsed end when
+    give Result.Ok holding (impulse-notification-setting with schedule)
+end paragraph
+
+public impulse-schedule-state receives schedule as Impulse-schedule returns text begin paragraph
+    give "{" plus (json-field with "enabled", (when schedule.binding equals "" give "false" otherwise give "true" end when))
+        plus "," plus (json-field with "phase", (json-text with schedule.phase))
+        plus "," plus (json-field with "reason", (json-text with schedule.reason)) plus "}"
+end paragraph
+
+public note-impulse-activity receives schedule as Impulse-schedule, manual as Impulse-manual, elapsed as number returns nothing begin paragraph
+    set schedule.activity-until to elapsed plus foreground-grace
+    when schedule.pending then
+        evaluate pause-scheduled-beat with schedule, manual, elapsed, "Paused for foreground activity."
+    end when
+end paragraph
+
+pause-scheduled-beat receives schedule as Impulse-schedule, manual as Impulse-manual, elapsed as number, reason as text returns nothing begin paragraph
+    evaluate cancel-scheduled-impulse-beat with manual
+    set schedule.pending to no
+    set schedule.phase to "paused"
+    set schedule.reason to reason
+    set schedule.due to elapsed plus defer-interval
+end paragraph
+
+suspend-schedule receives schedule as Impulse-schedule, manual as Impulse-manual, phase as text, reason as text returns nothing begin paragraph
+    evaluate cancel-scheduled-impulse-beat with manual
+    set schedule.binding to ""
+    set schedule.notifications to no
+    set schedule.owner to ""
+    set schedule.pending to no
+    set schedule.failures to 0
+    set schedule.phase to phase
+    set schedule.reason to reason
+end paragraph
+
+!!! Remove consent before changing either selection or turning off the Impulse preference.
+public revoke-changed-impulse-schedule receives schedule as Impulse-schedule, manual as Impulse-manual, state-root as text,
+    prior as `Value`, selected as `Value` returns boolean begin paragraph
+    when schedule.binding equals "" then give yes end when
+    when (enabled with selected) and (label with selected, "gateProvider") equals (label with prior, "gateProvider")
+        and (label with selected, "gateModel") equals (label with prior, "gateModel") then give yes end when
+    when not (write-binding with state-root, "", no) then give no end when
+    evaluate suspend-schedule with schedule, manual, "off", ""
+    give yes
+end paragraph
+
+public reconcile-impulse-schedule receives schedule as Impulse-schedule, manual as Impulse-manual, saved as `Value`,
+    elapsed as number returns nothing begin paragraph
+    when schedule.binding equals "" then give nothing end when
+    evaluate cancel-scheduled-impulse-beat with manual
+    set schedule.pending to no
+    set schedule.interval to scheduled-interval with saved
+    set schedule.due to elapsed plus schedule.interval
+    set schedule.failures to 0
+    set schedule.phase to "waiting"
+    set schedule.reason to ""
+end paragraph
+
+selected-binding receives providers as Provider-session, state-root as text, saved as `Value`, application-port as number returns text begin paragraph
+    when not (enabled with saved) then give "" end when
+    value target is loopback-impulse-model with providers, state-root, saved, application-port
+    when target.is-error with nothing then give "" end when
+    give impulse-model-binding with (target.unwrap with nothing), saved
+end paragraph
+
+public set-impulse-schedule receives schedule as Impulse-schedule, manual as Impulse-manual, state-root as text,
+    providers as Provider-session, application-port as number, owner as text, requested as boolean, elapsed as number
+    returns Result of text, text begin paragraph
+    when not requested then
+        when not (write-binding with state-root, "", no) then give Result.Error holding "Could not turn off the Impulse schedule." end when
+        evaluate suspend-schedule with schedule, manual, "off", ""
+        give Result.Ok holding (impulse-schedule-state with schedule)
+    end when
+    value settings is impulse-settings with state-root
+    when settings.is-error with nothing then give settings end when
+    value saved is (from-json with (settings.unwrap with nothing)).unwrap with nothing
+    value binding is selected-binding with providers, state-root, saved, application-port
+    when binding equals "" then give Result.Error holding "Enable Impulse and choose a saved local OpenAI Chat source and model." end when
+    when binding equals schedule.binding and owner equals schedule.owner and binding equals (grant-binding with (read-grant with state-root)) then
+        give Result.Ok holding (impulse-schedule-state with schedule)
+    end when
+    when not (write-binding with state-root, binding, no) then give Result.Error holding "Could not save the Impulse schedule." end when
+    evaluate suspend-schedule with schedule, manual, "waiting", ""
+    set schedule.binding to binding
+    set schedule.owner to owner
+    set schedule.interval to scheduled-interval with saved
+    set schedule.due to elapsed plus schedule.interval
+    set schedule.next-check to elapsed
+    give Result.Ok holding (impulse-schedule-state with schedule)
+end paragraph
+
+complete-scheduled-beat receives schedule as Impulse-schedule, elapsed as number, phase as text, reason as text returns nothing begin paragraph
+    set schedule.pending to no
+    set schedule.phase to phase
+    set schedule.reason to reason
+    set schedule.due to elapsed plus (when phase equals "paused" give defer-interval otherwise give schedule.interval end when)
+    when phase equals "retry" then
+        when schedule.failures is less than 3 then set schedule.failures to schedule.failures plus 1 end when
+        value extra is schedule.interval times schedule.failures
+        set schedule.due to schedule.due plus (when extra is greater than max-extra-backoff give max-extra-backoff otherwise give extra end when)
+    otherwise
+        set schedule.failures to 0
+    end when
+end paragraph
+
+settle-scheduled-beat receives schedule as Impulse-schedule, reply as text, elapsed as number returns nothing begin paragraph
+    value result is (from-json with reply).unwrap with nothing
+    value phase is label with result, "phase"
+    when phase equals "pending" then
+        set schedule.pending to yes
+        set schedule.phase to "thinking"
+        set schedule.reason to ""
+    otherwise
+        evaluate complete-scheduled-beat with schedule, elapsed, (when phase equals "failed" give "retry" otherwise give phase end when), (label with result, "reason")
+    end when
+end paragraph
+
+refresh-schedule receives schedule as Impulse-schedule, manual as Impulse-manual, state-root as text, exchange as text,
+    providers as Provider-session, application-port as number, elapsed as number returns nothing begin paragraph
+    set schedule.next-check to elapsed plus authority-check
+    value grant is read-grant with state-root
+    when (grant-binding with grant) does not equal schedule.binding then
+        evaluate suspend-schedule with schedule, manual, "off", ""
+        give nothing
+    end when
+    value current-owner is (read-bounded-state with exchange, "window-authority", "", 48).unwrap-or with ""
+    when not (window-authorized with exchange, current-owner) then
+        when schedule.owner does not equal "" then
+            evaluate pause-scheduled-beat with schedule, manual, elapsed, "Waiting for the desktop window."
+            set schedule.owner to ""
+        end when
+        give nothing
+    end when
+    value settings is impulse-settings with state-root
+    value saved is (from-json with (settings.unwrap-or with "{}")).unwrap with nothing
+    when (selected-binding with providers, state-root, saved, application-port) does not equal schedule.binding then
+        evaluate suspend-schedule with schedule, manual, "off", "The selected Impulse source or model changed. Turn the schedule on again to use it."
+        evaluate write-binding with state-root, "", no
+        give nothing
+    end when
+    value interval is scheduled-interval with saved
+    when schedule.owner does not equal current-owner or schedule.interval does not equal interval then
+        evaluate pause-scheduled-beat with schedule, manual, elapsed, ""
+        set schedule.owner to current-owner
+        set schedule.interval to interval
+        set schedule.due to elapsed plus interval
+        set schedule.failures to 0
+        set schedule.phase to "waiting"
+    end when
+    value notifications is grant-notifications with grant
+    when schedule.notifications and not notifications then
+        evaluate revoke-impulse-notification with manual, (nil.std.datetime::monotonic-milliseconds with nothing)
+    end when
+    set schedule.notifications to notifications
+end paragraph
+
+public advance-impulse-schedule receives schedule as Impulse-schedule, manual as Impulse-manual, state-root as text, exchange as text,
+    providers as Provider-session, chat as Local-chat, vitals as Vitals-sampler, application-port as number, interactive as boolean,
+    stamp as number, elapsed as number, sample-time as number returns nothing begin paragraph
+    when schedule.binding equals "" or exchange equals "" then give nothing end when
+    !!! Recheck authority at dispatch and completion even between regular checks.
+    value boundary is when schedule.pending give not (scheduled-impulse-active with manual) otherwise give elapsed is at least schedule.due end when
+    when elapsed is at least schedule.next-check or (schedule.owner does not equal "" and boundary) then
+        evaluate refresh-schedule with schedule, manual, state-root, exchange, providers, application-port, elapsed
+    end when
+    when schedule.binding equals "" or schedule.owner equals "" then give nothing end when
+    value foreground is interactive or elapsed is less than schedule.activity-until
+    when schedule.pending then
+        when foreground then
+            evaluate pause-scheduled-beat with schedule, manual, elapsed, "Paused for foreground activity."
+        otherwise when not (scheduled-impulse-active with manual) then
+            evaluate settle-scheduled-beat with schedule, manual.scheduled-reply, elapsed
+        end when
+        give nothing
+    end when
+    when elapsed is less than schedule.due then give nothing end when
+    when foreground or (impulse-manual-active with manual) then
+        evaluate pause-scheduled-beat with schedule, manual, elapsed, "Paused for foreground activity."
+        give nothing
+    end when
+    when (fresh-impulse-vitals with vitals.snapshot, vitals.sampled, sample-time).is-error with nothing then
+        evaluate sample-node-vitals with vitals
+    end when
+    value started is start-local-impulse-beat with manual, state-root, exchange, schedule.owner, providers, chat, vitals,
+        application-port, stamp, (nil.std.datetime::monotonic-milliseconds with nothing), schedule.binding, schedule.notifications
+    when started.is-error with nothing then
+        evaluate complete-scheduled-beat with schedule, elapsed, "retry", (started.unwrap-error with nothing)
+    otherwise
+        evaluate settle-scheduled-beat with schedule, (started.unwrap with nothing), elapsed
+    end when
+end paragraph

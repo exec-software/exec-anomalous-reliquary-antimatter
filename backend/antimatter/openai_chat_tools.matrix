@@ -1,0 +1,92 @@
+book antimatter.openai_chat_tools
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.text
+read Chat-tool-call, json-string, string-member, valid-turn-id from antimatter.chat_protocol
+read member-of, shape-of from antimatter.preferences
+read json-field from antimatter.projects
+
+constant maximum-batch-argument-characters as number is 524288
+
+public join-wire-items receives initial as text, addition as text returns text begin paragraph
+    give when initial equals "" give addition otherwise give (initial plus "," plus addition) end when
+end paragraph
+
+public collect-openai-calls receives current as array of Chat-tool-call, fragments as array of `Value`, from-message as boolean,
+    maximum as number returns Result of array of Chat-tool-call, text begin paragraph
+    variable calls as array of Chat-tool-call is current
+    variable argument-characters as number is 0
+    repeat for each call in calls
+        set argument-characters to argument-characters plus (the length of call.arguments)
+    end repeat
+    repeat for offset from 0 to (the length of fragments)
+        value fragment is fragments at offset
+        value supplied-index is member-of with fragment, "index"
+        value index is when from-message and (shape-of with supplied-index) equals "null" give offset otherwise give ((as-i64 with supplied-index).unwrap-or with -1) end when
+        value kind-name is string-member with fragment, "type"
+        value id is string-member with fragment, "id"
+        value function-node is member-of with fragment, "function"
+        when (shape-of with fragment) does not equal "object" or index is less than 0 or index is at least maximum
+            or (kind-name does not equal "" and kind-name does not equal "function")
+            or (id does not equal "" and not (valid-turn-id with id))
+            or ((shape-of with function-node) does not equal "null" and (shape-of with function-node) does not equal "object") then
+            give nil.std.core::Result.Error holding "The model returned a malformed Memory tool call."
+        end when
+        repeat while (the length of calls) is at most index
+            append (build Chat-tool-call with identifier being "", name being "", arguments being "") to calls
+        end repeat
+        value prior is calls at index
+        when id does not equal "" and prior.identifier does not equal "" and id does not equal prior.identifier then
+            give nil.std.core::Result.Error holding "The model changed the identity of a Memory tool call midstream."
+        end when
+        value tool-name is prior.name plus (string-member with function-node, "name")
+        value argument-fragment is string-member with function-node, "arguments"
+        value args is prior.arguments plus argument-fragment
+        set argument-characters to argument-characters plus (the length of argument-fragment)
+        when argument-characters is greater than maximum-batch-argument-characters then
+            give nil.std.core::Result.Error holding "The model's tool arguments exceeded the batch size limit."
+        end when
+        when (the length of tool-name) is greater than 64 or (the length of args) is greater than 65536 then
+            give nil.std.core::Result.Error holding "A model Memory call exceeded its size limit."
+        end when
+        set calls at index to (build Chat-tool-call with identifier being (when id equals "" give prior.identifier otherwise give id end when),
+            name being tool-name, arguments being args)
+    end repeat
+    give nil.std.core::Result.Ok holding calls
+end paragraph
+
+public complete-openai-tool-prefix receives calls as array of Chat-tool-call, limit as number
+    returns Option of array of Chat-tool-call begin paragraph
+    when limit is less than 1 or (the length of calls) is at most limit then give Option.None end when
+    value next is calls at limit
+    when next.identifier equals "" and next.name equals "" then give Option.None end when
+    variable accepted as array of Chat-tool-call is []
+    repeat for index from 0 to limit
+        value call is calls at index
+        when not (valid-turn-id with call.identifier) or not (valid-turn-id with call.name) then give Option.None end when
+        value args is from-json-bounded with call.arguments, 65536
+        when args.is-error with nothing or (shape-of with (args.unwrap with nothing)) does not equal "object" then give Option.None end when
+        append call to accepted
+    end repeat
+    give Option.Some holding accepted
+end paragraph
+
+public openai-assistant-tools receives content as text, calls as array of Chat-tool-call returns text begin paragraph
+    variable encoded is ""
+    repeat for each call in calls
+        value function-item is "{" plus (json-field with "name", (json-string with call.name))
+            plus "," plus (json-field with "arguments", (json-string with call.arguments)) plus "}"
+        value item is "{" plus (json-field with "id", (json-string with call.identifier))
+            plus "," plus (json-field with "type", (json-string with "function")) plus "," plus (json-field with "function", function-item) plus "}"
+        set encoded to join-wire-items with encoded, item
+    end repeat
+    value visible is when content equals "" give "null" otherwise give (json-string with content) end when
+    give "{" plus (json-field with "role", (json-string with "assistant"))
+        plus "," plus (json-field with "content", visible) plus "," plus (json-field with "tool_calls", ("[" plus encoded plus "]")) plus "}"
+end paragraph
+
+public openai-tool-result receives identifier as text, content as text returns text begin paragraph
+    give "{" plus (json-field with "role", (json-string with "tool"))
+        plus "," plus (json-field with "tool_call_id", (json-string with identifier)) plus "," plus (json-field with "content", (json-string with content)) plus "}"
+end paragraph

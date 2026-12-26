@@ -1,0 +1,303 @@
+book antimatter.vault_store
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.io
+read nil.std.io.checksum
+read RootedDirectory from nil.std.io
+read nil.std.security
+read nil.std.text
+read Pattern from nil.std.text
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read state-bytes from antimatter.state
+
+public constant vault-application as text is "exec-antimatter-next.vault"
+constant registry-name as text is "vault-metadata.json"
+constant lock-name as text is "vault-metadata.lock"
+constant maximum-document as number is 262144
+public constant maximum-vault-entries as number is 64
+constant maximum-retired as number is 128
+constant store-error as text is "The private Vault registry could not be read or saved."
+constant id-pattern is (nil.std.text::compile-pattern with "[0-9a-f]{32}").unwrap with nothing
+constant reference-pattern is (nil.std.text::compile-pattern with "[0-9a-f]{48}").unwrap with nothing
+constant tag-pattern is (nil.std.text::compile-pattern with "[a-z0-9_-]{1,40}").unwrap with nothing
+
+public Vault-entry begin record
+    field id as text
+    field tag as text
+    field label as text
+    field kind-name as text
+    field username as text
+    field notes as text
+    field created as number
+    field updated as number
+    field key-reference as text
+end record
+
+public Vault-registry begin record
+    field root as RootedDirectory
+    field revision as text
+    field enabled as boolean
+    field entries as array of Vault-entry
+    field retired as array of text
+end record
+
+public Vault-input begin record
+    field entry as Vault-entry
+    field secret as text
+end record
+
+public vault-field receives row as `Value`, key as text returns text begin paragraph
+    give (text-value with (member-of with row, key)).unwrap-or with ""
+end paragraph
+
+valid-vault-kind receives candidate as text returns boolean begin paragraph
+    give candidate equals "password" or candidate equals "token" or candidate equals "passphrase" or candidate equals "key"
+end paragraph
+
+public vault-tag receives candidate as text returns text begin paragraph
+    value lower is nil.std.text::to_lower with (nil.std.text::trim with candidate)
+    variable result is ""
+    variable separator as boolean is no
+    repeat for index from 0 to (the length of lower)
+        value octet is nil.std.text::byte_at with lower, index
+        value allowed is (octet is at least 97 and octet is at most 122) or (octet is at least 48 and octet is at most 57) or octet equals 45 or octet equals 95
+        when not allowed then set separator to yes continue repeating end when
+        when separator then set result to result plus "-" end when
+        set result to result plus (nil.std.text::substring with lower, index, 1)
+        set separator to no
+    end repeat
+    give nil.std.text::prefix_utf16 with (nil.std.text::trim_chars with result, "-"), 40
+end paragraph
+
+public vault-index receives store as Vault-registry, tag as text returns number begin paragraph
+    repeat for index from 0 to (the length of store.entries)
+        when (store.entries at index).tag equals tag then give index end when
+    end repeat
+    give -1
+end paragraph
+
+valid-identifier receives pattern as Pattern, candidate as text returns boolean begin paragraph
+    give ((nil.std.text::full-match with pattern, candidate).unwrap-or with Option.None).is-some with nothing
+end paragraph
+
+parse-entry receives node as `Value` returns Result of Vault-entry, text begin paragraph
+    value id is vault-field with node, "id"
+    value key-reference is vault-field with node, "keyRef"
+    value tag is vault-field with node, "tag"
+    value label is vault-field with node, "label"
+    value kind-name is vault-field with node, "kind"
+    value username is vault-field with node, "username"
+    value notes is vault-field with node, "notes"
+    value created is (as-i64 with (member-of with node, "createdAt")).unwrap-or with 0
+    value updated is (as-i64 with (member-of with node, "updatedAt")).unwrap-or with 0
+    when (shape-of with node) does not equal "object" or not (valid-identifier with id-pattern, id)
+        or not (valid-identifier with reference-pattern, key-reference) or not (valid-identifier with tag-pattern, tag)
+        or not (valid-vault-kind with kind-name) or label equals "" or (nil.std.text::utf16_length with label) is greater than 120
+        or (nil.std.text::utf16_length with username) is greater than 200 or (nil.std.text::utf16_length with notes) is greater than 500
+        or created is less than 1 or updated is less than 1 or created is greater than 8640000000000000 or updated is greater than 8640000000000000 then
+        give Result.Error holding store-error
+    end when
+    give Result.Ok holding (build Vault-entry with id being id, key-reference being key-reference, tag being tag, label being label,
+        kind-name being kind-name, username being username, notes being notes, created being created, updated being updated)
+end paragraph
+
+public open-vault-registry receives root as RootedDirectory returns Result of Vault-registry, text begin paragraph
+    value store is build Vault-registry with root being root, revision being "", enabled being no, entries being [], retired being []
+    value exists is nil.std.io::probe_verified_rooted_path with root.path, root.identity, registry-name
+    when exists.is-error with nothing then give Result.Error holding store-error end when
+    when (exists.unwrap with nothing) equals "missing" then give Result.Ok holding store end when
+    when not ((nil.std.io::is_private_regular_file with (root.path plus "/" plus registry-name)).unwrap-or with no) then
+        give Result.Error holding store-error
+    end when
+    value readout is nil.std.io::read_verified_rooted_snapshot_with_permissions with root.path, root.identity, registry-name, maximum-document
+    when readout.is-error with nothing then give Result.Error holding store-error end when
+    value snapshot is readout.unwrap with nothing
+    value source is nil.std.text::decode-utf8 with snapshot.content, no
+    when snapshot.permissions does not equal 384 or source.is-error with nothing then give Result.Error holding store-error end when
+    value json is from-json with (source.unwrap with nothing)
+    when json.is-error with nothing then give Result.Error holding store-error end when
+    value document is json.unwrap with nothing
+    when ((as-i64 with (member-of with document, "version")).unwrap-or with 0) does not equal 1 then
+        give Result.Error holding store-error
+    end when
+    value enabled is member-of with document, "enabled"
+    when (shape-of with enabled) does not equal "null" then
+        value setting is bool-value with enabled
+        when setting.is-error with nothing then give Result.Error holding store-error end when
+        set store.enabled to setting.unwrap with nothing
+    end when
+    value listed is array-items with (member-of with document, "entries"), maximum-vault-entries
+    value pending is array-items with (member-of with document, "retired"), maximum-retired
+    when listed.is-error with nothing or pending.is-error with nothing then give Result.Error holding store-error end when
+    value rows is listed.unwrap with nothing
+    value retired is pending.unwrap with nothing
+    when rows.total-length is greater than maximum-vault-entries or retired.total-length is greater than maximum-retired then
+        give Result.Error holding store-error
+    end when
+    variable used as array of text is []
+    repeat for cursor from 0 to rows.total-length
+        value parsed is parse-entry with ((rows.get with cursor).unwrap with nothing)
+        when parsed.is-error with nothing then give Result.Error holding store-error end when
+        value entry is parsed.unwrap with nothing
+        when (vault-index with store, entry.tag) is at least 0 then give Result.Error holding store-error end when
+        repeat for each previous in used
+            when previous equals entry.key-reference then give Result.Error holding store-error end when
+        end repeat
+        append entry.key-reference to used
+        append entry to store.entries
+    end repeat
+    repeat for cursor from 0 to retired.total-length
+        value key-reference is (text-value with ((retired.get with cursor).unwrap with nothing)).unwrap-or with ""
+        when not (valid-identifier with reference-pattern, key-reference) then give Result.Error holding store-error end when
+        repeat for each previous in used
+            when previous equals key-reference then give Result.Error holding store-error end when
+        end repeat
+        append key-reference to used
+        append key-reference to store.retired
+    end repeat
+    set store.revision to snapshot.sha256
+    give Result.Ok holding store
+end paragraph
+
+public vault-env-name receives tag as text returns text begin paragraph
+    give "ANTIMATTER_VAULT_" plus (nil.std.text::replace with (nil.std.text::to_upper with tag), "-", "_")
+end paragraph
+
+vault-entry-json receives entry as Vault-entry, stored as boolean returns text begin paragraph
+    variable body is "{" plus (json-field with "id", (json-text with entry.id))
+        plus "," plus (json-field with "tag", (json-text with entry.tag))
+        plus "," plus (json-field with "label", (json-text with entry.label))
+        plus "," plus (json-field with "kind", (json-text with entry.kind-name))
+        plus "," plus (json-field with "createdAt", (entry.created becomes text))
+        plus "," plus (json-field with "updatedAt", (entry.updated becomes text))
+        plus "," plus (json-field with "useCount", "0")
+    when entry.username does not equal "" then set body to body plus "," plus (json-field with "username", (json-text with entry.username)) end when
+    when entry.notes does not equal "" then set body to body plus "," plus (json-field with "notes", (json-text with entry.notes)) end when
+    when stored then
+        set body to body plus "," plus (json-field with "keyRef", (json-text with entry.key-reference))
+    otherwise
+        set body to body plus "," plus (json-field with "envName", (json-text with (vault-env-name with entry.tag)))
+    end when
+    give body plus "}"
+end paragraph
+
+vault-entry-list receives store as Vault-registry, stored as boolean returns text begin paragraph
+    variable list is "["
+    repeat for each entry in store.entries
+        when list does not equal "[" then set list to list plus "," end when
+        set list to list plus (vault-entry-json with entry, stored)
+    end repeat
+    give list plus "]"
+end paragraph
+
+public vault-registry-status receives store as Vault-registry, available as boolean, checking as boolean returns text begin paragraph
+    give "{" plus (json-field with "enabled", (when store.enabled give "true" otherwise give "false" end when))
+        plus "," plus (json-field with "supportsConversationGrants", "true")
+        plus "," plus (json-field with "supportsConversationCatalog", "true")
+        plus "," plus (json-field with "sealingAvailable", (when available give "true" otherwise give "false" end when))
+        plus "," plus (json-field with "checking", (when checking give "true" otherwise give "false" end when))
+        plus "," plus (json-field with "entries", (vault-entry-list with store, no))
+        plus "," plus (json-field with "path", (json-text with (store.root.path plus "/" plus registry-name))) plus "}"
+end paragraph
+
+public lock-vault-registry receives root as RootedDirectory returns Result of number, text begin paragraph
+    value stat-result is nil.std.io::probe_verified_rooted_path with root.path, root.identity, lock-name
+    when stat-result.is-error with nothing then give Result.Error holding store-error end when
+    value needed is (stat-result.unwrap with nothing) equals "missing"
+    value locked is nil.std.io::acquire_file_lock with (root.path plus "/" plus lock-name), needed
+    when locked.is-error with nothing then give Result.Error holding "Another Vault operation is in progress or its registry is unavailable." end when
+    give locked
+end paragraph
+
+public save-vault-registry receives store as Vault-registry, lock as number returns Result of boolean, text begin paragraph
+    when not ((nil.std.io::file_lock_is_held with lock).unwrap-or with no) then give Result.Error holding store-error end when
+    variable retired is "["
+    repeat for each key-reference in store.retired
+        when retired does not equal "[" then set retired to retired plus "," end when
+        set retired to retired plus (json-text with key-reference)
+    end repeat
+    value encoded is "{" plus (json-field with "version", "1")
+        plus "," plus (json-field with "enabled", (when store.enabled give "true" otherwise give "false" end when))
+        plus "," plus (json-field with "entries", (vault-entry-list with store, yes))
+        plus "," plus (json-field with "retired", (retired plus "]")) plus "}" plus newline
+    when (the length of encoded) is greater than maximum-document or (the length of store.retired) is greater than maximum-retired then
+        give Result.Error holding "The private Vault registry is full. Let the keyring clear retired entries before retrying."
+    end when
+    value root is store.root
+    value contents is state-bytes with encoded
+    when store.revision equals "" then
+        value digest is nil.std.io::sha256_hex with contents
+        when digest.is-error with nothing then give Result.Error holding store-error end when
+        value written is nil.std.io::create_verified_rooted_file with root.path, root.identity, registry-name, contents, no
+        when written.is-error with nothing then give Result.Error holding store-error end when
+        set store.revision to digest.unwrap with nothing
+    otherwise
+        value written is nil.std.io::replace_verified_rooted_snapshot with root.path, root.identity, registry-name, store.revision, contents, maximum-document
+        when written.is-error with nothing then give Result.Error holding store-error end when
+        set store.revision to written.unwrap with nothing
+    end when
+    give Result.Ok holding yes
+end paragraph
+
+public vault-account receives root as RootedDirectory, key-reference as text returns text begin paragraph
+    give (nil.std.io::sha256_hex with (state-bytes with (root.identity plus ":" plus key-reference))).unwrap-or with ""
+end paragraph
+
+public forget-retired-vault-reference receives store as Vault-registry, key-reference as text returns nothing begin paragraph
+    variable remaining as array of text is []
+    repeat for each item in store.retired
+        when item does not equal key-reference then append item to remaining end when
+    end repeat
+    set store.retired to remaining
+end paragraph
+
+entry-text receives input as `Value`, key as text, limit as number returns text begin paragraph
+    give nil.std.text::prefix_utf16 with (nil.std.text::trim with (vault-field with input, key)), limit
+end paragraph
+
+public prepare-vault-input receives store as Vault-registry, input as `Value` returns Result of Vault-input, text begin paragraph
+    when (shape-of with input) does not equal "object" or (the length of input.encoded) is greater than 32768 then
+        give Result.Error holding "Enter a credential and its metadata."
+    end when
+    value tag is vault-tag with (vault-field with input, "tag")
+    when tag equals "" then give Result.Error holding "A credential needs a tag." end when
+    value index is vault-index with store, tag
+    when index is less than 0 and (the length of store.entries) is at least maximum-vault-entries then
+        give Result.Error holding "The Vault already holds 64 credentials."
+    end when
+    value submitted-secret is (object-get with input, "secret").unwrap-or with Option.None
+    variable secret is ""
+    when submitted-secret.is-some with nothing then
+        value parsed is text-value with (submitted-secret.unwrap with nothing)
+        when parsed.is-error with nothing then give Result.Error holding "Enter the credential as text." end when
+        set secret to parsed.unwrap with nothing
+    end when
+    when index is less than 0 and secret equals "" then give Result.Error holding "A new credential needs a secret." end when
+    when (the length of secret) is greater than 8192 or (nil.std.text::utf16_length with secret) is greater than 4096
+        or (nil.std.text::contains with secret, (nil.std.text::from_byte with 0)) then
+        give Result.Error holding "Enter a credential of up to 4,096 UTF-16 units and 8 KiB."
+    end when
+    value present is now in milliseconds
+    value supplied-label is entry-text with input, "label", 120
+    value supplied-kind is vault-field with input, "kind"
+    value entry is build Vault-entry with id being "", key-reference being "", tag being tag, label being tag, kind-name being "password",
+        username being (entry-text with input, "username", 200), notes being (entry-text with input, "notes", 500),
+        created being present, updated being present
+    when index is at least 0 then
+        value prior is store.entries at index
+        set entry.id to prior.id
+        set entry.key-reference to prior.key-reference
+        set entry.label to prior.label
+        set entry.kind-name to prior.kind-name
+        set entry.created to prior.created
+    otherwise
+        value minted is nil.std.security::random_hex with 16
+        when minted.is-error with nothing then give Result.Error holding "Could not identify the credential." end when
+        set entry.id to minted.unwrap with nothing
+    end when
+    when supplied-label does not equal "" then set entry.label to supplied-label end when
+    when valid-vault-kind with supplied-kind then set entry.kind-name to supplied-kind end when
+    give Result.Ok holding (build Vault-input with entry being entry, secret being secret)
+end paragraph

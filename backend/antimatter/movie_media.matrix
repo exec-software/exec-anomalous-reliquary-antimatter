@@ -1,0 +1,1060 @@
+book antimatter.movie_media
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.collections
+read nil.std.datetime
+read nil.std.io
+read nil.std.math
+read nil.std.text
+read nil.std.threading
+read new-uuid from antimatter.identifiers
+read movie-clip-byte-limit, movie-clip-prefix-limit, movie-clip-extension from antimatter.movie_clip_stage
+read wan-comfy-generator-id from antimatter.movie_comfy_workflow
+read video-endpoint-generator-id from antimatter.movie_endpoint_settings
+read member-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read Movie-location, Movie-file, movie-universes, movie-root, movie-child, open-production,
+    movie-stamp, save-movie-file from antimatter.movie_documents
+read Movie-production, movie-id, movie-take-path, adopt-movie-shot, limited-text, row-position from antimatter.movie_edits
+
+constant video-limit as number is 33554432
+constant movie-reader-limit as number is 536870912
+constant queue-limit as number is 8388608
+constant one-off-limit as number is 500
+constant job-limit as number is 400
+constant video-unavailable as text is "This private Movie clip is unavailable."
+constant queue-unreadable as text is "The private Movie queue is unreadable."
+constant queue-invalid as text is "The saved Movie queue is invalid."
+constant queue-changed as text is "The Movie queue changed or could not be saved. Reload it and try again."
+constant one-off-path is (nil.std.text::compile-pattern with "[A-Za-z0-9][A-Za-z0-9._-]{0,255}").unwrap with nothing
+constant generated-one-off-id is (nil.std.text::compile-pattern with "job-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}").unwrap with nothing
+
+public Movie-media begin record
+    field mime as text
+    field bytes as array of override byte
+end record
+
+Movie-clip begin record
+    field folder as Movie-location
+    field path as text
+end record
+
+public Movie-reader begin record
+    field clip as Movie-clip
+    field mime as text
+    field size as number
+    field token as number
+end record
+
+public Movie-stage-target begin record
+    field root as Movie-location
+    field relative-stem as text
+end record
+
+Movie-render-source begin record
+    field media as Movie-media
+    field target as Option of Movie-stage-target
+    field token as number
+    field size as number
+end record
+
+public Movie-shot-publication begin record
+    field output-path as text
+    field queue-synced as boolean
+end record
+
+Shot-render-destination begin record
+    field directory as Movie-location
+    field production-id as text
+    field production-created as text
+    field shot-id as text
+    field shot-created as text
+end record
+
+Shot-render-takes begin record
+    field position as number
+    field values as `Value`
+    field count as number
+end record
+
+public Movie-queue-snapshot begin record
+    field document as `Value`
+    field fingerprint as text
+    field directory as Movie-location
+end record
+
+text-member receives node as `Value`, key as text returns text begin paragraph
+    give (text-value with (member-of with node, key)).unwrap-or with ""
+end paragraph
+
+media-type receives path as text returns text begin paragraph
+    value name is nil.std.text::to_lower with path
+    when nil.std.text::ends_with with name, ".webm" then give "video/webm" end when
+    when nil.std.text::ends_with with name, ".mov" then give "video/quicktime" end when
+    when (nil.std.text::ends_with with name, ".mp4") or (nil.std.text::ends_with with name, ".m4v") then give "video/mp4" end when
+    give ""
+end paragraph
+
+Ebml-value begin record
+    field width as number
+    field amount as number
+end record
+
+read-ebml-value receives bytes as array of override byte, offset as number, limit as number, maximum as number returns Option of Ebml-value begin paragraph
+    when offset is at least limit then give Option.None end when
+    value first is (bytes at offset) becomes number
+    variable marker as number is 128
+    variable width as number is 1
+    repeat while marker is greater than first and width is less than maximum
+        set width to width plus 1
+        set marker to marker over 2
+    end repeat
+    when first is less than marker or offset plus width is greater than limit then give Option.None end when
+    variable amount is first minus marker
+    repeat for index from 1 to width
+        set amount to amount times 256 plus ((bytes at (offset plus index)) becomes number)
+    end repeat
+    give Option.Some holding (build Ebml-value with width being width, amount being amount)
+end paragraph
+
+webm-header receives bytes as array of override byte returns boolean begin paragraph
+    value count is the length of bytes
+    when ((bytes at 0) becomes number) does not equal 26 or ((bytes at 1) becomes number) does not equal 69 or
+        ((bytes at 2) becomes number) does not equal 223 or ((bytes at 3) becomes number) does not equal 163 then give no end when
+    value header-size is read-ebml-value with bytes, 4, count, 8
+    when header-size.is-none with nothing then give no end when
+    value header is header-size.unwrap with nothing
+    variable cursor is 4 plus header.width
+    value finish is cursor plus header.amount
+    when finish is greater than count or finish is greater than 4096 then give no end when
+    repeat while cursor is less than finish
+        value heading is read-ebml-value with bytes, cursor, finish, 4
+        when heading.is-none with nothing then give no end when
+        value ebml-field is heading.unwrap with nothing
+        set cursor to cursor plus ebml-field.width
+        value encoded-size is read-ebml-value with bytes, cursor, finish, 8
+        when encoded-size.is-none with nothing then give no end when
+        value size-info is encoded-size.unwrap with nothing
+        set cursor to cursor plus size-info.width
+        value end-at is cursor plus size-info.amount
+        when end-at is greater than finish then give no end when
+        !!! EBML DocType is encoded as ID 0x4282. Strings may include zero padding.
+        when ebml-field.width equals 2 and ebml-field.amount equals 642 then
+            when size-info.amount is less than 4 or size-info.amount is greater than 32 then give no end when
+            when ((bytes at cursor) becomes number) does not equal 119 or
+                ((bytes at (cursor plus 1)) becomes number) does not equal 101 or
+                ((bytes at (cursor plus 2)) becomes number) does not equal 98 or
+                ((bytes at (cursor plus 3)) becomes number) does not equal 109 then give no end when
+            repeat for index from (cursor plus 4) to end-at
+                when ((bytes at index) becomes number) does not equal 0 then give no end when
+            end repeat
+            give yes
+        end when
+        set cursor to end-at
+    end repeat
+    give no
+end paragraph
+
+quicktime-brand receives bytes as array of override byte, offset as number returns boolean begin paragraph
+    give ((bytes at offset) becomes number) equals 113 and ((bytes at (offset plus 1)) becomes number) equals 116
+        and ((bytes at (offset plus 2)) becomes number) equals 32 and ((bytes at (offset plus 3)) becomes number) equals 32
+end paragraph
+
+media-sniff receives bytes as array of override byte, mime as text returns boolean begin paragraph
+    value count is the length of bytes
+    when count is less than 16 then give no end when
+    when mime equals "video/mp4" or mime equals "video/quicktime" then
+        variable length-of-box as number is 0
+        repeat for offset from 0 to 4
+            set length-of-box to length-of-box times 256 plus ((bytes at offset) becomes number)
+        end repeat
+        value file-type-box is length-of-box is at least 16 and length-of-box is at most count and length-of-box is at most 65536 and
+            ((bytes at 4) becomes number) equals 102 and ((bytes at 5) becomes number) equals 116 and
+            ((bytes at 6) becomes number) equals 121 and ((bytes at 7) becomes number) equals 112
+        when not file-type-box or mime equals "video/mp4" then give file-type-box end when
+        when quicktime-brand with bytes, 8 then give yes end when
+        variable offset as number is 16
+        repeat while offset plus 4 is at most length-of-box
+            when quicktime-brand with bytes, offset then give yes end when
+            set offset to offset plus 4
+        end repeat
+        give no
+    end when
+    give mime equals "video/webm" and (webm-header with bytes)
+end paragraph
+
+read-clip receives folder as Movie-location, path as text returns Result of Movie-media, text begin paragraph
+    value mime is media-type with path
+    when folder.identity equals "" or mime equals "" or (the length of path) is greater than 1024 then
+        give nil.std.core::Result.Error holding video-unavailable
+    end when
+    value loaded is nil.std.io::read_verified_rooted_snapshot_with_permissions with folder.path, folder.identity, path, video-limit
+    when loaded.is-error with nothing then give nil.std.core::Result.Error holding video-unavailable end when
+    value snapshot is loaded.unwrap with nothing
+    when (snapshot.permissions does not equal 384 and snapshot.permissions does not equal 256)
+        or not (media-sniff with snapshot.content, mime) then give nil.std.core::Result.Error holding video-unavailable end when
+    give nil.std.core::Result.Ok holding (build Movie-media with mime being mime, bytes being snapshot.content)
+end paragraph
+
+locate-production-clip receives state-root as text, production-id as text, shot-id as text, take-id as text
+    returns Result of Movie-clip, text begin paragraph
+    when not (movie-id with production-id) or not (movie-id with shot-id) or not (movie-id with take-id) then
+        give nil.std.core::Result.Error holding video-unavailable
+    end when
+    value selected is movie-root with state-root, no
+    when selected.is-error with nothing then give nil.std.core::Result.Error holding video-unavailable end when
+    value root is selected.unwrap with nothing
+    value productions is movie-child with root, "productions", no
+    when productions.is-error with nothing then give nil.std.core::Result.Error holding video-unavailable end when
+    value opened is open-production with (productions.unwrap with nothing), production-id
+    when opened.is-error with nothing then give nil.std.core::Result.Error holding video-unavailable end when
+    value path is movie-take-path with (opened.unwrap with nothing).production, shot-id, take-id
+    when path equals "" then give nil.std.core::Result.Error holding video-unavailable end when
+    value assets is movie-child with root, "assets", no
+    when assets.is-error with nothing then give nil.std.core::Result.Error holding video-unavailable end when
+    value folder is movie-child with (assets.unwrap with nothing), production-id, no
+    when folder.is-error with nothing then give nil.std.core::Result.Error holding video-unavailable end when
+    give Result.Ok holding (build Movie-clip with folder being (folder.unwrap with nothing), path being path)
+end paragraph
+
+public read-production-video receives state-root as text, production-id as text, shot-id as text, take-id as text
+    returns Result of Movie-media, text begin paragraph
+    value located is locate-production-clip with state-root, production-id, shot-id, take-id
+    when located.is-error with nothing then give Result.Error holding video-unavailable end when
+    value clip is located.unwrap with nothing
+    give read-clip with clip.folder, clip.path
+end paragraph
+
+queue-field receives document as `Value`, key as text returns `Value` begin paragraph
+    value empty is (null-value with nothing).unwrap with nothing
+    give ((object-get-bounded with document, key, queue-limit).unwrap-or with Option.None).unwrap-or with empty
+end paragraph
+
+empty-queue receives directory as Movie-location returns Result of Movie-queue-snapshot, text begin paragraph
+    value source is begin text
+        {"version":1,"jobs":[],"oneOffs":[]}
+    end text
+    value document is (from-json with source).unwrap with nothing
+    give nil.std.core::Result.Ok holding (build Movie-queue-snapshot with document being document, fingerprint being "", directory being directory)
+end paragraph
+
+public read-movie-queue receives state-root as text returns Result of Movie-queue-snapshot, text begin paragraph
+    value located is movie-universes with state-root, no
+    when located.is-error with nothing then give nil.std.core::Result.Error holding (located.unwrap-error with nothing) end when
+    value directory is located.unwrap with nothing
+    when directory.identity equals "" then give empty-queue with directory end when
+    value entry is nil.std.io::probe_verified_rooted_path with directory.path, directory.identity, "queue.json"
+    when entry.is-error with nothing then give nil.std.core::Result.Error holding queue-unreadable end when
+    when (entry.unwrap with nothing) equals "missing" then give empty-queue with directory end when
+    value opened is nil.std.io::read_verified_rooted_snapshot_with_permissions with directory.path, directory.identity, "queue.json", queue-limit
+    when opened.is-error with nothing then give nil.std.core::Result.Error holding queue-unreadable end when
+    value snapshot is opened.unwrap with nothing
+    when snapshot.permissions does not equal 384 and snapshot.permissions does not equal 256 then
+        give nil.std.core::Result.Error holding "The Movie queue must be private."
+    end when
+    when not (nil.std.text::is_valid_utf8 with snapshot.content, no) then give nil.std.core::Result.Error holding queue-invalid end when
+    value parsed is from-json-bounded with (nil.std.text::from_bytes with snapshot.content), queue-limit
+    when parsed.is-error with nothing then give nil.std.core::Result.Error holding queue-invalid end when
+    value document is parsed.unwrap with nothing
+    when ((as-i64 with (queue-field with document, "version")).unwrap-or with 0) does not equal 1 then
+        give nil.std.core::Result.Error holding "The saved Movie queue has an unsupported version."
+    end when
+    give nil.std.core::Result.Ok holding (build Movie-queue-snapshot with document being document, fingerprint being snapshot.sha256, directory being directory)
+end paragraph
+
+public save-movie-queue receives state-root as text, expected as Movie-queue-snapshot, next as `Value`
+    returns Result of Movie-queue-snapshot, text begin paragraph
+    value jobs is array-items-bounded with (queue-field with next, "jobs"), 0, queue-limit
+    value one-offs is array-items-bounded with (queue-field with next, "oneOffs"), 0, queue-limit
+    when ((as-i64 with (queue-field with next, "version")).unwrap-or with 0) does not equal 1 or
+        jobs.is-error with nothing or one-offs.is-error with nothing then give nil.std.core::Result.Error holding queue-invalid end when
+    when (jobs.unwrap with nothing).total-length is greater than job-limit or
+        (one-offs.unwrap with nothing).total-length is greater than one-off-limit then
+        give nil.std.core::Result.Error holding "The Movie queue or one-off library is full."
+    end when
+    value data is nil.std.text::to-bytes with next.encoded
+    when (the length of data) is greater than queue-limit then give nil.std.core::Result.Error holding queue-invalid end when
+    value located is movie-universes with state-root, (expected.directory.identity equals "")
+    when located.is-error with nothing then give nil.std.core::Result.Error holding (located.unwrap-error with nothing) end when
+    value directory is located.unwrap with nothing
+    when directory.path does not equal expected.directory.path or directory.identity equals "" or
+        (expected.directory.identity does not equal "" and directory.identity does not equal expected.directory.identity) then
+        give nil.std.core::Result.Error holding queue-changed
+    end when
+    when expected.fingerprint equals "" then
+        value created is nil.std.io::create_verified_rooted_file with directory.path, directory.identity, "queue.json", data, no
+        when created.is-ok with nothing then
+            value hashed is nil.std.io::sha256_hex with data
+            when hashed.is-ok with nothing then
+                give nil.std.core::Result.Ok holding (build Movie-queue-snapshot with document being next,
+                    fingerprint being (hashed.unwrap with nothing), directory being directory)
+            end when
+        end when
+    otherwise
+        value replaced is nil.std.io::replace_verified_rooted_snapshot with directory.path, directory.identity, "queue.json", expected.fingerprint, data, queue-limit
+        when replaced.is-ok with nothing then
+            give nil.std.core::Result.Ok holding (build Movie-queue-snapshot with document being next,
+                fingerprint being (replaced.unwrap with nothing), directory being directory)
+        end when
+    end when
+    !!! A directory sync error can be reported after atomic publication.
+    value reread is read-movie-queue with state-root
+    when reread.is-ok with nothing then
+        value observed is reread.unwrap with nothing
+        when observed.directory.identity equals directory.identity and observed.fingerprint does not equal "" and
+            observed.document.encoded equals next.encoded then give reread end when
+    end when
+    give nil.std.core::Result.Error holding queue-changed
+end paragraph
+
+library-records receives state-root as text returns Result of `Value`, text begin paragraph
+    value loaded is read-movie-queue with state-root
+    when loaded.is-error with nothing then give nil.std.core::Result.Error holding (loaded.unwrap-error with nothing) end when
+    give nil.std.core::Result.Ok holding (queue-field with (loaded.unwrap with nothing).document, "oneOffs")
+end paragraph
+
+approved-one-off receives node as `Value` returns boolean begin paragraph
+    value id is text-member with node, "id"
+    value path is text-member with node, "path"
+    value author is text-member with node, "generatorId"
+    value date is text-member with node, "at"
+    when not (movie-id with id) or (media-type with path) equals "" or
+        not (((nil.std.text::full-match with one-off-path, path).unwrap-or with Option.None).is-some with nothing) then give no end when
+    when not (movie-id with author) or (the length of author) is greater than 64 or (the length of date) is greater than 64 then give no end when
+    value width is (as-i64 with (member-of with node, "width")).unwrap-or with 0
+    value height is (as-i64 with (member-of with node, "height")).unwrap-or with 0
+    value seconds-text is (numeric-text with (member-of with node, "seconds")).unwrap-or with ""
+    value seconds is (Convert.try_to_f64 with seconds-text).unwrap-or with 0.0
+    give width is at least 1 and width is at most 16384 and height is at least 1 and height is at most 16384 and
+        (nil.std.math::is-finite with seconds) and seconds is greater than 0.0 and seconds is at most 300.0
+end paragraph
+
+render-has-requested-metadata receives expected as `Value`, settled as `Value` returns boolean begin paragraph
+    value generator is text-member with expected, "generatorId"
+    give (generator equals wan-comfy-generator-id or generator equals video-endpoint-generator-id)
+        and ((kind with (member-of with settled, "outputInfo")).unwrap-or with "") equals "null"
+end paragraph
+
+render-output receives expected as `Value`, settled as `Value` returns Result of `Value`, text begin paragraph
+    value assumed is render-has-requested-metadata with expected, settled
+    value output is when assumed give (member-of with expected, "request") otherwise give (member-of with settled, "outputInfo") end when
+    value seconds is member-of with output, "seconds"
+    value duration is (Convert.try_to_f64 with ((numeric-text with seconds).unwrap-or with "")).unwrap-or with 0.0
+    value has-audio is (text-member with expected, "generatorId") equals video-endpoint-generator-id
+    value audio is when assumed give ((boolean-value with has-audio).unwrap with nothing) otherwise give (member-of with output, "audio") end when
+    when not (nil.std.math::is-finite with duration) or duration is at most 0.0 or duration is greater than 300.0 or
+        (bool-value with audio).is-error with nothing then
+        give nil.std.core::Result.Error holding "The Movie render output metadata is invalid."
+    end when
+    variable parts as array of text is [(json-field with "seconds", seconds.encoded), (json-field with "audio", audio.encoded)]
+    value names as array of text is when assumed give ["width", "height"] otherwise give ["width", "height", "frames", "fps"] end when
+    value maximums as array of number is [16384, 16384, 36000, 120]
+    repeat for index from 0 to (the length of names)
+        value key is names at index
+        value count is (as-i64 with (member-of with output, key)).unwrap-or with 0
+        when count is less than 1 or count is greater than (maximums at index) then
+            give nil.std.core::Result.Error holding "The Movie render output metadata is invalid."
+        end when
+        append (json-field with key, (count becomes text)) to parts
+    end repeat
+    give from-json with ("{" plus (nil.std.text::join with (nil.std.collections::vec_from with parts), ",") plus "}")
+end paragraph
+
+render-notes receives settled as `Value` returns `Value` begin paragraph
+    value found is array-items with (member-of with settled, "notes"), 20
+    variable lines as array of text is []
+    when found.is-ok with nothing then
+        value entries is found.unwrap with nothing
+        repeat for index from 0 to (entries.length with nothing)
+            value item is limited-text with ((entries.get with index).unwrap with nothing), 500, ""
+            when item does not equal "" then append (json-text with item) to lines end when
+        end repeat
+    end when
+    give (from-json with ("[" plus (nil.std.text::join with (nil.std.collections::vec_from with lines), ",") plus "]")).unwrap with nothing
+end paragraph
+
+finished-one-off receives job as `Value`, output as `Value`, seed as `Value`, notes as `Value`, name as text returns Result of `Value`, text begin paragraph
+    variable parts as array of text is [(json-field with "path", (json-text with name)),
+        (json-field with "at", (json-text with (movie-stamp with nothing))),
+        (json-field with "seed", seed.encoded), (json-field with "notes", notes.encoded)]
+    repeat for each key in ["id", "label", "generatorId"]
+        append (json-field with key, (member-of with job, key).encoded) to parts
+    end repeat
+    value request is member-of with job, "request"
+    append (json-field with "prompt", (member-of with request, "prompt").encoded) to parts
+    repeat for each key in ["width", "height", "seconds", "audio"]
+        append (json-field with key, (member-of with output, key).encoded) to parts
+    end repeat
+    give from-json with ("{" plus (nil.std.text::join with (nil.std.collections::vec_from with parts), ",") plus "}")
+end paragraph
+
+queue-array receives items as array of text returns Result of `Value`, text begin paragraph
+    give from-json-bounded with ("[" plus (nil.std.text::join with (nil.std.collections::vec_from with items), ",") plus "]"), queue-limit
+end paragraph
+
+matching-render receives expected as `Value`, settled as `Value` returns boolean begin paragraph
+    value id is text-member with expected, "id"
+    value finished-at is member-of with settled, "finishedAt"
+    value seed is member-of with settled, "seed"
+    value seed-number is (as-i64 with seed).unwrap-or with (minus 1)
+    give (movie-id with id) and (text-member with settled, "id") equals id and
+        (text-member with expected, "state") equals "running" and (text-member with settled, "state") equals "done" and
+        ((as-i64 with finished-at).unwrap-or with (minus 1)) is at least 0 and
+        (((kind with seed).unwrap-or with "") equals "null" or (seed-number is at least 0 and seed-number is at most 4294967295))
+end paragraph
+
+completed-render-job receives expected as `Value`, settled as `Value`, metadata as `Value`, notes as `Value`, name as text
+    returns Result of `Value`, text begin paragraph
+    variable next-job is expected
+    value measured is when render-has-requested-metadata with expected, settled
+        give ((null-value with nothing).unwrap with nothing) otherwise give metadata end when
+    value keys as array of text is ["state", "progress", "outputPath", "finishedAt", "seed", "outputInfo", "error", "notes"]
+    value fields as array of `Value` is [
+        ((string-value with "done").unwrap with nothing), ((integer-value with "1").unwrap with nothing),
+        ((string-value with name).unwrap with nothing), (member-of with settled, "finishedAt"), (member-of with settled, "seed"),
+        measured, ((null-value with nothing).unwrap with nothing), notes]
+    repeat for index from 0 to (the length of keys)
+        value updated is object-set-bounded with next-job, (keys at index), (fields at index), queue-limit
+        when updated.is-error with nothing then give nil.std.core::Result.Error holding queue-invalid end when
+        set next-job to updated.unwrap with nothing
+    end repeat
+    give object-remove with next-job, "activity"
+end paragraph
+
+complete-queue-job receives document as `Value`, expected as `Value`, next-job as `Value`, allow-saved as boolean returns Result of `Value`, text begin paragraph
+    value job-id is text-member with expected, "id"
+    value listed is array-items-bounded with (queue-field with document, "jobs"), job-limit, queue-limit
+    when listed.is-error with nothing then give nil.std.core::Result.Error holding queue-invalid end when
+    value jobs is listed.unwrap with nothing
+    when jobs.total-length is greater than job-limit then
+        give nil.std.core::Result.Error holding "The Movie queue or one-off library is full."
+    end when
+    variable job-items as array of text is []
+    variable matched as boolean is no
+    variable already-done as boolean is no
+    repeat for index from 0 to jobs.total-length
+        value row is (jobs.get with index).unwrap with nothing
+        when (text-member with row, "id") equals job-id then
+            when matched or (row.encoded does not equal expected.encoded and (not allow-saved or row.encoded does not equal next-job.encoded)) then
+                give nil.std.core::Result.Error holding queue-changed
+            end when
+            set matched to yes
+            set already-done to row.encoded equals next-job.encoded
+            append next-job.encoded to job-items
+        otherwise
+            append row.encoded to job-items
+        end when
+    end repeat
+    when not matched then give nil.std.core::Result.Error holding queue-changed end when
+    when already-done then give nil.std.core::Result.Ok holding document end when
+    value updated is queue-array with job-items
+    when updated.is-error with nothing then give updated end when
+    give object-set-bounded with document, "jobs", (updated.unwrap with nothing), queue-limit
+end paragraph
+
+finished-queue receives document as `Value`, expected as `Value`, settled as `Value`, name as text returns Result of `Value`, text begin paragraph
+    when not (matching-render with expected, settled) or
+        ((kind with (member-of with expected, "shotId")).unwrap-or with "") does not equal "null" or
+        ((kind with (member-of with expected, "productionId")).unwrap-or with "") does not equal "null" then
+        give nil.std.core::Result.Error holding "This result does not match a running one-off Movie render."
+    end when
+    value library-entries is array-items-bounded with (queue-field with document, "oneOffs"), one-off-limit, queue-limit
+    when library-entries.is-error with nothing then give nil.std.core::Result.Error holding queue-invalid end when
+    value one-offs is library-entries.unwrap with nothing
+    when one-offs.total-length is at least one-off-limit then
+        give nil.std.core::Result.Error holding "The Movie queue or one-off library is full."
+    end when
+    value output is render-output with expected, settled
+    when output.is-error with nothing then give output end when
+    value metadata is output.unwrap with nothing
+    value notes is render-notes with settled
+    value created is finished-one-off with expected, metadata, (member-of with settled, "seed"), notes, name
+    when created.is-error with nothing then give created end when
+    value one-off is created.unwrap with nothing
+    when not (approved-one-off with one-off) then give nil.std.core::Result.Error holding "The Movie render record is invalid." end when
+    value next-job is completed-render-job with expected, settled, metadata, notes, name
+    when next-job.is-error with nothing then give next-job end when
+    value with-jobs is complete-queue-job with document, expected, (next-job.unwrap with nothing), no
+    when with-jobs.is-error with nothing then give with-jobs end when
+    value job-id is text-member with expected, "id"
+    variable one-off-items as array of text is [one-off.encoded]
+    repeat for index from 0 to one-offs.total-length
+        value item is (one-offs.get with index).unwrap with nothing
+        when (text-member with item, "id") equals job-id then give nil.std.core::Result.Error holding queue-changed end when
+        append item.encoded to one-off-items
+    end repeat
+    value updated-library is queue-array with one-off-items
+    when updated-library.is-error with nothing then give updated-library end when
+    give object-set-bounded with (with-jobs.unwrap with nothing), "oneOffs", (updated-library.unwrap with nothing), queue-limit
+end paragraph
+
+public prepare-movie-stage-target receives state-root as text, job as `Value` returns Result of Movie-stage-target, text begin paragraph
+    value id is text-member with job, "id"
+    value suffix is nil.std.text::remove_prefix with id, "job-"
+    value production-id is text-member with job, "productionId"
+    value shot-id is text-member with job, "shotId"
+    when not (movie-id with id) or suffix equals "" or suffix equals id or (text-member with job, "state") does not equal "running"
+        or ((production-id does not equal "" or shot-id does not equal "") and
+            (not (movie-id with production-id) or not (movie-id with shot-id))) then
+        give nil.std.core::Result.Error holding "This result does not match a running Movie render."
+    end when
+    value root is movie-root with state-root, yes
+    when root.is-error with nothing then give nil.std.core::Result.Error holding (root.unwrap-error with nothing) end when
+    value relative is when production-id equals "" give ("one-offs/render-" plus suffix)
+        otherwise give ("assets/" plus production-id plus "/" plus id) end when
+    give nil.std.core::Result.Ok holding (build Movie-stage-target with root being (root.unwrap with nothing), relative-stem being relative)
+end paragraph
+
+inspect-render-source receives source as Movie-render-source returns Result of boolean, text begin paragraph
+    value media is source.media
+    value amount is the length of media.bytes
+    when source.target.is-some with nothing then
+        when source.token is at most 0 or source.size is greater than movie-clip-byte-limit or
+            amount is greater than movie-clip-prefix-limit or amount is greater than source.size or not (media-sniff with media.bytes, media.mime) then
+            give nil.std.core::Result.Error holding "The Movie render must be a supported MP4 or WebM clip or a QuickTime clip with an ftyp header, within 512 MiB."
+        end when
+    otherwise when amount is greater than video-limit or not (media-sniff with media.bytes, media.mime) then
+        give nil.std.core::Result.Error holding "The Movie render must be a supported MP4 or WebM clip or a QuickTime clip with an ftyp header, within 32 MiB."
+    end when
+    give nil.std.core::Result.Ok holding yes
+end paragraph
+
+publish-staged-render-source receives root as Movie-location, relative as text, source as Movie-render-source returns Result of boolean, text begin paragraph
+    value target is source.target.unwrap with nothing
+    value expected is target.relative-stem plus (movie-clip-extension with source.media.mime)
+    when root.identity does not equal target.root.identity or root.path does not equal target.root.path or relative does not equal expected then
+        give nil.std.core::Result.Error holding "The private Movie destination changed during rendering."
+    end when
+    value sealed is nil.std.io::seal-rooted-stream-stage with source.token
+    when sealed.is-error with nothing then give nil.std.core::Result.Error holding (sealed.unwrap-error with nothing) end when
+    when (sealed.unwrap with nothing).size-bytes does not equal source.size then
+        give nil.std.core::Result.Error holding "The sealed Movie clip size did not match the complete response."
+    end when
+    give nil.std.io::publish-rooted-file-stage with source.token
+end paragraph
+
+publish-one-off-render receives state-root as text, expected-running-job as `Value`, settled-job as `Value`, source as Movie-render-source
+    returns Result of Movie-queue-snapshot, text begin paragraph
+    value checked is inspect-render-source with source
+    when checked.is-error with nothing then give nil.std.core::Result.Error holding (checked.unwrap-error with nothing) end when
+    value loaded is read-movie-queue with state-root
+    when loaded.is-error with nothing then give loaded end when
+    value snapshot is loaded.unwrap with nothing
+    variable stem as text is ""
+    when source.target.is-some with nothing then
+        set stem to "render-" plus (nil.std.text::remove_prefix with (text-member with expected-running-job, "id"), "job-")
+    otherwise
+        value minted is new-uuid with nothing
+        when minted.is-error with nothing then give nil.std.core::Result.Error holding (minted.unwrap-error with nothing) end when
+        set stem to "render-" plus (minted.unwrap with nothing)
+    end when
+    value name is stem plus (movie-clip-extension with source.media.mime)
+    value document is finished-queue with snapshot.document, expected-running-job, settled-job, name
+    when document.is-error with nothing then give nil.std.core::Result.Error holding (document.unwrap-error with nothing) end when
+    value located is movie-child with snapshot.directory, "movie", yes
+    when located.is-error with nothing then give nil.std.core::Result.Error holding (located.unwrap-error with nothing) end when
+    value root is located.unwrap with nothing
+    when source.target.is-some with nothing then
+        value written is publish-staged-render-source with root, ("one-offs/" plus name), source
+        when written.is-error with nothing then give nil.std.core::Result.Error holding (written.unwrap-error with nothing) end when
+    otherwise
+        value folder is movie-child with root, "one-offs", yes
+        when folder.is-error with nothing then give nil.std.core::Result.Error holding (folder.unwrap-error with nothing) end when
+        value destination is folder.unwrap with nothing
+        value written is nil.std.io::create_verified_rooted_file with destination.path, destination.identity, name, source.media.bytes, no
+        when written.is-error with nothing then give nil.std.core::Result.Error holding "Could not store the private Movie render." end when
+    end when
+    !!! If the queue changed concurrently, the new file remains private and unreferenced.
+    !!! Do not remove an entry by name after losing the queue compare-and-swap.
+    give save-movie-queue with state-root, snapshot, (document.unwrap with nothing)
+end paragraph
+
+public publish-movie-one-off receives state-root as text, expected-running-job as `Value`, settled-job as `Value`, media as Movie-media
+    returns Result of Movie-queue-snapshot, text begin paragraph
+    give publish-one-off-render with state-root, expected-running-job, settled-job,
+        (build Movie-render-source with media being media, target being Option.None, token being 0, size being 0)
+end paragraph
+
+public publish-staged-movie-one-off receives state-root as text, expected-running-job as `Value`, settled-job as `Value`,
+    target as Movie-stage-target, token as number, size as number, head as Movie-media
+    returns Result of Movie-queue-snapshot, text begin paragraph
+    give publish-one-off-render with state-root, expected-running-job, settled-job,
+        (build Movie-render-source with media being head, target being (Option.Some holding target), token being token, size being size)
+end paragraph
+
+read-shot-render-takes receives production as Movie-production, id as text returns Result of Shot-render-takes, text begin paragraph
+    value position is row-position with production.shots, id
+    when position is less than 0 then give nil.std.core::Result.Error holding "This Movie shot no longer exists." end when
+    value source is member-of with (production.shots at position).node, "takes"
+    value items is when ((kind with source).unwrap-or with "") equals "null" give ((new-array with nothing).unwrap with nothing) otherwise give source end when
+    value checked is array-items with items, 0
+    when checked.is-error with nothing then give nil.std.core::Result.Error holding "The saved Movie takes are unreadable." end when
+    give nil.std.core::Result.Ok holding (build Shot-render-takes with position being position, values being items,
+        count being (checked.unwrap with nothing).total-length)
+end paragraph
+
+open-render-destination receives root as Movie-location, production-id as text, shot-id as text, take as `Value` returns Result of Shot-render-destination, text begin paragraph
+    when not (movie-id with production-id) or not (movie-id with shot-id) then
+        give nil.std.core::Result.Error holding "Choose an existing Movie production and shot."
+    end when
+    value located is movie-child with root, "productions", no
+    when located.is-error with nothing then give nil.std.core::Result.Error holding (located.unwrap-error with nothing) end when
+    value directory is located.unwrap with nothing
+    value loaded is open-production with directory, production-id
+    when loaded.is-error with nothing then give nil.std.core::Result.Error holding (loaded.unwrap-error with nothing) end when
+    value production is (loaded.unwrap with nothing).production
+    value checked is read-shot-render-takes with production, shot-id
+    when checked.is-error with nothing then give nil.std.core::Result.Error holding (checked.unwrap-error with nothing) end when
+    value takes is checked.unwrap with nothing
+    value destination is build Shot-render-destination with directory being directory, production-id being production-id,
+        production-created being production.created, shot-id being shot-id,
+        shot-created being (text-member with (production.shots at takes.position).node, "at")
+    when ((kind with take).unwrap-or with "") equals "null" then
+        when takes.count is at least 64 then give nil.std.core::Result.Error holding "This Movie shot has reached its take limit." end when
+    otherwise
+        value checked-take is apply-shot-render with (loaded.unwrap with nothing), destination, take
+        when checked-take.is-error with nothing then give nil.std.core::Result.Error holding (checked-take.unwrap-error with nothing) end when
+    end when
+    give nil.std.core::Result.Ok holding destination
+end paragraph
+
+public validate-movie-render-destination receives state-root as text, production-id as text, shot-id as text
+    returns Result of boolean, text begin paragraph
+    value root is movie-root with state-root, no
+    when root.is-error with nothing then give nil.std.core::Result.Error holding (root.unwrap-error with nothing) end when
+    value admitted is open-render-destination with (root.unwrap with nothing), production-id, shot-id, ((null-value with nothing).unwrap with nothing)
+    when admitted.is-error with nothing then give nil.std.core::Result.Error holding (admitted.unwrap-error with nothing) end when
+    give nil.std.core::Result.Ok holding yes
+end paragraph
+
+finished-shot-take receives job as `Value`, settled as `Value`, output as `Value`, notes as `Value`, id as text, name as text
+    returns Result of `Value`, text begin paragraph
+    value generator is text-member with job, "generatorId"
+    when not (movie-id with generator) then give nil.std.core::Result.Error holding "The Movie render generator is invalid." end when
+    value finished-at is (as-i64 with (member-of with settled, "finishedAt")).unwrap with nothing
+    value stamp is nil.std.datetime::format_utc_iso8601 with finished-at
+    when stamp.is-error with nothing then give nil.std.core::Result.Error holding "The Movie render timestamp is invalid." end when
+    value display is when generator equals "wan-2-2-beholdd" give "Wan 2.2"
+        otherwise when generator equals wan-comfy-generator-id give "Wan 2.2 (ComfyUI)"
+        otherwise when generator equals video-endpoint-generator-id give "Video endpoint" otherwise give generator end when
+    variable parts as array of text is [(json-field with "id", (json-text with id)), (json-field with "path", (json-text with name)),
+        (json-field with "author", ("{" plus (json-field with "kind", (json-text with "generator")) plus "," plus (json-field with "name", (json-text with display)) plus "}")),
+        (json-field with "at", (json-text with (stamp.unwrap with nothing))),
+        (json-field with "generatorId", (json-text with generator))]
+    value prompt is limited-text with (member-of with (member-of with job, "request"), "prompt"), 4000, ""
+    append (json-field with "prompt", (json-text with prompt)) to parts
+    repeat for each key in ["width", "height", "seconds", "audio"]
+        append (json-field with key, (member-of with output, key).encoded) to parts
+    end repeat
+    value seed is member-of with settled, "seed"
+    when ((kind with seed).unwrap-or with "") does not equal "null" then append (json-field with "seed", seed.encoded) to parts end when
+    when notes.encoded does not equal "[]" then append (json-field with "notes", notes.encoded) to parts end when
+    give from-json with ("{" plus (nil.std.text::join with (nil.std.collections::vec_from with parts), ",") plus "}")
+end paragraph
+
+write-shot-clip receives root as Movie-location, production-id as text, name as text, bytes as array of override byte returns Result of boolean, text begin paragraph
+    value assets is movie-child with root, "assets", yes
+    when assets.is-error with nothing then give nil.std.core::Result.Error holding (assets.unwrap-error with nothing) end when
+    value located is movie-child with (assets.unwrap with nothing), production-id, yes
+    when located.is-error with nothing then give nil.std.core::Result.Error holding (located.unwrap-error with nothing) end when
+    value folder is located.unwrap with nothing
+    value written is nil.std.io::create_verified_rooted_file with folder.path, folder.identity, name, bytes, no
+    when written.is-ok with nothing then give written end when
+    !!! An earlier attempt may have created the clip before updating the production.
+    value prior is nil.std.io::read_verified_rooted_snapshot_with_permissions with folder.path, folder.identity, name, video-limit
+    when prior.is-ok with nothing then
+        value snapshot is prior.unwrap with nothing
+        value expected is nil.std.io::sha256_hex with bytes
+        when snapshot.permissions equals 384 and (the length of snapshot.content) equals (the length of bytes) and
+            (expected.unwrap-or with "") equals snapshot.sha256 then give nil.std.core::Result.Ok holding yes end when
+    end when
+    give nil.std.core::Result.Error holding "Could not store the private Movie shot clip without replacing an existing file."
+end paragraph
+
+apply-shot-render receives file as Movie-file, destination as Shot-render-destination, take as `Value` returns Result of boolean, text begin paragraph
+    value production is file.production
+    value checked is read-shot-render-takes with production, destination.shot-id
+    when checked.is-error with nothing then give nil.std.core::Result.Error holding (checked.unwrap-error with nothing) end when
+    value takes is checked.unwrap with nothing
+    value shot is production.shots at takes.position
+    when destination.production-created does not equal production.created or destination.shot-created does not equal (text-member with shot.node, "at") then
+        give nil.std.core::Result.Error holding "The Movie render destination changed."
+    end when
+    value id is text-member with take, "id"
+    value entries is (array-items with takes.values, 64).unwrap with nothing
+    repeat for index from 0 to (entries.length with nothing)
+        value old is (entries.get with index).unwrap with nothing
+        when (text-member with old, "id") equals id then
+            when old.encoded equals take.encoded then give nil.std.core::Result.Ok holding no end when
+            give nil.std.core::Result.Error holding "This Movie shot already has a different take for that render."
+        end when
+    end repeat
+    when takes.count is at least 64 then give nil.std.core::Result.Error holding "This Movie shot has reached its take limit." end when
+    value appended is array-append with takes.values, take
+    when appended.is-error with nothing then give nil.std.core::Result.Error holding "Could not add this Movie take." end when
+    set shot.node to (object-set with shot.node, "takes", (appended.unwrap with nothing)).unwrap with nothing
+    when (text-member with shot.node, "selectedTakeId") equals "" then
+        set shot.node to (object-set with shot.node, "selectedTakeId", ((string-value with id).unwrap with nothing)).unwrap with nothing
+    end when
+    set production.shots at takes.position to shot
+    give nil.std.core::Result.Ok holding yes
+end paragraph
+
+commit-shot-render receives destination as Shot-render-destination, take as `Value` returns Result of boolean, text begin paragraph
+    repeat for retry from 0 to 4
+        value loaded is open-production with destination.directory, destination.production-id
+        when loaded.is-error with nothing then give nil.std.core::Result.Error holding (loaded.unwrap-error with nothing) end when
+        value file is loaded.unwrap with nothing
+        value attached is apply-shot-render with file, destination, take
+        when attached.is-error with nothing or not (attached.unwrap with nothing) then give attached end when
+        when retry equals 3 then stop repeating end when
+        value saved is save-movie-file with destination.directory, destination.production-id, file, (movie-stamp with nothing)
+        when saved.is-ok with nothing then give nil.std.core::Result.Ok holding yes end when
+        evaluate nil.std.threading::sleep-ms with 5
+    end repeat
+    give nil.std.core::Result.Error holding "The Movie production changed before the take could be saved."
+end paragraph
+
+index-shot-render receives state-root as text, expected as `Value`, finished as `Value` returns boolean begin paragraph
+    repeat for retry from 0 to 3
+        value loaded is read-movie-queue with state-root
+        when loaded.is-error with nothing then give no end when
+        value queue is loaded.unwrap with nothing
+        value next is complete-queue-job with queue.document, expected, finished, yes
+        when next.is-error with nothing then give no end when
+        value document is next.unwrap with nothing
+        when document.encoded equals queue.document.encoded then give yes end when
+        when (save-movie-queue with state-root, queue, document).is-ok with nothing then give yes end when
+        evaluate nil.std.threading::sleep-ms with 5
+    end repeat
+    give no
+end paragraph
+
+publish-shot-render receives state-root as text, expected-running-job as `Value`, settled-job as `Value`, source as Movie-render-source
+    returns Result of Movie-shot-publication, text begin paragraph
+    value production-id is text-member with expected-running-job, "productionId"
+    value shot-id is text-member with expected-running-job, "shotId"
+    value job-id is text-member with expected-running-job, "id"
+    value suffix is nil.std.text::remove_prefix with job-id, "job-"
+    value take-id is "take-" plus suffix
+    when not (matching-render with expected-running-job, settled-job) or not (movie-id with production-id) or not (movie-id with shot-id)
+        or suffix equals job-id or suffix equals "" or not (movie-id with take-id) then
+        give nil.std.core::Result.Error holding "This result does not match a running Movie shot render."
+    end when
+    value checked is inspect-render-source with source
+    when checked.is-error with nothing then give nil.std.core::Result.Error holding (checked.unwrap-error with nothing) end when
+    value output is render-output with expected-running-job, settled-job
+    when output.is-error with nothing then give nil.std.core::Result.Error holding (output.unwrap-error with nothing) end when
+    value metadata is output.unwrap with nothing
+    value notes is render-notes with settled-job
+    value file-extension is movie-clip-extension with source.media.mime
+    value name is job-id plus file-extension
+    value completed is completed-render-job with expected-running-job, settled-job, metadata, notes, name
+    when completed.is-error with nothing then give nil.std.core::Result.Error holding (completed.unwrap-error with nothing) end when
+    value finished is completed.unwrap with nothing
+    value loaded is read-movie-queue with state-root
+    when loaded.is-error with nothing then give nil.std.core::Result.Error holding (loaded.unwrap-error with nothing) end when
+    value queue is (loaded.unwrap with nothing).document
+    value next is complete-queue-job with queue, expected-running-job, finished, yes
+    when next.is-error with nothing then give nil.std.core::Result.Error holding (next.unwrap-error with nothing) end when
+    when (next.unwrap with nothing).encoded equals queue.encoded then
+        give nil.std.core::Result.Ok holding (build Movie-shot-publication with output-path being name, queue-synced being yes)
+    end when
+    value root is movie-root with state-root, no
+    when root.is-error with nothing then give nil.std.core::Result.Error holding (root.unwrap-error with nothing) end when
+    value location is root.unwrap with nothing
+    value take is finished-shot-take with expected-running-job, settled-job, metadata, notes, take-id, name
+    when take.is-error with nothing then give nil.std.core::Result.Error holding (take.unwrap-error with nothing) end when
+    value admitted is open-render-destination with location, production-id, shot-id, (take.unwrap with nothing)
+    when admitted.is-error with nothing then give nil.std.core::Result.Error holding (admitted.unwrap-error with nothing) end when
+    value bytes is when source.target.is-some with nothing
+        give (publish-staged-render-source with location, ("assets/" plus production-id plus "/" plus name), source)
+        otherwise give (write-shot-clip with location, production-id, name, source.media.bytes) end when
+    when bytes.is-error with nothing then give nil.std.core::Result.Error holding (bytes.unwrap-error with nothing) end when
+    value published is commit-shot-render with (admitted.unwrap with nothing), (take.unwrap with nothing)
+    when published.is-error with nothing then give nil.std.core::Result.Error holding (published.unwrap-error with nothing) end when
+    !!! The production now owns the take. An independent queue change cannot make it fail.
+    value indexed is index-shot-render with state-root, expected-running-job, finished
+    give nil.std.core::Result.Ok holding (build Movie-shot-publication with output-path being name, queue-synced being indexed)
+end paragraph
+
+public publish-movie-shot-take receives state-root as text, expected-running-job as `Value`, settled-job as `Value`, media as Movie-media
+    returns Result of Movie-shot-publication, text begin paragraph
+    give publish-shot-render with state-root, expected-running-job, settled-job,
+        (build Movie-render-source with media being media, target being Option.None, token being 0, size being 0)
+end paragraph
+
+public publish-staged-movie-shot-take receives state-root as text, expected-running-job as `Value`, settled-job as `Value`,
+    target as Movie-stage-target, token as number, size as number, head as Movie-media
+    returns Result of Movie-shot-publication, text begin paragraph
+    give publish-shot-render with state-root, expected-running-job, settled-job,
+        (build Movie-render-source with media being head, target being (Option.Some holding target), token being token, size being size)
+end paragraph
+
+pin-one-off-removal receives state-root as text, id as text, path as text, retained-paths as array of text returns number begin paragraph
+    when not (((nil.std.text::full-match with generated-one-off-id, id).unwrap-or with Option.None).is-some with nothing) then give 0 end when
+    value stem is "render-" plus (nil.std.text::remove_prefix with id, "job-")
+    value mime is media-type with path
+    when mime equals "" or path does not equal stem plus (movie-clip-extension with mime) then give 0 end when
+    repeat for each retained in retained-paths
+        when retained equals path then give 0 end when
+    end repeat
+    value root is movie-root with state-root, no
+    when root.is-error with nothing then give 0 end when
+    value located is movie-child with (root.unwrap with nothing), "one-offs", no
+    when located.is-error with nothing then give 0 end when
+    value folder is located.unwrap with nothing
+    value token is (nil.std.io::open_rooted_file_removal with folder.path, folder.identity, path, movie-clip-byte-limit).unwrap-or with 0
+    when token equals 0 then give 0 end when
+    value prefix is nil.std.io::read_rooted_file_check with token, 0, movie-clip-prefix-limit
+    when prefix.is-ok with nothing and (media-sniff with (prefix.unwrap with nothing), mime) then give token end when
+    evaluate nil.std.io::close_rooted_file_stage with token, no
+    give 0
+end paragraph
+
+public remove-movie-one-off receives state-root as text, id as text returns Result of Movie-queue-snapshot, text begin paragraph
+    when not (movie-id with id) then give nil.std.core::Result.Error holding video-unavailable end when
+    value loaded is read-movie-queue with state-root
+    when loaded.is-error with nothing then give loaded end when
+    value snapshot is loaded.unwrap with nothing
+    value listed is array-items-bounded with (queue-field with snapshot.document, "oneOffs"), one-off-limit, queue-limit
+    when listed.is-error with nothing then give nil.std.core::Result.Error holding queue-invalid end when
+    value one-offs is listed.unwrap with nothing
+    when one-offs.total-length is greater than one-off-limit then give nil.std.core::Result.Error holding queue-invalid end when
+    variable path as text is ""
+    variable items as array of text is []
+    variable retained-paths as array of text is []
+    repeat for index from 0 to one-offs.total-length
+        value one-off is (one-offs.get with index).unwrap with nothing
+        when (text-member with one-off, "id") equals id then
+            when path does not equal "" or not (approved-one-off with one-off) then give nil.std.core::Result.Error holding video-unavailable end when
+            set path to text-member with one-off, "path"
+        otherwise
+            append one-off.encoded to items
+            append (text-member with one-off, "path") to retained-paths
+        end when
+    end repeat
+    when path equals "" then give nil.std.core::Result.Error holding video-unavailable end when
+    value updated is queue-array with items
+    when updated.is-error with nothing then give nil.std.core::Result.Error holding queue-invalid end when
+    value next is object-set-bounded with snapshot.document, "oneOffs", (updated.unwrap with nothing), queue-limit
+    when next.is-error with nothing then give nil.std.core::Result.Error holding queue-invalid end when
+    value removal is pin-one-off-removal with state-root, id, path, retained-paths
+    value saved is save-movie-queue with state-root, snapshot, (next.unwrap with nothing)
+    !!! Commit the index first so a rejected write or interruption leaves any listed clip playable.
+    when removal is greater than 0 then
+        when saved.is-ok with nothing then
+            evaluate nil.std.io::unlink_rooted_file with removal
+        otherwise
+            evaluate nil.std.io::close_rooted_file_stage with removal, no
+        end when
+    end when
+    give saved
+end paragraph
+
+project-one-off receives node as `Value` returns text begin paragraph
+    variable fields as array of text is []
+    repeat for each key in ["id", "path", "seconds", "width", "height", "generatorId"]
+        value member is member-of with node, key
+        append (json-field with key, member.encoded) to fields
+    end repeat
+    append (json-field with "label", (json-text with (limited-text with (member-of with node, "label"), 80, "Untitled render"))) to fields
+    append (json-field with "prompt", (json-text with (limited-text with (member-of with node, "prompt"), 4000, ""))) to fields
+    append (json-field with "at", (json-text with (text-member with node, "at"))) to fields
+    value seed is member-of with node, "seed"
+    append (json-field with "seed", (when (as-i64 with seed).is-ok with nothing give seed.encoded otherwise give "null" end when)) to fields
+    value audio is (bool-value with (member-of with node, "audio")).unwrap-or with no
+    append (json-field with "audio", (when audio give "true" otherwise give "false" end when)) to fields
+    variable notes as array of text is []
+    value found is array-items with (member-of with node, "notes"), 20
+    when found.is-ok with nothing then
+        value rows is found.unwrap with nothing
+        repeat for index from 0 to (rows.length with nothing)
+            value line is limited-text with ((rows.get with index).unwrap with nothing), 500, ""
+            when line does not equal "" then append (json-text with line) to notes end when
+        end repeat
+    end when
+    value list is "[" plus (nil.std.text::join with (nil.std.collections::vec_from with notes), ",") plus "]"
+    append (json-field with "notes", list) to fields
+    give "{" plus (nil.std.text::join with (nil.std.collections::vec_from with fields), ",") plus "}"
+end paragraph
+
+public movie-one-offs receives state-root as text returns Result of text, text begin paragraph
+    value loaded is library-records with state-root
+    when loaded.is-error with nothing then give nil.std.core::Result.Error holding (loaded.unwrap-error with nothing) end when
+    value decoded is array-items-bounded with (loaded.unwrap with nothing), one-off-limit, queue-limit
+    when decoded.is-error with nothing then give nil.std.core::Result.Error holding queue-invalid end when
+    value rows is decoded.unwrap with nothing
+    variable items as array of text is []
+    repeat for index from 0 to (rows.length with nothing)
+        value node is (rows.get with index).unwrap with nothing
+        when approved-one-off with node then append (project-one-off with node) to items end when
+    end repeat
+    value list is "[" plus (nil.std.text::join with (nil.std.collections::vec_from with items), ",") plus "]"
+    give nil.std.core::Result.Ok holding ("{" plus (json-field with "revision", "0") plus "," plus (json-field with "jobs", "[]") plus "," plus (json-field with "oneOffs", list) plus "}")
+end paragraph
+
+choose-one-off receives state-root as text, id as text returns Result of `Value`, text begin paragraph
+    when not (movie-id with id) then give nil.std.core::Result.Error holding video-unavailable end when
+    value loaded is library-records with state-root
+    when loaded.is-error with nothing then give loaded end when
+    value decoded is array-items-bounded with (loaded.unwrap with nothing), one-off-limit, queue-limit
+    when decoded.is-error with nothing then give nil.std.core::Result.Error holding video-unavailable end when
+    value rows is decoded.unwrap with nothing
+    repeat for index from 0 to (rows.length with nothing)
+        value node is (rows.get with index).unwrap with nothing
+        when (text-member with node, "id") equals id and (approved-one-off with node) then
+            give from-json with (project-one-off with node)
+        end when
+    end repeat
+    give nil.std.core::Result.Error holding video-unavailable
+end paragraph
+
+one-off-media receives root as Movie-location, source as `Value` returns Result of Movie-media, text begin paragraph
+    value located is movie-child with root, "one-offs", no
+    when located.is-error with nothing then give nil.std.core::Result.Error holding video-unavailable end when
+    give read-clip with (located.unwrap with nothing), (text-member with source, "path")
+end paragraph
+
+public read-one-off-video receives state-root as text, id as text returns Result of Movie-media, text begin paragraph
+    value picked is choose-one-off with state-root, id
+    when picked.is-error with nothing then give nil.std.core::Result.Error holding video-unavailable end when
+    value located is movie-root with state-root, no
+    when located.is-error with nothing then give nil.std.core::Result.Error holding video-unavailable end when
+    give one-off-media with (located.unwrap with nothing), (picked.unwrap with nothing)
+end paragraph
+
+locate-movie-reader receives state-root as text, production-id as text, shot-id as text, take-id as text
+    returns Result of Movie-clip, text begin paragraph
+    when production-id does not equal "" or shot-id does not equal "" then
+        give locate-production-clip with state-root, production-id, shot-id, take-id
+    end when
+    value picked is choose-one-off with state-root, take-id
+    when picked.is-error with nothing then give Result.Error holding video-unavailable end when
+    value root is movie-root with state-root, no
+    when root.is-error with nothing then give Result.Error holding video-unavailable end when
+    value folder is movie-child with (root.unwrap with nothing), "one-offs", no
+    when folder.is-error with nothing then give Result.Error holding video-unavailable end when
+    value path is text-member with (picked.unwrap with nothing), "path"
+    give Result.Ok holding (build Movie-clip with folder being (folder.unwrap with nothing), path being path)
+end paragraph
+
+public open-movie-reader receives state-root as text, production-id as text, shot-id as text, take-id as text
+    returns Result of Movie-reader, text begin paragraph
+    value located is locate-movie-reader with state-root, production-id, shot-id, take-id
+    when located.is-error with nothing then give Result.Error holding video-unavailable end when
+    value clip is located.unwrap with nothing
+    value mime is media-type with clip.path
+    when mime equals "" or (the length of clip.path) is greater than 1024 then give Result.Error holding video-unavailable end when
+    value opened is nil.std.io::open_rooted_file_reader with clip.folder.path, clip.folder.identity, clip.path, movie-reader-limit
+    when opened.is-error with nothing then give Result.Error holding video-unavailable end when
+    value token is opened.unwrap with nothing
+    value prefix is nil.std.io::read_rooted_file_check with token, 0, 65536
+    value size is nil.std.io::rooted_file_stage_size with token
+    when prefix.is-ok with nothing and size.is-ok with nothing and (media-sniff with (prefix.unwrap with nothing), mime) then
+        give Result.Ok holding (build Movie-reader with clip being clip, mime being mime, size being (size.unwrap with nothing), token being token)
+    end when
+    evaluate nil.std.io::close_rooted_file_stage with token, no
+    give Result.Error holding video-unavailable
+end paragraph
+
+public movie-reader-current receives reader as Movie-reader, state-root as text, production-id as text, shot-id as text, take-id as text
+    returns boolean begin paragraph
+    value located is locate-movie-reader with state-root, production-id, shot-id, take-id
+    when located.is-error with nothing then give no end when
+    value clip is located.unwrap with nothing
+    when clip.folder.identity does not equal reader.clip.folder.identity or clip.folder.path does not equal reader.clip.folder.path
+        or clip.path does not equal reader.clip.path then give no end when
+    give ((nil.std.io::rooted_file_stage_size with reader.token).unwrap-or with -1) equals reader.size
+end paragraph
+
+make-take receives source as `Value`, id as text, path as text returns Result of `Value`, text begin paragraph
+    value generator-id is text-member with source, "generatorId"
+    value author is "{" plus (json-field with "kind", (json-text with "generator")) plus "," plus (json-field with "name", (json-text with generator-id)) plus "}"
+    variable parts as array of text is [(json-field with "id", (json-text with id)), (json-field with "path", (json-text with path)),
+        (json-field with "author", author)]
+    repeat for each key in ["seconds", "width", "height", "prompt", "generatorId", "at", "notes"]
+        value node is member-of with source, key
+        when ((kind with node).unwrap-or with "") does not equal "null" then append (json-field with key, node.encoded) to parts end when
+    end repeat
+    value audio is (bool-value with (member-of with source, "audio")).unwrap-or with no
+    append (json-field with "audio", (when audio give "true" otherwise give "false" end when)) to parts
+    value seed is member-of with source, "seed"
+    when (numeric-text with seed).is-ok with nothing then append (json-field with "seed", seed.encoded) to parts end when
+    give from-json with ("{" plus (nil.std.text::join with (nil.std.collections::vec_from with parts), ",") plus "}")
+end paragraph
+
+copy-movie-reader receives reader as Movie-reader, location as Movie-location, relative as text returns Result of boolean, text begin paragraph
+    value stage is nil.std.io::open-rooted-stream-stage with location.path, location.identity, relative, reader.size
+    when stage.is-error with nothing then give nil.std.core::Result.Error holding "Could not copy this clip into the private production." end when
+    value destination is stage.unwrap with nothing
+    variable offset as number is 0
+    repeat while offset is less than reader.size
+        value next is nil.std.io::copy-rooted-file-check with reader.token, destination, offset, 1048576
+        when next.is-error with nothing or (next.unwrap with nothing) is at most offset then
+            evaluate nil.std.io::close-rooted-file-stage with destination, yes
+            give nil.std.core::Result.Error holding "The Movie clip changed or its private copy could not be written."
+        end when
+        set offset to next.unwrap with nothing
+    end repeat
+    value size is nil.std.io::rooted-file-stage-size with reader.token
+    when (size.unwrap-or with -1) does not equal reader.size then
+        evaluate nil.std.io::close-rooted-file-stage with destination, yes
+        give nil.std.core::Result.Error holding "The Movie clip changed while being copied."
+    end when
+    value sealed is nil.std.io::seal-rooted-stream-stage with destination
+    when sealed.is-error with nothing or (sealed.unwrap with nothing).size-bytes does not equal reader.size then
+        evaluate nil.std.io::close-rooted-file-stage with destination, yes
+        give nil.std.core::Result.Error holding "Could not finish the private Movie clip copy."
+    end when
+    value written is nil.std.io::publish-rooted-file-stage with destination
+    when written.is-error with nothing then
+        evaluate nil.std.io::close-rooted-file-stage with destination, yes
+        give nil.std.core::Result.Error holding "Could not publish the private Movie clip copy."
+    end when
+    give written
+end paragraph
+
+public adopt-one-off-video receives state-root as text, production-id as text, id as text returns Result of text, text begin paragraph
+    when not (movie-id with production-id) then give nil.std.core::Result.Error holding "Choose an existing Movie production." end when
+    value picked is choose-one-off with state-root, id
+    when picked.is-error with nothing then give nil.std.core::Result.Error holding video-unavailable end when
+    value source is picked.unwrap with nothing
+    value located is movie-root with state-root, no
+    when located.is-error with nothing then give nil.std.core::Result.Error holding video-unavailable end when
+    value root is located.unwrap with nothing
+    value productions is movie-child with root, "productions", no
+    when productions.is-error with nothing then give nil.std.core::Result.Error holding (productions.unwrap-error with nothing) end when
+    value directory is productions.unwrap with nothing
+    value opened is open-production with directory, production-id
+    when opened.is-error with nothing then give nil.std.core::Result.Error holding (opened.unwrap-error with nothing) end when
+    value file is opened.unwrap with nothing
+    value minted is new-uuid with nothing
+    when minted.is-error with nothing then give minted end when
+    value uuid is minted.unwrap with nothing
+    value mime is media-type with (text-member with source, "path")
+    value suffix is movie-clip-extension with mime
+    value name is "import-" plus uuid plus suffix
+    value take-id is "take-" plus uuid
+    value shot-id is "shot-" plus uuid
+    value stamped is movie-stamp with nothing
+    value take is make-take with source, take-id, name
+    when take.is-error with nothing then give nil.std.core::Result.Error holding "This clip has invalid saved metadata." end when
+    value updated is adopt-movie-shot with file.production, shot-id, (take.unwrap with nothing), source, stamped
+    when updated.is-error with nothing then give nil.std.core::Result.Error holding (updated.unwrap-error with nothing) end when
+
+    value content is open-movie-reader with state-root, "", "", id
+    when content.is-error with nothing then give nil.std.core::Result.Error holding video-unavailable end when
+    value reader is content.unwrap with nothing
+    value checked is choose-one-off with state-root, id
+    when checked.is-error with nothing or (checked.unwrap with nothing).encoded does not equal source.encoded or reader.mime does not equal mime then
+        evaluate nil.std.io::close-rooted-file-stage with reader.token, no
+        give nil.std.core::Result.Error holding video-unavailable
+    end when
+    value copied is copy-movie-reader with reader, root, ("assets/" plus production-id plus "/" plus name)
+    evaluate nil.std.io::close-rooted-file-stage with reader.token, no
+    when copied.is-error with nothing then give nil.std.core::Result.Error holding (copied.unwrap-error with nothing) end when
+    !!! If the production changed concurrently, the private clip stays unreferenced.
+    give save-movie-file with directory, production-id, file, stamped
+end paragraph

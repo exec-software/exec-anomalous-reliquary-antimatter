@@ -1,0 +1,422 @@
+book antimatter.orchestration_profiles
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.io
+read nil.std.text
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read read-bounded-state, store-state, state-bytes from antimatter.state
+
+constant maximum-profile-bytes as number is 65536
+constant maximum-roles as number is 32
+constant maximum-entries as number is 128
+constant generated-header as text is "# Antimatter orchestration profile"
+constant profile-id-pattern is (nil.std.text::compile-pattern with "[a-z0-9][a-z0-9-]{0,63}").unwrap with nothing
+
+constant starter-profiles as text is begin text
+    [
+      {
+        "id": "two-box", "mode": "distributed", "name": "Two boxes",
+        "description": "Nemotron Super and the omni model on the primary source, coder on the second — both GPUs working at once.",
+        "roles": {
+          "default": "nvidia-nemotron-3-super-120b-a12b-q8_0", "security": "nvidia-nemotron-3-super-120b-a12b-q8_0",
+          "code": "qwen3-coder-30b", "audio": "qwen3-omni-30b", "image": "qwen3-omni-30b"
+        }
+      },
+      {
+        "id": "one-box", "mode": "local", "name": "Single box",
+        "description": "Everything on this machine — DeepSeek V4 Flash on the GPU, Omni in system RAM.",
+        "roles": {
+          "default": "deepseek-v4-flash-0731-ud-q2_k_xl", "security": "deepseek-v4-flash-0731-ud-q2_k_xl",
+          "code": "deepseek-v4-flash-0731-ud-q2_k_xl", "audio": "qwen3-omni-30b", "image": "qwen3-omni-30b"
+        }
+      },
+      {
+        "id": "coder-next-straight", "mode": "local", "name": "Coder Next - full window",
+        "description": "Qwen3-Coder-Next 80B holding all 262,144 tokens in one sequence, Omni still seeing and hearing.",
+        "roles": {
+          "default": {"provider": "local-qwen3-coder-next-80b", "model": "qwen3-coder-next-80b", "workload": "full-window"},
+          "security": {"provider": "local-qwen3-coder-next-80b", "model": "qwen3-coder-next-80b", "workload": "full-window"},
+          "code": {"provider": "local-qwen3-coder-next-80b", "model": "qwen3-coder-next-80b", "workload": "full-window"},
+          "audio": "qwen3-omni-30b", "image": "qwen3-omni-30b"
+        }
+      },
+      {
+        "id": "coder-next-pool", "mode": "local", "name": "Coder Next - subagent pool",
+        "description": "Qwen3-Coder-Next 80B across six 65,536-token slots so subagents run in parallel, Omni seeing and hearing.",
+        "roles": {
+          "default": {"provider": "local-qwen3-coder-next-80b", "model": "qwen3-coder-next-80b", "workload": "fan-out"},
+          "security": {"provider": "local-qwen3-coder-next-80b", "model": "qwen3-coder-next-80b", "workload": "fan-out"},
+          "code": {"provider": "local-qwen3-coder-next-80b", "model": "qwen3-coder-next-80b", "workload": "fan-out"},
+          "audio": "qwen3-omni-30b", "image": "qwen3-omni-30b"
+        }
+      }
+    ]
+end text
+
+Profile-directory begin record
+    field path as text
+    field identity as text
+end record
+
+Profile-file begin record
+    field filename as text
+    field source as text
+    field revision as text
+    field document as `Value`
+    field json as text
+end record
+
+profile-text receives document as `Value`, key as text returns text begin paragraph
+    give nil.std.text::trim with ((text-value with (member-of with document, key)).unwrap-or with "")
+end paragraph
+
+valid-id receives id as text returns boolean begin paragraph
+    when (the length of id) is greater than 64 then give no end when
+    give ((nil.std.text::full-match with profile-id-pattern, id).unwrap-or with Option.None).is-some with nothing
+end paragraph
+
+valid-mode receives mode as text returns boolean begin paragraph
+    give mode equals "local" or mode equals "distributed" or mode equals "provider"
+end paragraph
+
+nullable-text receives content as text returns text begin paragraph
+    give when content equals "" give "null" otherwise give (json-text with content) end when
+end paragraph
+
+valid-text receives content as text, limit as number returns boolean begin paragraph
+    when (the length of content) is greater than limit then give no end when
+    repeat for index from 0 to (the length of content)
+        value octet is nil.std.text::byte_at with content, index
+        when octet is less than 32 or octet equals 127 then give no end when
+    end repeat
+    give yes
+end paragraph
+
+normalize-roles receives input as `Value`, strict as boolean returns Result of text, text begin paragraph
+    value count is (nil.std.nildata::size with input).unwrap-or with 0
+    when (shape-of with input) does not equal "object" or count is less than 1 or count is greater than maximum-roles then
+        give Result.Error holding "Use a profile with 1 to 32 role assignments."
+    end when
+    variable encoded as text is ""
+    variable has-default as boolean is no
+    repeat for index from 0 to count
+        value key is ((object-key with input, index).unwrap with nothing).unwrap with nothing
+        value binding is member-of with input, key
+        value short-form is (shape-of with binding) equals "text"
+        value model is when short-form give (nil.std.text::trim with ((text-value with binding).unwrap-or with "")) otherwise give (profile-text with binding, "model") end when
+        value provider is profile-text with binding, "provider"
+        variable workload as text is profile-text with binding, "workload"
+        when workload does not equal "" and not (valid-id with workload) then
+            when strict then give Result.Error holding "A role has an invalid workload ID." end when
+            set workload to ""
+        end when
+        when not (valid-id with key) or model equals "" or not (valid-text with model, 512) or not (valid-text with provider, 256) then
+            when strict then give Result.Error holding "Each role needs a valid name and a model." end when
+            continue repeating
+        end when
+        when key equals "default" then set has-default to yes end when
+        when encoded does not equal "" then set encoded to encoded plus "," end when
+        set encoded to encoded plus (json-field with key, ("{" plus (json-field with "provider", (nullable-text with provider))
+            plus "," plus (json-field with "model", (json-text with model))
+            plus "," plus (json-field with "workload", (nullable-text with workload)) plus "}"))
+    end repeat
+    when not has-default then give Result.Error holding "A profile needs a default role with a model." end when
+    give Result.Ok holding ("{" plus encoded plus "}")
+end paragraph
+
+locate-profiles receives state-root as text, create as boolean returns Result of Profile-directory, text begin paragraph
+    value inspected is nil.std.io::inspect_rooted_directory with state-root
+    when inspected.is-error with nothing then give Result.Error holding "The Antimatter profile directory is unavailable." end when
+    value root is inspected.unwrap with nothing
+    value present is nil.std.io::probe_verified_rooted_path with root.path, root.identity, "profiles"
+    when present.is-error with nothing then give Result.Error holding "The orchestration profiles directory must be private." end when
+    value path is root.path plus "/profiles"
+    when (present.unwrap with nothing) equals "missing" then
+        when not create then give Result.Ok holding (build Profile-directory with path being path, identity being "") end when
+        value made is nil.std.io::create_private_directory with path
+        when made.is-error with nothing then give Result.Error holding (made.unwrap-error with nothing) end when
+        value synced is nil.std.io::sync_directory with root.path
+        when synced.is-error with nothing then give Result.Error holding (synced.unwrap-error with nothing) end when
+    end when
+    when not ((nil.std.io::is_private_directory with path).unwrap-or with no) then
+        give Result.Error holding "The orchestration profiles directory must be private."
+    end when
+    value opened is nil.std.io::inspect_rooted_directory with path
+    when opened.is-error with nothing then give Result.Error holding "The orchestration profiles directory is unavailable." end when
+    give Result.Ok holding (build Profile-directory with path being path, identity being (opened.unwrap with nothing).identity)
+end paragraph
+
+parse-profile receives directory as Profile-directory, filename as text, id as text, source as text, revision as text returns Result of Profile-file, text begin paragraph
+    value parsed is from-yaml with source
+    when parsed.is-error with nothing then give Result.Error holding "The profile is not valid YAML." end when
+    value raw is parsed.unwrap with nothing
+    value declared is profile-text with raw, "id"
+    when declared does not equal "" and declared does not equal id then
+        give Result.Error holding "The profile ID must match its filename."
+    end when
+    value roles is normalize-roles with (member-of with raw, "roles"), no
+    when roles.is-error with nothing then give Result.Error holding (roles.unwrap-error with nothing) end when
+    value proposed-name is profile-text with raw, "name"
+    value name is when proposed-name equals "" give id otherwise give proposed-name end when
+    value description is profile-text with raw, "description"
+    value declared-mode is nil.std.text::to_lower with (profile-text with raw, "mode")
+    value mode is when declared-mode equals "single" give "local" otherwise give declared-mode end when
+    value editable-slots is nil.std.text::starts_with with source, (generated-header plus newline)
+    value encoded is "{" plus (json-field with "id", (json-text with id)) plus "," plus (json-field with "name", (json-text with name))
+        plus "," plus (json-field with "description", (json-text with description))
+        plus "," plus (json-field with "roles", (roles.unwrap with nothing))
+        plus "," plus (json-field with "path", (json-text with (directory.path plus "/" plus filename)))
+        plus "," plus (json-field with "builtin", "false")
+        plus "," plus (json-field with "editableSlots", (when editable-slots give "true" otherwise give "false" end when))
+        plus "," plus (json-field with "revision", (json-text with revision))
+        plus (when valid-mode with mode give ("," plus (json-field with "mode", (json-text with mode))) otherwise give "" end when) plus "}"
+    give Result.Ok holding (build Profile-file with filename being filename, source being source, revision being revision,
+        document being raw, json being encoded)
+end paragraph
+
+profile-filename receives directory as Profile-directory, id as text returns Result of text, text begin paragraph
+    when not (valid-id with id) then give Result.Error holding "Use lowercase letters, numbers and hyphens for the profile ID." end when
+    when directory.identity equals "" then give Result.Ok holding "" end when
+    value long-name is id plus ".yaml"
+    value short-name is id plus ".yml"
+    value long-entry is nil.std.io::probe_verified_rooted_path with directory.path, directory.identity, long-name
+    value short-entry is nil.std.io::probe_verified_rooted_path with directory.path, directory.identity, short-name
+    when long-entry.is-error with nothing or short-entry.is-error with nothing then give Result.Error holding "The profile path is unavailable." end when
+    value long-kind is long-entry.unwrap with nothing
+    value short-kind is short-entry.unwrap with nothing
+    when long-kind does not equal "missing" and short-kind does not equal "missing" then
+        give Result.Error holding "Two files use this profile ID."
+    end when
+    when long-kind equals "file" then give Result.Ok holding long-name end when
+    when short-kind equals "file" then give Result.Ok holding short-name end when
+    when long-kind does not equal "missing" or short-kind does not equal "missing" then
+        give Result.Error holding "The profile path must be a regular file."
+    end when
+    give Result.Ok holding ""
+end paragraph
+
+load-profile receives directory as Profile-directory, filename as text, id as text returns Result of Profile-file, text begin paragraph
+    when not ((nil.std.io::is_private_regular_file with (directory.path plus "/" plus filename)).unwrap-or with no) then
+        give Result.Error holding "An orchestration profile must be a private regular file."
+    end when
+    value current is nil.std.io::read_verified_rooted_snapshot_with_permissions with directory.path, directory.identity, filename, maximum-profile-bytes
+    when current.is-error with nothing then give Result.Error holding "The profile could not be read." end when
+    value snapshot is current.unwrap with nothing
+    when snapshot.permissions does not equal 384 and snapshot.permissions does not equal 256 then
+        give Result.Error holding "An orchestration profile must be a private regular file."
+    end when
+    give parse-profile with directory, filename, id, (nil.std.text::from_bytes with snapshot.content), snapshot.sha256
+end paragraph
+
+catalog receives directory as Profile-directory returns Result of text, text begin paragraph
+    when directory.identity equals "" then give Result.Ok holding "[]" end when
+    value listed is nil.std.io::list_verified_rooted_directory with directory.path, directory.identity, "", maximum-entries
+    when listed.is-error with nothing then give Result.Error holding "Could not list the orchestration profiles directory." end when
+    variable encoded as text is ""
+    repeat for each entry in (listed.unwrap with nothing)
+        when entry.kind does not equal "file" then continue repeating end when
+        value suffix is when nil.std.text::ends_with with entry.name, ".yaml" give ".yaml" otherwise give ".yml" end when
+        when not (nil.std.text::ends_with with entry.name, suffix) then continue repeating end when
+        value id is nil.std.text::remove_suffix with entry.name, suffix
+        value unique is profile-filename with directory, id
+        when unique.is-error with nothing or (unique.unwrap with nothing) does not equal entry.name then continue repeating end when
+        value loaded is load-profile with directory, entry.name, id
+        when loaded.is-error with nothing then continue repeating end when
+        when encoded does not equal "" then set encoded to encoded plus "," end when
+        set encoded to encoded plus (loaded.unwrap with nothing).json
+    end repeat
+    give Result.Ok holding ("[" plus encoded plus "]")
+end paragraph
+
+current-selection receives directory as Profile-directory returns text begin paragraph
+    when directory.identity equals "" then give "" end when
+    value marker is read-bounded-state with directory.path, ".selected", "", 128
+    value id is nil.std.text::trim with (marker.unwrap-or with "")
+    when id equals "" then give "" end when
+    value candidate is profile-filename with directory, id
+    when candidate.is-error with nothing or (candidate.unwrap with nothing) equals "" then give "" end when
+    when not ((load-profile with directory, (candidate.unwrap with nothing), id).is-ok with nothing) then give "" end when
+    give id
+end paragraph
+
+generated-profile receives id as text, name as text, description as text, mode as text, roles as text returns text begin paragraph
+    give generated-header plus newline plus "id: " plus (json-text with id) plus newline
+        plus "name: " plus (json-text with name) plus newline plus "description: " plus (json-text with description) plus newline
+        plus (when mode equals "" give "" otherwise give ("mode: " plus (json-text with mode) plus newline) end when)
+        plus "roles: " plus roles plus newline
+end paragraph
+
+replace-profile receives directory as Profile-directory, active as Profile-file, id as text, next as text returns Result of text, text begin paragraph
+    value checked is parse-profile with directory, active.filename, id, next, ""
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    value published is nil.std.io::replace_verified_rooted_snapshot with directory.path, directory.identity, active.filename, active.revision,
+        (state-bytes with next), maximum-profile-bytes
+    when published.is-error with nothing then give Result.Error holding "The profile changed or could not be saved. Refresh before editing." end when
+    value loaded is load-profile with directory, active.filename, id
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    give Result.Ok holding (loaded.unwrap with nothing).json
+end paragraph
+
+save-profile receives directory as Profile-directory, input as `Value` returns Result of text, text begin paragraph
+    value id is profile-text with input, "id"
+    value filename is profile-filename with directory, id
+    when filename.is-error with nothing then give filename end when
+    value name is profile-text with input, "name"
+    value description is profile-text with input, "description"
+    value mode is profile-text with input, "mode"
+    when name equals "" or not (valid-text with name, 800) or not (valid-text with description, 2000) then
+        give Result.Error holding "Enter a profile name and a shorter single-line description."
+    end when
+    when mode does not equal "" and not (valid-mode with mode) then give Result.Error holding "Choose a profile category." end when
+    value roles is normalize-roles with (member-of with input, "roles"), yes
+    when roles.is-error with nothing then give roles end when
+    value next is generated-profile with id, name, description, mode, (roles.unwrap with nothing)
+    value revision is profile-text with input, "revision"
+    value existing is filename.unwrap with nothing
+    when existing does not equal "" then
+        when revision equals "" then give Result.Error holding "A profile already uses this ID." end when
+        value loaded is load-profile with directory, existing, id
+        when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+        value active is loaded.unwrap with nothing
+        when active.revision does not equal revision then give Result.Error holding "The profile changed. Refresh before editing." end when
+        when not (nil.std.text::starts_with with active.source, (generated-header plus newline)) then
+            give Result.Error holding "Edit this hand-written profile's role assignments in its YAML file."
+        end when
+        give replace-profile with directory, active, id, next
+    end when
+    when revision does not equal "" then give Result.Error holding "The profile no longer exists." end when
+    value target is id plus ".yaml"
+    value checked is parse-profile with directory, target, id, next, ""
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    value created is nil.std.io::create_verified_rooted_file with directory.path, directory.identity, target, (state-bytes with next), no
+    when created.is-error with nothing then give Result.Error holding "Could not create this orchestration profile." end when
+    value loaded is load-profile with directory, target, id
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    give Result.Ok holding (loaded.unwrap with nothing).json
+end paragraph
+
+seed-profiles receives directory as Profile-directory returns Result of boolean, text begin paragraph
+    value marker is read-bounded-state with directory.path, ".seeded", "", 4096
+    when marker.is-error with nothing then give Result.Error holding (marker.unwrap-error with nothing) end when
+    value previous is nil.std.text::split with (marker.unwrap with nothing), newline
+    value starters is (array-items with ((from-json with starter-profiles).unwrap with nothing), 4).unwrap with nothing
+    variable seeded as text is ""
+    variable changed as boolean is no
+    repeat for index from 0 to (starters.length with nothing)
+        value input is (starters.get with index).unwrap with nothing
+        value id is profile-text with input, "id"
+        set seeded to seeded plus id plus newline
+        variable already-seeded as boolean is no
+        repeat for period from 0 to (previous.length with nothing)
+            when (nil.std.text::trim with ((previous.get with period).unwrap with nothing)) equals id then
+                set already-seeded to yes
+            end when
+        end repeat
+        when already-seeded then continue repeating end when
+        set changed to yes
+        value existing is profile-filename with directory, id
+        when existing.is-error with nothing or (existing.unwrap with nothing) does not equal "" then continue repeating end when
+        value saved is save-profile with directory, input
+        when saved.is-error with nothing then give Result.Error holding (saved.unwrap-error with nothing) end when
+    end repeat
+    when not changed then give Result.Ok holding yes end when
+    give store-state with directory.path, ".seeded", seeded
+end paragraph
+
+edit-scalar receives directory as Profile-directory, active as Profile-file, id as text, key as text, field-value as text returns Result of text, text begin paragraph
+    value scalar is json-text with field-value
+    value lines is nil.std.text::split with active.source, newline
+    variable next as text is ""
+    variable changed as boolean is no
+    repeat for index from 0 to (lines.length with nothing)
+        value line is (lines.get with index).unwrap with nothing
+        when index is greater than 0 then set next to next plus newline end when
+        when nil.std.text::starts_with with line, (key plus ":") then
+            set next to next plus key plus ": " plus scalar
+            when nil.std.text::ends_with with line, (nil.std.text::from_byte with 13) then
+                set next to next plus (nil.std.text::from_byte with 13)
+            end when
+            set changed to yes
+        otherwise
+            set next to next plus line
+        end when
+    end repeat
+    when not changed then
+        value insert-at is when nil.std.text::starts_with with active.source, (generated-header plus newline) give ((the length of generated-header) plus 1) otherwise give 0 end when
+        set next to (nil.std.text::substring with active.source, 0, insert-at) plus key plus ": " plus scalar plus newline
+            plus (nil.std.text::substring with active.source, insert-at, ((the length of active.source) minus insert-at))
+    end when
+    value candidate is from-yaml with next
+    when candidate.is-error with nothing then
+        give Result.Error holding "Edit this profile field directly in its YAML file."
+    end when
+    value before is object-remove with active.document, key
+    value parsed is candidate.unwrap with nothing
+    value after is object-remove with parsed, key
+    when before.is-error with nothing or after.is-error with nothing or
+        (profile-text with parsed, key) does not equal field-value or
+        (before.unwrap with nothing).encoded does not equal (after.unwrap with nothing).encoded then
+        give Result.Error holding "Edit this profile field directly in its YAML file."
+    end when
+    give replace-profile with directory, active, id, next
+end paragraph
+
+public orchestration-profiles receives state-root as text, action as text, id as text, input as `Value` returns Result of text, text begin paragraph
+    value location is locate-profiles with state-root, ((action equals "select" and id does not equal "") or action equals "save" or action equals "list")
+    when location.is-error with nothing then give Result.Error holding (location.unwrap-error with nothing) end when
+    value directory is location.unwrap with nothing
+    when action equals "location" then give Result.Ok holding (json-text with directory.path) end when
+    when action equals "list" then
+        value seeded is seed-profiles with directory
+        when seeded.is-error with nothing then give Result.Error holding (seeded.unwrap-error with nothing) end when
+        value profiles is catalog with directory
+        when profiles.is-error with nothing then give profiles end when
+        give Result.Ok holding ("{" plus (json-field with "profiles", (profiles.unwrap with nothing))
+            plus "," plus (json-field with "selectedId", (nullable-text with (current-selection with directory))) plus "}")
+    end when
+    when action equals "save" then give save-profile with directory, input end when
+    when action equals "select" and id equals "" then
+        when directory.identity equals "" then give Result.Ok holding "null" end when
+        value cleared is store-state with directory.path, ".selected", ""
+        when cleared.is-error with nothing then give Result.Error holding (cleared.unwrap-error with nothing) end when
+        give Result.Ok holding "null"
+    end when
+    value candidate is profile-filename with directory, id
+    when candidate.is-error with nothing then give candidate end when
+    value filename is candidate.unwrap with nothing
+    when filename equals "" then
+        when action equals "remove" then give catalog with directory end when
+        when action equals "rename" or action equals "setMode" then give Result.Ok holding "null" end when
+        give Result.Error holding "The profile no longer exists."
+    end when
+    value checked is load-profile with directory, filename, id
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    value active is checked.unwrap with nothing
+    when action equals "select" then
+        value selected is store-state with directory.path, ".selected", (id plus newline)
+        when selected.is-error with nothing then give Result.Error holding (selected.unwrap-error with nothing) end when
+        give Result.Ok holding (json-text with id)
+    end when
+    when action equals "rename" then
+        value next is nil.std.text::trim with ((text-value with input).unwrap-or with "")
+        when next equals "" or not (valid-text with next, 800) then give Result.Error holding "Enter a single-line profile name." end when
+        give edit-scalar with directory, active, id, "name", next
+    end when
+    when action equals "setMode" then
+        value mode is (text-value with input).unwrap-or with ""
+        when (shape-of with input) does not equal "null" and not (valid-mode with mode) then give Result.Error holding "Choose a profile category." end when
+        give edit-scalar with directory, active, id, "mode", mode
+    end when
+    when action equals "remove" then
+        when (current-selection with directory) equals id then
+            value cleared is store-state with directory.path, ".selected", ""
+            when cleared.is-error with nothing then give Result.Error holding (cleared.unwrap-error with nothing) end when
+        end when
+        value removed is nil.std.io::remove_verified_rooted_entry with directory.path, directory.identity, filename
+        when removed.is-error with nothing then give Result.Error holding "Could not remove this orchestration profile." end when
+        give catalog with directory
+    end when
+    give Result.Error holding "This orchestration profile operation is unavailable."
+end paragraph

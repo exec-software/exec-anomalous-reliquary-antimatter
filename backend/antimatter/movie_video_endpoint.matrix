@@ -1,0 +1,300 @@
+book antimatter.movie_video_endpoint
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.collections
+read nil.std.datetime
+read nil.std.math
+read nil.std.text
+read everything from nilweb.http.headers
+read make-streaming-response-decoder from nilweb.http.response_framing
+read encode-component from nilweb.http.uri
+read Local-exchange, open-exchange, poll-exchange, close-exchange from antimatter.local_exchange
+read Provider-target from antimatter.local_provider
+read member-of from antimatter.preferences
+read json-field from antimatter.projects
+
+public constant video-endpoint-max-bytes as number is 536870912
+constant json-limit as number is 1048576
+constant poll-delay as number is 1500
+constant request-timeout as number is 15000
+constant render-timeout as number is 1800000
+constant segment-pattern is (nil.std.text::compile-pattern with "[A-Za-z0-9._~-]+").unwrap with nothing
+
+public Video-endpoint-order begin record
+    field model as text
+    field prompt as text
+    field width as number
+    field height as number
+    field seconds as number
+end record
+
+public Video-endpoint-job begin record
+    field target as Provider-target
+    field trust-file as text
+    field exchange as Option of Local-exchange
+    field json-parts as array of text
+    field maximum-bytes as number
+    field deadline as number
+    field poll-at as number
+    field stage as text
+    field phase as text
+    field progress as text
+    field remote-id as text
+    field terminal as text
+    field problem as text
+    field content-type as text
+    field declared-bytes as Option of number
+    field received as number
+end record
+
+valid-base-path receives path as text returns boolean begin paragraph
+    when path equals "" then give yes end when
+    when (nil.std.text::length with path) is greater than 1024 or not (nil.std.text::starts_with with path, "/") then give no end when
+    value segments is nil.std.text::split with (nil.std.text::remove_prefix with path, "/"), "/"
+    repeat for index from 0 to (segments.length with nothing)
+        value segment is (segments.get with index).unwrap with nothing
+        when segment equals "." or segment equals ".." or
+            ((nil.std.text::full_match with segment-pattern, segment).unwrap-or with Option.None).is-none with nothing then give no end when
+    end repeat
+    give yes
+end paragraph
+
+address-matches receives target as Provider-target returns boolean begin paragraph
+    when target.port is less than 1 or target.port is greater than 65535 or not (valid-base-path with target.base-path) then give no end when
+    when target.protocol does not equal "openai-chat" and target.protocol does not equal "openai-responses" then give no end when
+    value port is ":" plus (target.port becomes text)
+    when not target.secure then
+        give target.scheme equals "http" and target.host equals "127.0.0.1" and target.credential equals "" and
+            target.base-url equals ("http://127.0.0.1" plus port plus target.base-path)
+    end when
+    value authority is "https://" plus target.host
+    value suffix is when target.port equals 443 give "" otherwise give port end when
+    give target.scheme equals "https" and target.host does not equal "" and target.base-url equals (authority plus suffix plus target.base-path)
+end paragraph
+
+video-body receives order as Video-endpoint-order returns Result of text, text begin paragraph
+    when (nil.std.text::trim with order.prompt) equals "" or (nil.std.text::prefix_utf16 with order.prompt, 4000) does not equal order.prompt
+        or (nil.std.text::prefix_utf16 with order.model, 256) does not equal order.model or order.seconds is less than 1 or order.seconds is greater than 120
+        or order.width is less than 1 or order.height is less than 1 or order.width is greater than 4096 or order.height is greater than 4096 then
+        give Result.Error holding "The video endpoint render settings are invalid."
+    end when
+    value prompt is string-value with order.prompt
+    value model is string-value with order.model
+    when prompt.is-error with nothing or model.is-error with nothing then
+        give Result.Error holding "The video endpoint render text is invalid."
+    end when
+    value seconds is (string-value with (order.seconds becomes text)).unwrap with nothing
+    value dimensions is (string-value with ((order.width becomes text) plus "x" plus (order.height becomes text))).unwrap with nothing
+    value optional-model is when order.model equals "" give "" otherwise
+        give ("," plus (json-field with "model", (model.unwrap with nothing).encoded)) end when
+    give Result.Ok holding ("{" plus (json-field with "prompt", (prompt.unwrap with nothing).encoded)
+        plus "," plus (json-field with "seconds", seconds.encoded) plus "," plus (json-field with "size", dimensions.encoded) plus optional-model plus "}")
+end paragraph
+
+open-video-step receives job as Video-endpoint-job, stage as text, method as text, suffix as text, body as text, present as number
+    returns boolean begin paragraph
+    value media is stage equals "content"
+    value accept is when media give "video/mp4, video/webm, video/quicktime, application/octet-stream" otherwise give "application/json" end when
+    variable headers is add-field with (no-headers with nothing), "Accept", accept
+    when method equals "POST" then set headers to add-field with headers, "Content-Type", "application/json" end when
+    value left is job.deadline minus present
+    value timeout is when media or left is less than request-timeout give left otherwise give request-timeout end when
+    value maximum is when media give job.maximum-bytes otherwise give json-limit end when
+    value opened is open-exchange with job.target, method, suffix, headers, body, job.trust-file, timeout, maximum
+    when opened.is-error with nothing then give no end when
+    set job.stage to stage
+    value exchange is opened.unwrap with nothing
+    when media then set exchange.decoder to make-streaming-response-decoder with maximum end when
+    set job.exchange to Option.Some holding exchange
+    set job.json-parts to []
+    give yes
+end paragraph
+
+public begin-video-endpoint receives target as Provider-target, order as Video-endpoint-order, trust-file as text, maximum-bytes as number
+    returns Result of Video-endpoint-job, text begin paragraph
+    when not (address-matches with target) then
+        give Result.Error holding "Choose a validated HTTPS video endpoint or unauthenticated HTTP on 127.0.0.1."
+    end when
+    when maximum-bytes is less than 1 or maximum-bytes is greater than video-endpoint-max-bytes then
+        give Result.Error holding "The video endpoint media limit must be between 1 byte and 512 MiB."
+    end when
+    value body is video-body with order
+    when body.is-error with nothing then give Result.Error holding (body.unwrap-error with nothing) end when
+    !!! Keep the submitted origin and its credential together across the polls.
+    value captured is build Provider-target with scheme being target.scheme, secure being target.secure, host being target.host, port being target.port,
+        base-path being target.base-path, base-url being target.base-url, protocol being target.protocol, provider-id being target.provider-id,
+        source-snapshot being "", workload-choice being "", credential being target.credential, credential-revision being target.credential-revision, credential-ref being ""
+    value present is nil.std.datetime::monotonic_milliseconds with nothing
+    value job is build Video-endpoint-job with target being captured, trust-file being trust-file, exchange being Option.None, json-parts being [],
+        maximum-bytes being maximum-bytes, deadline being (present plus render-timeout), poll-at being 0, stage being "",
+        phase being "submitting", progress being "-1", remote-id being "", terminal being "", problem being "", content-type being "",
+        declared-bytes being Option.None, received being 0
+    when not (open-video-step with job, "submitting", "POST", "/videos", (body.unwrap with nothing), present) then
+        give Result.Error holding "Could not start a render at the configured video endpoint."
+    end when
+    give Result.Ok holding job
+end paragraph
+
+settle-video-endpoint receives job as Video-endpoint-job, terminal as text, problem as text returns nothing begin paragraph
+    when job.exchange.is-some with nothing then evaluate close-exchange with (job.exchange.unwrap with nothing) end when
+    set job.exchange to Option.None
+    set job.target.credential to ""
+    set job.json-parts to []
+    set job.stage to "finished"
+    set job.phase to terminal
+    set job.terminal to terminal
+    set job.problem to problem
+end paragraph
+
+public cancel-video-endpoint receives job as Video-endpoint-job returns nothing begin paragraph
+    when job.terminal equals "" then evaluate settle-video-endpoint with job, "cancelled", "" end when
+end paragraph
+
+valid-job-id receives id as text returns boolean begin paragraph
+    when id equals "" or id equals "." or id equals ".." or (nil.std.text::prefix_utf16 with id, 256) does not equal id then give no end when
+    repeat for offset from 0 to (nil.std.text::length with id)
+        value byte-value is nil.std.text::byte_at with id, offset
+        when byte-value is less than 32 or byte-value equals 37 or byte-value equals 47 or byte-value equals 92 or byte-value equals 127 then give no end when
+    end repeat
+    give yes
+end paragraph
+
+note-progress receives job as Video-endpoint-job, document as `Value` returns nothing begin paragraph
+    value raw is numeric-text with (member-of with document, "progress")
+    when raw.is-error with nothing then give nothing end when
+    value parsed is Convert.try_to_f64 with (raw.unwrap with nothing)
+    when parsed.is-error with nothing then give nothing end when
+    value amount is parsed.unwrap with nothing
+    when not (nil.std.math::is-finite with amount) then give nothing end when
+    set job.progress to when amount is less than 0.0 give "0" otherwise when amount is greater than 100.0 give "100" otherwise give (raw.unwrap with nothing) end when
+end paragraph
+
+receive-video-status receives job as Video-endpoint-job, body as text, present as number returns nothing begin paragraph
+    value parsed is from-json with body
+    when parsed.is-error with nothing then
+        evaluate settle-video-endpoint with job, "failed", "The video endpoint returned invalid status JSON."
+        give nothing
+    end when
+    value document is parsed.unwrap with nothing
+    when not (nil.std.text::starts_with with document.encoded, "{") then
+        evaluate settle-video-endpoint with job, "failed", "The video endpoint returned invalid status JSON."
+        give nothing
+    end when
+    value identity is member-of with document, "id"
+    value id is (text-value with identity).unwrap-or with ""
+    when job.stage equals "submitting" then
+        when not (valid-job-id with id) then
+            evaluate settle-video-endpoint with job, "failed", "The video endpoint returned an invalid render ID."
+            give nothing
+        end when
+        set job.remote-id to id
+    end when
+    when ((kind with identity).unwrap-or with "") does not equal "null" and id does not equal job.remote-id then
+        evaluate settle-video-endpoint with job, "failed", "The video endpoint returned a different render ID."
+        give nothing
+    end when
+    evaluate note-progress with job, document
+    value state is (text-value with (member-of with document, "status")).unwrap-or with "queued"
+    when state equals "completed" then
+        value path is "/videos/" plus (encode-component with job.remote-id) plus "/content"
+        when not (open-video-step with job, "content", "GET", path, "", present) then
+            evaluate settle-video-endpoint with job, "failed", "Could not download the finished video from the endpoint."
+            give nothing
+        end when
+        set job.phase to "downloading"
+        set job.progress to "100"
+        give nothing
+    end when
+    when state equals "failed" or state equals "cancelled" then
+        evaluate settle-video-endpoint with job, "failed", ("The video endpoint reported the render " plus state plus ".")
+        give nothing
+    end when
+    set job.stage to "waiting"
+    set job.phase to when state equals "queued" give "queued" otherwise give "rendering" end when
+    set job.poll-at to present plus poll-delay
+end paragraph
+
+media-head-valid receives job as Video-endpoint-job, fields as array of header-field returns boolean begin paragraph
+    value types is field-values with fields, "Content-Type"
+    when (the length of types) does not equal 1 then give no end when
+    value raw is types at 0
+    value cut is nil.std.text::index_of with raw, ";"
+    value media is nil.std.text::to_lower with (nil.std.text::trim with
+        (when cut is at least 0 give (nil.std.text::substring with raw, 0, cut) otherwise give raw end when))
+    when media does not equal "video/mp4" and media does not equal "video/webm" and media does not equal "video/quicktime"
+        and media does not equal "application/octet-stream" then give no end when
+    value encodings is field-values with fields, "Content-Encoding"
+    when (the length of encodings) is greater than 1 then give no end when
+    when (the length of encodings) equals 1 and (nil.std.text::to_lower with (nil.std.text::trim with (encodings at 0))) does not equal "identity" then
+        give no
+    end when
+    set job.content-type to when media equals "application/octet-stream" give "video/mp4" otherwise give media end when
+    value lengths is field-values with fields, "Content-Length"
+    when (the length of lengths) equals 1 then
+        value count is Convert.try_to_i64 with (nil.std.text::trim with (lengths at 0))
+        when count.is-ok with nothing then set job.declared-bytes to Option.Some holding (count.unwrap with nothing) end when
+    end when
+    give yes
+end paragraph
+
+!!! Consume a returned content fragment before checking terminal. The last
+!!! nonempty fragment and terminal "done" may arrive in the same advance.
+public advance-video-endpoint receives job as Video-endpoint-job returns text begin paragraph
+    when job.terminal does not equal "" then give "" end when
+    value present is nil.std.datetime::monotonic_milliseconds with nothing
+    when present is at least job.deadline then
+        evaluate settle-video-endpoint with job, "failed", "The video endpoint did not finish the render in time."
+        give ""
+    end when
+    when job.stage equals "waiting" then
+        when present is at least job.poll-at then
+            value path is "/videos/" plus (encode-component with job.remote-id)
+            when not (open-video-step with job, "polling", "GET", path, "", present) then
+                evaluate settle-video-endpoint with job, "failed", "Could not check the render at the video endpoint."
+            end when
+        end when
+        give ""
+    end when
+    when job.exchange.is-none with nothing then
+        evaluate settle-video-endpoint with job, "failed", "The video endpoint connection ended early."
+        give ""
+    end when
+    value response is poll-exchange with (job.exchange.unwrap with nothing)
+    value media is job.stage equals "content"
+    when response.is-error with nothing then
+        value failure is when media give "Could not download a complete video within the chosen size limit."
+            otherwise give "The video endpoint status request failed or exceeded 1 MiB." end when
+        evaluate settle-video-endpoint with job, "failed", failure
+        give ""
+    end when
+    value batch is response.unwrap with nothing
+    when batch.head-ready and (batch.status is less than 200 or batch.status is greater than 299 or (media and batch.status does not equal 200)) then
+        evaluate settle-video-endpoint with job, "failed", ("The video endpoint returned HTTP " plus (batch.status becomes text) plus ".")
+        give ""
+    end when
+    when media then
+        when batch.head-ready and not (media-head-valid with job, batch.fields) then
+            evaluate settle-video-endpoint with job, "failed", "The endpoint returned a non-video response for its saved clip."
+            give ""
+        end when
+        set job.received to job.received plus (nil.std.text::length with batch.body)
+        when batch.complete then
+            set job.exchange to Option.None
+            when job.received equals 0 then
+                evaluate settle-video-endpoint with job, "failed", "The video endpoint returned an empty file."
+                give ""
+            end when
+            evaluate settle-video-endpoint with job, "done", ""
+        end when
+        give batch.body
+    end when
+    when batch.body does not equal "" then append batch.body to job.json-parts end when
+    when batch.complete then
+        value contents is nil.std.text::join with (nil.std.collections::vec_from with job.json-parts), ""
+        set job.exchange to Option.None
+        set job.json-parts to []
+        evaluate receive-video-status with job, contents, present
+    end when
+    give ""
+end paragraph

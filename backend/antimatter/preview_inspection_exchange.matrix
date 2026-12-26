@@ -1,0 +1,76 @@
+book antimatter.preview_inspection_exchange
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read nil.std.io
+read nil.std.text
+read Preview-lease, preview-lease-current, preview-lease-address,
+    preview-observation-signal, write-preview-observation-signal, preview-capture-lost from antimatter.preview_capture_exchange
+read member-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read preview-inspection-limit, render-preview-inspection from antimatter.preview_inspection_report
+
+constant report-limit as number is 68000
+
+report-file receives lease as Preview-lease returns text begin paragraph
+    give "preview-inspection-" plus lease.receipt plus ".json"
+end paragraph
+
+public retire-preview-inspection-report receives lease as Preview-lease returns nothing begin paragraph
+    value filename is report-file with lease
+    value snapshot is nil.std.io::read-versioned-rooted-snapshot with lease.exchange.path, lease.exchange.identity, filename, report-limit
+    when snapshot.is-error with nothing then give nothing end when
+    value stored-version is snapshot.unwrap with nothing
+    evaluate nil.std.io::unlink-versioned-owned-rooted-file with lease.exchange.path, lease.exchange.identity, filename,
+        stored-version.sha256, stored-version.revision, report-limit
+end paragraph
+
+public stop-preview-inspection receives lease as Preview-lease returns nothing begin paragraph
+    evaluate write-preview-observation-signal with lease, "release"
+    evaluate retire-preview-inspection-report with lease
+end paragraph
+
+public publish-preview-inspection-report receives lease as Preview-lease, status as text, report as text returns boolean begin paragraph
+    value stamp is nil.std.datetime::monotonic-milliseconds with nothing
+    when lease.action does not equal "inspect" or not (preview-lease-current with lease, stamp)
+        or (preview-observation-signal with lease) equals "release"
+        or (the length of report) is greater than preview-inspection-limit then give no end when
+    value filename is report-file with lease
+    value document is "{" plus (json-field with "receipt", (json-text with lease.receipt))
+        plus "," plus (json-field with "generation", (json-text with lease.generation))
+        plus "," plus (json-field with status, report) plus "}"
+    value prepared is nil.std.io::capture-owned-rooted-missing-revision with lease.exchange.path, lease.exchange.identity, filename
+    when prepared.is-error with nothing then give no end when
+    value published is nil.std.io::create-versioned-owned-rooted-file with lease.exchange.path, lease.exchange.identity,
+        filename, (prepared.unwrap with nothing), (nil.std.text::to-bytes with document), report-limit
+    when published.is-error with nothing then give no end when
+    when not (preview-lease-current with lease, (nil.std.datetime::monotonic-milliseconds with nothing))
+        or (preview-observation-signal with lease) equals "release" then
+        evaluate retire-preview-inspection-report with lease
+        give no
+    end when
+    give yes
+end paragraph
+
+public poll-preview-inspection-report receives lease as Preview-lease returns Option of Result of text, text begin paragraph
+    value stamp is nil.std.datetime::monotonic-milliseconds with nothing
+    when not (preview-lease-current with lease, stamp) then give Option.Some holding (Result.Error holding preview-capture-lost) end when
+    value snapshot is nil.std.io::read-verified-rooted-snapshot-with-permissions with lease.exchange.path, lease.exchange.identity,
+        (report-file with lease), report-limit
+    when snapshot.is-error with nothing then give Option.None end when
+    value stored is snapshot.unwrap with nothing
+    when stored.permissions does not equal 384 then give Option.Some holding (Result.Error holding "The Preview reply is unavailable.") end when
+    value parsed is from-json-bounded with (nil.std.text::from-bytes with stored.content), report-limit
+    when parsed.is-error with nothing then give Option.Some holding (Result.Error holding "The Preview reply is invalid.") end when
+    value report is parsed.unwrap with nothing
+    value receipt is (text-value with (member-of with report, "receipt")).unwrap-or with ""
+    value generation is (text-value with (member-of with report, "generation")).unwrap-or with ""
+    when receipt does not equal lease.receipt or generation does not equal lease.generation
+        or not (preview-lease-current with lease, (nil.std.datetime::monotonic-milliseconds with nothing)) then
+        give Option.Some holding (Result.Error holding preview-capture-lost)
+    end when
+    value failure is (text-value with (member-of with report, "error")).unwrap-or with ""
+    when failure does not equal "" then give Option.Some holding (Result.Error holding failure) end when
+    give Option.Some holding (render-preview-inspection with (member-of with report, "observation"), (preview-lease-address with lease))
+end paragraph

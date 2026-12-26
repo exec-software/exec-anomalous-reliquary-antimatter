@@ -1,0 +1,183 @@
+book antimatter.hag_unit_start
+
+read everything from nil.std.core
+read nil.std.io
+read nil.std.net.dbus
+read nil.std.net.socket
+read nil.std.text
+read Hag-config-handoff, review-hag-handoff-launch from antimatter.hag_config_handoff
+read Hag-render-receipt from antimatter.hag_preview
+read Hag-user-manager-receipt from antimatter.hag_session
+read Hag-manager-call, begin-hag-manager-call, advance-hag-manager-call, close-hag-manager-call, fail-hag-manager-call from antimatter.hag_manager_call
+read Hag-reviewed-worker, review-hag-worker from antimatter.hag_transient
+read valid-hag-unit-name from antimatter.hag_unit_query
+read encode-hag-start-call from antimatter.hag_worker_properties
+read Hag-preexec-receipt, parse-hag-preexec-receipt, hag-attestation-marker, hag-worker-memory-max, hag-worker-memory-high,
+    hag-worker-tasks-max, hag-worker-cpu-percent from antimatter.hag_worker_containment
+
+constant admission-changed as text is "The reviewed HAG worker, configuration or render device changed before dispatch."
+constant invalid-attestation as text is "The HAG worker did not supply one valid attestation for the delegated unit."
+constant manager-rejected as text is "The verified HAG user manager rejected creation of the transient unit."
+constant admission-held as text is "The HAG config handoff is already reserved for a manager request."
+constant admission-cancelled as text is "The HAG transient request was cancelled."
+constant job-path as text is "/org/freedesktop/systemd1/job/"
+constant job-pattern is (nil.std.text::compile-pattern with "[1-9][0-9]{0,9}").unwrap with nothing
+
+!!! A queued job and a shape-checked worker receipt are creation evidence.
+!!! They do not establish an owned process or confer permission for Chat.
+public Hag-unit-start-receipt begin record
+    field job as text
+    field attestation as Hag-preexec-receipt
+end record
+
+public Hag-unit-start begin record
+    field call as Hag-manager-call
+    field handoff as Hag-config-handoff
+    field render as Hag-render-receipt
+    field worker as Hag-reviewed-worker
+    field manager as Hag-user-manager-receipt
+    field unit as text
+    field expected-group as text
+    field queued-job as number
+    field tail as text
+    field bytes as number
+    field dispatched as boolean
+    field closed as boolean
+    field attestation as Option of Hag-preexec-receipt
+    field outcome as Option of Result of Hag-unit-start-receipt, text
+end record
+
+review-worker receives handoff as Hag-config-handoff, pinned as Hag-render-receipt, live as Hag-render-receipt, unit as text, present as number
+    returns Result of Hag-reviewed-worker, text begin paragraph
+    when pinned.path does not equal live.path or pinned.identity equals "" or pinned.identity does not equal live.identity then
+        give Result.Error holding admission-changed
+    end when
+    value admitted is review-hag-handoff-launch with handoff, live.path, present
+    when admitted.is-error with nothing then give Result.Error holding (admitted.unwrap-error with nothing) end when
+    give review-hag-worker with (admitted.unwrap with nothing), unit
+end paragraph
+
+public hag-manager-group-current receives handoff as Hag-config-handoff, manager as Hag-user-manager-receipt returns boolean begin paragraph
+    value cgroups is handoff.qualification.cgroups
+    value prefix is cgroups.path plus "/"
+    when not (nil.std.text::starts-with with manager.app-group.path, prefix) then give no end when
+    value relative is nil.std.text::remove-prefix with manager.app-group.path, prefix
+    value sampled is nil.std.io::inspect-verified-rooted-directory with cgroups.path, cgroups.identity, relative
+    give sampled.is-ok with nothing and (sampled.unwrap with nothing).identity equals manager.app-group.identity
+end paragraph
+
+!!! A native caller must supply the live render observation and held manager
+!!! receipt. This lane is deliberately separate from the production bridge.
+public begin-hag-unit-start receives handoff as Hag-config-handoff, pinned as Hag-render-receipt, live as Hag-render-receipt,
+    manager as Hag-user-manager-receipt, unit as text, present as number returns Result of Hag-unit-start, text begin paragraph
+    when handoff.manager-held then give Result.Error holding admission-held end when
+    when not (valid-hag-unit-name with unit) or not (hag-manager-group-current with handoff, manager) then
+        give Result.Error holding admission-changed
+    end when
+    value inspected is review-worker with handoff, pinned, live, unit, present
+    when inspected.is-error with nothing then give Result.Error holding (inspected.unwrap-error with nothing) end when
+    value worker is inspected.unwrap with nothing
+    value qualified is handoff.qualification
+    value free is nil.std.net::ipv4-loopback-port-available with qualified.port
+    when free.is-error with nothing or not (free.unwrap with nothing) then give Result.Error holding "The HAG loopback port is unavailable." end when
+    value request is encode-hag-start-call with unit, worker.command, qualified.runtime-seconds,
+        hag-worker-memory-max, hag-worker-memory-high, hag-worker-tasks-max, hag-worker-cpu-percent
+    when request.is-error with nothing then give Result.Error holding (request.unwrap-error with nothing) end when
+    value call is begin-hag-manager-call with manager, (request.unwrap with nothing), yes, present, 25000
+    when call.is-error with nothing then give Result.Error holding (call.unwrap-error with nothing) end when
+    set handoff.manager-held to yes
+    value group is (nil.std.text::remove-prefix with manager.app-group.path, qualified.cgroups.path) plus "/" plus unit
+    give Result.Ok holding (build Hag-unit-start with call being (call.unwrap with nothing), handoff being handoff, render being pinned,
+        worker being worker, manager being manager, unit being unit, expected-group being group, queued-job being 0, tail being "", bytes being 0,
+        dispatched being no, closed being no, attestation being Option.None, outcome being Option.None)
+end paragraph
+
+!!! This only releases the local handles. A sent request still needs verified
+!!! manager retirement before its config, checkpoint or capacity is released.
+public close-hag-unit-start-transports receives start as Hag-unit-start returns nothing begin paragraph
+    when start.closed then give nothing end when
+    set start.closed to yes
+    evaluate close-hag-manager-call with start.call
+    when start.call.pipe is greater than 0 then
+        evaluate nil.std.net::close-output-pipe with start.call.pipe
+        set start.call.pipe to 0
+    end when
+    when not start.dispatched then set start.handoff.manager-held to no end when
+end paragraph
+
+reject-start receives start as Hag-unit-start, reason as text returns nothing begin paragraph
+    when not start.dispatched then evaluate close-hag-unit-start-transports with start end when
+    set start.outcome to Option.Some holding (Result.Error holding reason)
+end paragraph
+
+!!! Before an owner is published, keep detecting additional attestation lines
+!!! even after the manager acknowledges the start job.
+public read-hag-start-output receives start as Hag-unit-start returns Result of boolean, text begin paragraph
+    value taken is nil.std.net::receive-output-pipe with start.call.pipe, 4096
+    when taken.is-error with nothing or ((taken.unwrap with nothing) equals 0 and start.attestation.is-none with nothing) then
+        give Result.Error holding invalid-attestation
+    end when
+    when (taken.unwrap with nothing) is at most 0 then give Result.Ok holding ((taken.unwrap with nothing) equals 0) end when
+    set start.bytes to start.bytes plus (taken.unwrap with nothing)
+    value chunk is nil.std.net::received with nothing
+    when chunk.is-error with nothing or start.bytes is greater than 16384 then
+        give Result.Error holding invalid-attestation
+    end when
+    value lines is nil.std.text::split with (start.tail plus (chunk.unwrap with nothing)), newline
+    value last is (lines.length with nothing) minus 1
+    set start.tail to (lines.get with last).unwrap-or with ""
+    when (the length of start.tail) is greater than 2048 then give Result.Error holding invalid-attestation end when
+    repeat for index from 0 to last
+        value line is (lines.get with index).unwrap with nothing
+        when not (nil.std.text::starts-with with line, hag-attestation-marker) then continue repeating end when
+        value parsed is parse-hag-preexec-receipt with line, start.unit
+        when parsed.is-none with nothing or start.attestation.is-some with nothing
+            or (parsed.unwrap with nothing).group does not equal start.expected-group then
+            give Result.Error holding invalid-attestation
+        end when
+        set start.attestation to parsed
+    end repeat
+    give Result.Ok holding no
+end paragraph
+
+public advance-hag-unit-start receives start as Hag-unit-start, live as Hag-render-receipt, present as number returns nothing begin paragraph
+    when start.closed or start.outcome.is-some with nothing then give nothing end when
+    when start.handoff.stopping and not start.dispatched then evaluate reject-start with start, admission-cancelled give nothing end when
+    when start.call.phase equals "send-request" and not start.call.delivered then
+        value current is review-worker with start.handoff, start.render, live, start.unit, present
+        when current.is-error with nothing or (current.unwrap with nothing).binary-revision does not equal start.worker.binary-revision
+            or not (hag-manager-group-current with start.handoff, start.manager) then
+            evaluate fail-hag-manager-call with start.call, admission-changed
+        end when
+    end when
+    evaluate advance-hag-manager-call with start.call, present
+    when start.call.delivered then set start.dispatched to yes end when
+    when start.call.outcome.is-none with nothing then give nothing end when
+    value acknowledged is start.call.outcome.unwrap with nothing
+    when acknowledged.is-error with nothing then evaluate reject-start with start, (acknowledged.unwrap-error with nothing) give nothing end when
+    value decoded is dbus-path-from-reply with (acknowledged.unwrap with nothing)
+    when decoded.is-error with nothing then evaluate reject-start with start, (decoded.unwrap-error with nothing) give nothing end when
+    value receipt is decoded.unwrap with nothing
+    value id is hag-job-id with receipt.path
+    when receipt.error-name does not equal "" or id is less than 1 then
+        evaluate reject-start with start, manager-rejected
+        give nothing
+    end when
+    set start.queued-job to id
+    when start.handoff.stopping then evaluate reject-start with start, admission-cancelled give nothing end when
+    value output is read-hag-start-output with start
+    when output.is-error with nothing then evaluate reject-start with start, (output.unwrap-error with nothing) give nothing end when
+    when start.attestation.is-none with nothing then
+        when present is at least start.call.deadline then evaluate reject-start with start, invalid-attestation end when
+        give nothing
+    end when
+    set start.outcome to Option.Some holding (Result.Ok holding (build Hag-unit-start-receipt with job being receipt.path,
+        attestation being (start.attestation.unwrap with nothing)))
+end paragraph
+
+public hag-job-id receives path as text returns number begin paragraph
+    value id is nil.std.text::remove-prefix with path, job-path
+    when id equals path or ((nil.std.text::full-match with job-pattern, id).unwrap-or with Option.None).is-none with nothing then give 0 end when
+    value parsed is (Convert.try-to-i64 with id).unwrap-or with 0
+    give when parsed is at most 4294967295 give parsed otherwise give 0 end when
+end paragraph

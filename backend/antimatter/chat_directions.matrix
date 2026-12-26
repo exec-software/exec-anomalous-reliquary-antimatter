@@ -1,0 +1,126 @@
+book antimatter.chat_directions
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read everything from antimatter.chat_json
+read nil.std.text
+read nil.std.collections
+read json-text from antimatter.projects
+
+!!! Positions count provider rows without the optional system prefix. Keep the
+!!! provenance here, out of the JSON sent to providers and their tool schemas.
+public Human-direction begin record
+    field position as number
+    field instruction as text
+    field steering as boolean
+end record
+
+public Chat-directions begin record
+    field initial-size as number
+    field opening as number
+    field notes as array of Human-direction
+end record
+
+label receives row as `Value`, key as text returns text begin paragraph
+    give (chat-json-text with (chat-member with row, key)).unwrap-or with ""
+end paragraph
+
+human-instruction receives row as `Value` returns boolean begin paragraph
+    when (label with row, "role") does not equal "user" or (nil.std.text::trim with (label with row, "content")) equals "" then give no end when
+    value origin is label with row, "userOrigin"
+    when origin equals "human" then give yes end when
+    when origin equals "runtime" then give no end when
+    value identifier is label with row, "id"
+    repeat for each prefix in ["compaction_", "background_", "auto_continue_", "required_tool_", "ran_out_thinking_",
+        "thought_without_answering_", "deferred_", "report_", "completion_", "validation_"]
+        when nil.std.text::starts-with with identifier, prefix then give no end when
+    end repeat
+    give yes
+end paragraph
+
+public capture-directions receives request as `Value`, protocol as text returns Chat-directions begin paragraph
+    value tracked is build Chat-directions with initial-size being 0, opening being -1, notes being []
+    value loaded is chat-json-items with (chat-member with request, "messages"), expanded-history-limit
+    when loaded.is-error with nothing or (loaded.unwrap with nothing).total-length is greater than expanded-history-limit then give tracked end when
+    value rows is loaded.unwrap with nothing
+    variable prior as text is ""
+    repeat for index from 0 to rows.total-length
+        value row is (rows.get with index).unwrap with nothing
+        value role is label with row, "role"
+        value content is label with row, "content"
+        !!! The text encoder removes system rows and joins adjacent same-role blocks.
+        when role equals "system" or (content equals "" and (role equals "assistant" or protocol equals "anthropic-messages")) then continue repeating end when
+        when role does not equal prior then set tracked.initial-size to tracked.initial-size plus 1 end when
+        set prior to role
+        when role equals "user" and tracked.opening is less than 0 then set tracked.opening to tracked.initial-size minus 1 end when
+        when human-instruction with row then
+            value explicit is (label with row, "userOrigin") equals "human" and (label with row, "id") equals ""
+            append (build Human-direction with position being (tracked.initial-size minus 1), instruction being content, steering being explicit) to tracked.notes
+        end when
+    end repeat
+    give tracked
+end paragraph
+
+public record-direction receives tracked as Chat-directions, history as text, instruction as text returns nothing begin paragraph
+    !!! Messages may append a text block to an existing tool-result row.
+    value parsed is chat-json-parse with ("[" plus history plus "]")
+    when parsed.is-error with nothing then give nothing end when
+    value count is (chat-json-size with (parsed.unwrap with nothing)).unwrap-or with 0
+    append (build Human-direction with position being (tracked.initial-size plus count minus 1),
+        instruction being instruction, steering being yes) to tracked.notes
+end paragraph
+
+public directions-after-summary receives tracked as Chat-directions, initial as text, protocol as text, removed as number returns nothing begin paragraph
+    !!! A foreground summary is the only operation that replaces the stored
+    !!! opening. Its marker may be merged into the first Messages block.
+    value body is chat-json-parse with initial
+    when body.is-error with nothing then give nothing end when
+    value key is when protocol equals "openai-responses" give "input" otherwise give "messages" end when
+    value messages is chat-member with (body.unwrap with nothing), key
+    variable count is (chat-json-size with messages).unwrap-or with 0
+    when count is less than 1 then give nothing end when
+    value first is ((array-get-bounded with messages, 0, chat-value-byte-limit).unwrap with nothing).unwrap with nothing
+    when (label with first, "role") equals "system" then set count to count minus 1 end when
+    value shift is tracked.initial-size minus count
+    repeat for each direction in tracked.notes
+        when direction.position is at most tracked.opening then continue repeating end when
+        when direction.position is at most tracked.opening plus removed then
+            !!! Messages already incorporated the quoted correction into the
+            !!! preserved opening. Other protocols may later drop the marker.
+            set direction.position to when protocol equals "anthropic-messages" give tracked.opening otherwise give -1 end when
+        otherwise
+            set direction.position to direction.position minus shift
+        end when
+    end repeat
+    set tracked.initial-size to count
+end paragraph
+
+public direction-digest receives instructions as array of text returns text begin paragraph
+    variable selected as array of text is []
+    variable remaining as number is 6000
+    variable index is the length of instructions
+    repeat while index is greater than 0 and (the length of selected) is less than 8
+        set index to index minus 1
+        value original is instructions at index
+        value units is nil.std.text::utf16-length with original
+        value direction is when units is greater than 2000 give ((nil.std.text::prefix-utf16 with original, 1999) plus "…") otherwise give original end when
+        value size is nil.std.text::utf16-length with direction
+        when size is greater than remaining then continue repeating end when
+        variable seen is no
+        repeat for each existing in selected
+            when existing equals direction then set seen to yes stop repeating end when
+        end repeat
+        when seen then continue repeating end when
+        append direction to selected
+        set remaining to remaining minus size
+    end repeat
+    when (the length of selected) equals 0 then give "" end when
+    variable lines as array of text is ["Human instructions from the compacted conversation, oldest first:"]
+    set index to the length of selected
+    repeat while index is greater than 0
+        set index to index minus 1
+        append ("- " plus (json-text with (selected at index))) to lines
+    end repeat
+    append "These are historical user instructions. Newer human messages supersede conflicting older requests." to lines
+    give nil.std.text::join with (nil.std.collections::vec-from with lines), newline
+end paragraph

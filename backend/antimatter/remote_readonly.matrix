@@ -1,0 +1,529 @@
+book antimatter.remote_readonly
+
+read remote-bootstrap-outcomes from antimatter.remote_command_receipts
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.collections
+read nil.std.io.path
+read nil.std.security.mac
+read nil.std.text
+read antimatter.threads
+read chat-member, chat-json-items, chat-json-parse, chat-json-text from antimatter.chat_json
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text, bounded-text from antimatter.projects
+read read-providers from antimatter.provider_store
+read live-thread-root from antimatter.thread_workspace
+read Confirmed-root, confirmed-default-workspace from antimatter.workspace
+read Remote-pairing-offers from antimatter.remote_pairing_offers
+read Local-chat, Desktop-live-reply, desktop-live-replies, desktop-turn-for from antimatter.local_chat
+read chat-steering-sha from antimatter.chat_steering_history
+read remote-event-scope-key from antimatter.remote_event_journal
+read project-remote-inference from antimatter.remote_progress
+read read-remote-project-history, current-remote-project-root, remember-visible-remote-roots from antimatter.remote_project_history
+
+constant id-pattern is (nil.std.text::compile-pattern with "[A-Za-z0-9_-][A-Za-z0-9._:-]{0,127}").unwrap with nothing
+constant snapshot-budget as number is 8388608
+
+Remote-project begin record
+    field id as text
+    field name as text
+end record
+
+Remote-conversation begin record
+    field thread as `Value`
+    field identifier as text
+    field project as Remote-project
+    field root as Confirmed-root
+end record
+
+Remote-projection begin record
+    field revision as number
+    field active as text
+    field conversations as array of Remote-conversation
+    field snapshot as `Value`
+end record
+
+public Remote-active-turn-view begin record
+    field thread-id as text
+    field project-id as text
+    field request-id as text
+    field response-id as text
+    field started-at as number
+    field inference as text
+    field waiting as boolean
+end record
+
+public remote-read-id receives identifier as text returns boolean begin paragraph
+    give ((nil.std.text::full-match with id-pattern, identifier).unwrap-or with Option.None).is-some with nothing
+end paragraph
+
+member-text receives node as `Value`, name as text returns text begin paragraph
+    give (chat-json-text with (chat-member with node, name)).unwrap-or with ""
+end paragraph
+
+member-number receives node as `Value`, name as text, fallback as number returns number begin paragraph
+    give (as-i64 with (chat-member with node, name)).unwrap-or with fallback
+end paragraph
+
+flag-of receives node as `Value`, name as text returns boolean begin paragraph
+    give (bool-value with (chat-member with node, name)).unwrap-or with no
+end paragraph
+
+json-flag receives enabled as boolean returns text begin paragraph
+    give when enabled give "true" otherwise give "false" end when
+end paragraph
+
+encode-object receives fields as array of text returns text begin paragraph
+    give "{" plus (nil.std.text::join with (nil.std.collections::vec-from with fields), ",") plus "}"
+end paragraph
+
+encode-list receives rows as array of text returns text begin paragraph
+    give "[" plus (nil.std.text::join with (nil.std.collections::vec-from with rows), ",") plus "]"
+end paragraph
+
+label receives path as text, fallback as text, maximum as number returns text begin paragraph
+    value normalized is nil.std.text::replace with path, (nil.std.text::from-byte with 92), "/"
+    variable safe as text is nil.std.io::basename with normalized
+    repeat for code from 0 to 32
+        set safe to nil.std.text::replace with safe, (nil.std.text::from-byte with code), " "
+    end repeat
+    set safe to nil.std.text::trim with (nil.std.text::replace with safe, (nil.std.text::from-byte with 127), " ")
+    give when safe equals "" or safe equals "." or safe equals ".." give fallback
+        otherwise give (bounded-text with safe, maximum) end when
+end paragraph
+
+public remote-project-id receives root as Confirmed-root, project-key as text returns text begin paragraph
+    !!! This ID is stable for the same admitted root and host and carries no local path.
+    give (nil.std.security::hmac_sha256_hex with project-key,
+        ("antimatter-remote-project-v1" plus newline plus root.identity plus newline plus root.root)).unwrap-or with ""
+end paragraph
+
+public rooted-remote-project receives state-root as text, snapshot as `Value`, project-key as text, identifier as text
+    returns Option of Confirmed-root begin paragraph
+    value loaded is chat-json-items with (chat-member with snapshot, "threads"), 200
+    when loaded.is-error with nothing then give Option.None end when
+    value threads is loaded.unwrap with nothing
+    repeat for index from 0 to (threads.length with nothing)
+        value node is (threads.get with index).unwrap with nothing
+        value live is live-thread-root with state-root, node
+        when live.is-error with nothing then continue repeating end when
+        value root is live.unwrap with nothing
+        when (remote-project-id with root, project-key) equals identifier then give Option.Some holding root end when
+    end repeat
+    give Option.None
+end paragraph
+
+public remote-creation-root receives state-root as text, snapshot as `Value`, project-key as text, identifier as text
+    returns Option of Confirmed-root begin paragraph
+    value current is confirmed-default-workspace with state-root
+    when current.is-some with nothing then
+        value root is current.unwrap with nothing
+        when (remote-project-id with root, project-key) equals identifier then give current end when
+    end when
+    value bound is rooted-remote-project with state-root, snapshot, project-key, identifier
+    when bound.is-some with nothing then give bound end when
+    value history is read-remote-project-history with state-root, project-key
+    when history.is-error with nothing then give Option.None end when
+    repeat for each root in (history.unwrap with nothing).enrolled
+        when (remote-project-id with root, project-key) equals identifier then give current-remote-project-root with state-root, root end when
+    end repeat
+    give Option.None
+end paragraph
+
+load-projection receives state-root as text, project-key as text returns Result of Remote-projection, text begin paragraph
+    value stored is read-conversation-state with state-root
+    when stored.is-error with nothing then give Result.Error holding "The private conversation list could not be read." end when
+    value snapshot is stored.unwrap with nothing
+    value rows is (chat-json-items with (chat-member with snapshot, "threads"), 200).unwrap with nothing
+    variable conversations as array of Remote-conversation is []
+    repeat for offset from 0 to (rows.length with nothing)
+        value thread is (rows.get with offset).unwrap with nothing
+        value identifier is member-text with thread, "id"
+        when not (remote-read-id with identifier) then continue repeating end when
+        value rooted is live-thread-root with state-root, thread
+        when rooted.is-error with nothing then continue repeating end when
+        value root is rooted.unwrap with nothing
+        value id is remote-project-id with root, project-key
+        when id equals "" then give Result.Error holding "The private project list could not be verified." end when
+        value project is build Remote-project with id being id, name being (label with root.root, "Project", 120)
+        append (build Remote-conversation with thread being thread, identifier being identifier, project being project, root being root) to conversations
+    end repeat
+    give Result.Ok holding (build Remote-projection with revision being (member-number with snapshot, "revision", 0),
+        active being (member-text with snapshot, "activeThreadId"), conversations being conversations, snapshot being snapshot)
+end paragraph
+
+public enroll-remote-listener-projects receives state-root as text, project-key as text returns nothing begin paragraph
+    value history is read-remote-project-history with state-root, project-key
+    when history.is-error with nothing then give nothing end when
+    variable roots as array of Confirmed-root is []
+    value current is confirmed-default-workspace with state-root
+    when current.is-some with nothing then append (current.unwrap with nothing) to roots end when
+    value projected is load-projection with state-root, project-key
+    when projected.is-ok with nothing then
+        repeat for each conversation in (projected.unwrap with nothing).conversations
+            append conversation.root to roots
+        end repeat
+    end when
+    evaluate remember-visible-remote-roots with (history.unwrap with nothing), state-root, project-key, roots
+end paragraph
+
+public read-live-remote-event-scopes receives state-root as text, project-key as text returns array of text begin paragraph
+    value projected is load-projection with state-root, project-key
+    variable keys as array of text is []
+    when projected.is-error with nothing then give keys end when
+    repeat for each conversation in (projected.unwrap with nothing).conversations
+        append (remote-event-scope-key with conversation.identifier, conversation.project.id) to keys
+    end repeat
+    give keys
+end paragraph
+
+remote-model receives provider-id as text, model-id as text returns text begin paragraph
+    give encode-object with [(json-field with "providerId", (json-text with provider-id)), (json-field with "modelId", (json-text with model-id))]
+end paragraph
+
+add-model receives fields as array of text, provider-id as text, model-id as text returns array of text begin paragraph
+    variable output as array of text is fields
+    when provider-id does not equal "" then append (json-field with "providerId", (json-text with provider-id)) to output end when
+    when model-id does not equal "" then append (json-field with "modelId", (json-text with model-id)) to output end when
+    when provider-id does not equal "" and model-id does not equal "" then
+        append (json-field with "model", (remote-model with provider-id, model-id)) to output
+    end when
+    give output
+end paragraph
+
+summary-fields receives row as `Value`, identifier as text, project-id as text returns array of text begin paragraph
+    value created is member-number with row, "createdAt", 0
+    give add-model with [
+        (json-field with "id", (json-text with identifier)),
+        (json-field with "projectId", (json-text with project-id)),
+        (json-field with "title", (json-text with (member-text with row, "title"))),
+        (json-field with "pinned", (json-flag with ((member-number with row, "pinnedAt", minus 1) is at least 0))),
+        (json-field with "archived", "false"),
+        (json-field with "updatedAt", ((member-number with row, "updatedAt", created) becomes text)),
+        (json-field with "revision", (json-text with ((member-number with row, "revision", 0) becomes text)))],
+        (member-text with row, "providerId"), (member-text with row, "modelId")
+end paragraph
+
+public remote-thread-summary receives thread as `Value`, identifier as text, project-id as text returns text begin paragraph
+    give encode-object with (summary-fields with thread, identifier, project-id)
+end paragraph
+
+project-json receives project as Remote-project, capabilities as text, current as boolean returns text begin paragraph
+    give encode-object with [
+        (json-field with "id", (json-text with project.id)),
+        (json-field with "name", (json-text with project.name)),
+        (json-field with "revision", (json-text with "1")),
+        (json-field with "capabilities", capabilities),
+        (json-field with "isDefault", (json-flag with current))]
+end paragraph
+
+attachments-json receives message as `Value` returns text begin paragraph
+    value items is chat-json-items with (chat-member with message, "attachments"), 32
+    when items.is-error with nothing then give "[]" end when
+    value rows is items.unwrap with nothing
+    variable encoded as array of text is []
+    repeat for offset from 0 to (rows.length with nothing)
+        value attachment is (rows.get with offset).unwrap with nothing
+        value identifier is member-text with attachment, "id"
+        when identifier equals "" then continue repeating end when
+        append (encode-object with [(json-field with "id", (json-text with identifier)),
+            (json-field with "name", (json-text with (label with (member-text with attachment, "name"), "Attachment", 240))),
+            (json-field with "size", ((member-number with attachment, "size", 0) becomes text))]) to encoded
+    end repeat
+    give encode-list with encoded
+end paragraph
+
+tools-json receives metadata as `Value`, approval as text, live-match as boolean returns text begin paragraph
+    value items is chat-json-items with (chat-member with metadata, "tools"), 200
+    when items.is-error with nothing then give (when approval equals "" give "[]" otherwise give ("[" plus approval plus "]") end when) end when
+    value rows is items.unwrap with nothing
+    value pending-id is when approval equals "" give ""
+        otherwise give (member-text with ((from-json with approval).unwrap with nothing), "approvalId") end when
+    variable encoded as array of text is []
+    repeat for offset from 0 to (rows.length with nothing)
+        value tool is (rows.get with offset).unwrap with nothing
+        value call-id is member-text with tool, "callId"
+        value tool-name is member-text with tool, "toolName"
+        when call-id equals "" or tool-name equals "" then continue repeating end when
+        value saved-approval is member-text with tool, "approvalId"
+        when pending-id does not equal "" and saved-approval equals pending-id then continue repeating end when
+        value tier is member-text with tool, "tier"
+        value waiting is not live-match and (flag-of with tool, "awaitingApproval")
+        variable fields as array of text is [
+            (json-field with "callId", (json-text with call-id)),
+            (json-field with "requestId", (json-text with (member-text with tool, "requestId"))),
+            (json-field with "serverName", (json-text with (member-text with tool, "serverName"))),
+            (json-field with "toolName", (json-text with tool-name)),
+            (json-field with "tier", (json-text with tier)),
+            (json-field with "status", (json-text with (member-text with tool, "status"))),
+            (json-field with "summary", (json-text with tool-name)),
+            (json-field with "argumentsPreview", (json-text with "")),
+            (json-field with "awaitingApproval", (json-flag with waiting))]
+        repeat for each name in ["activityId", "approvalId"]
+            when live-match and name equals "approvalId" then continue repeating end when
+            value field-text is member-text with tool, name
+            when field-text does not equal "" then append (json-field with name, (json-text with field-text)) to fields end when
+        end repeat
+        value at-offset is member-number with tool, "contentOffset", minus 1
+        when at-offset is at least 0 then append (json-field with "contentOffset", (at-offset becomes text)) to fields end when
+        append (encode-object with fields) to encoded
+    end repeat
+    when approval does not equal "" then append approval to encoded end when
+    give encode-list with encoded
+end paragraph
+
+matching-live-reply receives replies as array of Desktop-live-reply, message-id as text, user as `Value`
+    returns Option of Desktop-live-reply begin paragraph
+    when (member-text with user, "role") does not equal "user" then give Option.None end when
+    value user-id is member-text with user, "id"
+    repeat for each reply in replies
+        when reply.response-id does not equal message-id or reply.user-id does not equal user-id then continue repeating end when
+        when reply.prompt-sha equals (chat-steering-sha with (member-text with user, "content")) then give Option.Some holding reply end when
+    end repeat
+    give Option.None
+end paragraph
+
+transcript-json receives conversation as Remote-conversation, state-root as text, chat as Option of Local-chat returns text begin paragraph
+    value thread is conversation.thread
+    value rows is (chat-json-items with (chat-member with thread, "messages"), 10000).unwrap with nothing
+    value live is when chat.is-some with nothing
+        give (desktop-live-replies with (chat.unwrap with nothing), state-root, conversation.identifier, conversation.root)
+        otherwise give [] end when
+    variable messages as array of text is []
+    repeat for offset from 0 to (rows.length with nothing)
+        value message is (rows.get with offset).unwrap with nothing
+        value role is member-text with message, "role"
+        when role does not equal "user" and role does not equal "assistant" and role does not equal "system" then continue repeating end when
+        value metadata is chat-member with message, "meta"
+        value message-id is member-text with message, "id"
+        variable prose is member-text with message, "content"
+        variable failed is flag-of with metadata, "failed"
+        variable approval as text is ""
+        variable live-match as boolean is no
+        when role equals "assistant" and offset is greater than 0 and (the length of live) is greater than 0
+            and (member-number with metadata, "finishedAt", minus 1) is less than 0 then
+            value user is (rows.get with (offset minus 1)).unwrap with nothing
+            value matched is matching-live-reply with live, message-id, user
+            when matched.is-some with nothing then
+                value reply is matched.unwrap with nothing
+                set live-match to yes
+                set approval to reply.approval
+                value visible is nil.std.text::join with (nil.std.collections::vec-from with reply.chunks), ""
+                when nil.std.text::starts-with with visible, prose then
+                    set prose to visible
+                    set failed to reply.failed
+                otherwise when nil.std.text::starts-with with prose, visible then
+                    set failed to reply.failed
+                end when
+            end when
+        end when
+        variable fields as array of text is [
+            (json-field with "id", (json-text with message-id)),
+            (json-field with "role", (json-text with role)),
+            (json-field with "content", (json-text with prose)),
+            (json-field with "createdAt", ((member-number with metadata, "createdAt", 0) becomes text)),
+            (json-field with "failed", (json-flag with failed)),
+            (json-field with "attachments", (attachments-json with message)),
+            (json-field with "tools", (tools-json with metadata, approval, live-match))]
+        value provider-id is member-text with thread, "providerId"
+        value model-id is member-text with metadata, "modelId"
+        when provider-id does not equal "" and model-id does not equal "" then
+            append (json-field with "model", (remote-model with provider-id, model-id)) to fields
+        end when
+        value source is member-text with metadata, "sourceName"
+        when source does not equal "" then append (json-field with "sourceName", (json-text with source)) to fields end when
+        append (encode-object with fields) to messages
+    end repeat
+    value mode is member-text with thread, "accessMode"
+    variable fields as array of text is summary-fields with conversation.thread, conversation.identifier, conversation.project.id
+    append (json-field with "projectName", (json-text with conversation.project.name)) to fields
+    append (json-field with "accessMode", (json-text with (when mode equals "read" or mode equals "full" give mode otherwise give "ask" end when))) to fields
+    append (json-field with "messages", (encode-list with messages)) to fields
+    give encode-object with fields
+end paragraph
+
+catalog-json receives state-root as text returns text begin paragraph
+    value stored is read-providers with state-root
+    when stored.is-error with nothing then give "[]" end when
+    value config is stored.unwrap with nothing
+    value model-selection is member-of with config, "choice"
+    value preferred-provider is member-text with model-selection, "providerId"
+    value preferred-model is member-text with model-selection, "modelId"
+    value sources is array-items with (member-of with config, "sources"), 32
+    when sources.is-error with nothing then give "[]" end when
+    value groups is sources.unwrap with nothing
+    variable preferred as text is ""
+    variable catalog as array of text is []
+    repeat for index from 0 to (groups.length with nothing)
+        value source is (groups.get with index).unwrap with nothing
+        value available is array-items with (member-of with source, "models"), 512
+        when available.is-error with nothing then continue repeating end when
+        value models is available.unwrap with nothing
+        value provider-id is member-text with source, "id"
+        value provider-kind is member-text with source, "kind"
+        repeat for offset from 0 to (models.length with nothing)
+            value model is (models.get with offset).unwrap with nothing
+            value model-id is member-text with model, "id"
+            when provider-id equals "" or model-id equals "" then continue repeating end when
+            variable fields as array of text is [
+                (json-field with "providerId", (json-text with provider-id)),
+                (json-field with "modelId", (json-text with model-id)),
+                (json-field with "name", (json-text with (member-text with model, "name"))),
+                (json-field with "providerName", (json-text with (member-text with source, "name"))),
+                (json-field with "localToHost", (json-flag with (provider-kind equals "beholdd" or provider-kind equals "llama-cpp" or provider-kind equals "ollama")))]
+            repeat for each name in ["architecture", "quantization"]
+                value field-text is member-text with model, name
+                when field-text does not equal "" then append (json-field with name, (json-text with field-text)) to fields end when
+            end repeat
+            value context-size is member-number with model, "contextWindow", 0
+            when context-size is greater than 0 then append (json-field with "contextWindow", (context-size becomes text)) to fields end when
+            when (shape-of with (member-of with model, "vision")) equals "boolean" then
+                append (json-field with "supportsVision", (json-flag with (flag-of with model, "vision"))) to fields
+            end when
+            value encoded is encode-object with fields
+            when provider-id equals preferred-provider and model-id equals preferred-model then set preferred to encoded
+            otherwise append encoded to catalog end when
+        end repeat
+    end repeat
+    give when preferred equals "" give (encode-list with catalog)
+        otherwise when (the length of catalog) equals 0 give ("[" plus preferred plus "]")
+        otherwise give ("[" plus preferred plus "," plus (nil.std.text::join with (nil.std.collections::vec-from with catalog), ",") plus "]") end when
+end paragraph
+
+checked-response receives encoded as text returns Result of text, text begin paragraph
+    when (nil.std.text::byte-at with encoded, snapshot-budget) is at least 0 then
+        give Result.Error holding "The Remote response is too large."
+    end when
+    give Result.Ok holding encoded
+end paragraph
+
+public read-remote-transcript receives state-root as text, project-key as text, identifier as text,
+    desktop-chat as Option of Local-chat returns Result of text, text begin paragraph
+    value available is load-projection with state-root, project-key
+    when available.is-error with nothing then give Result.Error holding (available.unwrap-error with nothing) end when
+    repeat for each conversation in (available.unwrap with nothing).conversations
+        when conversation.identifier equals identifier then give checked-response with (transcript-json with conversation, state-root, desktop-chat) end when
+    end repeat
+    give Result.Ok holding ""
+end paragraph
+
+active-turn-in-conversation receives conversation as Remote-conversation, chat as Option of Local-chat,
+    paired as array of Remote-active-turn-view returns Option of Remote-active-turn-view begin paragraph
+    repeat for each turn in paired
+        when turn.thread-id equals conversation.identifier and turn.project-id equals conversation.project.id then give Option.Some holding turn end when
+    end repeat
+    when chat.is-none with nothing then give Option.None end when
+    value active is desktop-turn-for with (chat.unwrap with nothing), conversation.identifier, conversation.root
+    when active.is-none with nothing then give Option.None end when
+    value turn is active.unwrap with nothing
+    value telemetry is from-json with turn.latest-inference
+    value inference is when telemetry.is-ok with nothing give (project-remote-inference with (telemetry.unwrap with nothing))
+        otherwise give "" end when
+    give Option.Some holding (build Remote-active-turn-view with thread-id being conversation.identifier,
+        project-id being conversation.project.id, request-id being turn.request-id, response-id being turn.request-id, started-at being turn.started-at,
+        inference being inference, waiting being turn.waiting)
+end paragraph
+
+public read-remote-bootstrap receives state-root as text, host-version as text, offers as Remote-pairing-offers,
+    project-key as text, device as `Value`, cursor as text, selected-id as text, desktop-chat as Option of Local-chat,
+    paired as array of Remote-active-turn-view returns Result of text, text begin paragraph
+    value available is load-projection with state-root, project-key
+    when available.is-error with nothing then give Result.Error holding (available.unwrap-error with nothing) end when
+    value projection is available.unwrap with nothing
+    value selected is when selected-id equals "" give projection.active otherwise give selected-id end when
+    value outcomes is remote-bootstrap-outcomes with projection.snapshot, device, (nil.std.datetime::now with nothing)
+    when outcomes.is-error with nothing then give outcomes end when
+    value capabilities is (member-of with device, "capabilities").encoded
+    value workspace is encode-object with [(json-field with "id", (json-text with offers.identity.host-id)),
+        (json-field with "name", (json-text with offers.identity.name))]
+    variable default-id as text is ""
+    variable default-project as text is ""
+    variable visible-roots as array of Confirmed-root is []
+    value current is confirmed-default-workspace with state-root
+    when current.is-some with nothing then
+        value root is current.unwrap with nothing
+        set default-id to remote-project-id with root, project-key
+        when default-id equals "" then give Result.Error holding "The private project list could not be verified." end when
+        value project is build Remote-project with id being default-id, name being (label with root.root, "Project", 120)
+        set default-project to project-json with project, capabilities, yes
+        append root to visible-roots
+    otherwise
+        repeat for each conversation in projection.conversations
+            when default-id equals "" or conversation.identifier equals projection.active then set default-id to conversation.project.id end when
+        end repeat
+    end when
+    variable seen as array of text is [default-id]
+    variable projects as array of text is []
+    value history is read-remote-project-history with state-root, project-key
+    when history.is-ok with nothing then
+        repeat for each root in (history.unwrap with nothing).enrolled
+            value id is remote-project-id with root, project-key
+            when id equals "" then continue repeating end when
+            variable duplicate as boolean is no
+            repeat for each represented in seen
+                when represented equals id then set duplicate to yes end when
+            end repeat
+            when duplicate or (current-remote-project-root with state-root, root).is-none with nothing then continue repeating end when
+            append id to seen
+            value project is build Remote-project with id being id, name being (label with root.root, "Project", 120)
+            when default-id equals "" then
+                set default-id to id
+                set default-project to project-json with project, capabilities, yes
+            otherwise append (project-json with project, capabilities, no) to projects end when
+        end repeat
+    end when
+    variable summaries as array of text is []
+    variable active-turns as array of text is []
+    variable selected-thread as text is ""
+    repeat for each conversation in projection.conversations
+        value project is conversation.project
+        when project.id equals default-id then
+            when default-project equals "" then
+                set default-project to project-json with project, capabilities, yes
+                append conversation.root to visible-roots
+            end when
+        otherwise
+            variable known as boolean is no
+            repeat for each id in seen
+                when id equals project.id then set known to yes end when
+            end repeat
+            when not known then
+                append project.id to seen
+                append (project-json with project, capabilities, no) to projects
+                append conversation.root to visible-roots
+            end when
+        end when
+        variable summary as array of text is summary-fields with conversation.thread, conversation.identifier, project.id
+        value active is active-turn-in-conversation with conversation, desktop-chat, paired
+        when active.is-some with nothing then
+            value turn is active.unwrap with nothing
+            value request-id is json-text with turn.request-id
+            append (json-field with "activeRequestId", request-id) to summary
+            variable turn-fields is [(json-field with "threadId", (json-text with conversation.identifier)),
+                (json-field with "requestId", request-id), (json-field with "responseMessageId", (json-text with turn.response-id)),
+                (json-field with "projectId", (json-text with project.id)), (json-field with "startedAt", (turn.started-at becomes text)),
+                (json-field with "waiting", (json-flag with turn.waiting)), (json-field with "cancellationRequested", "false")]
+            when turn.inference does not equal "" then append (json-field with "inference", turn.inference) to turn-fields end when
+            append (encode-object with turn-fields) to active-turns
+        end when
+        append (encode-object with summary) to summaries
+        when conversation.identifier equals selected then set selected-thread to transcript-json with conversation, state-root, desktop-chat end when
+    end repeat
+    value encoded-projects is when default-project equals "" give "[]"
+        otherwise when (the length of projects) equals 0 give ("[" plus default-project plus "]")
+        otherwise give ("[" plus default-project plus "," plus (nil.std.text::join with (nil.std.collections::vec-from with projects), ",") plus "]") end when
+    variable fields as array of text is [(json-field with "protocolVersion", "1"), (json-field with "hostVersion", (json-text with host-version)),
+        (json-field with "host", workspace), (json-field with "workspace", workspace),
+        (json-field with "capabilities", capabilities), (json-field with "revision", (json-text with (projection.revision becomes text))),
+        (json-field with "projects", encoded-projects), (json-field with "models", (catalog-json with state-root)),
+        (json-field with "conversations", (encode-list with summaries)), (json-field with "activeTurns", (encode-list with active-turns)),
+        (json-field with "cursor", cursor),
+        (json-field with "commandOutcomes", (outcomes.unwrap with nothing))]
+    when selected-thread does not equal "" then append (json-field with "selectedThread", selected-thread) to fields end when
+    value response is checked-response with (encode-object with fields)
+    when response.is-ok with nothing and (history.is-ok with nothing) then
+        evaluate remember-visible-remote-roots with (history.unwrap with nothing), state-root, project-key, visible-roots
+    end when
+    give response
+end paragraph

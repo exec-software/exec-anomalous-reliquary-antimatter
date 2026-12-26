@@ -1,0 +1,71 @@
+book antimatter.hag_unit_query
+
+read everything from nil.std.core
+read nil.std.net.dbus
+read nil.std.text
+read Hag-user-manager-receipt from antimatter.hag_session
+read Hag-manager-call, begin-hag-manager-call, advance-hag-manager-call, close-hag-manager-call from antimatter.hag_manager_call
+
+constant manager-path as text is "/org/freedesktop/systemd1"
+constant manager-interface as text is "org.freedesktop.systemd1.Manager"
+constant no-such-unit as text is "org.freedesktop.systemd1.NoSuchUnit"
+constant invalid-unit as text is "The HAG unit name or object path was invalid."
+constant unit-pattern is (nil.std.text::compile-pattern with "antimatter-hag-[0-9a-f]{32}[.]service").unwrap with nothing
+
+public Hag-unit-query begin record
+    field call as Hag-manager-call
+    field expected-path as text
+    field outcome as Option of Result of Option of text, text
+end record
+
+public valid-hag-unit-name receives name as text returns boolean begin paragraph
+    give ((nil.std.text::full-match with unit-pattern, name).unwrap-or with Option.None).is-some with nothing
+end paragraph
+
+public hag-unit-object-path receives name as text returns text begin paragraph
+    value escaped is nil.std.text::replace with (nil.std.text::replace with name, "-", "_2d"), ".", "_2e"
+    give manager-path plus "/unit/" plus escaped
+end paragraph
+
+!!! This stages a read-only query. It does not create a unit or claim an owner.
+public begin-hag-unit-query receives proof as Hag-user-manager-receipt, name as text, present as number
+    returns Result of Hag-unit-query, text begin paragraph
+    when not (valid-hag-unit-name with name) then give Result.Error holding invalid-unit end when
+    value method is dbus-string-method-call with manager-path, manager-interface, "GetUnit", 1, name
+    when method.is-error with nothing then give Result.Error holding (method.unwrap-error with nothing) end when
+    value call is begin-hag-manager-call with proof, (method.unwrap with nothing), no, present, 3000
+    when call.is-error with nothing then give Result.Error holding (call.unwrap-error with nothing) end when
+    give Result.Ok holding (build Hag-unit-query with call being (call.unwrap with nothing),
+        expected-path being (hag-unit-object-path with name), outcome being Option.None)
+end paragraph
+
+finish-query receives query as Hag-unit-query, outcome as Result of Option of text, text returns nothing begin paragraph
+    evaluate close-hag-manager-call with query.call
+    set query.outcome to Option.Some holding outcome
+end paragraph
+
+public cancel-hag-unit-query receives query as Hag-unit-query returns nothing begin paragraph
+    when query.outcome.is-none with nothing then
+        evaluate finish-query with query, (Result.Error holding "The HAG unit query was cancelled.")
+    end when
+end paragraph
+
+public advance-hag-unit-query receives query as Hag-unit-query, present as number returns nothing begin paragraph
+    when query.outcome.is-some with nothing then give nothing end when
+    evaluate advance-hag-manager-call with query.call, present
+    when query.call.outcome.is-none with nothing then give nothing end when
+    value reply is query.call.outcome.unwrap with nothing
+    when reply.is-error with nothing then evaluate finish-query with query, (Result.Error holding (reply.unwrap-error with nothing)) give nothing end when
+    value checked is dbus-path-from-reply with (reply.unwrap with nothing)
+    when checked.is-error with nothing then evaluate finish-query with query, (Result.Error holding (checked.unwrap-error with nothing)) give nothing end when
+    value received is checked.unwrap with nothing
+    when received.error-name equals no-such-unit then
+        evaluate finish-query with query, (Result.Ok holding Option.None)
+    otherwise when received.error-name does not equal "" then
+        evaluate finish-query with query, (Result.Error holding "The verified HAG user manager rejected the unit query.")
+    otherwise when received.path does not equal query.expected-path then
+        evaluate finish-query with query, (Result.Error holding invalid-unit)
+    otherwise
+        evaluate finish-query with query, (Result.Ok holding (Option.Some holding received.path))
+    end when
+end paragraph

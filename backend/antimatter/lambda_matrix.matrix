@@ -1,0 +1,166 @@
+book antimatter.lambda_matrix
+
+read everything from nil.std.core
+read nil.std.io.file
+read RootedDirectory from nil.std.io
+read nil.std.datetime
+read nil.std.process.process
+read ProcessResult from nil.std.process
+read nil.std.text
+read random-hex from nil.std.security
+read json-field, json-text from antimatter.projects
+
+Card-execution begin record
+    field token as text
+    field owner as text
+    field parent as RootedDirectory
+    field folder as RootedDirectory
+    field handle as number
+    field compiling as boolean
+    field started as number
+    field result as text
+    field expires as number
+end record
+
+public Matrix-cards begin record
+    field sdk as text
+    field session as text
+    field pending as Option of Card-execution
+end record
+
+public make-matrix-cards receives session as text, configured as text, home as text returns Matrix-cards begin paragraph
+    value cards is build Matrix-cards with session being session, sdk being "", pending being Option.None
+    value paths as array of text is [configured, home plus "/Desktop/exec-nil-framework/sdk", home plus "/exec-nil-framework/sdk"]
+    repeat for each folder in paths
+        when (nil.std.text::starts-with with folder, "/") and (nil.std.io::is_executable with (folder plus "/nilcompiler"))
+            and (nil.std.io::is_executable with (folder plus "/nilinterpreter")) and (nil.std.io::exists with (folder plus "/nilstd/prelude.ny")) then
+            set cards.sdk to folder
+            stop repeating
+        end when
+    end repeat
+    give cards
+end paragraph
+
+public matrix-card-toolchain receives cards as Matrix-cards returns text begin paragraph
+    when cards.sdk equals "" then
+        give begin text
+            {"available":false,"because":"Set ANTIMATTER_NIL_SDK to a NIL SDK with nilcompiler, nilinterpreter and nilstd."}
+        end text
+    end when
+    give "{" plus (json-field with "available", "true") plus "," plus (json-field with "root", (json-text with cards.sdk)) plus ","
+        plus (json-field with "version", (json-text with "NIL · ELF interpreter")) plus "}"
+end paragraph
+
+discard-files receives job as Card-execution returns nothing begin paragraph
+    evaluate nil.std.io::remove_owned_rooted_directory with job.parent.path, job.parent.identity, job.token, job.folder.identity
+end paragraph
+
+public matrix-card-active receives cards as Matrix-cards returns boolean begin paragraph
+    give (cards.pending.is-some with nothing) and (cards.pending.unwrap with nothing).handle does not equal 0
+end paragraph
+
+public stop-matrix-cards receives cards as Matrix-cards returns nothing begin paragraph
+    when matrix-card-active with cards then evaluate nil.std.process::cancel with (cards.pending.unwrap with nothing).handle end when
+end paragraph
+
+public start-matrix-card receives cards as Matrix-cards, owner as text, source as text returns Result of text, text begin paragraph
+    when cards.sdk equals "" then give Result.Error holding "Choose a NIL SDK before running a program." end when
+    when cards.pending.is-some with nothing then give Result.Error holding "Another Matrix program is active." end when
+    when (the length of source) is greater than 524288 or source equals "" then give Result.Error holding "Provide up to 512 KiB of Matrix source." end when
+    when cards.session equals "" or not ((nil.std.io::is_private_directory with cards.session).unwrap-or with no) then
+        give Result.Error holding "A private desktop session is required."
+    end when
+    value current is nil.std.io::inspect_rooted_directory with cards.session
+    value suffix is random-hex with 16
+    when current.is-error with nothing or suffix.is-error with nothing then give Result.Error holding "Could not prepare Matrix work storage." end when
+    value parent is current.unwrap with nothing
+    value token is "matrix-" plus (suffix.unwrap with nothing)
+    value made is nil.std.io::create_verified_rooted_private_directory with parent.path, parent.identity, token
+    when made.is-error with nothing then give Result.Error holding "Could not reserve a private program directory." end when
+    value folder is made.unwrap with nothing
+    value job is build Card-execution with token being token, owner being owner, parent being parent, folder being folder,
+        handle being 0, compiling being yes, started being 0, result being "", expires being 0
+    value saved is nil.std.io::create_verified_rooted_file with folder.path, folder.identity, "program.matrix", (nil.std.text::to_bytes with source), no
+    when saved.is-error with nothing then
+        evaluate discard-files with job
+        give Result.Error holding "Could not write the program source."
+    end when
+    value arguments as array of text is ["--quiet", "--emit-binary-nil", "--no-bundle", "-I", cards.sdk plus "/nilstd", "-o", "program.nil", "program.matrix"]
+    value handle is nil.std.process::start_verified with folder.path, folder.identity, (cards.sdk plus "/nilcompiler"), arguments, "", 10000, 262144
+    when handle.is-error with nothing then
+        evaluate discard-files with job
+        give Result.Error holding "Could not start the NIL compiler."
+    end when
+    set job.handle to handle.unwrap with nothing
+    set cards.pending to Option.Some holding job
+    give Result.Ok holding (json-text with token)
+end paragraph
+
+finish receives job as Card-execution, result as text, stamp as number returns nothing begin paragraph
+    set job.handle to 0
+    set job.result to result
+    set job.expires to stamp plus 30000
+    evaluate discard-files with job
+end paragraph
+
+failed receives message as text, output as text, errors as text returns text begin paragraph
+    give "{" plus (json-field with "outcome", (json-text with "threw")) plus "," plus
+        (json-field with "because", (json-text with message)) plus "," plus
+        (json-field with "output", (json-text with output)) plus "," plus (json-field with "errors", (json-text with errors)) plus "}"
+end paragraph
+
+public advance-matrix-cards receives cards as Matrix-cards returns nothing begin paragraph
+    when cards.pending.is-none with nothing then give nothing end when
+    value job is cards.pending.unwrap with nothing
+    value stamp is nil.std.datetime::monotonic-milliseconds with nothing
+    when job.handle equals 0 then
+        when stamp is at least job.expires then set cards.pending to Option.None end when
+        give nothing
+    end when
+    value response is nil.std.process::poll with job.handle
+    when response.is-error with nothing then
+        evaluate finish with job, (failed with "Cannot collect program output.", "", ""), stamp
+        give nothing
+    end when
+    value result is response.unwrap with nothing
+    when result.is-none with nothing then give nothing end when
+    value captured is result.unwrap with nothing
+    when captured.timed-out or captured.cancelled or captured.output-limited or captured.signal does not equal 0 then
+        value reason is when captured.timed-out give "The program exceeded ten seconds."
+            otherwise when captured.output-limited give "The program exceeded the output limit."
+            otherwise give "The process was interrupted." end when
+        evaluate finish with job, (failed with reason, captured.stdout, captured.stderr), stamp
+        give nothing
+    end when
+    when job.compiling then
+        when captured.exit-code does not equal 0 or not (nil.std.io::exists with (job.folder.path plus "/program.nil")) then
+            value raw is captured.stdout plus newline plus captured.stderr
+            evaluate finish with job, ("{" plus (json-field with "outcome", (json-text with "invalid")) plus ","
+                plus (json-field with "raw", (json-text with raw)) plus "}"), stamp
+            give nothing
+        end when
+        value command as array of text is ["--no-ai", "--memory-mode=safe", "program.nil"]
+        value launched is nil.std.process::start_verified with job.folder.path, job.folder.identity, (cards.sdk plus "/nilinterpreter"), command, "", 10000, 262144
+        when launched.is-error with nothing then
+            evaluate finish with job, (failed with "Could not start the NIL interpreter.", "", ""), stamp
+            give nothing
+        end when
+        set job.handle to launched.unwrap with nothing
+        set job.compiling to no
+        set job.started to stamp
+        give nothing
+    end when
+    value complete is "{" plus (json-field with "outcome", (json-text with "ran")) plus "," plus
+        (json-field with "output", (json-text with captured.stdout)) plus "," plus (json-field with "errors", (json-text with captured.stderr)) plus "," plus
+        (json-field with "status", (captured.exit-code becomes text)) plus "," plus (json-field with "milliseconds", ((stamp minus job.started) becomes text)) plus "}"
+    evaluate finish with job, complete, stamp
+end paragraph
+
+public poll-matrix-card receives cards as Matrix-cards, owner as text, token as text returns Result of text, text begin paragraph
+    when cards.pending.is-none with nothing then give Result.Error holding "The program receipt expired." end when
+    value job is cards.pending.unwrap with nothing
+    when job.token does not equal token or job.owner does not equal owner then give Result.Error holding "The program belongs to a different window." end when
+    when job.handle does not equal 0 then give Result.Ok holding "null" end when
+    set cards.pending to Option.None
+    give Result.Ok holding job.result
+end paragraph

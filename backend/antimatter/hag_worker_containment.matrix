@@ -1,0 +1,124 @@
+book antimatter.hag_worker_containment
+
+read everything from nil.std.core
+read RootedDirectory from nil.std.io
+read nil.std.io
+read nil.std.collections
+read nil.std.text
+
+public constant hag-worker-memory-max as number is 6442450944
+public constant hag-worker-memory-high as number is 5905580032
+public constant hag-worker-tasks-max as number is 64
+public constant hag-worker-cpu-percent as number is 25
+public constant hag-worker-lease-seconds as number is 1800
+public constant hag-worker-baseline-max as number is 67108864
+public constant hag-attestation-marker as text is "ANTIMATTER_HAG_ATTESTATION_V1"
+constant positive-field is (nil.std.text::compile-pattern with "[1-9][0-9]{0,9}").unwrap with nothing
+constant counter-field is (nil.std.text::compile-pattern with "[0-9]{1,12}").unwrap with nothing
+constant event-name is (nil.std.text::compile-pattern with "[a-z][a-z0-9_]{0,63}").unwrap with nothing
+constant cgroup-part is (nil.std.text::compile-pattern with "[a-zA-Z0-9_.@-]{1,255}").unwrap with nothing
+constant incompatible as text is "The owned HAG worker did not meet its cgroup containment limits."
+
+public Hag-preexec-receipt begin record
+    field pid as number
+    field baseline as number
+    field group as text
+end record
+
+public valid-hag-group receives path as text, unit as text returns boolean begin paragraph
+    when (the length of path) is greater than 1024 or not (nil.std.text::starts-with with path, "/")
+        or not (nil.std.text::ends-with with path, ("/" plus unit)) then give no end when
+    value parts is nil.std.text::split with (nil.std.text::remove-prefix with path, "/"), "/"
+    repeat for index from 0 to (parts.length with nothing)
+        value part is (parts.get with index).unwrap with nothing
+        when part equals "." or part equals ".." or ((nil.std.text::full-match with cgroup-part, part).unwrap-or with Option.None).is-none with nothing then give no end when
+    end repeat
+    give yes
+end paragraph
+
+counter receives raw as text returns number begin paragraph
+    value clean is nil.std.text::trim with raw
+    when ((nil.std.text::full-match with counter-field, clean).unwrap-or with Option.None).is-none with nothing then give -1 end when
+    give (Convert.try-to-i64 with clean).unwrap-or with -1
+end paragraph
+
+public parse-hag-preexec-receipt receives line as text, unit as text returns Option of Hag-preexec-receipt begin paragraph
+    when (the length of line) is greater than 2048 then give Option.None end when
+    value fields is nil.std.text::split with line, " "
+    when (fields.length with nothing) does not equal 5 or ((fields.get with 0).unwrap with nothing) does not equal hag-attestation-marker
+        or ((fields.get with 1).unwrap with nothing) does not equal unit then give Option.None end when
+    value process is (fields.get with 2).unwrap with nothing
+    value raw-baseline is (fields.get with 3).unwrap with nothing
+    value group is (fields.get with 4).unwrap with nothing
+    when ((nil.std.text::full-match with positive-field, process).unwrap-or with Option.None).is-none with nothing
+        or ((nil.std.text::full-match with counter-field, raw-baseline).unwrap-or with Option.None).is-none with nothing
+        or not (valid-hag-group with group, unit) then give Option.None end when
+    value pid is counter with process
+    value baseline is counter with raw-baseline
+    when pid is less than 2 or pid is greater than 2147483647 or baseline is less than 0 or baseline is greater than hag-worker-baseline-max then give Option.None end when
+    give Option.Some holding (build Hag-preexec-receipt with pid being pid, baseline being baseline, group being group)
+end paragraph
+
+sample-text receives directory as RootedDirectory, relative as text, limit as number returns text begin paragraph
+    value held is nil.std.io::read-verified-rooted-stream with directory.path, directory.identity, relative, limit
+    when held.is-error with nothing or not (nil.std.text::is-valid-utf8 with (held.unwrap with nothing), no) then give "" end when
+    give nil.std.text::from-bytes with (held.unwrap with nothing)
+end paragraph
+
+status-matches receives input as text, field-name as text, expected as text returns boolean begin paragraph
+    value lines is nil.std.text::split-lines with input
+    variable found is no
+    repeat for index from 0 to (lines.length with nothing)
+        value line is (lines.get with index).unwrap with nothing
+        when not (nil.std.text::starts-with with line, field-name) then continue repeating end when
+        when found or (nil.std.text::trim with (nil.std.text::remove-prefix with line, field-name)) does not equal expected then give no end when
+        set found to yes
+    end repeat
+    give found
+end paragraph
+
+zero-events receives input as text returns boolean begin paragraph
+    value lines is nil.std.text::split-lines with input
+    variable seen as map of text, boolean is map.new with nothing
+    variable observed is no
+    repeat for index from 0 to (lines.length with nothing)
+        value line is nil.std.text::trim with ((lines.get with index).unwrap with nothing)
+        when line equals "" then continue repeating end when
+        value parts is nil.std.text::split-whitespace with line
+        when (parts.length with nothing) does not equal 2 then give no end when
+        value name is (parts.get with 0).unwrap with nothing
+        when ((nil.std.text::full-match with event-name, name).unwrap-or with Option.None).is-none with nothing
+            or (seen.get with name).is-some with nothing or (counter with ((parts.get with 1).unwrap with nothing)) does not equal 0 then give no end when
+        evaluate seen.insert with name, yes
+        set observed to yes
+    end repeat
+    give observed
+end paragraph
+
+public check-hag-worker-containment receives group as RootedDirectory, proc-root as RootedDirectory, pid as number
+    returns Result of boolean, text begin paragraph
+    value members is nil.std.text::trim with (sample-text with group, "cgroup.procs", 4096)
+    value entries is nil.std.io::list-verified-rooted-directory with group.path, group.identity, "", 256
+    when members does not equal (pid becomes text) or entries.is-error with nothing then give Result.Error holding incompatible end when
+    repeat for each entry in (entries.unwrap with nothing)
+        when entry.kind equals "directory" then give Result.Error holding incompatible end when
+    end repeat
+    when (counter with (sample-text with group, "memory.max", 64)) does not equal hag-worker-memory-max
+        or (counter with (sample-text with group, "memory.high", 64)) does not equal hag-worker-memory-high
+        or (counter with (sample-text with group, "memory.swap.max", 64)) does not equal 0
+        or (counter with (sample-text with group, "pids.max", 64)) does not equal hag-worker-tasks-max then give Result.Error holding incompatible end when
+    value cpu is nil.std.text::split-whitespace with (sample-text with group, "cpu.max", 64)
+    when (cpu.length with nothing) does not equal 2 then give Result.Error holding incompatible end when
+    value quota is counter with ((cpu.get with 0).unwrap with nothing)
+    value period is counter with ((cpu.get with 1).unwrap with nothing)
+    when quota is less than 1 or period is less than 1 or quota times 100 does not equal period times hag-worker-cpu-percent then
+        give Result.Error holding incompatible
+    end when
+    value status is sample-text with proc-root, ((pid becomes text) plus "/status"), 16384
+    value current is counter with (sample-text with group, "memory.current", 64)
+    when not (status-matches with status, "Cpus_allowed_list:", "0-1") or not (status-matches with status, "NoNewPrivs:", "1")
+        or current is less than 0 or current is at least hag-worker-memory-high or (counter with (sample-text with group, "memory.swap.current", 64)) does not equal 0
+        or not (zero-events with (sample-text with group, "memory.events", 4096)) or not (zero-events with (sample-text with group, "pids.events", 4096))
+        or (nil.std.text::trim with (sample-text with group, "cgroup.procs", 4096)) does not equal members then give Result.Error holding incompatible end when
+    give Result.Ok holding yes
+end paragraph

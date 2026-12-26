@@ -1,0 +1,261 @@
+book antimatter.catalog_browser
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.io
+read nil.std.text
+read start-https-client from nilweb.http.client
+read no-headers, add-field, field-value from nilweb.http.headers
+read make-response-decoder from nilweb.http.response_framing
+read encode-component, parse-parameters, parameter-values, target-query from nilweb.http.uri
+read Local-exchange, poll-exchange, close-exchange from antimatter.local_exchange
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read catalog-text, valid-catalog-repo, valid-catalog-revision, project-catalog-search, project-catalog-detail from antimatter.catalog_metadata
+
+public catalog-capability receives location as text, token as text, enabled as boolean, configurable as boolean returns text begin paragraph
+    give "{" plus (json-field with "browseOnly", (when enabled give "false" otherwise give "true" end when))
+        plus "," plus (json-field with "verifiedDownloads", "true")
+        plus "," plus (json-field with "fixedRoot", (when configurable give "false" otherwise give "true" end when))
+        plus "," plus (json-field with "endpoint", (json-text with "https://huggingface.co"))
+        plus "," plus (json-field with "token", token) plus "," plus (json-field with "root", location) plus "}"
+end paragraph
+
+constant generic-catalog-error as text is "Could not read the Hugging Face catalog."
+constant reply-byte-limit as number is 1048576
+constant catalog-timeout-ms as number is 8000
+constant next-link-form is (nil.std.text::compile-pattern with ("^<([^>]+)>[ \t]*;[ \t]*[Rr][Ee][Ll][ \t]*=[ \t]*(" plus quote plus "next" plus quote plus "|next)([ \t;]|$)")).unwrap with nothing
+
+public Catalog-origin begin record
+    field host as text
+    field port as number
+    field source as text
+    field trust-file as text
+end record
+
+public make-catalog-origin receives fixture-port as text, trust-file as text returns Result of Catalog-origin, text begin paragraph
+    when fixture-port equals "" then
+        give nil.std.core::Result.Ok holding (build Catalog-origin with host being "huggingface.co", port being 443,
+            source being "https://huggingface.co", trust-file being "")
+    end when
+    value port is (Convert.try_to_i64 with fixture-port).unwrap-or with 0
+    when port is less than 1 or port is greater than 65535 or (port becomes text) does not equal fixture-port or trust-file equals "" then
+        give nil.std.core::Result.Error holding "The private catalog fixture needs a localhost port and TLS trust file."
+    end when
+    give nil.std.core::Result.Ok holding (build Catalog-origin with host being "localhost", port being port,
+        source being ("https://localhost:" plus fixture-port), trust-file being trust-file)
+end paragraph
+
+Catalog-query begin record
+    field path as text
+    field repo as text
+    field revision as text
+    field limit as number
+    field account as boolean
+end record
+
+public Catalog-read begin record
+    field exchange as Local-exchange
+    field query as Catalog-query
+    field origin as Catalog-origin
+    field downstream as number
+    field keep-alive as boolean
+    field cursor as text
+    field body as text
+end record
+
+query-text receives query as `Value`, key as text returns text begin paragraph
+    give (text-value with (member-of with query, key)).unwrap-or with ""
+end paragraph
+
+sort-field receives sort as text returns text begin paragraph
+    consider sort
+        when "likes" then give "likes"
+        when "trending" then give "trendingScore"
+        when "updated" then give "lastModified"
+        when "created" then give "createdAt"
+        otherwise give "downloads"
+    end consider
+end paragraph
+
+add-query-field receives path as text, name as text, content as text returns text begin paragraph
+    when content equals "" then give path end when
+    give path plus "&" plus name plus "=" plus (encode-component with content)
+end paragraph
+
+add-expansions receives path as text, fields as array of text returns text begin paragraph
+    variable expanded is path
+    repeat for each field-name in fields
+        set expanded to add-query-field with expanded, "expand%5B%5D", field-name
+    end repeat
+    give expanded
+end paragraph
+
+search-query receives input as `Value` returns Result of Catalog-query, text begin paragraph
+    when (shape-of with input) does not equal "object" then
+        give nil.std.core::Result.Error holding "Expected model catalog search filters."
+    end when
+    value term is nil.std.text::trim with (query-text with input, "text")
+    value author is nil.std.text::trim with (query-text with input, "author")
+    value sort is query-text with input, "sort"
+    value format is query-text with input, "format"
+    value task is query-text with input, "task"
+    value cursor is query-text with input, "cursor"
+    when not ((catalog-text with term, 512) and (catalog-text with author, 128) and (catalog-text with task, 96) and (catalog-text with cursor, 1024)) then
+        give nil.std.core::Result.Error holding "A model catalog search filter exceeds its supported size or contains invalid text."
+    end when
+    when format does not equal "" and format does not equal "gguf" and format does not equal "any" then
+        give nil.std.core::Result.Error holding "Choose GGUF or all formats."
+    end when
+    value requested is (as-i64 with (member-of with input, "limit")).unwrap-or with 30
+    value limit as number is when requested is less than 1 give 1 otherwise when requested is greater than 100 give 100 otherwise give requested end when
+    variable path is "/api/models?direction=-1&sort=" plus (sort-field with sort) plus "&limit=" plus (limit becomes text)
+    when format equals "gguf" then set path to add-query-field with path, "filter", "gguf" end when
+    set path to add-query-field with path, "search", term
+    set path to add-query-field with path, "author", author
+    set path to add-query-field with path, "pipeline_tag", task
+    set path to add-query-field with path, "cursor", cursor
+    set path to add-expansions with path, ["author", "downloads", "likes", "lastModified", "pipeline_tag", "tags", "gated", "private", "gguf"]
+    give nil.std.core::Result.Ok holding (build Catalog-query with path being path, repo being "", revision being "", limit being limit, account being no)
+end paragraph
+
+detail-query receives repo as text, revision as text returns Result of Catalog-query, text begin paragraph
+    when not (valid-catalog-repo with repo) then give nil.std.core::Result.Error holding "Expected a model repository in owner/name format." end when
+    when revision does not equal "" and not (valid-catalog-revision with revision) then
+        give Result.Error holding "Expected a pinned model commit."
+    end when
+    value suffix is when revision equals "" give "" otherwise give ("/revision/" plus revision) end when
+    value path is add-expansions with ("/api/models/" plus repo plus suffix plus "?blobs=true"),
+        ["sha", "siblings", "gguf", "gated", "private", "pipeline_tag", "cardData", "lastModified"]
+    give nil.std.core::Result.Ok holding (build Catalog-query with path being path, repo being repo, revision being revision, limit being 0, account being no)
+end paragraph
+
+public start-catalog-read receives origin as Catalog-origin, token as text, action as text, input as `Value`, downstream as number, keep-alive as boolean
+    returns Result of Catalog-read, text begin paragraph
+    value checked is when action equals "hub:search" give (search-query with input)
+        otherwise give (detail-query with (nil.std.text::trim with ((text-value with input).unwrap-or with "")), "") end when
+    when checked.is-error with nothing then give nil.std.core::Result.Error holding (checked.unwrap-error with nothing) end when
+    give open-catalog-read with origin, token, (checked.unwrap with nothing), downstream, keep-alive
+end paragraph
+
+public start-revision-catalog-read receives origin as Catalog-origin, token as text, repo as text, revision as text
+    returns Result of Catalog-read, text begin paragraph
+    when not (valid-catalog-revision with revision) then give Result.Error holding "Expected a pinned model commit." end when
+    value checked is detail-query with repo, revision
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    give open-catalog-read with origin, token, (checked.unwrap with nothing), 0, no
+end paragraph
+
+public start-catalog-whoami receives origin as Catalog-origin, token as text, downstream as number, keep-alive as boolean
+    returns Result of Catalog-read, text begin paragraph
+    when token equals "" then give Result.Error holding "Save a Hugging Face token first." end when
+    value query is build Catalog-query with path being "/api/whoami-v2", repo being "", revision being "", limit being 0, account being yes
+    give open-catalog-read with origin, token, query, downstream, keep-alive
+end paragraph
+
+open-catalog-read receives origin as Catalog-origin, token as text, query as Catalog-query, downstream as number, keep-alive as boolean
+    returns Result of Catalog-read, text begin paragraph
+    variable fields is add-field with (no-headers with nothing), "Accept", "application/json"
+    when token does not equal "" then set fields to add-field with fields, "Authorization", ("Bearer " plus token) end when
+    value opened is start-https-client with origin.host, origin.port, "GET", query.path, fields, "", origin.trust-file, catalog-timeout-ms
+    when opened.is-error with nothing then give nil.std.core::Result.Error holding generic-catalog-error end when
+    value exchange is build Local-exchange with upstream being (opened.unwrap with nothing), decoder being (make-response-decoder with reply-byte-limit)
+    give nil.std.core::Result.Ok holding (build Catalog-read with exchange being exchange, query being query, origin being origin,
+        downstream being downstream, keep-alive being keep-alive, cursor being "", body being "")
+end paragraph
+
+next-catalog-cursor receives origin as Catalog-origin, link as text returns text begin paragraph
+    when link equals "" or (the length of link) is greater than 8192 then give "" end when
+    value links is nil.std.text::split with link, ","
+    repeat for index from 0 to (links.length with nothing)
+        value component is nil.std.text::trim with ((links.get with index).unwrap with nothing)
+        value match is (nil.std.text::first-match with next-link-form, component).unwrap-or with nil.std.core::Option.None
+        when match.is-none with nothing then continue repeating end when
+        value url is (nil.std.text::capture-index with (match.unwrap with nothing), 1).unwrap-or with ""
+        value expected is "/api/models?"
+        when not (nil.std.text::starts-with with url, expected) and not (nil.std.text::starts-with with url, (origin.source plus expected)) then
+            continue repeating
+        end when
+        when nil.std.text::contains with url, "#" then continue repeating end when
+        value arguments is parse-parameters with (target-query with url)
+        value cursors is parameter-values with arguments, "cursor"
+        when (the length of cursors) does not equal 1 then continue repeating end when
+        value cursor is cursors at 0
+        when cursor does not equal "" and (catalog-text with cursor, 1024) then give cursor end when
+    end repeat
+    give ""
+end paragraph
+
+catalog-status-error receives status-code as number returns text begin paragraph
+    consider status-code
+        when 401 then give "Hugging Face requires an account for this model."
+        when 403 then give "Hugging Face denied access to this model."
+        when 404 then give "Hugging Face could not find this model."
+        when 429 then give "Hugging Face is rate limiting requests. Try again shortly."
+        otherwise give "Hugging Face returned HTTP " plus (status-code becomes text) plus "."
+    end consider
+end paragraph
+
+private-account-text receives data as `Value`, label as text, maximum as number returns text begin paragraph
+    value displayed is query-text with data, label
+    give when displayed equals "" or not (catalog-text with displayed, maximum) give "null" otherwise give (json-text with displayed) end when
+end paragraph
+
+project-catalog-account receives account as `Value` returns Result of text, text begin paragraph
+    value name is private-account-text with account, "name", 200
+    when name equals "null" then give Result.Error holding "Hugging Face returned an invalid account record." end when
+    value access is member-of with (member-of with account, "auth"), "accessToken"
+    give Result.Ok holding ("{" plus (json-field with "name", name) plus ","
+        plus (json-field with "fullname", (private-account-text with account, "fullname", 240)) plus ","
+        plus (json-field with "tokenRole", (private-account-text with access, "role", 80)) plus ","
+        plus (json-field with "tokenName", (private-account-text with access, "displayName", 160)) plus "}")
+end paragraph
+
+read-catalog-document receives request as Catalog-read returns Result of text, text begin paragraph
+    value document is from-json with request.body
+    when document.is-error with nothing then give nil.std.core::Result.Error holding "Hugging Face returned invalid catalog metadata." end when
+    value root is document.unwrap with nothing
+    when request.query.account then give project-catalog-account with root end when
+    when request.query.repo equals "" then give project-catalog-search with root, request.cursor, request.query.limit end when
+    when request.query.revision does not equal "" and (query-text with root, "sha") does not equal request.query.revision then
+        give Result.Error holding "Hugging Face did not return the requested model commit."
+    end when
+    give project-catalog-detail with root, request.query.repo
+end paragraph
+
+public advance-catalog-read receives request as Catalog-read returns Option of Result of text, text begin paragraph
+    value polled is poll-exchange with request.exchange
+    when polled.is-error with nothing then
+        evaluate close-exchange with request.exchange
+        give nil.std.core::Option.Some holding (nil.std.core::Result.Error holding generic-catalog-error)
+    end when
+    value batch is polled.unwrap with nothing
+    when batch.head-ready then
+        when batch.status does not equal 200 then
+            evaluate close-exchange with request.exchange
+            when request.query.account and (batch.status equals 401 or batch.status equals 403) then
+                give Option.Some holding (Result.Error holding "Hugging Face did not accept the saved token.")
+            end when
+            give nil.std.core::Option.Some holding (nil.std.core::Result.Error holding (catalog-status-error with batch.status))
+        end when
+        value content-type is nil.std.text::to-lower with (field-value with batch.fields, "content-type")
+        when not (nil.std.text::starts-with with content-type, "application/json") then
+            evaluate close-exchange with request.exchange
+            give nil.std.core::Option.Some holding (nil.std.core::Result.Error holding "Hugging Face returned invalid catalog metadata.")
+        end when
+        when request.query.repo equals "" and not request.query.account then
+            set request.cursor to next-catalog-cursor with request.origin, (field-value with batch.fields, "link")
+        end when
+    end when
+    set request.body to request.body plus batch.body
+    when batch.complete then give nil.std.core::Option.Some holding (read-catalog-document with request) end when
+    give nil.std.core::Option.None
+end paragraph
+
+public catalog-read-model receives request as Catalog-read returns boolean begin paragraph
+    give request.query.repo does not equal "" and request.query.revision equals ""
+end paragraph
+
+public stop-catalog-read receives request as Catalog-read returns nothing begin paragraph
+    evaluate close-exchange with request.exchange
+end paragraph

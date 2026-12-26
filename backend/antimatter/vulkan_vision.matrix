@@ -1,0 +1,270 @@
+book antimatter.vulkan_vision
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.security
+read nil.std.text
+read chat-image-prefix, valid-chat-image-id, thread-has-chat-image, read-chat-image from antimatter.chat_images
+read Inspected-image-preview, inspect-image-preview-bounded from antimatter.image_preview
+read Vulkan-chat-lease, open-vulkan-vision-probe, open-vulkan-vision-look, poll-vulkan-chat-round,
+    vulkan-chat-current, vulkan-vision-current, vulkan-vision-protected-text from antimatter.llama_vulkan
+read Local-exchange, close-exchange from antimatter.local_exchange
+read member-of, shape-of, tool-fields-allowed from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read Confirmed-root, relative-to-root from antimatter.workspace
+read require-editor-root from antimatter.thread_workspace
+
+public constant vulkan-look-tool as text is "look_at_image"
+public constant vulkan-look-definition as text is begin text
+    {"type":"function","function":{"name":"look_at_image","description":"Ask a configured vision model to describe an image attached to this chat or a PNG or JPEG in the confirmed workspace. Use the returned description as a report from the model that saw the image.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Workspace-relative image path or chat-image reference included in a user message."},"question":{"type":"string","description":"What to look for. Omit for a plain description."}},"required":["path"],"additionalProperties":false}}}
+end text
+constant unavailable as text is "The running Vulkan model did not confirm image support. No image was sent."
+constant changed as text is "The confirmed workspace or owned vision model changed during the look."
+constant missing-screenshot as text is "That screenshot is unavailable in this chat. Ask the user to attach it here."
+constant vision-brief as text is "You are the eyes of a programmer who cannot see the screen. Describe what is in the image. Read visible text exactly, including errors, labels and numbers. Describe where things are and call out clipping, overlap or other visible problems. Say when the image does not show something or when text is unreadable."
+constant image-bytes as number is 4194304
+constant image-edge as number is 1920
+constant image-pixels as number is 3686400
+public constant image-look-report-length as number is 12000
+
+public Vulkan-look-arguments begin record
+    field path as text
+    field image-asset as text
+    field question as text
+    field encoded as text
+end record
+
+public Vulkan-look begin record
+    field lease as Vulkan-chat-lease
+    field model-id as text
+    field workspace as Option of Confirmed-root
+    field state-root as text
+    field thread-id as text
+    field parameters as Vulkan-look-arguments
+    field exchange as Local-exchange
+    field phase as text
+    field body as text
+    field dimensions as text
+    field raster-prefix as text
+end record
+
+text-member receives document as `Value`, key as text returns text begin paragraph
+    give (text-value with (member-of with document, key)).unwrap-or with ""
+end paragraph
+
+public parse-vulkan-look receives scope as Option of Confirmed-root, raw as text returns Result of Vulkan-look-arguments, text begin paragraph
+    value parsed is from-json-bounded with raw, 8192
+    when parsed.is-error with nothing or not (tool-fields-allowed with (parsed.unwrap with nothing), ["path", "question"]) then
+        give Result.Error holding "An image look requires a workspace path or an image attachment and can include a question."
+    end when
+    value args is parsed.unwrap with nothing
+    value path is nil.std.text::trim with (text-member with args, "path")
+    when path equals "" or (the length of path) is greater than 4096 then give Result.Error holding "Enter a workspace image path or chat image reference." end when
+    value attachment is nil.std.text::starts-with with path, chat-image-prefix
+    value asset is when attachment give (nil.std.text::remove-prefix with path, chat-image-prefix) otherwise give "" end when
+    variable selected as text is path
+    when attachment and not (valid-chat-image-id with asset) then give Result.Error holding missing-screenshot end when
+    when not attachment then
+        when scope.is-none with nothing then give Result.Error holding "Choose an image inside a confirmed workspace or attach it to this chat." end when
+        value relative is relative-to-root with (scope.unwrap with nothing).root, path, no
+        when relative.is-error with nothing then give Result.Error holding "Choose an image inside this confirmed workspace." end when
+        set selected to relative.unwrap with nothing
+    end when
+    value supplied is member-of with args, "question"
+    when ((object-has with args, "question").unwrap-or with no) and (shape-of with supplied) does not equal "text" then
+        give Result.Error holding "The image question must be text."
+    end when
+    value question is nil.std.text::trim with (text-member with args, "question")
+    when (the length of question) is greater than 2048 then give Result.Error holding "Keep the image question within 2,048 bytes." end when
+    value requested is when question equals "" give "" otherwise give ("," plus (json-field with "question", (json-text with question))) end when
+    give Result.Ok holding (build Vulkan-look-arguments with path being selected, image-asset being asset, question being question,
+        encoded being ("{" plus (json-field with "path", (json-text with selected)) plus requested plus "}"))
+end paragraph
+
+public start-vulkan-look receives lease as Vulkan-chat-lease, workspace as Option of Confirmed-root, state-root as text, thread-id as text,
+    parameters as Vulkan-look-arguments
+    returns Result of Vulkan-look, text begin paragraph
+    when parameters.image-asset does not equal "" and not (thread-has-chat-image with state-root, thread-id, parameters.image-asset) then
+        give Result.Error holding missing-screenshot
+    end when
+    when thread-id equals "" or (vulkan-vision-protected-text with lease, parameters.encoded)
+        or (parameters.image-asset equals "" and not (image-look-workspace-current with workspace, state-root, thread-id)) then
+        give Result.Error holding changed
+    end when
+    value opened is open-vulkan-vision-probe with lease, no
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    give Result.Ok holding (build Vulkan-look with lease being lease, model-id being (lease.router.run.unwrap with nothing).model.model-id,
+        workspace being workspace, state-root being state-root,
+        thread-id being thread-id, parameters being parameters, exchange being (opened.unwrap with nothing), phase being "models",
+        body being "", dimensions being "", raster-prefix being "")
+end paragraph
+
+public stop-vulkan-look receives pending as Vulkan-look returns nothing begin paragraph
+    evaluate close-exchange with pending.exchange
+    set pending.body to ""
+end paragraph
+
+!!! Only when the inventory corroborates a single exact model may the older
+!!! server-wide props response describe it. An explicit capabilities array wins.
+model-vision receives document as `Value`, expected as text returns text begin paragraph
+    value listed is array-items-bounded with (member-of with document, "data"), 1, 262144
+    when listed.is-error with nothing or (listed.unwrap with nothing).total-length does not equal 1 then give "unsupported" end when
+    value model is ((listed.unwrap with nothing).get with 0).unwrap with nothing
+    when (text-member with model, "id") does not equal expected then give "unsupported" end when
+    when not ((object-has with model, "capabilities").unwrap-or with no) then
+        !!! b12986 lists a preset before its worker can answer /props. The lease
+        !!! already verifies the pinned projector and all weights for this exact model.
+        value state is text-member with (member-of with model, "status"), "value"
+        when state equals "unloaded" or state equals "loading" then give "vision" end when
+        give "props"
+    end when
+    value capabilities is array-items-bounded with (member-of with model, "capabilities"), 32, 262144
+    when capabilities.is-error with nothing or (capabilities.unwrap with nothing).total-length is greater than 32 then give "unsupported" end when
+    value items is capabilities.unwrap with nothing
+    repeat for index from 0 to items.total-length
+        value capability is (text-value with ((items.get with index).unwrap with nothing)).unwrap-or with ""
+        when (nil.std.text::to_lower with capability) equals "vision" then give "vision" end when
+    end repeat
+    give "unsupported"
+end paragraph
+
+public image-look-request receives model as text, image-url as text, question as text returns text begin paragraph
+    value asked is when question equals "" give "Describe this image." otherwise give question end when
+    value pixels is "{" plus (json-field with "type", (json-text with "image_url")) plus ","
+        plus (json-field with "image_url", ("{" plus (json-field with "url", (json-text with image-url)) plus "}")) plus "}"
+    value text-block is "{" plus (json-field with "type", (json-text with "text")) plus "," plus (json-field with "text", (json-text with asked)) plus "}"
+    value system-message is "{" plus (json-field with "role", (json-text with "system")) plus "," plus (json-field with "content", (json-text with vision-brief)) plus "}"
+    value user-message is "{" plus (json-field with "role", (json-text with "user")) plus "," plus (json-field with "content", ("[" plus text-block plus "," plus pixels plus "]")) plus "}"
+    give "{" plus (json-field with "model", (json-text with model)) plus "," plus (json-field with "messages", ("[" plus system-message plus "," plus user-message plus "]"))
+        plus "," plus (json-field with "max_tokens", "800") plus "," plus (json-field with "temperature", "0") plus "," plus (json-field with "stream", "false") plus "}"
+end paragraph
+
+public image-look-workspace-current receives workspace as Option of Confirmed-root, state-root as text, thread-id as text returns boolean begin paragraph
+    when workspace.is-none with nothing then give no end when
+    value scope is workspace.unwrap with nothing
+    give (require-editor-root with state-root, scope.root, thread-id, scope.identity).is-ok with nothing
+end paragraph
+
+public image-look-scope-current receives workspace as Option of Confirmed-root, state-root as text, thread-id as text,
+    parameters as Vulkan-look-arguments returns boolean begin paragraph
+    when parameters.image-asset does not equal "" then
+        give thread-has-chat-image with state-root, thread-id, parameters.image-asset
+    end when
+    give image-look-workspace-current with workspace, state-root, thread-id
+end paragraph
+
+live-look-scope receives pending as Vulkan-look returns boolean begin paragraph
+    give image-look-scope-current with pending.workspace, pending.state-root, pending.thread-id, pending.parameters
+end paragraph
+
+public image-look-raster receives workspace as Option of Confirmed-root, state-root as text, parameters as Vulkan-look-arguments
+    returns Result of Inspected-image-preview, text begin paragraph
+    when parameters.image-asset does not equal "" then give read-chat-image with state-root, parameters.image-asset end when
+    when workspace.is-none with nothing then give Result.Error holding "Choose an image in a confirmed workspace." end when
+    value image is inspect-image-preview-bounded with (workspace.unwrap with nothing), parameters.path, image-bytes, image-edge, image-pixels
+    when image.is-ok with nothing then give image end when
+    give Result.Error holding "Choose a readable workspace PNG or JPEG up to 4 MiB and 1,920 pixels on its longest edge."
+end paragraph
+
+dispatch-image receives pending as Vulkan-look returns Option of Result of text, text begin paragraph
+    when not (vulkan-vision-current with pending.lease) or not (live-look-scope with pending) then
+        give Option.Some holding (Result.Error holding changed)
+    end when
+    value inspected is image-look-raster with pending.workspace, pending.state-root, pending.parameters
+    when inspected.is-error with nothing then
+        give Option.Some holding (Result.Error holding (inspected.unwrap-error with nothing))
+    end when
+    value raster is inspected.unwrap with nothing
+    value encoded is nil.std.security::encode_base64_bytes with raster.content
+    when encoded.is-error with nothing then give Option.Some holding (Result.Error holding "Could not encode the workspace image.") end when
+    value base64 is encoded.unwrap with nothing
+    value url is "data:" plus raster.mime plus ";base64," plus base64
+    value request is image-look-request with pending.model-id, url, pending.parameters.question
+    value opened is open-vulkan-vision-look with pending.lease, request
+    when opened.is-error with nothing then give Option.Some holding (Result.Error holding (opened.unwrap-error with nothing)) end when
+    set pending.raster-prefix to nil.std.text::prefix-utf16 with base64, 64
+    set pending.phase to "looking"
+    set pending.exchange to opened.unwrap with nothing
+    set pending.dimensions to (raster.width becomes text) plus "×" plus (raster.height becomes text)
+    give Option.None
+end paragraph
+
+public image-look-report receives document as `Value` returns text begin paragraph
+    value choices is array-items-bounded with (member-of with document, "choices"), 1, 2097152
+    when choices.is-error with nothing or (choices.unwrap with nothing).total-length does not equal 1 then give "" end when
+    value selected is ((choices.unwrap with nothing).get with 0).unwrap with nothing
+    value message is member-of with selected, "message"
+    value content is (nil.std.text::trim with (text-member with message, "content"))
+    when content does not equal "" then give content end when
+    value blocks is array-items-bounded with (member-of with message, "content"), 16, 2097152
+    when blocks.is-ok with nothing and (blocks.unwrap with nothing).total-length is at most 16 then
+        value items is blocks.unwrap with nothing
+        variable combined as text is ""
+        repeat for index from 0 to items.total-length
+            value part is (items.get with index).unwrap with nothing
+            set combined to combined plus ((text-value with part).unwrap-or with (text-member with part, "text"))
+        end repeat
+        when (nil.std.text::trim with combined) does not equal "" then give nil.std.text::trim with combined end when
+    end when
+    value direct is nil.std.text::trim with (text-member with selected, "text")
+    when direct does not equal "" then give direct end when
+    give nil.std.text::trim with (text-member with message, "reasoning_content")
+end paragraph
+
+public poll-vulkan-look receives pending as Vulkan-look, scope-current as boolean returns Option of Result of text, text begin paragraph
+    when not scope-current or not (vulkan-chat-current with pending.lease) then
+        evaluate stop-vulkan-look with pending
+        give Option.Some holding (Result.Error holding changed)
+    end when
+    when pending.phase equals "looking" and pending.exchange.upstream.connecting and not (live-look-scope with pending) then
+        evaluate stop-vulkan-look with pending
+        give Option.Some holding (Result.Error holding changed)
+    end when
+    value progressed is poll-vulkan-chat-round with pending.lease, pending.exchange
+    value problem is when pending.phase equals "looking" give "The owned Vulkan image request did not complete successfully."
+        otherwise give unavailable end when
+    when progressed.is-error with nothing then
+        evaluate stop-vulkan-look with pending
+        give Option.Some holding (Result.Error holding problem)
+    end when
+    value packet is progressed.unwrap with nothing
+    when packet.head-ready and packet.status does not equal 200 then
+        evaluate stop-vulkan-look with pending
+        give Option.Some holding (Result.Error holding problem)
+    end when
+    set pending.body to pending.body plus packet.body
+    when not packet.complete then give Option.None end when
+    value decoded is from-json-bounded with pending.body, 2097152
+    set pending.body to ""
+    when decoded.is-error with nothing then give Option.Some holding (Result.Error holding problem) end when
+    value document is decoded.unwrap with nothing
+    when pending.phase equals "models" then
+        value support is model-vision with document, pending.model-id
+        when support equals "vision" then give dispatch-image with pending end when
+        when support does not equal "props" then give Option.Some holding (Result.Error holding unavailable) end when
+        value props is open-vulkan-vision-probe with pending.lease, yes
+        when props.is-error with nothing then give Option.Some holding (Result.Error holding unavailable) end when
+        set pending.phase to "props"
+        set pending.exchange to props.unwrap with nothing
+        give Option.None
+    end when
+    when pending.phase equals "props" then
+        value vision is bool-value with (member-of with (member-of with document, "modalities"), "vision")
+        when not (vision.unwrap-or with no) then give Option.Some holding (Result.Error holding unavailable) end when
+        give dispatch-image with pending
+    end when
+    when not (vulkan-vision-current with pending.lease) or not (live-look-scope with pending) then
+        give Option.Some holding (Result.Error holding changed)
+    end when
+    value reported is text-member with document, "model"
+    value answer is image-look-report with document
+    when (reported does not equal "" and reported does not equal pending.model-id) or answer equals ""
+        or (the length of answer) is greater than image-look-report-length or (vulkan-vision-protected-text with pending.lease, answer)
+        or (nil.std.text::contains with (nil.std.text::to_lower with answer), "data:image/")
+        or (nil.std.text::contains with answer, pending.raster-prefix) then
+        give Option.Some holding (Result.Error holding "The vision model did not return a readable image description.")
+    end when
+    value location is when pending.parameters.image-asset equals "" give pending.parameters.path otherwise give "the chat screenshot" end when
+    give Option.Some holding (Result.Ok holding (pending.model-id plus " on " plus location
+        plus " (" plus pending.dimensions plus "):" plus newline plus newline plus answer))
+end paragraph

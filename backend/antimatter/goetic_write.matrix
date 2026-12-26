@@ -1,0 +1,298 @@
+book antimatter.goetic_write
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.io
+read nil.std.text
+read add-field, no-headers from nilweb.http.headers
+read Goetic-authorization, Goetic-connection, goetic-protected-text from antimatter.goetic_connection
+read Goetic-observed-card, Goetic-read, goetic-board-route, goetic-public-error, project-goetic-card from antimatter.goetic_read
+read Local-exchange, open-exchange-path, poll-exchange, close-exchange from antimatter.local_exchange
+read member-of, shape-of, tool-fields-allowed from antimatter.preferences
+read json-field, json-text from antimatter.projects
+
+constant timeout-ms as number is 15000
+constant maximum-reply as number is 1048576
+constant planning-fields as array of text is ["title", "description", "acceptance", "assignee", "collaboration", "blocked", "blocker", "evidence", "handoff"]
+constant refresh-required as text is "Refresh this Goetic board before making a change."
+constant revision-changed as text is "The card revision changed. Refresh the Goetic board and review it again."
+constant unknown-outcome as text is "The Goetic change could not be confirmed. Refresh the board to check its current state."
+
+Goetic-board-view begin record
+    field owner as text
+    field serial as number
+    field generation as number
+    field universe as text
+    field board as text
+    field ready as boolean
+    field phase-count as number
+    field cards as array of Goetic-observed-card
+end record
+
+Goetic-change begin record
+    field operation as text
+    field card as text
+    field revision as number
+    field stage as number
+    field archived as boolean
+    field method as text
+    field suffix as text
+    field body as text
+    field idempotency as text
+end record
+
+public Goetic-write begin record
+    field snapshot as Goetic-board-view
+    field authorization as Goetic-authorization
+    field change as Goetic-change
+    field downstream as number
+    field keep-alive as boolean
+    field until-ms as number
+    field exchange as Local-exchange
+    field status as number
+    field body as text
+end record
+
+public Goetic-writes begin record
+    field serial as number
+    field views as array of Goetic-board-view
+    field pending as Option of Goetic-write
+end record
+
+public make-goetic-writes returns Goetic-writes begin paragraph
+    give build Goetic-writes with serial being 0, views being [], pending being Option.None
+end paragraph
+
+public goetic-write-owner receives pending as Goetic-write returns text begin paragraph
+    give pending.snapshot.owner
+end paragraph
+
+view-for receives service as Goetic-writes, owner as text returns Option of Goetic-board-view begin paragraph
+    repeat for each snapshot in service.views
+        when snapshot.owner equals owner then give Option.Some holding snapshot end when
+    end repeat
+    give Option.None
+end paragraph
+
+public note-goetic-board-read receives service as Goetic-writes, pending as Goetic-read returns nothing begin paragraph
+    set service.serial to service.serial plus 1
+    set pending.view-serial to service.serial
+    variable live as array of Goetic-board-view is []
+    repeat for each snapshot in service.views
+        when snapshot.owner does not equal pending.owner and snapshot.generation equals pending.generation and (the length of live) is less than 7 then
+            append snapshot to live
+        end when
+    end repeat
+    append (build Goetic-board-view with owner being pending.owner, serial being pending.view-serial, generation being pending.generation,
+        universe being pending.universe, board being pending.board, ready being no, phase-count being 0, cards being []) to live
+    set service.views to live
+end paragraph
+
+public accept-goetic-board-read receives service as Goetic-writes, pending as Goetic-read returns nothing begin paragraph
+    when pending.view-serial equals 0 then give nothing end when
+    value selected is view-for with service, pending.owner
+    when selected.is-none with nothing then give nothing end when
+    value snapshot is selected.unwrap with nothing
+    when snapshot.serial does not equal pending.view-serial then give nothing end when
+    set snapshot.phase-count to pending.phase-count
+    set snapshot.cards to pending.observed
+    set snapshot.ready to yes
+end paragraph
+
+card-for receives snapshot as Goetic-board-view, id as text returns Option of Goetic-observed-card begin paragraph
+    repeat for each card in snapshot.cards
+        when card.id equals id then give Option.Some holding card end when
+    end repeat
+    give Option.None
+end paragraph
+
+at-argument receives args as `Value`, index as number returns `Value` begin paragraph
+    give ((array-get with args, index).unwrap with nothing).unwrap with nothing
+end paragraph
+
+validated-draft receives draft as `Value`, creating as boolean returns Result of text, text begin paragraph
+    when not (tool-fields-allowed with draft, planning-fields) then
+        give Result.Error holding "Goetic accepts only card planning fields."
+    end when
+    value count is (nil.std.nildata::size with draft).unwrap with nothing
+    when count equals 0 or (creating and (shape-of with (member-of with draft, "title")) does not equal "text") then
+        give Result.Error holding "Enter the card planning fields to save."
+    end when
+    variable fields as array of text is []
+    !!! Match the native v55 draft order even though NILData stores object keys sorted.
+    repeat for each key in planning-fields
+        when not ((object-has with draft, key).unwrap-or with no) then continue repeating end when
+        value supplied is member-of with draft, key
+        when key equals "blocked" then
+            value enabled is bool-value with supplied
+            when enabled.is-error with nothing then give Result.Error holding "Choose whether the card is blocked." end when
+            append (json-field with key, (when enabled.unwrap with nothing give "true" otherwise give "false" end when)) to fields
+            continue repeating
+        end when
+        value selected is text-value with supplied
+        when selected.is-error with nothing then give Result.Error holding "Goetic card planning fields must contain text." end when
+        value content is selected.unwrap with nothing
+        when key equals "title" and ((nil.std.text::trim with content) equals "" or (nil.std.text::utf16-length with content) is greater than 160) then
+            give Result.Error holding "Enter a Goetic card title of 1 to 160 characters."
+        end when
+        when key equals "description" and (nil.std.text::utf16-length with content) is greater than 8192 then
+            give Result.Error holding "Keep the Goetic card description within 8,192 characters."
+        end when
+        when key equals "collaboration" and content does not equal "human" and content does not equal "agent" and content does not equal "pair" then
+            give Result.Error holding "Choose human, agent, or pair collaboration."
+        end when
+        append (json-field with key, (json-text with content)) to fields
+    end repeat
+    give Result.Ok holding (nil.std.text::join with (nil.std.collections::vec-from with fields), ",")
+end paragraph
+
+create-change receives snapshot as Goetic-board-view, draft as `Value` returns Result of Goetic-change, text begin paragraph
+    value reviewed is validated-draft with draft, yes
+    when reviewed.is-error with nothing then give Result.Error holding (reviewed.unwrap-error with nothing) end when
+    value body is "{" plus (reviewed.unwrap with nothing) plus "}"
+    value key-parts is "{" plus (json-field with "universeId", (json-text with snapshot.universe)) plus ","
+        plus (json-field with "boardId", (json-text with snapshot.board)) plus "," plus (json-field with "draft", body) plus "}"
+    value material is "panel-create" plus (nil.std.text::from-byte with 0) plus key-parts
+    value hashed is nil.std.io::sha256-hex with (nil.std.text::to-bytes with material)
+    when hashed.is-error with nothing then give Result.Error holding "Could not identify this Goetic card creation." end when
+    value key is "antimatter-panel-create-" plus (nil.std.text::substring with (hashed.unwrap with nothing), 0, 32)
+    give Result.Ok holding (build Goetic-change with operation being "createCard", card being "", revision being 0, stage being -1, archived being no,
+        method being "POST", suffix being "", body being body, idempotency being key)
+end paragraph
+
+card-change receives snapshot as Goetic-board-view, operation as text, args as `Value` returns Result of Goetic-change, text begin paragraph
+    value id is (text-value with (at-argument with args, 2)).unwrap-or with ""
+    value selected is card-for with snapshot, id
+    when selected.is-none with nothing then give Result.Error holding refresh-required end when
+    value card is selected.unwrap with nothing
+    value revision is (as-i64 with (at-argument with args, 3)).unwrap-or with -1
+    when revision is less than 1 or revision does not equal card.revision then give Result.Error holding revision-changed end when
+    when card.archived and operation does not equal "setArchived" then
+        give Result.Error holding "Restore the archived Goetic card before changing it."
+    end when
+    value revision-field is json-field with "revision", (revision becomes text)
+    variable change is build Goetic-change with operation being operation, card being id, revision being revision, stage being -1,
+        archived being card.archived, method being "POST", suffix being ("/" plus id), body being "", idempotency being ""
+    value supplied is at-argument with args, 4
+    consider operation
+        when "updateCard" then begin block
+            value reviewed is validated-draft with supplied, no
+            when reviewed.is-error with nothing then give Result.Error holding (reviewed.unwrap-error with nothing) end when
+            set change.method to "PATCH"
+            set change.body to "{" plus (reviewed.unwrap with nothing) plus "," plus revision-field plus "}"
+        end block
+        when "moveCard" then begin block
+            value stage is (as-i64 with supplied).unwrap-or with -1
+            when card.stage is less than 0 or card.blocked or stage is less than 0 or stage equals card.stage or stage is at least snapshot.phase-count
+                or stage is greater than (card.stage plus 1) then
+                give Result.Error holding "Choose an allowed phase for this Goetic card."
+            end when
+            value handoff is (text-value with (at-argument with args, 5)).unwrap-or with ""
+            when (nil.std.text::trim with handoff) equals "" then give Result.Error holding "Enter a handoff for the Goetic card." end when
+            value evidence is at-argument with args, 6
+            variable fields is (json-field with "stage", (stage becomes text)) plus "," plus (json-field with "handoff", (json-text with handoff))
+                plus "," plus revision-field
+            when (shape-of with evidence) does not equal "null" then
+                value checked is text-value with evidence
+                when checked.is-error with nothing then give Result.Error holding "Goetic evidence must contain text." end when
+                set fields to fields plus "," plus (json-field with "evidence", (json-text with (checked.unwrap with nothing)))
+            end when
+            set change.stage to stage
+            set change.suffix to change.suffix plus "/move"
+            set change.body to "{" plus fields plus "}"
+        end block
+        otherwise begin block
+            value archived is bool-value with supplied
+            when archived.is-error with nothing or (archived.unwrap with nothing) equals card.archived then
+                give Result.Error holding "Review whether the Goetic card is already archived or restored."
+            end when
+            set change.archived to archived.unwrap with nothing
+            set change.suffix to change.suffix plus (when change.archived give "/archive" otherwise give "/restore" end when)
+            set change.body to "{" plus revision-field plus "}"
+        end block
+    end consider
+    give Result.Ok holding change
+end paragraph
+
+public start-goetic-write receives service as Goetic-writes, connection as Goetic-connection, operation as text, args as `Value`,
+    owner as text, trust-file as text, downstream as number, keep-alive as boolean, present as number returns Result of boolean, text begin paragraph
+    when service.pending.is-some with nothing then give Result.Error holding "A Goetic change is already in progress." end when
+    when connection.lookup does not equal 0 or connection.changing.is-some with nothing or connection.current.secret equals "" then
+        give Result.Error holding "Configure a Goetic agent token in the Goetic panel first."
+    end when
+    value selected is view-for with service, owner
+    when selected.is-none with nothing then give Result.Error holding refresh-required end when
+    value snapshot is selected.unwrap with nothing
+    value universe is (text-value with (at-argument with args, 0)).unwrap-or with ""
+    value board is (text-value with (at-argument with args, 1)).unwrap-or with ""
+    when not snapshot.ready or snapshot.generation does not equal connection.generation or snapshot.universe does not equal universe or snapshot.board does not equal board then
+        give Result.Error holding refresh-required
+    end when
+    value planned is when operation equals "createCard" give (create-change with snapshot, (at-argument with args, 2))
+        otherwise give (card-change with snapshot, operation, args) end when
+    when planned.is-error with nothing then give Result.Error holding (planned.unwrap-error with nothing) end when
+    value change is planned.unwrap with nothing
+    value authorization is connection.current
+    when goetic-protected-text with change.body, authorization.secret then
+        give Result.Error holding "Remove the Goetic credential from the card fields."
+    end when
+    variable headers is add-field with (no-headers with nothing), "Accept", "application/json"
+    set headers to add-field with headers, "Content-Type", "application/json"
+    set headers to add-field with headers, "Authorization", ("Bearer " plus authorization.secret)
+    when change.idempotency does not equal "" then set headers to add-field with headers, "Idempotency-Key", change.idempotency end when
+    value route is (goetic-board-route with universe, board) plus "/work" plus change.suffix
+    value opened is open-exchange-path with authorization.target.endpoint, change.method, route, headers, change.body, trust-file, timeout-ms, maximum-reply
+    when opened.is-error with nothing then give Result.Error holding unknown-outcome end when
+    set snapshot.ready to no
+    set service.pending to Option.Some holding (build Goetic-write with snapshot being snapshot, authorization being authorization, change being change,
+        downstream being downstream, keep-alive being keep-alive, until-ms being (present plus timeout-ms), exchange being (opened.unwrap with nothing),
+        status being 0, body being "")
+    give Result.Ok holding yes
+end paragraph
+
+public stop-goetic-write receives pending as Goetic-write returns nothing begin paragraph
+    evaluate close-exchange with pending.exchange
+    set pending.body to ""
+end paragraph
+
+public advance-goetic-write receives service as Goetic-writes, pending as Goetic-write, connection as Goetic-connection, allowed as boolean,
+    present as number returns Option of Result of text, text begin paragraph
+    value current is view-for with service, pending.snapshot.owner
+    when not allowed or pending.snapshot.generation does not equal connection.generation or current.is-none with nothing
+        or (current.unwrap with nothing).serial does not equal pending.snapshot.serial or present is at least pending.until-ms then
+        evaluate stop-goetic-write with pending
+        give Option.Some holding (Result.Error holding unknown-outcome)
+    end when
+    value polled is poll-exchange with pending.exchange
+    when polled.is-error with nothing then
+        evaluate stop-goetic-write with pending
+        give Option.Some holding (Result.Error holding unknown-outcome)
+    end when
+    value packet is polled.unwrap with nothing
+    when packet.head-ready then
+        set pending.status to packet.status
+        when packet.status is at least 300 and packet.status is less than 400 then
+            evaluate stop-goetic-write with pending
+            give Option.Some holding (Result.Error holding "Goetic redirected the change. Refresh the board using its configured origin.")
+        end when
+    end when
+    set pending.body to pending.body plus packet.body
+    when not packet.complete then give Option.None end when
+    value decoded is from-json with pending.body
+    set pending.body to ""
+    value body is decoded.unwrap-or with ((null-value with nothing).unwrap with nothing)
+    when pending.status is less than 200 or pending.status is at least 300 then
+        give Option.Some holding (Result.Error holding (goetic-public-error with body, pending.status, pending.authorization.secret))
+    end when
+    value change is pending.change
+    value item is member-of with body, "current"
+    value revision is (as-i64 with (member-of with body, "revision")).unwrap-or with -1
+    value stage is (as-i64 with (member-of with item, "stage")).unwrap-or with -1
+    value archived is (bool-value with (member-of with item, "archived")).unwrap-or with no
+    value projected is project-goetic-card with body, change.card
+    when projected.is-error with nothing or revision is less than change.revision or (change.stage is at least 0 and stage does not equal change.stage)
+        or archived does not equal change.archived or (goetic-protected-text with (projected.unwrap with nothing), pending.authorization.secret) then
+        give Option.Some holding (Result.Error holding unknown-outcome)
+    end when
+    give Option.Some holding projected
+end paragraph

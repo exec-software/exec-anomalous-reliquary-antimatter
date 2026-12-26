@@ -1,0 +1,122 @@
+book antimatter.agent_schedule_state
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.collections
+read Agent-schedule, parse-agent-schedule, next-agent-due, schedule-json, schedule-label from antimatter.agent_schedule
+read task-field, task-value, task-text, active-task, finish-task-row, task-workspace-scoped from antimatter.agent_task_store
+read member-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read Agent-progress from antimatter.agent_progress
+
+constant maximum-history as number is 50
+
+public agent-paused receives row as `Value` returns boolean begin paragraph
+    give (bool-value with (member-of with row, "paused")).unwrap-or with no
+end paragraph
+
+public agent-time receives row as `Value`, field-name as text returns number begin paragraph
+    give (as-i64 with (member-of with row, field-name)).unwrap-or with 0
+end paragraph
+
+schedule-due receives row as `Value`, plan as Agent-schedule, stamp as number returns Result of Option of number, text begin paragraph
+    give next-agent-due with plan, stamp, (agent-time with row, "createdAt"), (agent-time with row, "finishedAt")
+end paragraph
+
+require-schedule-due receives row as `Value`, plan as Agent-schedule, stamp as number returns Result of number, text begin paragraph
+    value result is schedule-due with row, plan, stamp
+    when result.is-error with nothing then give Result.Error holding (result.unwrap-error with nothing) end when
+    value date is result.unwrap with nothing
+    when date.is-none with nothing then give Result.Error holding "This cron expression never comes due in the next year in local time." end when
+    give Result.Ok holding (date.unwrap with nothing)
+end paragraph
+
+public set-agent-plan receives row as `Value`, plan as Agent-schedule, stamp as number returns Result of `Value`, text begin paragraph
+    value due is require-schedule-due with row, plan, stamp
+    when due.is-error with nothing then give Result.Error holding (due.unwrap-error with nothing) end when
+    value declared is task-value with row, "spec", (schedule-json with plan)
+    value described is task-text with declared, "schedule", (schedule-label with plan)
+    value revised is task-value with described, "dueAt", ((due.unwrap with nothing) becomes text)
+    when active-task with row then give Result.Ok holding revised end when
+    give Result.Ok holding (task-value with (task-text with revised, "state", "queued"), "startedAt", "null")
+end paragraph
+
+public set-agent-schedule-paused receives row as `Value`, paused as boolean, stamp as number returns Result of `Value`, text begin paragraph
+    value decoded is parse-agent-schedule with (member-of with row, "spec")
+    when decoded.is-error with nothing then give Result.Error holding (decoded.unwrap-error with nothing) end when
+    when not (active-task with row) then give Result.Error holding "Edit the time to schedule this finished task again." end when
+    value revised is task-value with row, "paused", (when paused give "true" otherwise give "false" end when)
+    when paused or (task-field with row, "state") equals "running" then give Result.Ok holding revised end when
+    value due is require-schedule-due with row, (decoded.unwrap with nothing), stamp
+    when due.is-error with nothing then give Result.Error holding (due.unwrap-error with nothing) end when
+    give Result.Ok holding (task-value with revised, "dueAt", ((due.unwrap with nothing) becomes text))
+end paragraph
+
+public should-notify-agent-result receives row as `Value`, terminal as text, progress as Option of Agent-progress returns boolean begin paragraph
+    value policy is task-field with row, "notify"
+    when terminal does not equal "done" and terminal does not equal "failed" then give no end when
+    when policy equals "always" then give yes end when
+    give policy equals "notable" and (terminal equals "failed" or (progress.is-some with nothing and (progress.unwrap with nothing).notable))
+end paragraph
+
+schedule-history receives row as `Value`, result as `Value`, interrupted as boolean, progress as Option of Agent-progress returns `Value` begin paragraph
+    value started is agent-time with row, "startedAt"
+    when (task-field with row, "state") does not equal "running" or started equals 0 then give result end when
+    value finished is (member-of with result, "finishedAt").encoded
+    value terminal is task-field with result, "state"
+    value success is when terminal equals "done" give "true" otherwise give "false" end when
+    value notify is when not interrupted and (should-notify-agent-result with row, terminal, progress) give "true" otherwise give "false" end when
+    value report-text is when not interrupted and progress.is-some with nothing give (progress.unwrap with nothing).report-text otherwise give "" end when
+    value entry is "{" plus (json-field with "startedAt", (started becomes text)) plus "," plus (json-field with "finishedAt", finished)
+        plus "," plus (json-field with "ok", success) plus "," plus (json-field with "summary", (member-of with result, "summary").encoded)
+        plus "," plus (json-field with "error", (member-of with result, "error").encoded) plus ","
+        plus (json-field with "carbonId", (member-of with result, "carbonId").encoded)
+        plus "," plus (json-field with "note", (when report-text equals "" give "null" otherwise give (json-text with report-text) end when)) plus "," plus (json-field with "notable", notify) plus "}"
+    variable rows as array of text is [entry]
+    value history is array-items with (member-of with row, "runs"), (maximum-history minus 1)
+    when history.is-ok with nothing then
+        value previous is history.unwrap with nothing
+        repeat for index from 0 to (previous.length with nothing)
+            append ((previous.get with index).unwrap with nothing).encoded to rows
+        end repeat
+    end when
+    give task-value with result, "runs", ("[" plus (nil.std.text::join with (nil.std.collections::vec_from with rows), ",") plus "]")
+end paragraph
+
+public finish-agent-schedule receives row as `Value`, terminal as text, detail as text, answer as text, interrupted as boolean
+    returns `Value` begin paragraph
+    give finish-reporting-schedule with row, terminal, detail, answer, interrupted, Option.None
+end paragraph
+
+public finish-reporting-schedule receives row as `Value`, terminal as text, detail as text, answer as text, interrupted as boolean,
+    progress as Option of Agent-progress returns `Value` begin paragraph
+    variable outcome is finish-task-row with row, terminal, detail, answer
+    when progress.is-some with nothing and not (task-workspace-scoped with row) then
+        value report is progress.unwrap with nothing
+        when report.calls is greater than 0 then
+            value rounds is (report.rounds becomes text) plus (when report.rounds equals 1 give " round, " otherwise give " rounds, " end when)
+            value calls is (report.calls becomes text) plus (when report.calls equals 1 give " tool call" otherwise give " tool calls" end when)
+            set outcome to task-text with outcome, "summary", (rounds plus calls)
+        end when
+    end when
+    value finished is schedule-history with row, outcome, interrupted, progress
+    when interrupted then
+        value paused is task-value with finished, "paused", "true"
+        give task-value with (task-text with paused, "state", "queued"), "startedAt", "null"
+    end when
+    value parsed is parse-agent-schedule with (member-of with row, "spec")
+    when parsed.is-error with nothing or (parsed.unwrap with nothing).kind equals "once" then
+        give task-value with finished, "dueAt", "null"
+    end when
+    value stamp is agent-time with finished, "finishedAt"
+    value due is schedule-due with finished, (parsed.unwrap with nothing), stamp
+    when due.is-error with nothing then
+        value paused is task-value with finished, "paused", "true"
+        value blocked is task-text with (task-text with paused, "state", "queued"), "error", "Could not calculate the next local run."
+        give task-value with blocked, "dueAt", "null"
+    end when
+    value occurrence is due.unwrap with nothing
+    when occurrence.is-none with nothing then give task-value with finished, "dueAt", "null" end when
+    value next-row is task-text with finished, "state", "queued"
+    give task-value with next-row, "dueAt", ((occurrence.unwrap with nothing) becomes text)
+end paragraph

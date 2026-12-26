@@ -1,0 +1,131 @@
+book antimatter.local_exchange
+
+read everything from nil.std.core
+read everything from nilweb.http.client
+read everything from nilweb.http.headers
+read everything from nilweb.http.response_framing
+read Provider-target from antimatter.local_provider
+
+public Local-exchange begin record
+    field upstream as http-client
+    field decoder as response-decoder
+end record
+
+public open-pinned-exchange receives host as text, port as number, method as text, path as text, fields as array of header-field,
+    body as text, pin as text, timeout-ms as number, maximum as number returns Result of Local-exchange, text begin paragraph
+    consider start-pinned-https-client with host, port, method, path, fields, body, pin, timeout-ms
+        when Result.Error holding failure then give Result.Error holding failure
+        when Result.Ok holding connection then
+            give Result.Ok holding (build Local-exchange with upstream being connection, decoder being (make-response-decoder with maximum))
+    end consider
+end paragraph
+
+public open-exchange receives endpoint as Provider-target, method as text, suffix as text, fields as array of header-field,
+    body as text, trust-file as text, timeout-ms as number, maximum as number returns Result of Local-exchange, text begin paragraph
+    give open-exchange-path with endpoint, method, (endpoint.base-path plus suffix), fields, body, trust-file, timeout-ms, maximum
+end paragraph
+
+public open-exchange-path receives endpoint as Provider-target, method as text, path as text, fields as array of header-field,
+    body as text, trust-file as text, timeout-ms as number, maximum as number returns Result of Local-exchange, text begin paragraph
+    give open-exchange-with-limit with endpoint, method, path, fields, body, trust-file, timeout-ms, maximum, 1048576
+end paragraph
+
+public open-bounded-post-exchange receives endpoint as Provider-target, suffix as text, fields as array of header-field,
+    body as text, trust-file as text, timeout-ms as number, maximum as number, request-limit as number
+    returns Result of Local-exchange, text begin paragraph
+    give open-exchange-with-limit with endpoint, "POST", (endpoint.base-path plus suffix), fields, body, trust-file, timeout-ms, maximum, request-limit
+end paragraph
+
+public open-loopback-post-exchange receives endpoint as Provider-target, suffix as text, fields as array of header-field,
+    body as text, trust-file as text, timeout-ms as number, maximum as number, request-limit as number
+    returns Result of Local-exchange, text begin paragraph
+    when endpoint.host does not equal "127.0.0.1" and endpoint.host does not equal "localhost" then
+        give Result.Error holding "This request requires a loopback endpoint."
+    end when
+    when not endpoint.secure then
+        give open-bounded-post-exchange with endpoint, suffix, fields, body, trust-file, timeout-ms, maximum, request-limit
+    end when
+    value addresses is when endpoint.host equals "localhost" give ["127.0.0.1", "::1"] otherwise give ["127.0.0.1"] end when
+    variable headers is fields
+    when endpoint.credential does not equal "" then set headers to add-field with headers, "Authorization", "Bearer " plus endpoint.credential end when
+    value opened is start-https-client-at-addresses with endpoint.host, addresses, endpoint.port, "POST", (endpoint.base-path plus suffix),
+        headers, body, trust-file, timeout-ms, request-limit
+    consider opened
+        when Result.Error holding failure then give Result.Error holding failure
+        when Result.Ok holding connection then
+            give Result.Ok holding (build Local-exchange with upstream being connection, decoder being (make-response-decoder with maximum))
+    end consider
+end paragraph
+
+open-exchange-with-limit receives endpoint as Provider-target, method as text, path as text, fields as array of header-field,
+    body as text, trust-file as text, timeout-ms as number, maximum as number, request-limit as number
+    returns Result of Local-exchange, text begin paragraph
+    variable headers is fields
+    when endpoint.protocol equals "anthropic-messages" then
+        set headers to add-field with headers, "anthropic-version", "2023-06-01"
+        when endpoint.secure and endpoint.credential does not equal "" then
+            set headers to add-field with headers, "x-api-key", endpoint.credential
+        end when
+    otherwise when endpoint.secure and endpoint.credential does not equal "" then
+        set headers to add-field with headers, "Authorization", "Bearer " plus endpoint.credential
+    end when
+    value opened is when endpoint.secure
+        give (start-https-client-bounded with endpoint.host, endpoint.port, method, path, headers, body, trust-file, timeout-ms, request-limit)
+        otherwise give (start-client-bounded with endpoint.port, method, path, headers, body, timeout-ms, request-limit)
+    end when
+    consider opened
+        when Result.Error holding failure then give Result.Error holding failure
+        when Result.Ok holding connection then
+            give Result.Ok holding (build Local-exchange with upstream being connection, decoder being (make-response-decoder with maximum))
+    end consider
+end paragraph
+
+public close-exchange receives exchange as Local-exchange returns nothing begin paragraph
+    evaluate cancel-client with exchange.upstream
+end paragraph
+
+!!! Observe the final response head of a GET and close the connection without
+!!! waiting for or consuming its body.
+public open-response-head-exchange receives endpoint as Provider-target, suffix as text, fields as array of header-field,
+    trust-file as text, timeout-ms as number returns Result of Local-exchange, text begin paragraph
+    value opened is open-exchange with endpoint, "GET", suffix, fields, "", trust-file, timeout-ms, 0
+    when opened.is-ok with nothing then
+        value exchange is opened.unwrap with nothing
+        set exchange.decoder to make-head-response-decoder with nothing
+    end when
+    give opened
+end paragraph
+
+checked-batch receives exchange as Local-exchange, batch as response-batch, discard-body as boolean returns Result of response-batch, text begin paragraph
+    when batch.failure does not equal "" then
+        evaluate close-exchange with exchange
+        give Result.Error holding batch.failure
+    end when
+    when batch.complete then
+        evaluate close-exchange with exchange
+        when batch.surplus does not equal "" and not discard-body then
+            give Result.Error holding "Unexpected bytes after the model server response."
+        end when
+        when discard-body then set batch.surplus to "" end when
+    end when
+    give Result.Ok holding batch
+end paragraph
+
+poll-exchange-body receives exchange as Local-exchange, discard-body as boolean returns Result of response-batch, text begin paragraph
+    value packet is poll-client with exchange.upstream
+    consider packet.kind
+        when "pending" then give Result.Ok holding (build response-batch with head-ready being no, status being 0,
+            fields being [], body being "", complete being no, surplus being "", failure being "")
+        when "bytes" then give checked-batch with exchange, (feed-response with exchange.decoder, packet.bytes), discard-body
+        when "eof" then give checked-batch with exchange, (finish-response with exchange.decoder), discard-body
+        otherwise give Result.Error holding packet.complaint
+    end consider
+end paragraph
+
+public poll-exchange receives exchange as Local-exchange returns Result of response-batch, text begin paragraph
+    give poll-exchange-body with exchange, no
+end paragraph
+
+public poll-response-head-exchange receives exchange as Local-exchange returns Result of response-batch, text begin paragraph
+    give poll-exchange-body with exchange, yes
+end paragraph

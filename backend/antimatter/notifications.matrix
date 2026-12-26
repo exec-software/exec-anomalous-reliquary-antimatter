@@ -1,0 +1,394 @@
+book antimatter.notifications
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read nil.std.io.file
+read nil.std.process.process
+read everything from nil.std.text
+read plain-impulse-review-text from antimatter.impulse_saved_journal
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read read-bounded-state, store-state from antimatter.state
+read Sound-copy, Sound-audio, empty-sound, stored-notification-sound, adopt-notification-sound,
+    sound-record-json, load-sound-audio, retire-notification-sound from antimatter.notification_sound
+read window-authorized from antimatter.window_exchange
+
+constant settings-file as text is "notifications.json"
+constant notify-program as text is "/usr/bin/notify-send"
+constant line-buffer-program as text is "/usr/bin/stdbuf"
+constant settings-limit as number is 8192
+constant desktop-expiry as number is 90000
+constant delivery-timeout as number is 2000
+constant delivery-failure as text is "The Linux desktop notification service could not show this alert."
+constant line-break as text is from-byte with 10
+
+Notification-settings begin record
+    field desktop as boolean
+    field sound as boolean
+    field sound-id as text
+    field volume as number
+    field only-away as boolean
+    field custom as Sound-copy
+end record
+
+public Notification-plan begin record
+    field thread as text
+    field task-id as text
+    field impulse-id as text
+    field title as text
+    field body as text
+    field sound as text
+end record
+
+public Pending-notification begin record
+    field job as number
+    field downstream as number
+    field keep-alive as boolean
+    field plan as Notification-plan
+    field authority as text
+    field sent as boolean
+    field activated as boolean
+    field delivery-by as number
+    field expires as number
+end record
+
+public Notification-progress begin record
+    field delivery as text
+    field finished as boolean
+    field clicked as boolean
+end record
+
+public Notification-activation begin record
+    field thread as text
+    field task-id as text
+    field impulse-id as text
+    field authority as text
+    field expires as number
+end record
+
+field-text receives input as `Value`, key as text returns text begin paragraph
+    give (text-value with (member-of with input, key)).unwrap-or with ""
+end paragraph
+
+bool-json receives enabled as boolean returns text begin paragraph
+    give when enabled give "true" otherwise give "false" end when
+end paragraph
+
+volume-json receives cents as number returns text begin paragraph
+    when cents equals 100 then give "1" end when
+    when cents equals 0 then give "0" end when
+    give "0." plus (when cents is less than 10 give "0" otherwise give "" end when) plus (cents becomes text)
+end paragraph
+
+sound-id-valid receives id as text returns boolean begin paragraph
+    give id equals "chime" or id equals "ping" or id equals "knock" or id equals "rise" or id equals "custom"
+end paragraph
+
+volume-cents receives input as `Value`, strict as boolean returns number begin paragraph
+    value literal is numeric-text with input
+    when literal.is-error with nothing then give -1 end when
+    value decoded is Convert.try_to_f64 with (literal.unwrap with nothing)
+    when decoded.is-error with nothing then give -1 end when
+    value amount is decoded.unwrap with nothing
+    when amount is less than 0.0 then give when strict give -1 otherwise give 0 end when end when
+    when amount is greater than 1.0 then give when strict give -1 otherwise give 100 end when end when
+    give ((amount times 100.0 plus 0.5) becomes number)
+end paragraph
+
+from-notification-state receives state-root as text returns Notification-settings begin paragraph
+    value settings is build Notification-settings with desktop being yes, sound being yes,
+        sound-id being "chime", volume being 60, only-away being yes, custom being (empty-sound with nothing)
+    value raw is read-bounded-state with state-root, settings-file, "{}", settings-limit
+    when raw.is-error with nothing then give settings end when
+    value parsed is from-json with (raw.unwrap with nothing)
+    when parsed.is-error with nothing then give settings end when
+    value saved is parsed.unwrap with nothing
+    when ((as-i64 with (member-of with saved, "version")).unwrap-or with 0) does not equal 1 then give settings end when
+    set settings.desktop to (bool-value with (member-of with saved, "desktop")).unwrap-or with yes
+    set settings.sound to (bool-value with (member-of with saved, "sound")).unwrap-or with yes
+    set settings.only-away to (bool-value with (member-of with saved, "onlyWhenUnfocused")).unwrap-or with yes
+    set settings.custom to stored-notification-sound with (member-of with saved, "customSound")
+    value id is field-text with saved, "soundId"
+    when (id does not equal "custom" or settings.custom.path does not equal "") and (sound-id-valid with id) then set settings.sound-id to id end when
+    value cents is volume-cents with (member-of with saved, "volume"), no
+    when cents is at least 0 then set settings.volume to cents end when
+    give settings
+end paragraph
+
+settings-json receives settings as Notification-settings, envelope as boolean returns text begin paragraph
+    value version is when envelope give ((json-field with "version", "1") plus ",") otherwise give "" end when
+    give "{" plus version plus (json-field with "desktop", (bool-json with settings.desktop)) plus ","
+        plus (json-field with "sound", (bool-json with settings.sound)) plus ","
+        plus (json-field with "soundId", (json-text with settings.sound-id)) plus ","
+        plus (json-field with "volume", (volume-json with settings.volume)) plus ","
+        plus (json-field with "onlyWhenUnfocused", (bool-json with settings.only-away)) plus ","
+        plus (json-field with "customSound", (sound-record-json with settings.custom)) plus "}"
+end paragraph
+
+public read-notifications receives state-root as text returns text begin paragraph
+    give settings-json with (from-notification-state with state-root), no
+end paragraph
+
+public update-notifications receives state-root as text, patch as `Value` returns Result of text, text begin paragraph
+    when (shape-of with patch) does not equal "object" then give Result.Error holding "Notification settings must be an object." end when
+    value current is read-notifications with state-root
+    value settings is from-notification-state with state-root
+    repeat for index from 0 to ((size with patch).unwrap with nothing)
+        value key is ((object-key with patch, index).unwrap with nothing).unwrap with nothing
+        value item is member-of with patch, key
+        when key equals "customSound" then give Result.Error holding "A notification sound is chosen through the file picker." end when
+        when key equals "soundId" then
+            value id is (text-value with item).unwrap-or with ""
+            when not (sound-id-valid with id) then give Result.Error holding "Choose one of the sounds offered." end when
+            set settings.sound-id to when id equals "custom" and settings.custom.path equals "" give "chime" otherwise give id end when
+            continue repeating
+        end when
+        when key equals "volume" then
+            value cents is volume-cents with item, yes
+            when cents is less than 0 then give Result.Error holding "The volume is between 0 and 1." end when
+            set settings.volume to cents
+            continue repeating
+        end when
+        when key does not equal "desktop" and key does not equal "sound" and key does not equal "onlyWhenUnfocused" then
+            give Result.Error holding "Unknown notification setting."
+        end when
+        value enabled is bool-value with item
+        when enabled.is-error with nothing then give Result.Error holding "That notification setting is on or off." end when
+        consider key
+            when "desktop" then set settings.desktop to enabled.unwrap with nothing
+            when "sound" then set settings.sound to enabled.unwrap with nothing
+            otherwise set settings.only-away to enabled.unwrap with nothing
+        end consider
+    end repeat
+    value updated is settings-json with settings, no
+    when updated equals current then give Result.Ok holding current end when
+    value written is store-state with state-root, settings-file, (settings-json with settings, yes)
+    when written.is-error with nothing then give Result.Error holding (written.unwrap-error with nothing) end when
+    give Result.Ok holding updated
+end paragraph
+
+public set-notification-sound receives state-root as text, chosen as text returns Result of text, text begin paragraph
+    value next is adopt-notification-sound with state-root, chosen
+    when next.is-error with nothing then give Result.Error holding (next.unwrap-error with nothing) end when
+    value adoption is next.unwrap with nothing
+    value settings is from-notification-state with state-root
+    value previous is settings.custom
+    set settings.custom to adoption.sound
+    set settings.sound-id to "custom"
+    value written is store-state with state-root, settings-file, (settings-json with settings, yes)
+    when written.is-error with nothing then
+        when adoption.created and adoption.sound.path does not equal previous.path then
+            evaluate retire-notification-sound with adoption.directory, adoption.sound
+        end when
+        give Result.Error holding (written.unwrap-error with nothing)
+    end when
+    when previous.path does not equal adoption.sound.path then evaluate retire-notification-sound with adoption.directory, previous end when
+    give Result.Ok holding (settings-json with settings, no)
+end paragraph
+
+public clear-notification-sound receives state-root as text returns Result of text, text begin paragraph
+    value settings is from-notification-state with state-root
+    value previous is settings.custom
+    when previous.path equals "" then give Result.Ok holding (settings-json with settings, no) end when
+    set settings.custom to empty-sound with nothing
+    when settings.sound-id equals "custom" then set settings.sound-id to "chime" end when
+    value written is store-state with state-root, settings-file, (settings-json with settings, yes)
+    when written.is-error with nothing then give Result.Error holding (written.unwrap-error with nothing) end when
+    value directory is nil.std.io::inspect_rooted_directory with state-root
+    when directory.is-ok with nothing then evaluate retire-notification-sound with (directory.unwrap with nothing), previous end when
+    give Result.Ok holding (settings-json with settings, no)
+end paragraph
+
+public notification-audio receives state-root as text returns Option of Sound-audio begin paragraph
+    value settings is from-notification-state with state-root
+    give load-sound-audio with state-root, settings.custom
+end paragraph
+
+title-line receives raw as text returns text begin paragraph
+    value escape is from-byte with 92
+    value pattern is compile-pattern with ("[" plus escape plus "x01-" plus escape plus "x20" plus escape plus "x7f]+")
+    value replaced is (replace-matches with (pattern.unwrap with nothing), raw, " ").unwrap-or with ""
+    give nil.std.text::prefix_utf16 with (trim with replaced), 80
+end paragraph
+
+format-elapsed receives input as `Value` returns text begin paragraph
+    value literal is (numeric-text with input).unwrap-or with "0"
+    value parsed is Convert.try_to_f64 with literal
+    value milliseconds is parsed.unwrap-or with 0.0
+    variable seconds as number is 0
+    when milliseconds is greater than 0.0 then
+        value bounded is when milliseconds is less than 9007199254740991.0 give milliseconds otherwise give 9007199254740991.0 end when
+        set seconds to ((bounded over 1000.0) becomes number)
+    end when
+    value hours is seconds over 3600
+    value minutes is (seconds remainder 3600) over 60
+    value remainder-seconds is seconds remainder 60
+    when hours is greater than 0 then
+        give (hours becomes text) plus "h" plus (when minutes is greater than 0 give (" " plus (minutes becomes text) plus "m") otherwise give "" end when)
+    end when
+    when minutes is greater than 0 then
+        give (minutes becomes text) plus "m" plus (when remainder-seconds is greater than 0 give (" " plus (remainder-seconds becomes text) plus "s") otherwise give "" end when)
+    end when
+    give (seconds becomes text) plus "s"
+end paragraph
+
+public plan-notification receives state-root as text, input as `Value`, focused as boolean returns Result of Notification-plan, text begin paragraph
+    when (shape-of with input) does not equal "object" then give Result.Error holding "A finished turn must be an object." end when
+    value thread is field-text with input, "threadId"
+    when thread equals "" or (nil.std.text::prefix_utf16 with thread, 128) does not equal thread then
+        give Result.Error holding "A finished turn names its conversation."
+    end when
+    value plan is build Notification-plan with thread being thread, task-id being "", impulse-id being "", title being "", body being "", sound being "null"
+    value settings is from-notification-state with state-root
+    when (bool-value with (member-of with input, "stopped")).unwrap-or with no then give Result.Ok holding plan end when
+    value on-screen is (bool-value with (member-of with input, "onScreen")).unwrap-or with no
+    when settings.only-away and focused and on-screen then give Result.Ok holding plan end when
+    when settings.sound and settings.volume is greater than 0 then
+        value custom is settings.sound-id equals "custom" and settings.custom.path does not equal ""
+        value sound-kind is when custom give "custom" otherwise give "builtin" end when
+        variable detail as text is ""
+        when not custom then set detail to "," plus (json-field with "id", (json-text with settings.sound-id)) end when
+        set plan.sound to "{" plus (json-field with "kind", (json-text with sound-kind)) plus detail plus ","
+            plus (json-field with "volume", (volume-json with settings.volume)) plus "}"
+    end when
+    when settings.desktop then
+        value title is title-line with (field-text with input, "title")
+        set plan.title to when title equals "" give "Antimatter" otherwise give title end when
+        value failed is (bool-value with (member-of with input, "failed")).unwrap-or with no
+        value prefix is when failed give "The turn failed after " otherwise give "Reply ready after " end when
+        set plan.body to prefix plus (format-elapsed with (member-of with input, "elapsedMs")) plus "."
+    end when
+    give Result.Ok holding plan
+end paragraph
+
+public plan-agent-notification receives state-root as text, task-id as text, failed as boolean returns Option of Notification-plan begin paragraph
+    value settings is from-notification-state with state-root
+    when not settings.desktop then give Option.None end when
+    value body is when failed give "The scheduled Agent task failed." otherwise give "The scheduled Agent task completed." end when
+    give Option.Some holding (build Notification-plan with thread being "", task-id being task-id, impulse-id being "",
+        title being "Scheduled Agent", body being body, sound being "null")
+end paragraph
+
+public plan-impulse-notification receives state-root as text, id as text, message as text returns Option of Notification-plan begin paragraph
+    value settings is from-notification-state with state-root
+    when not settings.desktop then give Option.None end when
+    value plain is plain-impulse-review-text with message
+    when plain equals "" then give Option.None end when
+    value ampersands is replace with plain, "&", "&amp;"
+    value lesser is replace with ampersands, "<", "&lt;"
+    value body is replace with lesser, ">", "&gt;"
+    give Option.Some holding (build Notification-plan with thread being "", task-id being "", impulse-id being id,
+        title being "Antimatter", body being body, sound being "null")
+end paragraph
+
+public desktop-notification-reason receives desktop as boolean, session-bus as text returns text begin paragraph
+    when not desktop then give "Desktop notifications are available in the Antimatter desktop window." end when
+    when session-bus equals "" then give "No Linux desktop notification session was found." end when
+    when not (nil.std.io::is_executable with notify-program) then give "Install notify-send to enable Linux desktop notifications." end when
+    when not (nil.std.io::is_executable with line-buffer-program) then give "Linux notification actions require the standard stdbuf utility." end when
+    give ""
+end paragraph
+
+public notification-plan-json receives plan as Notification-plan, unavailable as text returns text begin paragraph
+    value desktop is when plan.title equals "" or unavailable does not equal "" give "null" otherwise
+        give ("{" plus (json-field with "title", (json-text with plan.title)) plus "," plus (json-field with "body", (json-text with plan.body)) plus "}")
+    end when
+    value status is when unavailable equals "" give "" otherwise give ("," plus (json-field with "desktopUnavailable", (json-text with unavailable))) end when
+    give "{" plus (json-field with "desktop", desktop) plus "," plus (json-field with "sound", plan.sound) plus status plus "}"
+end paragraph
+
+public start-desktop-notification receives exchange as text, plan as Notification-plan, authority as text, downstream as number, keep-alive as boolean
+    returns Result of Pending-notification, text begin paragraph
+    value folder is nil.std.io::inspect_rooted_directory with exchange
+    when folder.is-error with nothing then give Result.Error holding "The desktop notification session is unavailable." end when
+    value verified is folder.unwrap with nothing
+    value action is when plan.impulse-id does not equal "" give "Open decision"
+        otherwise when plan.task-id equals "" give "Open conversation" otherwise give "Open task" end when
+    value urgency is when plan.impulse-id equals "" give "--urgency=normal" otherwise give "--urgency=low" end when
+    value arguments as array of text is ["-oL", notify-program, "--app-name=Antimatter", urgency, "--hint=boolean:suppress-sound:true",
+        "--print-id", ("--action=default=" plus action), ("--expire-time=" plus (desktop-expiry becomes text)),
+        "--", plan.title, plan.body]
+    when plan.impulse-id does not equal "" and not (window-authorized with exchange, authority) then
+        give Result.Error holding "The Impulse window is no longer authorized."
+    end when
+    value started is nil.std.process::start_verified with verified.path, verified.identity, line-buffer-program, arguments, "", (desktop-expiry plus delivery-timeout), 8192
+    when started.is-error with nothing then give Result.Error holding "Could not start the Linux desktop notification service." end when
+    value present is nil.std.datetime::monotonic_milliseconds with nothing
+    give Result.Ok holding (build Pending-notification with job being (started.unwrap with nothing), downstream being downstream,
+        keep-alive being keep-alive, plan being plan, authority being authority, sent being no, activated being no,
+        delivery-by being (present plus delivery-timeout), expires being (present plus desktop-expiry))
+end paragraph
+
+default-action-received receives output as text, ending as number returns boolean begin paragraph
+    when ending is less than 0 then give no end when
+    value action is substring with output, (ending plus 1), ((the length of output) minus ending minus 1)
+    give action equals ("default" plus line-break)
+end paragraph
+
+notification-id-end receives output as text returns number begin paragraph
+    value ending is index-of with output, line-break
+    when ending is less than 1 or ending is greater than 10 then give -1 end when
+    repeat for index from 0 to ending
+        value octet is byte-at with output, index
+        when octet is less than 48 or octet is greater than 57 then give -1 end when
+    end repeat
+    value tag is (Convert.try_to_i64 with (substring with output, 0, ending)).unwrap-or with 0
+    give when tag is greater than 0 and tag is at most 4294967295 give ending otherwise give -1 end when
+end paragraph
+
+public poll-desktop-notification receives alert as Pending-notification, present as number returns Notification-progress begin paragraph
+    value status is build Notification-progress with delivery being "pending", finished being no, clicked being no
+    value polled is nil.std.process::poll with alert.job
+    when polled.is-error with nothing then
+        set status.delivery to delivery-failure
+        set status.finished to yes
+        give status
+    end when
+    value completed is polled.unwrap with nothing
+    when completed.is-some with nothing then
+        set status.finished to yes
+        value process-result is completed.unwrap with nothing
+        value ending is notification-id-end with process-result.stdout
+        when process-result.exit-code does not equal 0 or process-result.timed-out or process-result.cancelled or process-result.output-limited
+            or ending is less than 0 then
+            set status.delivery to delivery-failure
+            give status
+        end when
+        set status.delivery to ""
+        set status.clicked to not alert.activated and present is less than alert.expires and (default-action-received with process-result.stdout, ending)
+        give status
+    end when
+    when present is at least alert.expires then
+        evaluate nil.std.process::cancel with alert.job
+        give status
+    end when
+    when alert.activated then give status end when
+    value partial is nil.std.process::read_output with alert.job, 0, 0, 64
+    when partial.is-ok with nothing then
+        value output is (partial.unwrap with nothing).stdout
+        value ending is notification-id-end with output
+        when ending is at least 0 then
+            set status.delivery to ""
+            set status.clicked to default-action-received with output, ending
+            when status.clicked then evaluate nil.std.process::cancel with alert.job end when
+            give status
+        end when
+    end when
+    when not alert.sent and present is at least alert.delivery-by then
+        evaluate nil.std.process::cancel with alert.job
+        set status.delivery to delivery-failure
+    end when
+    give status
+end paragraph
+
+public notifications-delivering receives alerts as array of Pending-notification returns boolean begin paragraph
+    repeat for each alert in alerts
+        when not alert.sent then give yes end when
+    end repeat
+    give no
+end paragraph
+
+public cancel-desktop-notification receives alert as Pending-notification returns nothing begin paragraph
+    evaluate nil.std.process::cancel with alert.job
+end paragraph

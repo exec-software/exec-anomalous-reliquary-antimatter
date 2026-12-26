@@ -1,0 +1,489 @@
+book antimatter.connection_oauth
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read nil.std.io
+read nil.std.math
+read nil.std.text
+read random-bytes, random-hex, encode-base64-bytes, hmac-sha256-hex, matches-hmac-sha256-hex from nil.std.security
+read header-field, add-field, field-values, no-headers from nilweb.http.headers
+read method-name from nilweb.http.method
+read parse-request from nilweb.http.request
+read make-response, render-for-get, with-header from nilweb.http.response
+read decode-component, encode-component, parse-parameters, parameter-values from nilweb.http.uri
+read before-first, after-first, split-on from nilweb.text.scan
+read engine, start-engine, stop-engine, pump, reply, defer-reply from nilweb.server.engine
+read Connection-registration, Connection-secret from antimatter.connection_store
+read Connection-http, begin-connection-http, advance-connection-http, cancel-connection-http from antimatter.connection_transport
+read member-of, shape-of from antimatter.preferences
+
+constant attempt-lifetime as number is 300000
+constant browser-reply-limit as number is 35000
+constant maximum-callback as number is 8192
+constant maximum-token-reply as number is 2097152
+constant state-context as text is "Antimatter OAuth callback"
+constant invalid-callback as text is "This callback does not match the sign-in request."
+constant authorization-failed as text is "The provider could not authorize this connection. Sign in again and check the app registration."
+constant browser-failure as text is "Sign-in failed. Return to Antimatter and try again."
+constant expired-sign-in as text is "Sign-in expired. Try again."
+constant cancelled-sign-in as text is "Sign-in cancelled."
+constant loopback-address as text is "127.0.0.1"
+
+public Connection-oauth-endpoint begin record
+    field authorize as text
+    field token-host as text
+    field token-path as text
+    field scopes as text
+    field pkce as boolean
+end record
+
+OAuth-redirect begin record
+    field uri as text
+    field authority as text
+    field path as text
+    field port as number
+    field manual as boolean
+end record
+
+public Connection-token-exchange begin record
+    field request as Connection-http
+    field previous-refresh as text
+    field outcome as Option of Result of Connection-secret, text
+end record
+
+public Connection-oauth-attempt begin record
+    field id as text
+    field authorize-url as text
+    field manual as boolean
+    field deadline as number
+    field outcome as Option of Result of Connection-secret, text
+    field finished as boolean
+    field endpoint as Connection-oauth-endpoint
+    field redirect as OAuth-redirect
+    field client-id as text
+    field client-secret as text
+    field state-tag as text
+    field verifier as text
+    field listener as Option of engine
+    field browser as number
+    field exchange as Option of Connection-token-exchange
+    field consumed as boolean
+    field acknowledged as boolean
+    field flush-until as number
+    field last-tick as number
+end record
+
+matches receives input as text, pattern as text returns boolean begin paragraph
+    value compiled is (nil.std.text::compile-pattern with pattern).unwrap with nothing
+    give ((nil.std.text::full-match with compiled, input).unwrap-or with Option.None).is-some with nothing
+end paragraph
+
+public connection-oauth-endpoints receives provider as text, tenant as text returns Result of Connection-oauth-endpoint, text begin paragraph
+    when provider equals "outlook" or provider equals "teams" then
+        value target is when tenant equals "" give "common" otherwise give tenant end when
+        when not (matches with target, "common|organizations|consumers|[a-fA-F0-9-]{36}") then
+            give Result.Error holding "Use a Microsoft tenant ID, common, organizations or consumers."
+        end when
+        value host is "login.microsoftonline.com"
+        value base is "/" plus target plus "/oauth2/v2.0"
+        value scopes is when provider equals "outlook"
+            give "offline_access https://graph.microsoft.com/Mail.Read https://graph.microsoft.com/Mail.Send"
+            otherwise give "offline_access https://graph.microsoft.com/Chat.Read https://graph.microsoft.com/ChatMessage.Send"
+        end when
+        give Result.Ok holding (build Connection-oauth-endpoint with authorize being ("https://" plus host plus base plus "/authorize"),
+            token-host being host, token-path being (base plus "/token"), scopes being scopes, pkce being yes)
+    end when
+    when provider equals "gmail" then
+        give Result.Ok holding (build Connection-oauth-endpoint with authorize being "https://accounts.google.com/o/oauth2/v2/auth",
+            token-host being "oauth2.googleapis.com", token-path being "/token",
+            scopes being "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send", pkce being yes)
+    end when
+    when provider equals "slack" then
+        give Result.Ok holding (build Connection-oauth-endpoint with authorize being "https://slack.com/oauth/v2/authorize",
+            token-host being "slack.com", token-path being "/api/oauth.v2.access",
+            scopes being "channels:read,channels:history,groups:read,groups:history,im:read,im:history,mpim:read,mpim:history,chat:write", pkce being no)
+    end when
+    when provider equals "yahoo" then
+        give Result.Ok holding (build Connection-oauth-endpoint with authorize being "https://api.login.yahoo.com/oauth2/request_auth",
+            token-host being "api.login.yahoo.com", token-path being "/oauth2/get_token", scopes being "mail-r mail-w", pkce being no)
+    end when
+    give Result.Error holding "Discord uses a bot token from your Discord application."
+end paragraph
+
+clean-field receives value-text as text, maximum as number, first-byte as number returns boolean begin paragraph
+    value width is the length of value-text
+    when width equals 0 or width is greater than maximum then give no end when
+    repeat for offset from 0 to width
+        value code is nil.std.text::byte-at with value-text, offset
+        when code is less than first-byte or code equals 127 then give no end when
+    end repeat
+    give yes
+end paragraph
+
+valid-path receives path as text returns boolean begin paragraph
+    when not (matches with path, "/([-A-Za-z0-9._~!$&'()*+,;=:@/]|%[0-9A-Fa-f]{2})*") then give no end when
+    repeat for each part in (split-on with path, "/")
+        value dots is decode-component with part
+        when dots equals "." or dots equals ".." then give no end when
+    end repeat
+    give yes
+end paragraph
+
+valid-https-host receives host as text returns boolean begin paragraph
+    when (the length of host) is greater than 253 or host equals "localhost" or host equals loopback-address then give no end when
+    value labels is split-on with host, "."
+    value last is labels at ((the length of labels) minus 1)
+    when matches with last, "[0-9]+|0x[0-9a-f]+" then
+        when (the length of labels) does not equal 4 then give no end when
+        repeat for each label in labels
+            when not (matches with label, "0|[1-9][0-9]{0,2}") or ((Convert.try-to-i64 with label).unwrap-or with 256) is greater than 255 then
+                give no
+            end when
+        end repeat
+        give yes
+    end when
+    repeat for each label in labels
+        when not (matches with label, "[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?") then give no end when
+    end repeat
+    give yes
+end paragraph
+
+loopback-provider receives provider as text returns boolean begin paragraph
+    give provider equals "gmail" or provider equals "outlook" or provider equals "teams"
+end paragraph
+
+parse-redirect receives raw as text, local as boolean returns Result of OAuth-redirect, text begin paragraph
+    value invalid is "Use a valid registered callback URL without credentials, query or fragment."
+    when not (clean-field with raw, 2048, 33) then give Result.Error holding invalid end when
+    value scheme is nil.std.text::to-lower with (before-first with raw, "://")
+    value address is after-first with raw, "://"
+    value host-and-port is before-first with address, "/"
+    value host is nil.std.text::to-lower with (before-first with host-and-port, ":")
+    value port-text is after-first with host-and-port, ":"
+    value explicit-port is nil.std.text::contains with host-and-port, ":"
+    value parsed-port is when explicit-port and (matches with port-text, "[0-9]{1,5}")
+        give (Convert.try-to-i64 with port-text).unwrap-or with 0 otherwise give 0 end when
+    when explicit-port and (parsed-port is less than 1 or parsed-port is greater than 65535) then give Result.Error holding invalid end when
+    value path is "/" plus (after-first with address, "/")
+    when not (valid-path with path) then give Result.Error holding invalid end when
+    when local and (scheme does not equal "http" or host does not equal loopback-address or parsed-port equals 0 or parsed-port equals 80) then
+        give Result.Error holding "Use a registered loopback redirect such as http://127.0.0.1:47831/callback."
+    end when
+    when not local and (scheme does not equal "https" or not (valid-https-host with host)) then
+        give Result.Error holding "This provider requires your registered HTTPS callback URL."
+    end when
+    value authority is when not explicit-port or (not local and parsed-port equals 443)
+        give host otherwise give (host plus ":" plus (parsed-port becomes text)) end when
+    give Result.Ok holding (build OAuth-redirect with uri being (scheme plus "://" plus authority plus path),
+        authority being authority, path being path, port being parsed-port, manual being (not local))
+end paragraph
+
+public validate-connection-redirect receives provider as text, raw as text returns Result of text, text begin paragraph
+    value supported is connection-oauth-endpoints with provider, ""
+    when supported.is-error with nothing then give Result.Error holding (supported.unwrap-error with nothing) end when
+    value validated is parse-redirect with raw, (loopback-provider with provider)
+    when validated.is-error with nothing then give Result.Error holding (validated.unwrap-error with nothing) end when
+    give Result.Ok holding (validated.unwrap with nothing).uri
+end paragraph
+
+base64url receives raw as text returns Result of text, text begin paragraph
+    value encoding is encode-base64-bytes with (nil.std.text::to-bytes with raw)
+    when encoding.is-error with nothing then give encoding end when
+    value no-padding is nil.std.text::trim-chars with (encoding.unwrap with nothing), "="
+    give Result.Ok holding (nil.std.text::replace with (nil.std.text::replace with no-padding, "+", "-"), "/", "_")
+end paragraph
+
+public connection-pkce-challenge receives verifier as text returns Result of text, text begin paragraph
+    when not (matches with verifier, "[-A-Za-z0-9._~]{43,128}") then give Result.Error holding "Invalid OAuth verifier." end when
+    value digest is nil.std.io::sha256-hex with (nil.std.text::to-bytes with verifier)
+    when digest.is-error with nothing then give digest end when
+    value hex is digest.unwrap with nothing
+    variable raw as text is ""
+    repeat for index from 0 to 32
+        value pair is nil.std.text::substring with hex, (index times 2), 2
+        set raw to raw plus (nil.std.text::from-byte with (Convert.from-hex with pair))
+    end repeat
+    give base64url with raw
+end paragraph
+
+form-field receives name as text, content as text returns text begin paragraph
+    value encoded is encode-component with content
+    value with-spaces is nil.std.text::replace with encoded, "%20", "+"
+    value with-stars is nil.std.text::replace with with-spaces, "%2A", "*"
+    give name plus "=" plus (nil.std.text::replace with with-stars, "~", "%7E")
+end paragraph
+
+oauth-client-valid receives registration as Connection-registration, secret as text, endpoint as Connection-oauth-endpoint
+    returns Result of boolean, text begin paragraph
+    when not (clean-field with registration.client-id, 500, 32) or (nil.std.text::trim with registration.client-id) equals "" then
+        give Result.Error holding "Invalid app registration."
+    end when
+    when (not endpoint.pkce or registration.secret-ref does not equal "") and not (clean-field with secret, 16000, 32) then
+        give Result.Error holding "Add your app client secret in the registration settings before signing in."
+    end when
+    when registration.secret-ref equals "" and secret does not equal "" then give Result.Error holding "Invalid app registration." end when
+    give Result.Ok holding yes
+end paragraph
+
+open-token-exchange receives endpoint as Connection-oauth-endpoint, client as text, secret as text, grant as text, previous as text
+    returns Result of Connection-token-exchange, text begin paragraph
+    value headers is add-field with (no-headers with nothing), "Content-Type", "application/x-www-form-urlencoded"
+    value body is (form-field with "client_id", client) plus "&" plus grant
+        plus (when secret equals "" give "" otherwise give ("&" plus (form-field with "client_secret", secret)) end when)
+    value wire is begin-connection-http with endpoint.token-host, "POST", endpoint.token-path, headers, body
+    when wire.is-error with nothing then give Result.Error holding authorization-failed end when
+    give Result.Ok holding (build Connection-token-exchange with request being (wire.unwrap with nothing),
+        previous-refresh being previous, outcome being Option.None)
+end paragraph
+
+public start-connection-refresh receives registration as Connection-registration, secret as text, current as Connection-secret
+    returns Result of Connection-token-exchange, text begin paragraph
+    when current.password or not (clean-field with current.refresh-token, 32000, 33) then
+        give Result.Error holding "Sign in again to refresh this connection."
+    end when
+    value endpoints is connection-oauth-endpoints with registration.provider, registration.tenant
+    when endpoints.is-error with nothing then give Result.Error holding (endpoints.unwrap-error with nothing) end when
+    value endpoint is endpoints.unwrap with nothing
+    value valid is oauth-client-valid with registration, secret, endpoint
+    when valid.is-error with nothing then give Result.Error holding (valid.unwrap-error with nothing) end when
+    value grant is "grant_type=refresh_token&" plus (form-field with "refresh_token", current.refresh-token)
+    give open-token-exchange with endpoint, registration.client-id, secret, grant, current.refresh-token
+end paragraph
+
+decode-token-reply receives body as text, previous as text, wall-now as number returns Result of Connection-secret, text begin paragraph
+    value loaded is from-json-bounded with body, maximum-token-reply
+    when loaded.is-error with nothing then give Result.Error holding authorization-failed end when
+    value document is loaded.unwrap with nothing
+    when (shape-of with document) does not equal "object" or (object-has with document, "error").unwrap-or with no then
+        give Result.Error holding authorization-failed
+    end when
+    value access is (text-value with (member-of with document, "access_token")).unwrap-or with ""
+    when not (clean-field with access, 32000, 33) then give Result.Error holding authorization-failed end when
+    variable refresh is previous
+    when (object-has with document, "refresh_token").unwrap-or with no then
+        set refresh to (text-value with (member-of with document, "refresh_token")).unwrap-or with ""
+        when not (clean-field with refresh, 32000, 33) then give Result.Error holding authorization-failed end when
+    end when
+    variable expiry as number is 0
+    when (object-has with document, "expires_in").unwrap-or with no then
+        value source is member-of with document, "expires_in"
+        value spelling is (numeric-text with source).unwrap-or with ((text-value with source).unwrap-or with "")
+        value seconds is (Convert.try-to-f64 with spelling).unwrap-or with 0.0
+        when not (nil.std.math::is-finite with seconds) or seconds is at most 0.0 or seconds is greater than 315360000.0 then
+            give Result.Error holding authorization-failed
+        end when
+        value milliseconds is (seconds times 1000.0) becomes number
+        when wall-now is less than 0 or wall-now is greater than 8640000000000000 minus milliseconds then
+            give Result.Error holding authorization-failed
+        end when
+        set expiry to wall-now plus milliseconds
+    end when
+    give Result.Ok holding (build Connection-secret with access-token being access, refresh-token being refresh, expires-at being expiry, password being no)
+end paragraph
+
+public advance-connection-refresh receives exchange as Connection-token-exchange, wall-now as number returns nothing begin paragraph
+    when exchange.outcome.is-some with nothing then give nothing end when
+    evaluate advance-connection-http with exchange.request
+    when exchange.request.outcome.is-none with nothing then give nothing end when
+    value result is exchange.request.outcome.unwrap with nothing
+    set exchange.outcome to Option.Some holding (when result.is-error with nothing give (Result.Error holding authorization-failed)
+        otherwise give (decode-token-reply with (result.unwrap with nothing), exchange.previous-refresh, wall-now) end when)
+    set exchange.request.outcome to Option.None
+    set exchange.previous-refresh to ""
+end paragraph
+
+public cancel-connection-refresh receives exchange as Connection-token-exchange returns nothing begin paragraph
+    when exchange.outcome.is-none with nothing then evaluate cancel-connection-http with exchange.request end when
+    set exchange.request.outcome to Option.None
+    set exchange.previous-refresh to ""
+    set exchange.outcome to Option.Some holding (Result.Error holding cancelled-sign-in)
+end paragraph
+
+public start-connection-oauth receives registration as Connection-registration, secret as text, elapsed as number
+    returns Result of Connection-oauth-attempt, text begin paragraph
+    value endpoints is connection-oauth-endpoints with registration.provider, registration.tenant
+    when endpoints.is-error with nothing then give Result.Error holding (endpoints.unwrap-error with nothing) end when
+    value endpoint is endpoints.unwrap with nothing
+    value valid is oauth-client-valid with registration, secret, endpoint
+    when valid.is-error with nothing then give Result.Error holding (valid.unwrap-error with nothing) end when
+    value redirect-result is parse-redirect with registration.redirect-uri, (loopback-provider with registration.provider)
+    when redirect-result.is-error with nothing then give Result.Error holding (redirect-result.unwrap-error with nothing) end when
+    value redirect is redirect-result.unwrap with nothing
+    value identity is (random-hex with 16).unwrap-or with ""
+    value raw-state is random-bytes with 32
+    value raw-verifier is random-bytes with 48
+    value failed is "Could not start sign-in."
+    when identity equals "" or raw-state.is-error with nothing or raw-verifier.is-error with nothing then
+        give Result.Error holding failed
+    end when
+    value state is (base64url with (raw-state.unwrap with nothing)).unwrap-or with ""
+    value verifier is (base64url with (raw-verifier.unwrap with nothing)).unwrap-or with ""
+    value tag is (hmac-sha256-hex with state, state-context).unwrap-or with ""
+    when state equals "" or verifier equals "" or tag equals "" then give Result.Error holding failed end when
+    variable query is "response_type=code&" plus (form-field with "client_id", registration.client-id) plus "&"
+        plus (form-field with "redirect_uri", redirect.uri) plus "&" plus (form-field with "scope", endpoint.scopes) plus "&state=" plus state
+    when endpoint.pkce then
+        value challenge is (connection-pkce-challenge with verifier).unwrap-or with ""
+        when challenge equals "" then give Result.Error holding failed end when
+        set query to query plus "&code_challenge=" plus challenge plus "&code_challenge_method=S256"
+    end when
+    when registration.provider equals "gmail" then set query to query plus "&access_type=offline&prompt=consent" end when
+    variable listener as Option of engine is Option.None
+    when not redirect.manual then
+        value started is start-engine with loopback-address, redirect.port, 8
+        when not started.live then give Result.Error holding "Could not start sign-in. Check whether the callback port is available." end when
+        set listener to Option.Some holding started
+    end when
+    give Result.Ok holding (build Connection-oauth-attempt with id being identity, authorize-url being (endpoint.authorize plus "?" plus query),
+        manual being redirect.manual, deadline being (elapsed plus attempt-lifetime), outcome being Option.None, finished being no,
+        endpoint being endpoint, redirect being redirect, client-id being registration.client-id, client-secret being secret,
+        state-tag being tag, verifier being verifier, listener being listener, browser being 0, exchange being Option.None,
+        consumed being no, acknowledged being no, flush-until being 0, last-tick being elapsed)
+end paragraph
+
+callback-state-valid receives pending as Connection-oauth-attempt, claimed as text returns boolean begin paragraph
+    give (matches with claimed, "[A-Za-z0-9_-]{43}") and (matches-hmac-sha256-hex with claimed, state-context, pending.state-tag).unwrap-or with no
+end paragraph
+
+consume-callback receives pending as Connection-oauth-attempt, query as text returns Result of boolean, text begin paragraph
+    value fields is parse-parameters with query
+    value states is parameter-values with fields, "state"
+    value codes is parameter-values with fields, "code"
+    value errors is parameter-values with fields, "error"
+    when (the length of states) does not equal 1 or (the length of codes) is greater than 1 or (the length of errors) is greater than 1
+        or not (callback-state-valid with pending, (states at 0)) then give Result.Error holding invalid-callback end when
+    set pending.consumed to yes
+    value code is when (the length of codes) equals 1 give (codes at 0) otherwise give "" end when
+    when (the length of errors) equals 0 and (clean-field with code, 4096, 33) then
+        variable grant is "grant_type=authorization_code&" plus (form-field with "code", code) plus "&"
+            plus (form-field with "redirect_uri", pending.redirect.uri)
+        when pending.endpoint.pkce then set grant to grant plus "&code_verifier=" plus pending.verifier end when
+        value started is open-token-exchange with pending.endpoint, pending.client-id, pending.client-secret, grant, ""
+        when started.is-ok with nothing then set pending.exchange to Option.Some holding (started.unwrap with nothing)
+        otherwise set pending.outcome to Option.Some holding (Result.Error holding authorization-failed) end when
+    otherwise
+        set pending.outcome to Option.Some holding (Result.Error holding authorization-failed)
+    end when
+    set pending.client-secret to ""
+    set pending.state-tag to ""
+    set pending.verifier to ""
+    give Result.Ok holding yes
+end paragraph
+
+public submit-connection-oauth-callback receives pending as Connection-oauth-attempt, raw as text, elapsed as number
+    returns Result of boolean, text begin paragraph
+    when not pending.manual or pending.consumed or pending.finished or elapsed is at least pending.deadline then
+        give Result.Error holding "Sign-in expired or was already completed."
+    end when
+    when not (clean-field with raw, maximum-callback, 33) or (nil.std.text::contains with raw, "#") then
+        give Result.Error holding invalid-callback
+    end when
+    value candidate is parse-redirect with (before-first with raw, "?"), no
+    when candidate.is-error with nothing or (candidate.unwrap with nothing).uri does not equal pending.redirect.uri then
+        give Result.Error holding invalid-callback
+    end when
+    give consume-callback with pending, (after-first with raw, "?")
+end paragraph
+
+browser-reply receives server as engine, handle as number, code as number, body as text returns nothing begin paragraph
+    variable response is make-response with code, "text/plain; charset=utf-8", body
+    set response to with-header with response, "Cache-Control", "no-store"
+    set response to with-header with response, "Content-Security-Policy", "default-src 'none'"
+    set response to with-header with response, "Referrer-Policy", "no-referrer"
+    evaluate reply with server, handle, (render-for-get with response), no
+end paragraph
+
+advance-loopback receives pending as Connection-oauth-attempt, elapsed as number returns nothing begin paragraph
+    value server is pending.listener.unwrap with nothing
+    value wire is pump with server, 0
+    when not wire.found then give nothing end when
+    when pending.consumed or pending.acknowledged or elapsed is at least pending.deadline or (the length of wire.request) is greater than 24576 then
+        evaluate browser-reply with server, wire.handle, 400, "Invalid sign-in request."
+        give nothing
+    end when
+    value request is parse-request with wire.request
+    value hosts is field-values with request.fields, "Host"
+    when not request.well-formed or (method-name with request.verb) does not equal "GET" or (the length of hosts) does not equal 1
+        or (hosts at 0) does not equal pending.redirect.authority or request.body does not equal ""
+        or not (clean-field with request.target, maximum-callback, 33) or (nil.std.text::contains with request.target, "#")
+        or (before-first with request.target, "?") does not equal pending.redirect.path then
+        evaluate browser-reply with server, wire.handle, 400, "Invalid sign-in request."
+        give nothing
+    end when
+    value accepted is consume-callback with pending, request.query-text
+    when accepted.is-error with nothing then
+        evaluate browser-reply with server, wire.handle, 400, "Invalid sign-in request."
+        give nothing
+    end when
+    value remaining is pending.deadline minus elapsed
+    value wait-time is when remaining is less than browser-reply-limit give remaining otherwise give browser-reply-limit end when
+    when defer-reply with server, wire.handle, wait-time then
+        set pending.browser to wire.handle
+    otherwise
+        evaluate browser-reply with server, wire.handle, 400, browser-failure
+    end when
+end paragraph
+
+close-oauth-listener receives pending as Connection-oauth-attempt returns nothing begin paragraph
+    when pending.listener.is-some with nothing then
+        evaluate stop-engine with (pending.listener.unwrap with nothing)
+        set pending.listener to Option.None
+    end when
+    set pending.finished to yes
+end paragraph
+
+discard-oauth-material receives pending as Connection-oauth-attempt returns nothing begin paragraph
+    when pending.exchange.is-some with nothing then evaluate cancel-connection-refresh with (pending.exchange.unwrap with nothing) end when
+    set pending.exchange to Option.None
+    set pending.client-secret to ""
+    set pending.state-tag to ""
+    set pending.verifier to ""
+end paragraph
+
+public cancel-connection-oauth receives pending as Connection-oauth-attempt returns nothing begin paragraph
+    when pending.finished then give nothing end when
+    evaluate discard-oauth-material with pending
+    set pending.outcome to Option.Some holding (Result.Error holding cancelled-sign-in)
+    evaluate close-oauth-listener with pending
+end paragraph
+
+public acknowledge-connection-oauth receives pending as Connection-oauth-attempt, persisted as boolean returns nothing begin paragraph
+    when pending.finished or pending.acknowledged or pending.outcome.is-none with nothing then give nothing end when
+    value accepted is persisted and (pending.outcome.unwrap with nothing).is-ok with nothing
+    set pending.acknowledged to yes
+    set pending.outcome to Option.None
+    when pending.browser equals 0 or pending.listener.is-none with nothing then
+        evaluate close-oauth-listener with pending
+        give nothing
+    end when
+    value server is pending.listener.unwrap with nothing
+    when accepted then evaluate browser-reply with server, pending.browser, 200, "Signed in. Return to Antimatter."
+    otherwise evaluate browser-reply with server, pending.browser, 400, browser-failure end when
+    set pending.flush-until to pending.last-tick plus 1000
+end paragraph
+
+public advance-connection-oauth receives pending as Connection-oauth-attempt, elapsed as number, wall-now as number returns nothing begin paragraph
+    when pending.finished then give nothing end when
+    set pending.last-tick to elapsed
+    when pending.listener.is-some with nothing then evaluate advance-loopback with pending, elapsed end when
+    when pending.acknowledged then
+        when elapsed is at least pending.flush-until or (pending.listener.unwrap with nothing).open-count equals 0 then
+            evaluate close-oauth-listener with pending
+        end when
+        give nothing
+    end when
+    when elapsed is at least pending.deadline then
+        evaluate discard-oauth-material with pending
+        set pending.outcome to Option.Some holding (Result.Error holding expired-sign-in)
+        give nothing
+    end when
+    when pending.outcome.is-some with nothing or pending.exchange.is-none with nothing then give nothing end when
+    value exchange is pending.exchange.unwrap with nothing
+    evaluate advance-connection-refresh with exchange, wall-now
+    when exchange.outcome.is-some with nothing then
+        set pending.outcome to exchange.outcome
+        set exchange.outcome to Option.None
+        set pending.exchange to Option.None
+    end when
+end paragraph

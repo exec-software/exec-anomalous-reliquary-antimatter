@@ -1,0 +1,187 @@
+book antimatter.surface_preferences
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read everything from anomalous.settings
+read nil.std.io
+read RootedDirectory from nil.std.io
+read nil.std.text
+read json-text, json-field from antimatter.projects
+read read-bounded-state from antimatter.state
+
+constant folder as text is "dimension-settings"
+constant layout-limit as number is 921600
+constant unavailable as text is "Cannot open this profile’s desktop settings. Check the private settings directory."
+constant invalid-layout as text is "Cannot verify this profile’s saved Lambda desktop."
+
+public Surface-profile begin record
+    field store as settings-store
+    field client as settings-session
+    field root as RootedDirectory
+    field legacy as boolean
+    field scope-key as text
+end record
+
+bind-profile receives store as settings-store, scope-key as text returns settings-session begin paragraph
+    value scope is build settings-scope with package-id being "co.antimatter.next",
+        module-id being "co.antimatter.next.settings", context-id being scope-key
+    give bind-settings with store, scope, "preference", "read_write"
+end paragraph
+
+!!! Failed settings must leave classic mode available. A closed store and an
+!!! inert binding let the host reject writes without granting a second profile.
+offline-profile returns Surface-profile begin paragraph
+    value closed is new-settings-store with nothing
+    evaluate close-settings-store with closed
+    give build Surface-profile with store being closed, client being (bind-profile with closed, ""),
+        root being (build RootedDirectory with path being "", identity being ""), legacy being no, scope-key being ""
+end paragraph
+
+!!! The host supplies both directory and context. A named profile called
+!!! "default" is distinct from the unnamed profile even with a shared root.
+public open-surface-profile receives state-root as text, instance as text returns Surface-profile begin paragraph
+    value parent is nil.std.io::inspect-rooted-directory with state-root
+    when parent.is-error with nothing then give offline-profile with nothing end when
+    value home is parent.unwrap with nothing
+    value kind-name is (nil.std.io::probe-verified-rooted-path with home.path, home.identity, folder).unwrap-or with ""
+    value create is kind-name equals "missing"
+    when create then
+        when (nil.std.io::create-verified-rooted-private-directory with home.path, home.identity, folder).is-error with nothing then give offline-profile with nothing end when
+    otherwise when kind-name does not equal "directory" then give offline-profile with nothing end when
+    value directory is nil.std.io::inspect-verified-rooted-directory with home.path, home.identity, folder
+    when directory.is-error with nothing then give offline-profile with nothing end when
+    value root is directory.unwrap with nothing
+    value opened is open-persistent-settings with root.path, create
+    when opened.status does not equal "ok" then give offline-profile with nothing end when
+    value scope-key is when instance equals "" give "default" otherwise give ("instance-" plus instance) end when
+    value client is bind-profile with opened.store, scope-key
+    !!! Only the initial context can inherit the unscoped R2 JSON files.
+    !!! Keep those files available for rollback. A scoped record takes priority.
+    value migration is bind-profile with opened.store, "migration"
+    variable owner is read-setting with migration, "legacy-profile"
+    when owner.status equals "missing" then
+        set owner to write-setting with migration, "legacy-profile", (text-setting with scope-key), 0
+    end when
+    evaluate close-settings with migration
+    when owner.status does not equal "ok" or owner.setting.kind does not equal "text"
+        or (read-setting with client, "surface").status equals "denied" then
+        evaluate close-settings with client
+        evaluate close-settings-store with opened.store
+        give offline-profile with nothing
+    end when
+    give build Surface-profile with store being opened.store, client being client,
+        root being root, scope-key being scope-key, legacy being (owner.setting.content equals scope-key)
+end paragraph
+
+public close-surface-profile receives profile as Surface-profile begin paragraph
+    when profile.scope-key equals "" then give nothing end when
+    value host is profile
+    evaluate close-settings with host.client
+    evaluate close-settings-store with host.store
+end paragraph
+
+public read-surface receives profile as Surface-profile, state-root as text returns Result of text, text begin paragraph
+    when profile.scope-key equals "" then give Result.Error holding unavailable end when
+    value host is profile
+    value current is read-setting with host.client, "surface"
+    when current.status equals "ok" then
+        when current.setting.kind equals "text" and current.setting.content equals "lambda" then give Result.Ok holding (json-text with "lambda") end when
+        give Result.Ok holding (json-text with "legacy")
+    end when
+    when current.status does not equal "missing" then give Result.Error holding unavailable end when
+    when not host.legacy then give Result.Ok holding (json-text with "lambda") end when
+    value saved is read-bounded-state with state-root, "desktop-surface.json", (json-text with "lambda"), 64
+    when saved.is-error with nothing then give Result.Error holding "Could not read the desktop preference." end when
+    when (saved.unwrap with nothing) equals (json-text with "lambda") then give Result.Ok holding (json-text with "lambda") end when
+    give Result.Ok holding (json-text with "legacy")
+end paragraph
+
+public save-surface receives profile as Surface-profile, selected as text returns Result of text, text begin paragraph
+    when selected does not equal "lambda" and selected does not equal "legacy" then
+        give Result.Error holding "Choose Lambda or the classic interface."
+    end when
+    when profile.scope-key equals "" then give Result.Error holding unavailable end when
+    value host is profile
+    value previous is read-setting with host.client, "surface"
+    when previous.status does not equal "ok" and previous.status does not equal "missing" then give Result.Error holding unavailable end when
+    value saved is write-setting with host.client, "surface", (text-setting with selected), previous.version
+    when saved.status does not equal "ok" then give Result.Error holding "Could not save the desktop preference." end when
+    give Result.Ok holding (json-text with selected)
+end paragraph
+
+!!! A reference is never interpreted as a path. Distinct scopes must not
+!!! share a blob even when their arrangements happen to be identical.
+layout-name receives host as Surface-profile, blob-id as text returns text begin paragraph
+    value digest is nil.std.io::sha256-hex with (nil.std.text::to-bytes with (host.scope-key plus "/" plus blob-id))
+    when digest.is-error with nothing then give "" end when
+    give "layout-" plus (digest.unwrap with nothing) plus ".json"
+end paragraph
+
+read-layout-blob receives host as Surface-profile, blob-id as text returns Result of text, text begin paragraph
+    value name is layout-name with host, blob-id
+    when name equals "" then give Result.Error holding invalid-layout end when
+    value root is host.root
+    value found is nil.std.io::read-verified-rooted-snapshot-with-permissions with root.path, root.identity, name, layout-limit
+    when found.is-error with nothing then give Result.Error holding invalid-layout end when
+    value blob is found.unwrap with nothing
+    when blob.permissions does not equal 384 or blob-id does not equal ("v1." plus blob.sha256) then give Result.Error holding invalid-layout end when
+    give Result.Ok holding (nil.std.text::from-bytes with blob.content)
+end paragraph
+
+public load-layout receives profile as Surface-profile, state-root as text, versioned as boolean returns Result of text, text begin paragraph
+    when profile.scope-key equals "" then give Result.Error holding unavailable end when
+    value host is profile
+    value current is read-setting with host.client, "layout"
+    variable saved as Result of text, text is Result.Ok holding "{}"
+    when current.status equals "ok" and current.setting.kind equals "text" then
+        set saved to read-layout-blob with host, current.setting.content
+    otherwise when current.status does not equal "missing" then give Result.Error holding unavailable
+    otherwise when host.legacy then
+        set saved to read-bounded-state with state-root, "lambda-layout.json", "{}", layout-limit
+    end when
+    when saved.is-error with nothing then give Result.Error holding invalid-layout end when
+    value parsed is from-json with (saved.unwrap with nothing)
+    when parsed.is-error with nothing or ((kind with (parsed.unwrap with nothing)).unwrap-or with "") does not equal "object" then
+        give Result.Error holding "The saved Lambda desktop is unreadable."
+    end when
+    when not versioned then give saved end when
+    give Result.Ok holding ("{" plus (json-field with "version", (current.version becomes text)) plus ","
+        plus (json-field with "values", (saved.unwrap with nothing)) plus "}")
+end paragraph
+
+public save-layout receives profile as Surface-profile, snapshot as `Value`, expected as number returns Result of text, text begin paragraph
+    value bytes is nil.std.text::to-bytes with snapshot.encoded
+    when ((kind with snapshot).unwrap-or with "") does not equal "object" or (the length of bytes) is greater than layout-limit then
+        give Result.Error holding "Provide a Lambda desktop of up to 900 KiB."
+    end when
+    when profile.scope-key equals "" then give Result.Error holding unavailable end when
+    value host is profile
+    value current is read-setting with host.client, "layout"
+    when current.status does not equal "ok" and current.status does not equal "missing" then give Result.Error holding unavailable end when
+    when expected is at least 0 and expected does not equal current.version then give Result.Ok holding "null" end when
+    value hash is nil.std.io::sha256-hex with bytes
+    when hash.is-error with nothing then give Result.Error holding invalid-layout end when
+    value blob-id is "v1." plus (hash.unwrap with nothing)
+    value root is host.root
+    value name is layout-name with host, blob-id
+    when name equals "" then give Result.Error holding invalid-layout end when
+    !!! Make the content durable before publishing its reference. A failed
+    !!! or interrupted write can leave a staged blob, never a dangling pointer.
+    value existing is (nil.std.io::probe-verified-rooted-path with root.path, root.identity, name).unwrap-or with ""
+    when existing equals "missing" then
+        value created is nil.std.io::create-verified-rooted-file with root.path, root.identity, name, bytes, no
+        when created.is-error with nothing then give Result.Error holding invalid-layout end when
+    otherwise when existing does not equal "file" or (read-layout-blob with host, blob-id).is-error with nothing then
+        give Result.Error holding invalid-layout
+    end when
+    value saved is write-setting with host.client, "layout", (text-setting with blob-id), current.version
+    when saved.status does not equal "ok" then give Result.Error holding "Cannot save the Lambda desktop." end when
+    when current.status equals "ok" and current.setting.content does not equal blob-id then
+        value obsolete is layout-name with host, current.setting.content
+        when obsolete does not equal "" then
+            value opened is nil.std.io::open-rooted-file-removal with root.path, root.identity, obsolete, layout-limit
+            when opened.is-ok with nothing then evaluate nil.std.io::unlink-rooted-file with (opened.unwrap with nothing) end when
+        end when
+    end when
+    give Result.Ok holding (when expected is less than 0 give "true" otherwise give (saved.version becomes text) end when)
+end paragraph

@@ -1,0 +1,175 @@
+book antimatter.agent_task_workspace
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read registered-agent-directory-identity, registered-agent-definition from antimatter.agent_registry
+read Chat-agent-workspace, admit-chat-agent-workspace, admit-full-agent-workspace, agent-workspace-profile-current from antimatter.chat_agent_workspace
+read agent-schedule-writes-authenticated from antimatter.agent_schedule_write_grant
+read Provider-session, Provider-target, provider-chat-target from antimatter.local_provider
+read workspace-mutation-tool from antimatter.workspace_edit_tools
+read workspace-thread from antimatter.threads
+read window-authorized from antimatter.window_exchange
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read require-editor-root from antimatter.thread_workspace
+
+public constant task-workspace-revoked as text is "The Agent task's confirmed workspace or profile changed. Dispatch a new task for that workspace."
+
+Scheduled-write-run begin record
+    field row as `Value`
+    field session as Provider-session
+end record
+
+public Agent-task-workspace begin record
+    field thread-id as text
+    field agent-id as text
+    field profile-revision as text
+    field scope as Chat-agent-workspace
+    field write-owner as text
+    field write-exchange as text
+    field write-binding as text
+    field scheduled-write as Option of Scheduled-write-run
+end record
+
+scope-text receives node as `Value`, name as text returns text begin paragraph
+    give (text-value with (member-of with node, name)).unwrap-or with ""
+end paragraph
+
+task-write-binding receives state-root as text, thread as text returns text begin paragraph
+    value found is workspace-thread with state-root, thread
+    when found.is-error with nothing then give "" end when
+    value conversation is found.unwrap with nothing
+    when (scope-text with conversation, "accessMode") equals "read" then give "" end when
+    give scope-text with (member-of with conversation, "workspaceBinding"), "grantId"
+end paragraph
+
+public agent-task-workspace-current receives state-root as text, grant as Agent-task-workspace returns boolean begin paragraph
+    value root is grant.scope.root
+    value confirmed is require-editor-root with state-root, root.root, grant.thread-id, root.identity
+    when confirmed.is-error with nothing or not (agent-workspace-profile-current with state-root, grant.scope, grant.agent-id, grant.profile-revision) then
+        give no
+    end when
+    when not (agent-task-write-allowed with grant) then give yes end when
+    when (task-write-binding with state-root, grant.thread-id) does not equal grant.write-binding then give no end when
+    give grant.scheduled-write.is-some with nothing or (window-authorized with grant.write-exchange, grant.write-owner)
+end paragraph
+
+!!! Recheck the exact inference endpoint only at write and settlement boundaries.
+public agent-task-write-endpoint-current receives state-root as text, grant as Agent-task-workspace returns boolean begin paragraph
+    when grant.scheduled-write.is-none with nothing then give yes end when
+    value run is grant.scheduled-write.unwrap with nothing
+    value current is provider-chat-target with run.session, state-root, (scope-text with run.row, "providerId"),
+        (scope-text with run.row, "model")
+    give current.is-ok with nothing
+        and (agent-schedule-writes-authenticated with state-root, run.row, grant.write-binding, (current.unwrap with nothing))
+end paragraph
+
+public agent-task-write-allowed receives grant as Agent-task-workspace returns boolean begin paragraph
+    give grant.write-owner does not equal "" or grant.scheduled-write.is-some with nothing
+end paragraph
+
+check-agent-task-workspace receives state-root as text, thread as text, path as text, identity as text,
+    agent-id as text, directory-id as text, revision as text, write-exchange as text, write-owner as text, write-binding as text, scheduled-write as Option of Scheduled-write-run
+    returns Result of Agent-task-workspace, text begin paragraph
+    when thread equals "" or path equals "" or identity equals "" or directory-id equals "" or revision equals "" then
+        give Result.Error holding task-workspace-revoked
+    end when
+    value confirmed is require-editor-root with state-root, path, thread, identity
+    when confirmed.is-error with nothing then give Result.Error holding task-workspace-revoked end when
+    value profile is registered-agent-definition with state-root, agent-id, directory-id
+    when profile.is-error with nothing or (scope-text with (profile.unwrap with nothing), "revision") does not equal revision then
+        give Result.Error holding task-workspace-revoked
+    end when
+    value writing is write-owner does not equal "" or scheduled-write.is-some with nothing
+    when writing and (write-binding equals "" or (task-write-binding with state-root, thread) does not equal write-binding
+        or (scheduled-write.is-none with nothing and not (window-authorized with write-exchange, write-owner))) then
+        give Result.Error holding "File changes need the current Antimatter window and a confirmed workspace with write access."
+    end when
+    value scope is when writing give (admit-full-agent-workspace with state-root, (confirmed.unwrap with nothing), directory-id, (profile.unwrap with nothing))
+        otherwise give (admit-chat-agent-workspace with state-root, (confirmed.unwrap with nothing), directory-id, (profile.unwrap with nothing)) end when
+    when scope.is-none with nothing then
+        give Result.Error holding (when writing give "Choose a Full access Agent with permitted workspace file tools."
+            otherwise give "This Agent has no permitted read tools for the selected workspace." end when)
+    end when
+    value admitted is scope.unwrap with nothing
+    when writing then
+        variable has-write as boolean is no
+        repeat for each name in admitted.tools
+            when workspace-mutation-tool with name then set has-write to yes end when
+        end repeat
+        when not has-write then give Result.Error holding "This Agent has no permitted workspace file change tools." end when
+    end when
+    give Result.Ok holding (build Agent-task-workspace with thread-id being thread, agent-id being agent-id,
+        profile-revision being revision, scope being admitted, write-owner being write-owner,
+        write-exchange being write-exchange, write-binding being write-binding, scheduled-write being scheduled-write)
+end paragraph
+
+public admit-agent-task-workspace receives state-root as text, selection as `Value`, agent-id as text,
+    revision as text, write-exchange as text, write-owner as text, write-binding as text returns Result of Agent-task-workspace, text begin paragraph
+    when (shape-of with selection) does not equal "object" or ((nil.std.nildata::size with selection).unwrap-or with 0) does not equal 3 then
+        give Result.Error holding "Choose a confirmed conversation workspace for this Agent task."
+    end when
+    value directory is registered-agent-directory-identity with state-root
+    when directory.is-error with nothing then give Result.Error holding task-workspace-revoked end when
+    give check-agent-task-workspace with state-root, (scope-text with selection, "threadId"), (scope-text with selection, "path"),
+        (scope-text with selection, "identity"), agent-id, (directory.unwrap with nothing), revision, write-exchange, write-owner, write-binding, Option.None
+end paragraph
+
+public encode-agent-task-workspace receives grant as Agent-task-workspace returns text begin paragraph
+    give "{" plus (json-field with "version", "1") plus "," plus (json-field with "threadId", (json-text with grant.thread-id))
+        plus "," plus (json-field with "path", (json-text with grant.scope.root.root))
+        plus "," plus (json-field with "identity", (json-text with grant.scope.root.identity))
+        plus "," plus (json-field with "profileDirectory", (json-text with grant.scope.profile-directory-id))
+        plus "," plus (json-field with "profileRevision", (json-text with grant.profile-revision)) plus "}"
+end paragraph
+
+public restore-agent-task-workspace receives state-root as text, task as `Value` returns Result of Agent-task-workspace, text begin paragraph
+    value receipt-document is member-of with task, "workspaceGrant"
+    value path is member-of with task, "workspace"
+    when (shape-of with receipt-document) equals "null" then
+        give Result.Error holding "Select a confirmed workspace in a new Agent task to use this folder."
+    end when
+    value source is scope-text with task, "source"
+    when source does not equal "manual" and (source does not equal "schedule" or (scope-text with task, "scheduleOwner") does not equal "user") then
+        give Result.Error holding task-workspace-revoked
+    end when
+    value expected-path is scope-text with receipt-document, "path"
+    when ((as-i64 with (member-of with receipt-document, "version")).unwrap-or with 0) does not equal 1 or expected-path equals ""
+        or ((text-value with path).unwrap-or with "") does not equal expected-path then give Result.Error holding task-workspace-revoked end when
+    give check-agent-task-workspace with state-root, (scope-text with receipt-document, "threadId"), expected-path, (scope-text with receipt-document, "identity"),
+        (scope-text with task, "agentId"), (scope-text with receipt-document, "profileDirectory"), (scope-text with receipt-document, "profileRevision"), "", "", "", Option.None
+end paragraph
+
+!!! The task row is a history receipt. Only the live dispatch ticket can carry write authority.
+public restore-manual-agent-writes receives state-root as text, task as `Value`, grant as Agent-task-workspace
+    returns Result of Agent-task-workspace, text begin paragraph
+    value receipt-document is member-of with task, "workspaceGrant"
+    when grant.write-owner equals "" or (scope-text with task, "source") does not equal "manual"
+        or (scope-text with task, "workspaceAccess") does not equal "write"
+        or ((as-i64 with (member-of with receipt-document, "version")).unwrap-or with 0) does not equal 1
+        or (scope-text with task, "agentId") does not equal grant.agent-id
+        or (scope-text with task, "workspace") does not equal grant.scope.root.root
+        or (scope-text with receipt-document, "threadId") does not equal grant.thread-id
+        or (scope-text with receipt-document, "path") does not equal grant.scope.root.root
+        or (scope-text with receipt-document, "identity") does not equal grant.scope.root.identity
+        or (scope-text with receipt-document, "profileDirectory") does not equal grant.scope.profile-directory-id
+        or (scope-text with receipt-document, "profileRevision") does not equal grant.profile-revision
+        or not (agent-task-workspace-current with state-root, grant) then give Result.Error holding task-workspace-revoked end when
+    give Result.Ok holding grant
+end paragraph
+
+public restore-scheduled-agent-writes receives state-root as text, task as `Value`, session as Provider-session, endpoint as Provider-target
+    returns Result of Agent-task-workspace, text begin paragraph
+    value receipt-document is member-of with task, "workspaceGrant"
+    value binding is scope-text with task, "scheduleWorkspaceBinding"
+    value path is scope-text with receipt-document, "path"
+    when ((as-i64 with (member-of with receipt-document, "version")).unwrap-or with 0) does not equal 1
+        or (scope-text with task, "workspace") does not equal path
+        or not (agent-schedule-writes-authenticated with state-root, task, binding, endpoint) then
+        give Result.Error holding "This schedule’s workspace file authorization changed. Create a new schedule to allow file changes."
+    end when
+    value run is build Scheduled-write-run with row being task, session being session
+    give check-agent-task-workspace with state-root, (scope-text with receipt-document, "threadId"), path, (scope-text with receipt-document, "identity"),
+        (scope-text with task, "agentId"), (scope-text with receipt-document, "profileDirectory"), (scope-text with receipt-document, "profileRevision"),
+        "", "", binding, (Option.Some holding run)
+end paragraph

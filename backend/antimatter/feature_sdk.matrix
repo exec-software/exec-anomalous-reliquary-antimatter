@@ -1,0 +1,180 @@
+book antimatter.feature_sdk
+
+read everything from nil.std.core
+read nil.std.datetime
+read nil.std.io
+read nil.std.net.socket
+read nil.std.text
+read random-hex from nil.std.security
+read Feature-api, features-configure, features-enabled, features-protocol from antimatter.features
+
+constant request-limit as number is 4096
+constant client-limit as number is 16
+constant idle-timeout-ms as number is 2000
+constant signal-limit as number is 9007199254740991
+
+Feature-client begin record
+    field handle as number
+    field until-ms as number
+    field input as text
+    field output as text
+    field sent as number
+end record
+
+public Feature-sdk begin record
+    field directory as text
+    field identity as text
+    field listener as number
+    field api as Feature-api
+    field clients as array of Feature-client
+    field generation as number
+end record
+
+public make-feature-sdk receives directory as text returns Feature-sdk begin paragraph
+    variable path as text is ""
+    variable identity as text is ""
+    when directory does not equal "" and ((nil.std.io::is_private_directory with directory).unwrap-or with no) then
+        value inspected is nil.std.io::inspect_rooted_directory with directory
+        when inspected.is-ok with nothing then
+            value retained is inspected.unwrap with nothing
+            set path to retained.path
+            set identity to retained.identity
+        end when
+    end when
+    give build Feature-sdk with directory being path, identity being identity, listener being 0, clients being [], generation being 0,
+        api being (build Feature-api with endpoint being "", available being (identity does not equal ""), problem being "")
+end paragraph
+
+start-sdk receives sdk as Feature-sdk returns Result of boolean, text begin paragraph
+    when sdk.listener does not equal 0 then give nil.std.core::Result.Ok holding no end when
+    when not sdk.api.available then give nil.std.core::Result.Error holding "The Features SDK needs a private launcher directory." end when
+    value suffix is random-hex with 4
+    when suffix.is-error with nothing then give nil.std.core::Result.Error holding (suffix.unwrap-error with nothing) end when
+    value filename is "features-" plus (suffix.unwrap with nothing) plus ".sock"
+    value opened is nil.std.net::listen_private_unix with sdk.directory, sdk.identity, filename, client-limit
+    when opened.is-error with nothing then give nil.std.core::Result.Error holding (opened.unwrap-error with nothing) end when
+    set sdk.listener to opened.unwrap with nothing
+    set sdk.api.endpoint to sdk.directory plus "/" plus filename
+    set sdk.api.problem to ""
+    give nil.std.core::Result.Ok holding yes
+end paragraph
+
+public stop-feature-sdk receives sdk as Feature-sdk returns nothing begin paragraph
+    repeat for each client in sdk.clients
+        evaluate nil.std.net::close with client.handle
+    end repeat
+    set sdk.clients to []
+    when sdk.listener does not equal 0 then evaluate nil.std.net::close with sdk.listener end when
+    set sdk.listener to 0
+    set sdk.api.endpoint to ""
+end paragraph
+
+public restore-feature-sdk receives sdk as Feature-sdk, state-root as text returns nothing begin paragraph
+    value enabled is features-enabled with state-root
+    when (enabled.unwrap-or with no) then
+        value result is start-sdk with sdk
+        when result.is-error with nothing then set sdk.api.problem to result.unwrap-error with nothing end when
+    end when
+end paragraph
+
+public configure-feature-sdk receives sdk as Feature-sdk, state-root as text, enabled as boolean returns Result of text, text begin paragraph
+    value current is features-enabled with state-root
+    when current.is-error with nothing then give nil.std.core::Result.Error holding (current.unwrap-error with nothing) end when
+    when enabled then
+        value started is start-sdk with sdk
+        when started.is-error with nothing then
+            set sdk.api.problem to started.unwrap-error with nothing
+            give nil.std.core::Result.Error holding sdk.api.problem
+        end when
+        value saved is features-configure with state-root, yes, sdk.api
+        when (saved.is-error with nothing) and (started.unwrap with nothing) then evaluate stop-feature-sdk with sdk end when
+        give saved
+    end when
+    value closed-view is build Feature-api with endpoint being "", available being sdk.api.available, problem being ""
+    value saved is features-configure with state-root, no, closed-view
+    when saved.is-ok with nothing then
+        evaluate stop-feature-sdk with sdk
+        set sdk.api.problem to ""
+    end when
+    give saved
+end paragraph
+
+sdk-error receives failure as text returns text begin paragraph
+    variable line is nil.std.text::replace with failure, newline, " "
+    set line to nil.std.text::replace with line, (nil.std.text::from_byte with 13), " "
+    set line to nil.std.text::replace with line, (nil.std.text::from_byte with 9), " "
+    give "ERR" plus (nil.std.text::from_byte with 9) plus (nil.std.text::prefix_utf16 with line, 300) plus newline
+end paragraph
+
+read-client receives sdk as Feature-sdk, client as Feature-client, state-root as text, stamp as number returns boolean begin paragraph
+    value input is nil.std.net::receive with client.handle, (request-limit plus 1)
+    when input.is-error with nothing then give no end when
+    value count is input.unwrap with nothing
+    when count equals 0 then give no end when
+    when count is less than 0 then give yes end when
+    when count plus (the length of client.input) is greater than request-limit then give no end when
+    value bytes is nil.std.net::received with nothing
+    when bytes.is-error with nothing then give no end when
+    set client.input to client.input plus (bytes.unwrap with nothing)
+    set client.until-ms to stamp plus idle-timeout-ms
+    value boundary is nil.std.text::index_of with client.input, newline
+    when boundary is less than 0 then give yes end when
+    when boundary plus 1 does not equal (the length of client.input) then
+        set client.output to sdk-error with "One request per connection."
+        give yes
+    end when
+    value line is nil.std.text::substring with client.input, 0, boundary
+    value result is features-protocol with state-root, line, sdk.api
+    when result.is-error with nothing then
+        set client.output to sdk-error with (result.unwrap-error with nothing)
+        give yes
+    end when
+    value ready is result.unwrap with nothing
+    set client.output to ready.response
+    when ready.changed then
+        set sdk.generation to ((sdk.generation plus 1) remainder signal-limit)
+    end when
+    give yes
+end paragraph
+
+write-client receives client as Feature-client, stamp as number returns boolean begin paragraph
+    value written is nil.std.net::send_some with client.handle, client.output, client.sent
+    when written.is-error with nothing then give no end when
+    value count is written.unwrap with nothing
+    when count is greater than 0 then
+        set client.sent to client.sent plus count
+        set client.until-ms to stamp plus idle-timeout-ms
+    end when
+    give client.sent is less than (the length of client.output)
+end paragraph
+
+public advance-feature-sdk receives sdk as Feature-sdk, state-root as text returns nothing begin paragraph
+    when sdk.listener equals 0 then give nothing end when
+    value stamp is nil.std.datetime::monotonic_milliseconds with nothing
+    variable active as array of Feature-client is []
+    repeat for each client in sdk.clients
+        variable live as boolean is no
+        when stamp is less than client.until-ms then
+            set live to when client.output equals "" give (read-client with sdk, client, state-root, stamp)
+                otherwise give (write-client with client, stamp) end when
+        end when
+        when live then append client to active otherwise evaluate nil.std.net::close with client.handle end when
+    end repeat
+    repeat for accept-index from 0 to 4
+        value next is nil.std.net::accept with sdk.listener
+        when next.is-error with nothing then
+            set sdk.clients to active
+            set sdk.api.problem to "The local Features SDK listener closed."
+            evaluate stop-feature-sdk with sdk
+            give nothing
+        end when
+        value handle is next.unwrap with nothing
+        when handle equals 0 then stop repeating end when
+        when (the length of active) is at least client-limit or (nil.std.net::set_blocking with handle, no).is-error with nothing then
+            evaluate nil.std.net::close with handle
+            continue repeating
+        end when
+        append (build Feature-client with handle being handle, until-ms being (stamp plus idle-timeout-ms), input being "", output being "", sent being 0) to active
+    end repeat
+    set sdk.clients to active
+end paragraph

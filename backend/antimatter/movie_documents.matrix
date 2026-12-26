@@ -1,0 +1,310 @@
+book antimatter.movie_documents
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.collections
+read nil.std.datetime
+read nil.std.io
+read nil.std.text
+read new-uuid from antimatter.identifiers
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read read-bounded-state, store-state, state-bytes from antimatter.state
+read merge-workbench-layout-field from antimatter.workbench_layout
+read Movie-production, movie-size-limit, movie-id, new-movie, read-movie, encode-movie, apply-movie, summary-movie from antimatter.movie_edits
+
+constant production-limit as number is 500
+constant layout-limit as number is 4096
+constant deletion-limit as number is 1024
+constant deletion-stage-pattern is (nil.std.text::compile-pattern with "delete-[0-9a-f-]{36}").unwrap with nothing
+
+public Movie-location begin record
+    field path as text
+    field identity as text
+end record
+
+public Movie-file begin record
+    field production as Movie-production
+    field fingerprint as text
+end record
+
+Movie-deletion begin record
+    field assets as text
+    field media as text
+    field stage as text
+    field stage-identity as text
+end record
+
+public movie-stamp returns text begin paragraph
+    give (nil.std.datetime::format_utc_iso8601 with (now in milliseconds)).unwrap-or with "1970-01-01T00:00:00.000Z"
+end paragraph
+
+public movie-child receives root as Movie-location, name as text, create as boolean returns Result of Movie-location, text begin paragraph
+    value path is root.path plus "/" plus name
+    when root.identity equals "" then give nil.std.core::Result.Ok holding (build Movie-location with path being path, identity being "") end when
+    value entry is nil.std.io::probe_verified_rooted_path with root.path, root.identity, name
+    when entry.is-error with nothing then give nil.std.core::Result.Error holding "The private Movie directory is unavailable." end when
+    value entry-kind is entry.unwrap with nothing
+    when entry-kind does not equal "directory" and entry-kind does not equal "missing" then
+        give nil.std.core::Result.Error holding "The private Movie directory is unavailable."
+    end when
+    when entry-kind equals "missing" then
+        when not create then give nil.std.core::Result.Ok holding (build Movie-location with path being path, identity being "") end when
+        value made is nil.std.io::create_verified_rooted_private_directory with root.path, root.identity, name
+        when made.is-ok with nothing then
+            value created is made.unwrap with nothing
+            give nil.std.core::Result.Ok holding (build Movie-location with path being created.path, identity being created.identity)
+        end when
+        !!! Another process may have created the same private directory first.
+        value observed is nil.std.io::probe_verified_rooted_path with root.path, root.identity, name
+        when (observed.unwrap-or with "") does not equal "directory" then
+            give nil.std.core::Result.Error holding "Could not create the private Movie directory."
+        end when
+    end when
+    when not ((nil.std.io::is_private_directory with path).unwrap-or with no) then
+        give nil.std.core::Result.Error holding "The Movie directory must be a private directory."
+    end when
+    value opened is nil.std.io::inspect_rooted_directory with path
+    value parent is nil.std.io::inspect_rooted_directory with root.path
+    when opened.is-error with nothing or parent.is-error with nothing then
+        give nil.std.core::Result.Error holding "The private Movie directory is unavailable."
+    end when
+    when (opened.unwrap with nothing).path does not equal path or (parent.unwrap with nothing).identity does not equal root.identity then
+        give nil.std.core::Result.Error holding "The private Movie directory changed."
+    end when
+    give nil.std.core::Result.Ok holding (build Movie-location with path being path, identity being (opened.unwrap with nothing).identity)
+end paragraph
+
+public movie-universes receives state-root as text, create as boolean returns Result of Movie-location, text begin paragraph
+    value opened is nil.std.io::inspect_rooted_directory with state-root
+    when opened.is-error with nothing then give nil.std.core::Result.Error holding "The Antimatter profile directory is unavailable." end when
+    value root is opened.unwrap with nothing
+    give movie-child with (build Movie-location with path being root.path, identity being root.identity), "universes", create
+end paragraph
+
+public movie-root receives state-root as text, create as boolean returns Result of Movie-location, text begin paragraph
+    value universes is movie-universes with state-root, create
+    when universes.is-error with nothing then give universes end when
+    give movie-child with (universes.unwrap with nothing), "movie", create
+end paragraph
+
+public open-production receives directory as Movie-location, id as text returns Result of Movie-file, text begin paragraph
+    when directory.identity equals "" then give nil.std.core::Result.Error holding "Choose an existing production." end when
+    value loaded is nil.std.io::read_verified_rooted_snapshot_with_permissions with directory.path, directory.identity, (id plus ".json"), movie-size-limit
+    when loaded.is-error with nothing then give nil.std.core::Result.Error holding "This production is missing or unreadable. Its contents are preserved." end when
+    value snapshot is loaded.unwrap with nothing
+    when snapshot.permissions does not equal 384 and snapshot.permissions does not equal 256 then
+        give nil.std.core::Result.Error holding "A Movie production must be a private file."
+    end when
+    value parsed is from-json with (nil.std.text::from_bytes with snapshot.content)
+    when parsed.is-error with nothing then give nil.std.core::Result.Error holding "The saved production is invalid. Its contents are preserved." end when
+    value production is read-movie with (parsed.unwrap with nothing), id
+    when production.is-error with nothing then give nil.std.core::Result.Error holding (production.unwrap-error with nothing) end when
+    give nil.std.core::Result.Ok holding (build Movie-file with production being (production.unwrap with nothing), fingerprint being snapshot.sha256)
+end paragraph
+
+deletion-record receives id as text, pending as Movie-deletion returns text begin paragraph
+    give "{" plus (json-field with "version", "1") plus "," plus (json-field with "deleted", "true")
+        plus "," plus (json-field with "id", (json-text with id)) plus "," plus (json-field with "assets", (json-text with pending.assets))
+        plus "," plus (json-field with "media", (json-text with pending.media)) plus "," plus (json-field with "stage", (json-text with pending.stage))
+        plus "," plus (json-field with "stageIdentity", (json-text with pending.stage-identity)) plus "}"
+end paragraph
+
+deletion-field receives node as `Value`, name as text returns text begin paragraph
+    give (text-value with (member-of with node, name)).unwrap-or with ""
+end paragraph
+
+decode-deletion receives id as text, contents as text returns Option of Movie-deletion begin paragraph
+    value parsed is from-json-bounded with contents, deletion-limit
+    when parsed.is-error with nothing then give Option.None end when
+    value node is parsed.unwrap with nothing
+    value assets is deletion-field with node, "assets"
+    value media is deletion-field with node, "media"
+    value stage is deletion-field with node, "stage"
+    value stage-identity is deletion-field with node, "stageIdentity"
+    value pending is build Movie-deletion with assets being assets, media being media, stage being stage, stage-identity being stage-identity
+    value has-no-media is assets equals "" and media equals "" and stage equals "" and stage-identity equals ""
+    value has-staged-media is assets does not equal "" and media does not equal "" and stage-identity does not equal "" and
+        ((nil.std.text::full-match with deletion-stage-pattern, stage).unwrap-or with Option.None).is-some with nothing
+    when not (has-no-media or has-staged-media) or contents does not equal (deletion-record with id, pending) then give Option.None end when
+    give Option.Some holding pending
+end paragraph
+
+finish-deleted-media receives root as Movie-location, id as text, pending as Movie-deletion returns boolean begin paragraph
+    when pending.media equals "" then give yes end when
+    value opened is movie-child with root, "assets", no
+    when opened.is-error with nothing then give no end when
+    value assets is opened.unwrap with nothing
+    when assets.identity does not equal pending.assets then give no end when
+    give (nil.std.io::remove_owned_rooted_directory_resumable with assets.path, assets.identity, id,
+        pending.media, pending.stage, pending.stage-identity).is-ok with nothing
+end paragraph
+
+resume-production-deletion receives root as Movie-location, directory as Movie-location, id as text returns nothing begin paragraph
+    value opened is nil.std.io::open_rooted_file_removal with directory.path, directory.identity, (id plus ".json"), deletion-limit
+    when opened.is-error with nothing then give nothing end when
+    value token is opened.unwrap with nothing
+    value contents is nil.std.io::read_rooted_file_text with token, 0, deletion-limit
+    when contents.is-ok with nothing then
+        value pending is decode-deletion with id, (contents.unwrap with nothing)
+        when pending.is-some with nothing and (finish-deleted-media with root, id, (pending.unwrap with nothing)) then
+            when (nil.std.io::unlink_rooted_file with token).is-ok with nothing then give nothing end when
+        end when
+    end when
+    evaluate nil.std.io::close_rooted_file_stage with token, no
+end paragraph
+
+list-productions receives root as Movie-location, directory as Movie-location returns Result of text, text begin paragraph
+    when directory.identity equals "" then give nil.std.core::Result.Ok holding "[]" end when
+    value entries is nil.std.io::list_verified_rooted_directory with directory.path, directory.identity, "", (production-limit plus 1)
+    when entries.is-error with nothing then give nil.std.core::Result.Error holding "Could not list the private Movie productions." end when
+    variable summaries as array of text is []
+    repeat for each entry in (entries.unwrap with nothing)
+        when entry.kind does not equal "file" or not (nil.std.text::ends_with with entry.name, ".json") then continue repeating end when
+        value id is nil.std.text::remove_suffix with entry.name, ".json"
+        when not (movie-id with id) then continue repeating end when
+        value opened is open-production with directory, id
+        when opened.is-ok with nothing then
+            append (summary-movie with (opened.unwrap with nothing).production) to summaries
+        otherwise when entry.size is at most deletion-limit then
+            evaluate resume-production-deletion with root, directory, id
+        end when
+        when (the length of summaries) is at least production-limit then stop repeating end when
+    end repeat
+    give nil.std.core::Result.Ok holding ("[" plus (nil.std.text::join with (nil.std.collections::vec_from with summaries), ",") plus "]")
+end paragraph
+
+create-production receives directory as Movie-location, title as `Value` returns Result of text, text begin paragraph
+    value entries is nil.std.io::list_verified_rooted_directory with directory.path, directory.identity, "", production-limit
+    when entries.is-error with nothing or (the length of (entries.unwrap with nothing)) is at least production-limit then
+        give nil.std.core::Result.Error holding "The private Movie directory is full."
+    end when
+    value uuid is new-uuid with nothing
+    when uuid.is-error with nothing then give uuid end when
+    value id is "prod-" plus (uuid.unwrap with nothing)
+    value production is new-movie with id, title, (movie-stamp with nothing)
+    value content is encode-movie with production
+    value created is nil.std.io::create_verified_rooted_file with directory.path, directory.identity, (id plus ".json"), (state-bytes with content), no
+    when created.is-error with nothing then give nil.std.core::Result.Error holding "Could not create the private production." end when
+    give nil.std.core::Result.Ok holding content
+end paragraph
+
+prepare-production-deletion receives root as Movie-location, id as text returns Result of Movie-deletion, text begin paragraph
+    value found is movie-child with root, "assets", no
+    when found.is-error with nothing then give nil.std.core::Result.Error holding (found.unwrap-error with nothing) end when
+    value assets is found.unwrap with nothing
+    value selected is movie-child with assets, id, no
+    when selected.is-error with nothing then give nil.std.core::Result.Error holding (selected.unwrap-error with nothing) end when
+    value media is selected.unwrap with nothing
+    when media.identity equals "" then
+        give nil.std.core::Result.Ok holding (build Movie-deletion with assets being "", media being "", stage being "", stage-identity being "")
+    end when
+    value uuid is new-uuid with nothing
+    when uuid.is-error with nothing then give nil.std.core::Result.Error holding (uuid.unwrap-error with nothing) end when
+    value stage is "delete-" plus (uuid.unwrap with nothing)
+    value made is nil.std.io::create_verified_rooted_private_directory with assets.path, assets.identity, stage
+    when made.is-error with nothing then give nil.std.core::Result.Error holding "Could not prepare the private Movie media removal." end when
+    give nil.std.core::Result.Ok holding (build Movie-deletion with assets being assets.identity, media being media.identity,
+        stage being stage, stage-identity being (made.unwrap with nothing).identity)
+end paragraph
+
+remove-production receives root as Movie-location, directory as Movie-location, id as text returns Result of text, text begin paragraph
+    value relative is id plus ".json"
+    value checked is nil.std.io::read_versioned_rooted_snapshot with directory.path, directory.identity, relative, movie-size-limit
+    when checked.is-error with nothing then give Result.Error holding "Could not open this production for deletion." end when
+    value loaded is open-production with directory, id
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    value file is loaded.unwrap with nothing
+    value observed is checked.unwrap with nothing
+    when observed.sha256 does not equal file.fingerprint then
+        give Result.Error holding "The production changed. Reopen it and try again."
+    end when
+    value pending is prepare-production-deletion with root, id
+    when pending.is-error with nothing then give Result.Error holding (pending.unwrap-error with nothing) end when
+    value marker is deletion-record with id, (pending.unwrap with nothing)
+    !!! Once the exact document becomes a tombstone, rendering and playback no
+    !!! longer resolve it. Listing can then resume the same owned media cleanup.
+    value deleted is nil.std.io::replace_versioned_rooted_snapshot with directory.path, directory.identity, relative, file.fingerprint,
+        observed.revision, (state-bytes with marker), movie-size-limit
+    when deleted.is-error with nothing then give nil.std.core::Result.Error holding "Could not delete this production." end when
+    give list-productions with root, directory
+end paragraph
+
+public movie-action receives state-root as text, action as text, id as text, input as `Value` returns Result of text, text begin paragraph
+    value creating is action equals "create"
+    value located is movie-root with state-root, creating
+    when located.is-error with nothing then give nil.std.core::Result.Error holding (located.unwrap-error with nothing) end when
+    value root is located.unwrap with nothing
+    value found is movie-child with root, "productions", creating
+    when found.is-error with nothing then give nil.std.core::Result.Error holding (found.unwrap-error with nothing) end when
+    value directory is found.unwrap with nothing
+    when creating then give create-production with directory, input end when
+    when action equals "list" then give list-productions with root, directory end when
+    when not (movie-id with id) then give nil.std.core::Result.Error holding "Invalid production id." end when
+    when action equals "remove" then give remove-production with root, directory, id end when
+    value loaded is open-production with directory, id
+    when loaded.is-error with nothing then give nil.std.core::Result.Error holding (loaded.unwrap-error with nothing) end when
+    value file is loaded.unwrap with nothing
+    value production is file.production
+    value previous is encode-movie with production
+    when action equals "read" then give nil.std.core::Result.Ok holding previous end when
+    when action does not equal "edit" then give nil.std.core::Result.Error holding "This Movie operation is unavailable." end when
+    value now-at is movie-stamp with nothing
+    value applied is apply-movie with production, input, now-at
+    when applied.is-error with nothing then give nil.std.core::Result.Error holding (applied.unwrap-error with nothing) end when
+    when previous equals (encode-movie with production) then give nil.std.core::Result.Ok holding previous end when
+    give save-movie-file with directory, id, file, now-at
+end paragraph
+
+public save-movie-file receives directory as Movie-location, id as text, file as Movie-file, stamp as text returns Result of text, text begin paragraph
+    value production is file.production
+    set production.updated to stamp
+    value content is encode-movie with production
+    when (the length of content) is greater than movie-size-limit or (from-json with content).is-error with nothing then
+        give nil.std.core::Result.Error holding "This production exceeds the document limit. Its prior contents are preserved."
+    end when
+    value saved is nil.std.io::replace_verified_rooted_snapshot with directory.path, directory.identity, (id plus ".json"), file.fingerprint,
+        (state-bytes with content), movie-size-limit
+    when saved.is-error with nothing then give nil.std.core::Result.Error holding "The production changed or could not be saved. Reopen it and try again." end when
+    give nil.std.core::Result.Ok holding content
+end paragraph
+
+public movie-layout receives state-root as text, writing as boolean, patch as `Value` returns Result of text, text begin paragraph
+    constant filename as text is "movie-layout.json"
+    value loaded is read-bounded-state with state-root, filename, "{}", layout-limit
+    when loaded.is-error with nothing then give loaded end when
+    value decoded is from-json with (loaded.unwrap with nothing)
+    when decoded.is-error with nothing then give nil.std.core::Result.Error holding "The Movie layout is unreadable." end when
+    variable layout is decoded.unwrap with nothing
+    when not writing then give nil.std.core::Result.Ok holding layout.encoded end when
+    when (shape-of with patch) does not equal "object" or (the length of patch.encoded) is greater than layout-limit then
+        give nil.std.core::Result.Error holding "The Movie layout edit is invalid."
+    end when
+    repeat for index from 0 to ((nil.std.nildata::size with patch).unwrap-or with 0)
+        value key is ((object-key with patch, index).unwrap with nothing).unwrap with nothing
+        value content is member-of with patch, key
+        when key equals "regions" or key equals "sizes" or key equals "open" or key equals "atoma" then
+            value merged is merge-workbench-layout-field with layout, key, content, "Movie"
+            when merged.is-error with nothing then give nil.std.core::Result.Error holding (merged.unwrap-error with nothing) end when
+            set layout to merged.unwrap with nothing
+            continue repeating
+        end when
+        value kind is shape-of with content
+        when key equals "stageId" or key equals "documentId" then
+            value name is (text-value with content).unwrap-or with ""
+            when kind does not equal "null" and not (movie-id with name) then
+                give nil.std.core::Result.Error holding "Invalid Movie layout selection."
+            end when
+        otherwise
+            give nil.std.core::Result.Error holding "Unknown Movie layout field."
+        end when
+        set layout to (object-set with layout, key, content).unwrap with nothing
+    end repeat
+    set layout to (object-set with layout, "version", ((integer-value with "1").unwrap with nothing)).unwrap with nothing
+    set layout to (object-set with layout, "universeId", ((string-value with "movie").unwrap with nothing)).unwrap with nothing
+    set layout to (object-set with layout, "updatedAt", ((string-value with (movie-stamp with nothing)).unwrap with nothing)).unwrap with nothing
+    when (the length of layout.encoded) is greater than layout-limit then give nil.std.core::Result.Error holding "The Movie layout is too large." end when
+    value saved is store-state with state-root, filename, layout.encoded
+    when saved.is-error with nothing then give nil.std.core::Result.Error holding (saved.unwrap-error with nothing) end when
+    give nil.std.core::Result.Ok holding layout.encoded
+end paragraph

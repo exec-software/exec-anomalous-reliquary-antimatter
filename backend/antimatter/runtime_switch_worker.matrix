@@ -1,0 +1,597 @@
+book antimatter.runtime_switch_worker
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read RootedDirectory from nil.std.io
+read nil.std.io
+read nil.std.datetime
+read nil.std.process
+read OwnedLoopbackProcess from nil.std.process
+read nil.std.text
+read Provider-target from antimatter.local_provider
+read Local-exchange, open-exchange-path, close-exchange, poll-exchange from antimatter.local_exchange
+read Runtime-unit, Runtime-evidence, capture-runtime-unit-switch, runtime-unit-records, same-runtime-evidence, runtime-switch-files-current, runtime-override-path from antimatter.runtime_units
+read Runtime-allocation, Runtime-saved-profile, Runtime-profile-capture, runtime-fingerprint, read-runtime-capture,
+    runtime-capture-current, default-runtime-profiles from antimatter.runtime_profile_store
+read read-runtime-profile-choice, same-runtime-profile from antimatter.runtime_profile_settings
+read measured-runtime-allocation, runtime-model-advertised, runtime-slot-activity from antimatter.runtime_profile_probes
+read Runtime-weight-checks, close-runtime-weight-checks, advance-runtime-weight-checks, runtime-weight-plan-current,
+    runtime-weight-check-current from antimatter.runtime_profile_weights
+read Model-workload-activation, model-workload-activation-current from antimatter.model_workloads
+read member-of from antimatter.preferences
+read Runtime-switch-receipt, prepare-runtime-switch, publish-runtime-switch, record-runtime-switch-restart,
+    observe-runtime-switch, record-runtime-switch-active, record-runtime-switch-restored, restore-runtime-switch-absence,
+    restore-runtime-rotation from antimatter.runtime_switch_store
+
+constant properties as text is "--property=Id,LoadState,ActiveState,SubState,MainPID,FragmentPath,DropInPaths,NeedDaemonReload,ExecStart"
+constant changed as text is "The approved engine or its configuration changed during the switch."
+constant busy as text is "The engine became busy before it could be restarted."
+constant partial as text is "The engine switch needs review. Its durable receipt records the last confirmed step."
+constant unknown as text is "The engine switch could not verify the service before its deadline."
+
+Runtime-rotation begin record
+    field previous as Runtime-switch-receipt
+    field settings as Runtime-saved-profile
+    field bytes as array of u8
+end record
+
+public Runtime-switch-worker begin record
+    field profile as RootedDirectory
+    field units as RootedDirectory
+    field target as Provider-target
+    field model as text
+    field profile-id as text
+    field systemctl as text
+    field original as Runtime-evidence
+    field original-argv-sha as text
+    field readback as boolean
+    field baseline as Runtime-allocation
+    field proposed as Runtime-allocation
+    field proposed-settings as Runtime-saved-profile
+    field capture-sha as text
+    field absent as text
+    field receipt as Option of Runtime-switch-receipt
+    field rotation as Option of Runtime-rotation
+    field weights as Option of Runtime-weight-checks
+    field observed-weight-path as text
+    field workload as Option of Model-workload-activation
+    field workload-conflict as text
+    field listened as Option of Runtime-evidence
+    field rollback-process as Option of Runtime-evidence
+    field stage as text
+    field task as number
+    field task-kind as text
+    field network as Option of Local-exchange
+    field probe-path as text
+    field body as text
+    field status as number
+    field measured as Option of Runtime-allocation
+    field slots-busy as boolean
+    field wait-ms as number
+    field deadline as number
+    field next-check as number
+end record
+
+same-allocation receives left as Runtime-allocation, right as Runtime-allocation returns boolean begin paragraph
+    give left.context-tokens equals right.context-tokens and left.parallel equals right.parallel
+end paragraph
+
+manager-command receives worker as Runtime-switch-worker, kind as text, args as array of text returns Result of boolean, text begin paragraph
+    value opened is nil.std.process::start-verified with worker.profile.path, worker.profile.identity, worker.systemctl, args, "", 4500, 262144
+    when opened.is-error with nothing then give Result.Error holding "Could not talk to the local systemd user manager." end when
+    set worker.task to opened.unwrap with nothing
+    set worker.task-kind to kind
+    give Result.Ok holding yes
+end paragraph
+
+show-unit receives worker as Runtime-switch-worker, kind as text returns Result of boolean, text begin paragraph
+    give manager-command with worker, kind, ["--user", "show", worker.original.unit.id, properties]
+end paragraph
+
+reload-manager receives worker as Runtime-switch-worker returns Result of boolean, text begin paragraph
+    give manager-command with worker, "reload", ["--user", "daemon-reload"]
+end paragraph
+
+restart-unit receives worker as Runtime-switch-worker returns Result of boolean, text begin paragraph
+    give manager-command with worker, "restart", ["--user", "--no-block", "restart", worker.original.unit.id]
+end paragraph
+
+scope-capture receives profile as RootedDirectory, target as Provider-target, model as text, capture-sha as text, wait-ms as number
+    returns Result of Runtime-profile-capture, text begin paragraph
+    when target.secure or target.host does not equal "127.0.0.1" or target.base-path does not equal "/v1"
+        or target.protocol does not equal "openai-chat" or target.credential does not equal "" or target.credential-ref does not equal ""
+        or wait-ms is less than 1000 or wait-ms is greater than 600000 then give Result.Error holding changed end when
+    value found is read-runtime-capture with profile, target.provider-id, model
+    when found.is-error with nothing then give Result.Error holding changed end when
+    value saved is found.unwrap with nothing
+    when saved.sha256 does not equal capture-sha or saved.saved.is-none with nothing then give Result.Error holding changed end when
+    value capture is saved.saved.unwrap with nothing
+    when capture.source-fingerprint does not equal (runtime-fingerprint with target.source-snapshot)
+        or capture.endpoint does not equal ("http://127.0.0.1:" plus (target.port becomes text)) then give Result.Error holding changed end when
+    give Result.Ok holding capture
+end paragraph
+
+make-runtime-worker receives profile as RootedDirectory, units as RootedDirectory, target as Provider-target,
+    capture as Runtime-profile-capture, capture-sha as text, absent as text, approved as Runtime-evidence, systemctl as text,
+    wait-ms as number, initial-stage as text, receipt as Option of Runtime-switch-receipt, saved-allocation as Runtime-saved-profile
+    returns Result of Runtime-switch-worker, text begin paragraph
+    value worker is build Runtime-switch-worker with profile being profile, units being units, target being target, model being capture.model-id,
+        profile-id being saved-allocation.id, systemctl being systemctl, original being approved, baseline being capture.allocation,
+        original-argv-sha being capture.command-fingerprint, readback being (receipt.is-some with nothing),
+        proposed being saved-allocation.allocation, proposed-settings being saved-allocation, capture-sha being capture-sha, absent being absent,
+        receipt being receipt, rotation being Option.None, weights being Option.None, observed-weight-path being "",
+        workload being Option.None, workload-conflict being "", listened being Option.None, rollback-process being Option.None,
+        stage being initial-stage, task being 0, task-kind being "", network being Option.None, probe-path being "", body being "", status being 0,
+        measured being Option.None, slots-busy being no, wait-ms being wait-ms,
+        deadline being ((nil.std.datetime::monotonic_milliseconds with nothing) plus wait-ms), next-check being 0
+    give Result.Ok holding worker
+end paragraph
+
+public start-runtime-switch-worker receives profile as RootedDirectory, units as RootedDirectory, target as Provider-target, model as text,
+    selected as text, capture-sha as text, absent as text, approved as Runtime-evidence, systemctl as text, wait-ms as number, saved-allocation as Runtime-saved-profile
+    returns Result of Runtime-switch-worker, text begin paragraph
+    value admitted is scope-capture with profile, target, model, capture-sha, wait-ms
+    when admitted.is-error with nothing then give Result.Error holding (admitted.unwrap-error with nothing) end when
+    value capture is admitted.unwrap with nothing
+    when selected equals capture.baseline-id or not (runtime-capture-current with capture, capture.endpoint,
+        capture.source-fingerprint, approved, capture.allocation) then give Result.Error holding changed end when
+    value current is read-runtime-profile-choice with profile, capture, capture-sha, selected
+    when current.is-error with nothing or not (same-runtime-profile with (current.unwrap with nothing), saved-allocation) then
+        give Result.Error holding changed
+    end when
+    give make-runtime-worker with profile, units, target, capture, capture-sha, absent, approved, systemctl, wait-ms, "verify-original", Option.None, saved-allocation
+end paragraph
+
+!!! Reconciliation after interruption updates the private receipt only.
+!!! Readback never reloads or restarts the service automatically.
+public resume-runtime-switch-readback receives profile as RootedDirectory, units as RootedDirectory, target as Provider-target,
+    receipt as Runtime-switch-receipt, systemctl as text, wait-ms as number returns Result of Runtime-switch-worker, text begin paragraph
+    value intent is receipt.intent
+    value admitted is scope-capture with profile, target, intent.model, intent.capture-sha, wait-ms
+    when admitted.is-error with nothing then give Result.Error holding (admitted.unwrap-error with nothing) end when
+    value capture is admitted.unwrap with nothing
+    when intent.source does not equal target.provider-id or intent.profile-id equals capture.baseline-id
+        or (intent.version is less than 3 and intent.profile-id does not equal capture.orchestration-id)
+        or intent.unit does not equal capture.unit-name or intent.unit-sha does not equal capture.unit-fingerprint
+        or intent.original-argv-sha does not equal capture.command-fingerprint or intent.executable does not equal capture.executable-identity
+        or intent.source-sha does not equal capture.source-fingerprint or intent.endpoint does not equal capture.endpoint then
+        give Result.Error holding changed
+    end when
+    value observed is observe-runtime-switch with profile, units, receipt
+    when observed does not equal "restart-pending" and observed does not equal "applied" and observed does not equal "drop-in-absent"
+        and observed does not equal "restored" then give Result.Error holding partial end when
+    value original is build Runtime-evidence with model-path being "", unit being (build Runtime-unit with id being intent.unit, pid being intent.process-id,
+        fragment being (units.path plus "/" plus intent.unit), drop-ins being "", command being ""),
+        process being (build OwnedLoopbackProcess with generation being intent.process-generation, executable being "",
+            executable-identity being intent.executable, arguments being "", listener being intent.listener),
+        unit-fingerprint being intent.unit-sha, context-total being (capture.allocation.context-tokens times capture.allocation.parallel),
+        parallel being capture.allocation.parallel
+    value phase is when observed equals "restart-pending" or observed equals "applied" give "verify-replacement" otherwise give "verify-baseline-readback" end when
+    value saved-allocation is intent.proposed.unwrap-or with ((default-runtime-profiles with capture, "default") at 0)
+    give make-runtime-worker with profile, units, target, capture, intent.capture-sha, "", original, systemctl, wait-ms, phase, (Option.Some holding receipt), saved-allocation
+end paragraph
+
+public start-runtime-rotation receives profile as RootedDirectory, units as RootedDirectory, target as Provider-target,
+    previous as Runtime-switch-receipt, approved as Runtime-evidence, proposed as Runtime-saved-profile, systemctl as text, wait-ms as number
+    returns Result of Runtime-switch-worker, text begin paragraph
+    value intent is previous.intent
+    when intent.phase does not equal "applied" or proposed.id equals intent.profile-id or approved.unit.id does not equal intent.unit
+        or approved.unit.fragment does not equal units.path plus "/" plus intent.unit or approved.unit-fingerprint does not equal intent.unit-sha
+        or approved.process.executable-identity does not equal intent.executable or approved.process.generation equals intent.process-generation
+        or (runtime-fingerprint with approved.process.arguments) does not equal intent.new-argv-sha then give Result.Error holding changed end when
+    value admitted is scope-capture with profile, target, intent.model, intent.capture-sha, wait-ms
+    when admitted.is-error with nothing then give Result.Error holding changed end when
+    value capture is admitted.unwrap with nothing
+    value saved is read-runtime-profile-choice with profile, capture, intent.capture-sha, proposed.id
+    when saved.is-error with nothing or not (same-runtime-profile with (saved.unwrap with nothing), proposed) then give Result.Error holding changed end when
+    value snapshot is nil.std.io::read-versioned-rooted-snapshot with units.path, units.identity, (runtime-override-path with intent.unit), 65536
+    when snapshot.is-error with nothing then give Result.Error holding changed end when
+    value checked is snapshot.unwrap with nothing
+    when checked.sha256 does not equal intent.override-sha or checked.revision does not equal intent.override-revision then give Result.Error holding changed end when
+    value opened is resume-runtime-switch-readback with profile, units, target, previous, systemctl, wait-ms
+    when opened.is-error with nothing then give opened end when
+    value worker is opened.unwrap with nothing
+    set worker.rotation to Option.Some holding (build Runtime-rotation with previous being previous, settings being worker.proposed-settings, bytes being checked.content)
+    set worker.stage to "verify-applied-rotation"
+    set worker.readback to no
+    set worker.original to approved
+    set worker.absent to intent.prior-absence
+    set worker.proposed-settings to proposed
+    set worker.profile-id to proposed.id
+    set worker.proposed to proposed.allocation
+    give Result.Ok holding worker
+end paragraph
+
+!!! The caller must have offered and confirmed this exact live Orchestration
+!!! process. No automatic readback calls this mutating path.
+public start-runtime-switch-restore receives profile as RootedDirectory, units as RootedDirectory, target as Provider-target,
+    receipt as Runtime-switch-receipt, approved as Runtime-evidence, systemctl as text, wait-ms as number
+    returns Result of Runtime-switch-worker, text begin paragraph
+    value intent is receipt.intent
+    when intent.phase does not equal "applied" or approved.unit.id does not equal intent.unit
+        or approved.unit.fragment does not equal units.path plus "/" plus intent.unit or approved.unit-fingerprint does not equal intent.unit-sha
+        or approved.process.executable-identity does not equal intent.executable or approved.process.generation equals intent.process-generation
+        or (runtime-fingerprint with approved.process.arguments) does not equal intent.new-argv-sha then give Result.Error holding changed end when
+    value opened is resume-runtime-switch-readback with profile, units, target, receipt, systemctl, wait-ms
+    when opened.is-error with nothing then give opened end when
+    value worker is opened.unwrap with nothing
+    set worker.stage to "verify-applied-restore"
+    set worker.readback to no
+    set worker.original to approved
+    give Result.Ok holding worker
+end paragraph
+
+public runtime-switch-holds-download receives worker as Runtime-switch-worker, id as text returns boolean begin paragraph
+    when worker.weights.is-none with nothing then give no end when
+    value plan is (worker.weights.unwrap with nothing).plan
+    give id equals plan.original.id or id equals plan.before.id or id equals plan.after.id
+end paragraph
+
+!!! Dropping the worker ceases further manager commands. Its durable switch
+!!! receipt remains available for a future scoped recovery.
+public close-runtime-switch-worker receives worker as Runtime-switch-worker returns nothing begin paragraph
+    when worker.weights.is-some with nothing then
+        evaluate close-runtime-weight-checks with (worker.weights.unwrap with nothing)
+        set worker.weights to Option.None
+    end when
+    when worker.network.is-some with nothing then
+        evaluate close-exchange with (worker.network.unwrap with nothing)
+        set worker.network to Option.None
+    end when
+    when worker.task is greater than 0 and worker.task-kind does not equal "retiring" then
+        evaluate nil.std.process::cancel with worker.task
+        set worker.task-kind to "retiring"
+    end when
+end paragraph
+
+still-listening receives worker as Runtime-switch-worker, observed as Runtime-evidence returns boolean begin paragraph
+    value result is nil.std.process::inspect-owned-ipv4-loopback-listener with observed.unit.pid, worker.target.port
+    when result.is-error with nothing then give no end when
+    value process is result.unwrap with nothing
+    give process.generation equals observed.process.generation and process.listener equals observed.process.listener
+        and process.executable-identity equals observed.process.executable-identity and process.arguments equals observed.process.arguments
+end paragraph
+
+start-probe receives worker as Runtime-switch-worker, path as text returns Result of boolean, text begin paragraph
+    when not (still-listening with worker, (worker.listened.unwrap with nothing)) then give Result.Error holding changed end when
+    value opened is open-exchange-path with worker.target, "GET", path, [], "", "", 3000, 262144
+    when opened.is-error with nothing then give Result.Error holding unknown end when
+    set worker.network to Option.Some holding (opened.unwrap with nothing)
+    set worker.probe-path to path
+    set worker.body to ""
+    set worker.status to 0
+    give Result.Ok holding yes
+end paragraph
+
+scope-evidence receives worker as Runtime-switch-worker, output as text returns Result of Runtime-evidence, text begin paragraph
+    value records is runtime-unit-records with output
+    when (the length of records) does not equal 1 or (records at 0).id does not equal worker.original.unit.id
+        or (records at 0).fragment does not equal worker.original.unit.fragment then give Result.Error holding changed end when
+    value unit is records at 0
+    value phase is worker.stage
+    value alternate-rollback is phase equals "verify-before-alternate-rollback-restart"
+        or phase equals "verify-alternate-restarted" or phase equals "verify-alternate-in-place"
+    value installing is phase equals "verify-before-restart" or phase equals "verify-replacement"
+        or phase equals "verify-applied-restore" or phase equals "verify-applied-rotation" or alternate-rollback
+    variable overlay-sha as text is ""
+    variable overlay-revision as text is ""
+    when installing then
+        value intent is (worker.receipt.unwrap with nothing).intent
+        set overlay-sha to intent.override-sha
+        set overlay-revision to intent.override-revision
+    end when
+    value original-sha is worker.original-argv-sha
+    value configured is when installing give ((worker.receipt.unwrap with nothing).intent.new-argv-sha)
+        otherwise give original-sha end when
+    value observed is capture-runtime-unit-switch with worker.units, unit, worker.target.port, overlay-sha, overlay-revision, configured
+    when observed.is-error with nothing then give observed end when
+    value proof is observed.unwrap with nothing
+    when proof.unit-fingerprint does not equal worker.original.unit-fingerprint
+        or proof.process.executable-identity does not equal worker.original.process.executable-identity then give Result.Error holding changed end when
+    value live-sha is runtime-fingerprint with proof.process.arguments
+    when phase equals "verify-original" or phase equals "verify-before-restart" or phase equals "verify-original-restored"
+        or phase equals "verify-alternate-in-place" then
+        when proof.process.arguments does not equal worker.original.process.arguments or proof.process.generation does not equal worker.original.process.generation
+            or proof.process.listener does not equal worker.original.process.listener then give Result.Error holding changed end when
+    otherwise when phase equals "verify-applied-restore" or phase equals "verify-applied-rotation" then
+        when live-sha does not equal configured or not (same-runtime-evidence with proof, worker.original) then give Result.Error holding changed end when
+    otherwise when phase equals "verify-baseline-readback" then
+        when live-sha does not equal original-sha then give Result.Error holding changed end when
+    otherwise when phase equals "verify-replacement" then
+        when live-sha does not equal configured or proof.process.generation equals worker.original.process.generation then give Result.Error holding changed end when
+    otherwise
+        value previous is worker.rollback-process.unwrap with nothing
+        when phase equals "verify-before-rollback-restart" or phase equals "verify-before-alternate-rollback-restart" then
+            when proof.process.generation does not equal previous.process.generation or proof.process.listener does not equal previous.process.listener
+                or proof.process.arguments does not equal previous.process.arguments then give Result.Error holding changed end when
+        otherwise
+            value restored is live-sha equals configured and proof.process.generation does not equal previous.process.generation
+            when not restored then give Result.Error holding changed end when
+        end when
+    end when
+    variable expected-path is worker.observed-weight-path
+    when worker.weights.is-some with nothing then
+        value plan is (worker.weights.unwrap with nothing).plan
+        consider phase
+            when "verify-replacement" then set expected-path to plan.after.path
+            when "verify-baseline-readback" then set expected-path to plan.original.path
+            when "verify-original-restored" then set expected-path to plan.original.path
+            when "verify-baseline-restarted" then set expected-path to plan.original.path
+            when "verify-before-rollback-restart" then set expected-path to ""
+            when "verify-before-alternate-rollback-restart" then set expected-path to ""
+            otherwise set expected-path to plan.before.path
+        end consider
+    end when
+    when expected-path does not equal "" and proof.model-path does not equal expected-path then give Result.Error holding changed end when
+    give Result.Ok holding proof
+end paragraph
+
+waiting-for-engine receives worker as Runtime-switch-worker returns boolean begin paragraph
+    give worker.stage equals "verify-replacement" or worker.stage equals "verify-baseline-restarted" or worker.stage equals "verify-alternate-restarted"
+end paragraph
+
+retry-show receives worker as Runtime-switch-worker returns Option of Result of text, text begin paragraph
+    set worker.next-check to (nil.std.datetime::monotonic_milliseconds with nothing) plus 350
+    give Option.None
+end paragraph
+
+has-error receives step as Result of boolean, text returns Option of Result of text, text begin paragraph
+    when step.is-error with nothing then give Option.Some holding (Result.Error holding (step.unwrap-error with nothing)) end when
+    give Option.None
+end paragraph
+
+begin-rollback receives worker as Runtime-switch-worker, needs-restart as boolean returns Option of Result of text, text begin paragraph
+    value receipt is worker.receipt.unwrap with nothing
+    when receipt.intent.weight-original does not equal "" and worker.weights.is-none with nothing then
+        give Option.Some holding (Result.Error holding partial)
+    end when
+    value relied-on is when needs-restart give (worker.listened.unwrap with nothing) otherwise give worker.original end when
+    when not (still-listening with worker, relied-on) or not (runtime-switch-files-current with worker.units, worker.original,
+        receipt.intent.override-sha, receipt.intent.override-revision) then give Option.Some holding (Result.Error holding partial) end when
+    value alternate is worker.rotation.is-some with nothing
+    when worker.weights.is-some with nothing then
+        value checks is worker.weights.unwrap with nothing
+        value needed is when alternate give checks.plan.before.key otherwise give checks.plan.original.key end when
+        when not (runtime-weight-check-current with checks, needed) then give Option.Some holding (Result.Error holding partial) end when
+    end when
+    variable rolled as Result of Runtime-switch-receipt, text is Result.Error holding partial
+    when alternate then
+        value rotation is worker.rotation.unwrap with nothing
+        set rolled to restore-runtime-rotation with worker.profile, worker.units, receipt, rotation.previous, rotation.bytes
+    otherwise
+        set rolled to restore-runtime-switch-absence with worker.profile, worker.units, receipt
+    end when
+    when rolled.is-error with nothing then give Option.Some holding (Result.Error holding partial) end when
+    set worker.receipt to Option.Some holding (rolled.unwrap with nothing)
+    set worker.deadline to (nil.std.datetime::monotonic_milliseconds with nothing) plus worker.wait-ms
+    when needs-restart then
+        set worker.rollback-process to Option.Some holding relied-on
+        set worker.stage to when alternate give "verify-before-alternate-rollback-restart" otherwise give "verify-before-rollback-restart" end when
+    otherwise
+        set worker.stage to when alternate give "verify-alternate-in-place" otherwise give "verify-original-restored" end when
+    end when
+    give has-error with (reload-manager with worker)
+end paragraph
+
+after-proof receives worker as Runtime-switch-worker, evidence as Runtime-evidence, app-busy as boolean
+    returns Option of Result of text, text begin paragraph
+    value active is app-busy or worker.slots-busy
+    value live is worker.measured.unwrap with nothing
+    value phase is worker.stage
+    value alternate is worker.rotation.is-some with nothing
+    value current is when alternate give (worker.rotation.unwrap with nothing).settings.allocation otherwise give worker.baseline end when
+    variable witnesses-current is yes
+    when worker.weights.is-some with nothing then
+        set witnesses-current to runtime-weight-plan-current with (worker.weights.unwrap with nothing)
+    end when
+    when worker.workload.is-some with nothing
+        and (phase equals "verify-original" or phase equals "verify-applied-rotation" or phase equals "verify-applied-restore"
+            or phase equals "verify-before-restart" or phase equals "verify-replacement") then
+        value checked is model-workload-activation-current with worker.profile.path, (worker.workload.unwrap with nothing)
+        when checked.is-error with nothing then
+            set worker.workload-conflict to checked.unwrap-error with nothing
+            when phase equals "verify-before-restart" then give begin-rollback with worker, no end when
+            when phase equals "verify-replacement" then
+                when active then give Option.Some holding (Result.Error holding partial) end when
+                give begin-rollback with worker, yes
+            end when
+            give Option.Some holding (Result.Error holding worker.workload-conflict)
+        end when
+    end when
+    when phase equals "verify-original" or phase equals "verify-applied-rotation" then
+        when active then give Option.Some holding (Result.Error holding busy) end when
+        when not witnesses-current or not (same-allocation with live, current) then give Option.Some holding (Result.Error holding changed) end when
+        variable prior as Option of Runtime-switch-receipt is Option.None
+        when alternate then set prior to Option.Some holding (worker.rotation.unwrap with nothing).previous end when
+        value prepared is prepare-runtime-switch with worker.profile, worker.units, evidence, worker.target.provider-id,
+            worker.model, worker.profile-id, worker.capture-sha, worker.absent, worker.proposed-settings, prior, worker.weights
+        when prepared.is-error with nothing then give Option.Some holding (Result.Error holding (prepared.unwrap-error with nothing)) end when
+        value published is publish-runtime-switch with worker.profile, worker.units, (prepared.unwrap with nothing), evidence
+        when published.is-error with nothing then give Option.Some holding (Result.Error holding (published.unwrap-error with nothing)) end when
+        set worker.receipt to Option.Some holding (published.unwrap with nothing)
+        set worker.stage to "verify-before-restart"
+        value reloaded is reload-manager with worker
+        when reloaded.is-error with nothing then give begin-rollback with worker, no end when
+        give Option.None
+    end when
+    when phase equals "verify-before-restart" then
+        when active or not witnesses-current or not (same-allocation with live, current) then give begin-rollback with worker, no end when
+        value written is record-runtime-switch-restart with worker.profile, worker.units, (worker.receipt.unwrap with nothing)
+        when written.is-error with nothing then
+            when alternate then give begin-rollback with worker, no end when
+            give Option.Some holding (Result.Error holding partial)
+        end when
+        set worker.receipt to Option.Some holding (written.unwrap with nothing)
+        set worker.stage to "verify-replacement"
+        give has-error with (restart-unit with worker)
+    end when
+    when phase equals "verify-replacement" then
+        when not witnesses-current or not (same-allocation with live, worker.proposed) then
+            when active or worker.readback then give Option.Some holding (Result.Error holding partial) end when
+            give begin-rollback with worker, yes
+        end when
+        value intent is (worker.receipt.unwrap with nothing).intent
+        when intent.phase equals "applied" then give Option.Some holding (Result.Ok holding "applied") end when
+        when intent.weight-after does not equal "" and worker.weights.is-none with nothing then give Option.Some holding (Result.Error holding partial) end when
+        value recorded is record-runtime-switch-active with worker.profile, worker.units, (worker.receipt.unwrap with nothing)
+        when recorded.is-error with nothing then give Option.Some holding (Result.Error holding partial) end when
+        set worker.receipt to Option.Some holding (recorded.unwrap with nothing)
+        give Option.Some holding (Result.Ok holding "applied")
+    end when
+    when phase equals "verify-applied-restore" then
+        when active then give Option.Some holding (Result.Error holding busy) end when
+        when not (same-allocation with live, worker.proposed) then give Option.Some holding (Result.Error holding partial) end when
+        give begin-rollback with worker, yes
+    end when
+    when phase equals "verify-before-rollback-restart" or phase equals "verify-before-alternate-rollback-restart" then
+        when worker.weights.is-some with nothing then
+            value checks is worker.weights.unwrap with nothing
+            value required is when alternate give checks.plan.before.key otherwise give checks.plan.original.key end when
+            when not (runtime-weight-check-current with checks, required) then give Option.Some holding (Result.Error holding partial) end when
+        end when
+        when active then give Option.Some holding (Result.Error holding partial) end when
+        set worker.stage to when alternate give "verify-alternate-restarted" otherwise give "verify-baseline-restarted" end when
+        give has-error with (restart-unit with worker)
+    end when
+    when phase equals "verify-alternate-restarted" or phase equals "verify-alternate-in-place" then
+        when worker.weights.is-some with nothing then
+            value checks is worker.weights.unwrap with nothing
+            when not (runtime-weight-check-current with checks, checks.plan.before.key) then give Option.Some holding (Result.Error holding partial) end when
+        end when
+        when not (same-allocation with live, current) then give Option.Some holding (Result.Error holding partial) end when
+        value recorded is record-runtime-switch-active with worker.profile, worker.units, (worker.receipt.unwrap with nothing)
+        when recorded.is-error with nothing then give Option.Some holding (Result.Error holding partial) end when
+        set worker.receipt to Option.Some holding (recorded.unwrap with nothing)
+        give Option.Some holding (Result.Ok holding "previous-restored")
+    end when
+    when worker.weights.is-some with nothing then
+        value checks is worker.weights.unwrap with nothing
+        when not (runtime-weight-check-current with checks, checks.plan.original.key) then give Option.Some holding (Result.Error holding partial) end when
+    end when
+    when not (same-allocation with live, worker.baseline) then give Option.Some holding (Result.Error holding partial) end when
+    value receipt is worker.receipt.unwrap with nothing
+    when receipt.intent.phase does not equal "restored" then
+        value recorded is record-runtime-switch-restored with worker.profile, worker.units, receipt
+        when recorded.is-error with nothing then give Option.Some holding (Result.Error holding partial) end when
+        set worker.receipt to Option.Some holding (recorded.unwrap with nothing)
+    end when
+    give Option.Some holding (Result.Ok holding "rolled-back")
+end paragraph
+
+check-failed receives worker as Runtime-switch-worker, explanation as text returns Option of Result of text, text begin paragraph
+    when waiting-for-engine with worker then give retry-show with worker end when
+    when worker.stage equals "verify-before-restart" then give begin-rollback with worker, no end when
+    when worker.receipt.is-some with nothing then give Option.Some holding (Result.Error holding partial) end when
+    give Option.Some holding (Result.Error holding explanation)
+end paragraph
+
+next-probe receives worker as Runtime-switch-worker, path as text returns Option of Result of text, text begin paragraph
+    value next is start-probe with worker, path
+    when next.is-error with nothing then give check-failed with worker, (next.unwrap-error with nothing) end when
+    give Option.None
+end paragraph
+
+poll-network receives worker as Runtime-switch-worker returns Option of Result of text, text begin paragraph
+    value exchange is worker.network.unwrap with nothing
+    value packet is poll-exchange with exchange
+    when packet.is-error with nothing then
+        evaluate close-exchange with exchange
+        set worker.network to Option.None
+        give check-failed with worker, unknown
+    end when
+    value part is packet.unwrap with nothing
+    when part.head-ready then set worker.status to part.status end when
+    set worker.body to worker.body plus part.body
+    when not part.complete then give Option.None end when
+    set worker.network to Option.None
+    value body is from-json-bounded with worker.body, 262144
+    when worker.status does not equal 200 or body.is-error with nothing then give check-failed with worker, unknown end when
+    value reply is body.unwrap with nothing
+    consider worker.probe-path
+        when "/health" then begin block
+            when ((text-value with (member-of with reply, "status")).unwrap-or with "") does not equal "ok" then
+                give check-failed with worker, unknown
+            end when
+            give next-probe with worker, "/props"
+        end block
+        when "/props" then begin block
+            value measured is measured-runtime-allocation with worker.model, reply
+            when measured.is-error with nothing then give check-failed with worker, (measured.unwrap-error with nothing) end when
+            set worker.measured to Option.Some holding (measured.unwrap with nothing)
+            give next-probe with worker, "/v1/models"
+        end block
+        when "/v1/models" then begin block
+            when not (runtime-model-advertised with worker.model, reply) then give check-failed with worker, changed end when
+            give next-probe with worker, "/slots"
+        end block
+        otherwise begin block
+            value occupied is runtime-slot-activity with (worker.measured.unwrap with nothing).parallel, reply
+            when occupied.is-error with nothing then give check-failed with worker, (occupied.unwrap-error with nothing) end when
+            set worker.slots-busy to occupied.unwrap with nothing
+            value check is show-unit with worker, "check"
+            when check.is-error with nothing then give check-failed with worker, (check.unwrap-error with nothing) end when
+            give Option.None
+        end block
+    end consider
+end paragraph
+
+poll-manager receives worker as Runtime-switch-worker, app-busy as boolean returns Option of Result of text, text begin paragraph
+    value wait is nil.std.process::poll with worker.task
+    when wait.is-error with nothing then
+        set worker.task to 0
+        give check-failed with worker, unknown
+    end when
+    value complete is wait.unwrap with nothing
+    when complete.is-none with nothing then give Option.None end when
+    set worker.task to 0
+    value result is complete.unwrap with nothing
+    when result.exit-code does not equal 0 or result.timed-out or result.cancelled or result.output-limited then
+        give check-failed with worker, unknown
+    end when
+    when worker.task-kind equals "reload" or worker.task-kind equals "restart" then
+        value observed is show-unit with worker, "show"
+        when observed.is-error with nothing then give check-failed with worker, (observed.unwrap-error with nothing) end when
+        give Option.None
+    end when
+    value checked is scope-evidence with worker, result.stdout
+    when checked.is-error with nothing then give check-failed with worker, (checked.unwrap-error with nothing) end when
+    value evidence is checked.unwrap with nothing
+    when worker.task-kind equals "check" then
+        when not (same-runtime-evidence with evidence, (worker.listened.unwrap with nothing)) then give check-failed with worker, changed end when
+        give after-proof with worker, evidence, app-busy
+    end when
+    set worker.listened to Option.Some holding evidence
+    set worker.measured to Option.None
+    set worker.slots-busy to no
+    give next-probe with worker, "/health"
+end paragraph
+
+public advance-runtime-switch-worker receives worker as Runtime-switch-worker, authorized as boolean, app-busy as boolean
+    returns Option of Result of text, text begin paragraph
+    value present is nil.std.datetime::monotonic_milliseconds with nothing
+    when not authorized or present is at least worker.deadline or worker.task-kind equals "retiring" then
+        evaluate close-runtime-switch-worker with worker
+        when worker.task is greater than 0 then
+            value ended is nil.std.process::poll with worker.task
+            when ended.is-ok with nothing and (ended.unwrap with nothing).is-none with nothing then give Option.None end when
+            set worker.task to 0
+        end when
+        when worker.receipt.is-some with nothing then give Option.Some holding (Result.Error holding partial) end when
+        give Option.Some holding (Result.Error holding unknown)
+    end when
+    when worker.weights.is-some with nothing then
+        value checks is worker.weights.unwrap with nothing
+        when checks.completed is less than (the length of checks.witnesses) then
+            when app-busy and not worker.readback then give Option.Some holding (Result.Error holding busy) end when
+            value verifying is advance-runtime-weight-checks with checks
+            when verifying.is-error with nothing then give Option.Some holding (Result.Error holding (verifying.unwrap-error with nothing)) end when
+            when not (verifying.unwrap with nothing) then give Option.None end when
+        end when
+    end when
+    when worker.network.is-some with nothing then give poll-network with worker end when
+    when worker.task is greater than 0 then give poll-manager with worker, app-busy end when
+    when present is less than worker.next-check then give Option.None end when
+    value shown is show-unit with worker, "show"
+    when shown.is-error with nothing then give check-failed with worker, (shown.unwrap-error with nothing) end when
+    give Option.None
+end paragraph

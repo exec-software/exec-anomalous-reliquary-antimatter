@@ -1,0 +1,244 @@
+book antimatter.model_studio_edits
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.collections
+read nil.std.text
+read audio-member from antimatter.audio_json
+read audio-text, audio-integer from antimatter.audio_document_schema
+read everything from antimatter.model_studio_schema
+read shape-of, tool-fields-allowed from antimatter.preferences
+
+row-index receives rows as array of `Value`, id as text returns number begin paragraph
+    repeat for index from 0 to (the length of rows)
+        when (audio-text with (rows at index), "id") equals id then give index end when
+    end repeat
+    give minus 1
+end paragraph
+rebuild-list receives rows as array of `Value` returns Result of `Value`, text begin paragraph
+    variable pieces as array of text is []
+    repeat for each row in rows
+        append row.encoded to pieces
+    end repeat
+    give from-json-bounded with ("[" plus (nil.std.text::join with (nil.std.collections::vec_from with pieces), ",") plus "]"), model-document-bytes
+end paragraph
+
+changed-fields receives target as `Value`, patch as `Value`, allowed as array of text returns Result of `Value`, text begin paragraph
+    when not (tool-fields-allowed with patch, allowed) then give Result.Error holding "Unexpected 3D edit field." end when
+    variable row is target
+    repeat for each key in allowed
+        when (object-has with patch, key).unwrap-or with no then
+            value changed is object-set-bounded with row, key, (audio-member with patch, key), model-document-bytes
+            when changed.is-error with nothing then give changed end when
+            set row to changed.unwrap with nothing
+        end when
+    end repeat
+    give Result.Ok holding row
+end paragraph
+
+change-studio-row receives document as `Value`, key as text, row-id as text, patch as `Value`, fields as array of text returns Result of `Value`, text begin paragraph
+    variable rows is model-rows with document, key
+    value index is row-index with rows, row-id
+    when index is less than 0 then give Result.Error holding "The 3D entry does not exist." end when
+    value changed is changed-fields with (rows at index), patch, fields
+    when changed.is-error with nothing then give changed end when
+    set rows at index to (changed.unwrap with nothing)
+    value listed is rebuild-list with rows
+    when listed.is-error with nothing then give listed end when
+    give object-set-bounded with document, key, (listed.unwrap with nothing), model-document-bytes
+end paragraph
+
+!!! Remove references in the same transaction as their target. A shader in use
+!!! must be reassigned explicitly, since every material needs a shader.
+detach-studio-references receives document as `Value`, operation as text, id as text returns Result of `Value`, text begin paragraph
+    value key is consider operation
+        when "remove-mesh" give "notes"
+        when "remove-material" give "meshes"
+        when "remove-texture" give "materials"
+        when "remove-shader" give "materials"
+        otherwise give ""
+    end consider
+    when key equals "" then give Result.Ok holding document end when
+    variable kept as array of `Value` is []
+    repeat for each row in (model-rows with document, key)
+        variable next is row
+        when operation equals "remove-mesh" and (audio-text with (audio-member with row, "anchor"), "meshId") equals id then continue repeating end when
+        when operation equals "remove-shader" and (audio-text with row, "shaderId") equals id then
+            give Result.Error holding "Apply a different shader to its materials before removing this shader."
+        end when
+        when operation equals "remove-material" and (audio-text with row, "materialId") equals id then
+            value cleared is object-set with row, "materialId", ((null-value with nothing).unwrap with nothing)
+            when cleared.is-error with nothing then give cleared end when
+            set next to cleared.unwrap with nothing
+        end when
+        when operation equals "remove-texture" then
+            variable maps is audio-member with row, "maps"
+            repeat for each slot in model-slots
+                when (audio-text with maps, slot) equals id then
+                    value cleared is object-remove with maps, slot
+                    when cleared.is-error with nothing then give cleared end when
+                    set maps to cleared.unwrap with nothing
+                end when
+            end repeat
+            value changed is object-set with row, "maps", maps
+            when changed.is-error with nothing then give changed end when
+            set next to changed.unwrap with nothing
+        end when
+        append next to kept
+    end repeat
+    value listed is rebuild-list with kept
+    when listed.is-error with nothing then give listed end when
+    give object-set-bounded with document, key, (listed.unwrap with nothing), model-document-bytes
+end paragraph
+
+apply-one receives document as `Value`, edit as `Value` returns Result of `Value`, text begin paragraph
+    value action is audio-text with edit, "op"
+    value patch is audio-member with edit, "patch"
+    when action equals "set-document" then
+        variable next is document
+        repeat for each key in ["title", "unit", "upAxis"]
+            when (object-has with edit, key).unwrap-or with no then
+                value changed is object-set-bounded with next, key, (audio-member with edit, key), model-document-bytes
+                when changed.is-error with nothing then give changed end when
+                set next to changed.unwrap with nothing
+            end when
+        end repeat
+        give Result.Ok holding next
+    end when
+    when action equals "set-view" then
+        value changed is changed-fields with (audio-member with document, "view"), patch, ["frameMode", "background", "grid", "axes", "environment", "exposure", "autoRotate"]
+        when changed.is-error with nothing then give changed end when
+        give object-set-bounded with document, "view", (changed.unwrap with nothing), model-document-bytes
+    end when
+    when action equals "update-mesh" or action equals "remove-mesh" or action equals "assign-material" then
+        value mesh is model-find with document, "meshes", (audio-text with edit, "meshId")
+        when (bool-value with (audio-member with mesh, "locked")).unwrap-or with no then
+            give Result.Error holding "The mesh is locked."
+        end when
+    end when
+    when action equals "update-mesh" then
+        give change-studio-row with document, "meshes", (audio-text with edit, "meshId"), patch, ["name", "visible", "locked", "materialId", "position", "rotation", "scale"]
+    end when
+    when action equals "update-material" then
+        value id is audio-text with edit, "materialId"
+        variable changes is patch
+        when (object-has with patch, "maps").unwrap-or with no then
+            value maps is audio-member with (model-find with document, "materials", id), "maps"
+            value merged is changed-fields with maps, (audio-member with patch, "maps"), model-slots
+            when merged.is-error with nothing then give merged end when
+            value updated is object-set with patch, "maps", (merged.unwrap with nothing)
+            when updated.is-error with nothing then give updated end when
+            set changes to updated.unwrap with nothing
+        end when
+        give change-studio-row with document, "materials", id, changes,
+            ["name", "shaderId", "baseColor", "metallic", "roughness", "emissive", "emissiveIntensity", "opacity", "normalScale", "aoIntensity", "maps"]
+    end when
+    when action equals "update-texture" then
+        give change-studio-row with document, "textures", (audio-text with edit, "textureId"), patch, ["name", "slot", "colorSpace"]
+    end when
+    when action equals "update-shader" then
+        value id is audio-text with edit, "shaderId"
+        variable changes is patch
+        when (object-has with patch, "uniforms").unwrap-or with no then
+            value supplied is audio-member with patch, "uniforms"
+            when not (valid-model-uniforms with supplied) then give Result.Error holding "Invalid shader uniform names, values or count." end when
+            variable uniforms is audio-member with (model-find with document, "shaders", id), "uniforms"
+            repeat for index from 0 to ((nil.std.nildata::size with supplied).unwrap with nothing)
+                value key is ((object-key with supplied, index).unwrap with nothing).unwrap with nothing
+                value merged is object-set with uniforms, key, (audio-member with supplied, key)
+                when merged.is-error with nothing then give merged end when
+                set uniforms to merged.unwrap with nothing
+            end repeat
+            value updated is object-set with patch, "uniforms", uniforms
+            when updated.is-error with nothing then give updated end when
+            set changes to updated.unwrap with nothing
+        end when
+        give change-studio-row with document, "shaders", id, changes,
+            ["name", "kind", "transparent", "doubleSided", "wireframe", "uniforms", "vertexSource", "fragmentSource", "note"]
+    end when
+    when action equals "update-note" then
+        give change-studio-row with document, "notes", (audio-text with edit, "noteId"), patch, ["body", "resolved", "anchor"]
+    end when
+    when action equals "assign-material" or action equals "apply-shader" or action equals "bind-texture" then
+        value target is when action equals "assign-material" give "meshes" otherwise give "materials" end when
+        value id is audio-text with edit, (when target equals "meshes" give "meshId" otherwise give "materialId" end when)
+        value field-name is consider action
+            when "assign-material" give "materialId"
+            when "apply-shader" give "shaderId"
+            otherwise give "maps"
+        end consider
+        variable node is audio-member with edit, field-name
+        when field-name equals "maps" then
+            value slot is audio-text with edit, "slot"
+            when not (model-choice with slot, model-slots) then give Result.Error holding "Unsupported 3D material map." end when
+            value maps is audio-member with (model-find with document, "materials", id), "maps"
+            value texture-id is audio-member with edit, "textureId"
+            value clearing is (shape-of with texture-id) equals "null"
+            when not clearing then
+                value texture is model-find with document, "textures", (audio-text with edit, "textureId")
+                when (audio-text with texture, "slot") does not equal slot then give Result.Error holding "Choose a texture that matches this channel." end when
+            end when
+            value updated is when clearing give (object-remove with maps, slot) otherwise give (object-set with maps, slot, texture-id) end when
+            when updated.is-error with nothing then give updated end when
+            set node to updated.unwrap with nothing
+        end when
+        value replacement is object-set with ((new-object with nothing).unwrap with nothing), field-name, node
+        when replacement.is-error with nothing then give replacement end when
+        give change-studio-row with document, target, id, (replacement.unwrap with nothing), [field-name]
+    end when
+    repeat for each kind-name in ["note", "material", "mesh", "shader", "texture"]
+        value key is when kind-name equals "mesh" give "meshes" otherwise give (kind-name plus "s") end when
+        when action does not equal ("add-" plus kind-name) and action does not equal ("remove-" plus kind-name)
+            and not (kind-name equals "mesh" and action equals "reorder-mesh") then continue repeating end when
+        variable rows is model-rows with document, key
+        when action equals ("add-" plus kind-name) then
+            variable row is audio-member with edit, kind-name
+            when kind-name equals "shader" and not ((object-has with row, "uniforms").unwrap-or with no) then
+                value initialized is object-set with row, "uniforms", ((new-object with nothing).unwrap with nothing)
+                when initialized.is-error with nothing then give initialized end when
+                set row to initialized.unwrap with nothing
+            end when
+            when (row-index with rows, (audio-text with row, "id")) is at least 0 then give Result.Error holding "This 3D entry already exists." end when
+            append row to rows
+            value added is rebuild-list with rows
+            when added.is-error with nothing then give added end when
+            give object-set-bounded with document, key, (added.unwrap with nothing), model-document-bytes
+        end when
+        when (kind-name equals "material" or kind-name equals "shader") and (the length of rows) is at most 1 then
+            give Result.Error holding "A model keeps at least one material and one shader."
+        end when
+        value row-id is audio-text with edit, (kind-name plus "Id")
+        value index is row-index with rows, row-id
+        when index is less than 0 then give Result.Error holding "The 3D entry does not exist." end when
+        variable retained as array of `Value` is []
+        value before is audio-text with edit, "beforeId"
+        when action equals "reorder-mesh" and before does not equal "" and (before equals row-id or (row-index with rows, before) is less than 0) then give Result.Error holding "Missing destination mesh." end when
+        repeat for each row in rows
+            value current is audio-text with row, "id"
+            when action equals "reorder-mesh" and current equals before then append (rows at index) to retained end when
+            when current does not equal row-id then append row to retained end when
+        end repeat
+        when action equals "reorder-mesh" and before equals "" then append (rows at index) to retained end when
+        value listed is rebuild-list with retained
+        when listed.is-error with nothing then give listed end when
+        value removed is object-set-bounded with document, key, (listed.unwrap with nothing), model-document-bytes
+        when removed.is-error with nothing then give removed end when
+        give detach-studio-references with (removed.unwrap with nothing), action, row-id
+    end repeat
+    give Result.Error holding "Unsupported 3D document edit."
+end paragraph
+
+public apply-studio-edits receives document as `Value`, edits as `Value` returns Result of `Value`, text begin paragraph
+    value listed is array-items with edits, 100
+    when listed.is-error with nothing or (listed.unwrap with nothing).total-length is less than 1 or (listed.unwrap with nothing).total-length is greater than 100 then
+        give Result.Error holding "Supply 1 to 100 edits."
+    end when
+    value items is listed.unwrap with nothing
+    variable draft is document
+    repeat for index from 0 to items.total-length
+        value edited is apply-one with draft, ((items.get with index).unwrap with nothing)
+        when edited.is-error with nothing then give edited end when
+        set draft to edited.unwrap with nothing
+    end repeat
+    give Result.Ok holding draft
+end paragraph

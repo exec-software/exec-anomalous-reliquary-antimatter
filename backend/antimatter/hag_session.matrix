@@ -1,0 +1,155 @@
+book antimatter.hag_session
+
+read everything from nil.std.core
+read RootedDirectory from nil.std.io
+read nil.std.io
+read ProtectedUnixPeer from nil.std.net
+read nil.std.net.socket
+read nil.std.text
+read Hag-service-resources, hag-controller-set-present from antimatter.hag_transient
+
+constant manager-unverified as text is "HAG could not verify the current account's systemd user manager."
+constant delegation-unverified as text is "The systemd user manager's app.slice lacks verified cpu, memory and pids delegation for HAG."
+constant decimal-field is (nil.std.text::compile-pattern with "[0-9]{1,20}").unwrap with nothing
+
+public Hag-user-manager-receipt begin record
+    field runtime as RootedDirectory
+    field endpoint as ProtectedUnixPeer
+    field birth as text
+    field manager-group as RootedDirectory
+    field init-group as RootedDirectory
+    field app-group as RootedDirectory
+end record
+
+read-kernel receives root as RootedDirectory, relative as text, maximum as number returns text begin paragraph
+    value raw is nil.std.io::read-verified-rooted-stream with root.path, root.identity, relative, maximum
+    when raw.is-error with nothing then give "" end when
+    give (nil.std.text::decode-utf8 with (raw.unwrap with nothing), no).unwrap-or with ""
+end paragraph
+
+effective-uid receives status as text returns number begin paragraph
+    value lines is nil.std.text::split-lines with status
+    variable uid as number is -1
+    repeat for index from 0 to (lines.length with nothing)
+        value line is (lines.get with index).unwrap with nothing
+        when not (nil.std.text::starts-with with line, "Uid:") then continue repeating end when
+        value fields is nil.std.text::split-whitespace with line
+        when uid is at least 0 or (fields.length with nothing) does not equal 5
+            or ((fields.get with 0).unwrap with nothing) does not equal "Uid:" then give -1 end when
+        value effective is (fields.get with 2).unwrap with nothing
+        when ((nil.std.text::full-match with decimal-field, effective).unwrap-or with Option.None).is-none with nothing then give -1 end when
+        set uid to (Convert.try-to-i64 with effective).unwrap-or with -1
+        when uid is less than 0 or uid is greater than 4294967294 then give -1 end when
+    end repeat
+    give uid
+end paragraph
+
+process-birth receives snapshot as text, pid as text returns text begin paragraph
+    when not (nil.std.text::starts-with with snapshot, (pid plus " (")) then give "" end when
+    value parts is nil.std.text::split with snapshot, ")"
+    value count is parts.length with nothing
+    when count is less than 2 then give "" end when
+    value tail is nil.std.text::split-whitespace with ((parts.get with (count minus 1)).unwrap with nothing)
+    value birth is (tail.get with 19).unwrap-or with ""
+    when ((nil.std.text::full-match with decimal-field, birth).unwrap-or with Option.None).is-none with nothing then give "" end when
+    give birth
+end paragraph
+
+!!! An owned process can lose its listener and keep running. Check the
+!!! original generation directly before releasing its service resources.
+public hag-process-retired receives proc as RootedDirectory, pid as number, generation as text returns boolean begin paragraph
+    value id is pid becomes text
+    value parts is nil.std.text::split with generation, ":"
+    value birth is (parts.get with 2).unwrap-or with ""
+    when (parts.length with nothing) does not equal 3 or ((parts.get with 0).unwrap-or with "") does not equal id or birth equals "" then give no end when
+    value exists is nil.std.io::probe-verified-rooted-path with proc.path, proc.identity, id
+    when exists.is-error with nothing then give no end when
+    when (exists.unwrap with nothing) equals "missing" then give yes end when
+    value inspect is nil.std.io::inspect-verified-rooted-directory with proc.path, proc.identity, id
+    when inspect.is-error with nothing then give no end when
+    value located is inspect.unwrap with nothing
+    value observed is process-birth with (read-kernel with located, "stat", 4096), id
+    value recheck is nil.std.io::inspect-verified-rooted-directory with proc.path, proc.identity, id
+    give observed does not equal "" and observed does not equal birth and recheck.is-ok with nothing
+        and (recheck.unwrap with nothing).identity equals located.identity
+end paragraph
+
+has-delegation receives root as RootedDirectory returns boolean begin paragraph
+    value raw is nil.std.io::read-verified-rooted-stream with root.path, root.identity, "cgroup.controllers", 1024
+    when raw.is-error with nothing or not (hag-controller-set-present with (raw.unwrap with nothing)) then give no end when
+    value access is nil.std.io::inspect-verified-rooted-read-write with root.path, root.identity, "cgroup.subtree_control"
+    give access.is-ok with nothing and (access.unwrap with nothing).kind equals "file"
+end paragraph
+
+same-root receives first as RootedDirectory, second as RootedDirectory returns boolean begin paragraph
+    give first.path equals second.path and first.identity equals second.identity
+end paragraph
+
+same-peer receives first as ProtectedUnixPeer, second as ProtectedUnixPeer returns boolean begin paragraph
+    give first.uid equals second.uid and first.pid equals second.pid and first.endpoint-identity equals second.endpoint-identity
+end paragraph
+
+public same-hag-user-manager receives first as Hag-user-manager-receipt, second as Hag-user-manager-receipt returns boolean begin paragraph
+    give (same-root with first.runtime, second.runtime) and (same-peer with first.endpoint, second.endpoint) and first.birth equals second.birth
+        and (same-root with first.manager-group, second.manager-group) and (same-root with first.init-group, second.init-group)
+        and (same-root with first.app-group, second.app-group)
+end paragraph
+
+!!! This probes the authenticated private endpoint without sending D-Bus
+!!! requests. It checks present kernel delegation, not future unit creation.
+public inspect-hag-user-manager receives resources as Hag-service-resources, runtime-base as text, executable as text
+    returns Result of Hag-user-manager-receipt, text begin paragraph
+    give inspect-local-user-manager with resources.proc-root, resources.cgroups, runtime-base, executable, yes
+end paragraph
+
+public inspect-local-user-manager receives proc as RootedDirectory, root as RootedDirectory, runtime-base as text, executable as text,
+    require-delegation as boolean returns Result of Hag-user-manager-receipt, text begin paragraph
+    value status is nil.std.io::read-regular-stream with (proc.path plus "/self/status"), 16384
+    when status.is-error with nothing then give Result.Error holding manager-unverified end when
+    value uid is effective-uid with ((nil.std.text::decode-utf8 with (status.unwrap with nothing), no).unwrap-or with "")
+    when uid is less than 0 then give Result.Error holding manager-unverified end when
+    value account is Convert.i64-to-text with uid
+    value base is nil.std.io::inspect-rooted-directory with runtime-base
+    when base.is-error with nothing or (base.unwrap with nothing).path does not equal runtime-base then give Result.Error holding manager-unverified end when
+    value base-root is base.unwrap with nothing
+    value directory is nil.std.io::inspect-verified-rooted-directory with base-root.path, base-root.identity, account
+    when directory.is-error with nothing then give Result.Error holding manager-unverified end when
+    value runtime is directory.unwrap with nothing
+    value connected is nil.std.net::inspect-protected-unix-peer with runtime.path, runtime.identity, "systemd/private"
+    when connected.is-error with nothing or (connected.unwrap with nothing).uid does not equal uid then give Result.Error holding manager-unverified end when
+    value peer is connected.unwrap with nothing
+    value pid is Convert.i64-to-text with peer.pid
+    value birth is process-birth with (read-kernel with proc, (pid plus "/stat"), 4096), pid
+    value executable-link is proc.path plus "/" plus pid plus "/exe"
+    when birth equals "" or not (nil.std.io::same-regular-file with executable-link, executable) then
+        give Result.Error holding manager-unverified
+    end when
+
+    value path is "user.slice/user-" plus account plus ".slice/user@" plus account plus ".service"
+    value init is path plus "/init.scope"
+    value membership is "0::/" plus init
+    when (nil.std.text::trim with (read-kernel with proc, (pid plus "/cgroup"), 4096)) does not equal membership then
+        give Result.Error holding delegation-unverified
+    end when
+    value manager is nil.std.io::inspect-verified-rooted-directory with root.path, root.identity, path
+    when manager.is-error with nothing then give Result.Error holding delegation-unverified end when
+    value scope is manager.unwrap with nothing
+    value entry is nil.std.io::inspect-verified-rooted-directory with scope.path, scope.identity, "init.scope"
+    value apps is nil.std.io::inspect-verified-rooted-directory with scope.path, scope.identity, "app.slice"
+    when entry.is-error with nothing or apps.is-error with nothing then give Result.Error holding delegation-unverified end when
+    value initial is entry.unwrap with nothing
+    value application is apps.unwrap with nothing
+    value confirmed is nil.std.net::inspect-protected-unix-peer with runtime.path, runtime.identity, "systemd/private"
+    when confirmed.is-error with nothing or not (same-peer with peer, (confirmed.unwrap with nothing))
+        or birth does not equal (process-birth with (read-kernel with proc, (pid plus "/stat"), 4096), pid)
+        or not (nil.std.io::same-regular-file with executable-link, executable)
+        or (nil.std.text::trim with (read-kernel with proc, (pid plus "/cgroup"), 4096)) does not equal membership then
+        give Result.Error holding manager-unverified
+    end when
+    when (require-delegation and (not (has-delegation with scope) or not (has-delegation with application)))
+        or (nil.std.text::trim with (read-kernel with initial, "cgroup.procs", 4096)) does not equal pid then
+        give Result.Error holding delegation-unverified
+    end when
+    give Result.Ok holding (build Hag-user-manager-receipt with runtime being runtime, endpoint being peer, birth being birth,
+        manager-group being scope, init-group being initial, app-group being application)
+end paragraph

@@ -1,0 +1,390 @@
+book antimatter.movie_comfy_transport
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.collections
+read nil.std.datetime
+read nil.std.text
+read everything from nilweb.http.headers
+read make-streaming-response-decoder from nilweb.http.response_framing
+read encode-component from nilweb.http.uri
+read Local-exchange, open-exchange, poll-exchange, close-exchange from antimatter.local_exchange
+read Provider-target from antimatter.local_provider
+read Prepared-comfy-workflow from antimatter.movie_comfy_workflow
+read new-uuid from antimatter.identifiers
+read member-of from antimatter.preferences
+
+public constant comfy-max-video-bytes as number is 536870912
+constant json-limit as number is 1048576
+constant field-limit as number is 1024
+constant poll-ms as number is 1500
+constant request-ms as number is 15000
+constant render-ms as number is 1800000
+constant local-origin as text is "http://127.0.0.1:"
+constant bad-target as text is "Choose an unauthenticated ComfyUI endpoint at http://127.0.0.1 with an explicit port."
+constant port-digits is (nil.std.text::compile-pattern with "[0-9]{1,5}").unwrap with nothing
+constant path-segment is (nil.std.text::compile-pattern with "[A-Za-z0-9._~-]+").unwrap with nothing
+constant prompt-id-pattern is (nil.std.text::compile-pattern with "[A-Za-z0-9_-]{1,128}").unwrap with nothing
+constant filename-pattern is (nil.std.text::compile-pattern with "[A-Za-z0-9][A-Za-z0-9._-]{0,200}").unwrap with nothing
+
+Comfy-output begin record
+    field filename as text
+    field subfolder as text
+    field location as text
+    field mime as text
+end record
+
+public Comfy-video-request begin record
+    field target as Provider-target
+    field exchange as Option of Local-exchange
+    field json-parts as array of text
+    field maximum-bytes as number
+    field deadline as number
+    field poll-at as number
+    field stage as text
+    field phase as text
+    field remote-id as text
+    field terminal as text
+    field problem as text
+    field actual-seed as Option of number
+    field notes as array of text
+    field content-type as text
+    field declared-bytes as Option of number
+    field received as number
+end record
+
+matches receives input as text, pattern as Pattern returns boolean begin paragraph
+    give ((nil.std.text::full_match with pattern, input).unwrap-or with Option.None).is-some with nothing
+end paragraph
+
+base-path-valid receives path as text returns boolean begin paragraph
+    when path equals "" then give yes end when
+    when (nil.std.text::length with path) is greater than 512 or not (nil.std.text::starts_with with path, "/") then give no end when
+    value segments is nil.std.text::split with (nil.std.text::remove_prefix with path, "/"), "/"
+    repeat for index from 0 to (segments.length with nothing)
+        value segment is (segments.get with index).unwrap with nothing
+        when segment equals "." or segment equals ".." or not (matches with segment, path-segment) then give no end when
+    end repeat
+    give yes
+end paragraph
+
+local-target-valid receives target as Provider-target returns boolean begin paragraph
+    give target.scheme equals "http" and not target.secure and target.host equals "127.0.0.1" and target.credential equals "" and
+        target.port is at least 1 and target.port is at most 65535 and (base-path-valid with target.base-path) and
+        target.base-url equals (local-origin plus (target.port becomes text) plus target.base-path) and
+        (target.protocol equals "comfyui" or target.protocol equals "openai-chat")
+end paragraph
+
+public comfy-loopback-target receives endpoint as text returns Result of Provider-target, text begin paragraph
+    value url is nil.std.text::trim with endpoint
+    when (nil.std.text::length with url) is greater than 540 or not (nil.std.text::starts_with with url, local-origin) then
+        give Result.Error holding bad-target
+    end when
+    value tail is nil.std.text::remove_prefix with url, local-origin
+    value divider is nil.std.text::index_of with tail, "/"
+    value port-text is when divider is at least 0 give (nil.std.text::substring with tail, 0, divider) otherwise give tail end when
+    when not (matches with port-text, port-digits) then give Result.Error holding bad-target end when
+    value port is (Convert.try_to_i64 with port-text).unwrap-or with 0
+    value path is when divider is at least 0 give (nil.std.text::remove_suffix with (nil.std.text::substring with tail, divider,
+        ((nil.std.text::length with tail) minus divider)), "/") otherwise give "" end when
+    value canonical is local-origin plus (port becomes text) plus path
+    value target is build Provider-target with scheme being "http", secure being no, host being "127.0.0.1", port being port, base-path being path,
+        base-url being canonical, protocol being "comfyui", provider-id being "", source-snapshot being "", workload-choice being "",
+        credential being "", credential-revision being 0, credential-ref being ""
+    when not (local-target-valid with target) then give Result.Error holding bad-target end when
+    give Result.Ok holding target
+end paragraph
+
+step-exchange receives job as Comfy-video-request, stage as text, method as text, suffix as text, body as text, present as number returns Result of boolean, text begin paragraph
+    value downloading is stage equals "downloading"
+    value accept is when downloading give "video/mp4, video/webm, application/octet-stream" otherwise give "application/json" end when
+    variable headers is add-field with (no-headers with nothing), "Accept", accept
+    when method equals "POST" then set headers to add-field with headers, "Content-Type", "application/json" end when
+    value left is job.deadline minus present
+    value timeout is when downloading or left is less than request-ms give left otherwise give request-ms end when
+    value maximum is when downloading give job.maximum-bytes otherwise give json-limit end when
+    value opened is open-exchange with job.target, method, suffix, headers, body, "", timeout, maximum
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    set job.stage to stage
+    value exchange is opened.unwrap with nothing
+    when downloading then set exchange.decoder to make-streaming-response-decoder with maximum end when
+    set job.exchange to Option.Some holding exchange
+    set job.json-parts to []
+    give Result.Ok holding yes
+end paragraph
+
+public begin-comfy-video receives target as Provider-target, prepared as Prepared-comfy-workflow, maximum-bytes as number
+    returns Result of Comfy-video-request, text begin paragraph
+    when not (local-target-valid with target) then give Result.Error holding bad-target end when
+    when maximum-bytes is less than 1 or maximum-bytes is greater than comfy-max-video-bytes then
+        give Result.Error holding "The ComfyUI media limit must be between 1 byte and 512 MiB."
+    end when
+    value client is new-uuid with nothing
+    when client.is-error with nothing then give Result.Error holding "Could not create the ComfyUI client ID." end when
+    value graph is prepared.graph.encoded
+    when not prepared.inputs.prompt or not (nil.std.text::starts_with with graph, "{") then
+        give Result.Error holding "Choose a prepared ComfyUI API workflow."
+    end when
+    when (nil.std.text::length with graph) is greater than json-limit then
+        give Result.Error holding "The prepared ComfyUI submission exceeds the 1 MiB HTTP request limit."
+    end when
+    value client-id is (string-value with (client.unwrap with nothing)).unwrap with nothing
+    value keys as text is begin text
+        {"prompt":
+    end text
+    value client-field as text is begin text
+        ,"client_id":
+    end text
+    value body is keys plus graph plus client-field plus client-id.encoded plus "}"
+    value present is nil.std.datetime::monotonic_milliseconds with nothing
+    value job is build Comfy-video-request with target being target, exchange being Option.None, json-parts being [], maximum-bytes being maximum-bytes,
+        deadline being (present plus render-ms), poll-at being 0, stage being "", phase being "submitting", remote-id being "", terminal being "",
+        problem being "", actual-seed being prepared.actual-seed, notes being prepared.notes, content-type being "", declared-bytes being Option.None, received being 0
+    value opened is step-exchange with job, "submitting", "POST", "/prompt", body, present
+    when opened.is-error with nothing then
+        value reason is opened.unwrap-error with nothing
+        when nil.std.text::contains with reason, "1 MiB" then
+            give Result.Error holding "The prepared ComfyUI submission exceeds the 1 MiB HTTP request limit."
+        end when
+        give Result.Error holding "Could not submit the workflow to the local ComfyUI endpoint."
+    end when
+    give Result.Ok holding job
+end paragraph
+
+settle receives job as Comfy-video-request, terminal as text, problem as text returns nothing begin paragraph
+    when job.exchange.is-some with nothing then evaluate close-exchange with (job.exchange.unwrap with nothing) end when
+    set job.exchange to Option.None
+    set job.json-parts to []
+    set job.stage to "finished"
+    set job.terminal to terminal
+    set job.phase to terminal
+    set job.problem to problem
+end paragraph
+
+public cancel-comfy-video receives job as Comfy-video-request returns nothing begin paragraph
+    when job.terminal equals "" then evaluate settle with job, "cancelled", "" end when
+end paragraph
+
+subfolder-valid receives folder as text returns boolean begin paragraph
+    when folder equals "" then give yes end when
+    value width is nil.std.text::length with folder
+    when width is greater than 512 then give no end when
+    repeat for index from 0 to width
+        value code is nil.std.text::byte_at with folder, index
+        when code is less than 32 or code equals 58 or code equals 92 or code equals 127 then give no end when
+    end repeat
+    value parts is nil.std.text::split with folder, "/"
+    repeat for index from 0 to (parts.length with nothing)
+        value part is (parts.get with index).unwrap with nothing
+        when part equals "" or (nil.std.text::ends_with with part, ".") or (nil.std.text::ends_with with part, " ") then give no end when
+    end repeat
+    give yes
+end paragraph
+
+output-text receives node as `Value`, name as text, fallback as text returns Result of text, text begin paragraph
+    value member is member-of with node, name
+    when ((kind with member).unwrap-or with "") equals "text" then give text-value with member end when
+    give Result.Ok holding fallback
+end paragraph
+
+output-candidate receives node as `Value` returns Option of Comfy-output begin paragraph
+    value filename is (text-value with (member-of with node, "filename")).unwrap-or with ""
+    when not (matches with filename, filename-pattern) then give Option.None end when
+    value lower is nil.std.text::to_lower with filename
+    value mime is when nil.std.text::ends_with with lower, ".mp4" give "video/mp4"
+        otherwise when nil.std.text::ends_with with lower, ".webm" give "video/webm" otherwise give "" end when
+    when mime equals "" then give Option.None end when
+    value folder-field is output-text with node, "subfolder", ""
+    value location-field is output-text with node, "type", "output"
+    when folder-field.is-error with nothing or location-field.is-error with nothing then give Option.None end when
+    value subfolder is folder-field.unwrap with nothing
+    value location is location-field.unwrap with nothing
+    when not (subfolder-valid with subfolder) or (location does not equal "output" and location does not equal "temp") then give Option.None end when
+    give Option.Some holding (build Comfy-output with filename being filename, subfolder being subfolder, location being location, mime being mime)
+end paragraph
+
+node-output receives encoded as text returns Option of Comfy-output begin paragraph
+    value parsed is from-json with encoded
+    when parsed.is-error with nothing then give Option.None end when
+    value node is parsed.unwrap with nothing
+    repeat for each category in ["videos", "gifs", "images", "files"]
+        value listed is array-items with (member-of with node, category), 4096
+        when listed.is-error with nothing then continue repeating end when
+        value items is listed.unwrap with nothing
+        when items.total-length is greater than 4096 then continue repeating end when
+        repeat for index from 0 to items.total-length
+            value candidate is output-candidate with ((items.get with index).unwrap with nothing)
+            when candidate.is-some with nothing then give candidate end when
+        end repeat
+    end repeat
+    give Option.None
+end paragraph
+
+!!! JavaScript enumerates array-index keys first, in numeric order. Preserve
+!!! the server's order for every other key, including names of subgraph nodes.
+first-output receives encoded as text returns Option of Comfy-output begin paragraph
+    value found is nil.std.nildata::json_object_fields with encoded, json-limit, field-limit
+    when found.is-error with nothing then give Option.None end when
+    value nodes is found.unwrap with nothing
+    variable keys as array of text is []
+    repeat for index from 0 to (nodes.length with nothing)
+        value item is (nodes.get with index).unwrap with nothing
+        value numeric is (Convert.try_to_i64 with item.name).unwrap-or with (minus 1)
+        value key is when numeric is at least 0 and numeric is less than 4294967295 and (numeric becomes text) equals item.name
+            give (nil.std.text::pad_left_char with item.name, 10, "0") otherwise give "other" end when
+        append key to keys
+    end repeat
+    repeat for each index in (stable-sort-indices-text with keys, no)
+        value item is (nodes.get with index).unwrap with nothing
+        when item.kind does not equal "object" then continue repeating end when
+        value candidate is node-output with item.contents
+        when candidate.is-some with nothing then give candidate end when
+    end repeat
+    give Option.None
+end paragraph
+
+field-object receives encoded as text, name as text returns text begin paragraph
+    value found is nil.std.nildata::json_object_fields with encoded, json-limit, field-limit
+    when found.is-error with nothing then give "" end when
+    value fields is found.unwrap with nothing
+    repeat for index from 0 to (fields.length with nothing)
+        value item is (fields.get with index).unwrap with nothing
+        when item.name equals name and item.kind equals "object" then give item.contents end when
+    end repeat
+    give ""
+end paragraph
+
+wait-for-history receives job as Comfy-video-request, present as number returns nothing begin paragraph
+    set job.stage to "waiting"
+    set job.phase to "rendering"
+    set job.poll-at to present plus poll-ms
+end paragraph
+
+receive-json receives job as Comfy-video-request, body as text, present as number returns nothing begin paragraph
+    value parsed is from-json with body
+    when parsed.is-error with nothing or not (nil.std.text::starts_with with (parsed.unwrap-or with (build `Value` with encoded being "")).encoded, "{") then
+        evaluate settle with job, "failed", "ComfyUI returned invalid workflow status JSON."
+        give nothing
+    end when
+    value document is parsed.unwrap with nothing
+    when job.stage equals "submitting" then
+        value id is (text-value with (member-of with document, "prompt_id")).unwrap-or with ""
+        when not (matches with id, prompt-id-pattern) then
+            evaluate settle with job, "failed", "ComfyUI did not accept the workflow or returned an invalid prompt ID. Check its node errors."
+            give nothing
+        end when
+        set job.remote-id to id
+        evaluate wait-for-history with job, present
+        give nothing
+    end when
+    value entry is member-of with document, job.remote-id
+    value status is member-of with entry, "status"
+    value state is (text-value with (member-of with status, "status_str")).unwrap-or with ""
+    when state equals "error" then
+        evaluate settle with job, "failed", "ComfyUI reported an error running the workflow. Check the ComfyUI runtime log."
+        give nothing
+    end when
+    value complete is (bool-value with (member-of with status, "completed")).unwrap-or with no
+    when not complete and state does not equal "success" then
+        evaluate wait-for-history with job, present
+        give nothing
+    end when
+    value output is first-output with (field-object with (field-object with body, job.remote-id), "outputs")
+    when output.is-none with nothing then
+        evaluate settle with job, "failed", "ComfyUI finished but produced no supported video. Check that the workflow saves MP4 or WebM."
+        give nothing
+    end when
+    value video is output.unwrap with nothing
+    value query is "/view?filename=" plus (encode-component with video.filename) plus "&subfolder=" plus (encode-component with video.subfolder)
+        plus "&type=" plus (encode-component with video.location)
+    value opened is step-exchange with job, "downloading", "GET", query, "", present
+    when opened.is-error with nothing then
+        evaluate settle with job, "failed", "Could not download the saved ComfyUI clip."
+        give nothing
+    end when
+    set job.content-type to video.mime
+    set job.phase to "downloading"
+end paragraph
+
+read-media-head receives job as Comfy-video-request, fields as array of header-field returns boolean begin paragraph
+    value loaded is field-values with fields, "Content-Type"
+    value size is the length of loaded
+    when size is greater than 1 then give no end when
+    when size equals 1 then
+        value raw is loaded at 0
+        value cut is nil.std.text::index_of with raw, ";"
+        value primary is when cut is at least 0 give (nil.std.text::substring with raw, 0, cut) otherwise give raw end when
+        value media is nil.std.text::to_lower with (nil.std.text::trim with primary)
+        when media does not equal job.content-type and media does not equal "application/octet-stream" then give no end when
+    end when
+    value encodings is field-values with fields, "Content-Encoding"
+    when (the length of encodings) is greater than 1 then give no end when
+    when (the length of encodings) equals 1 and (nil.std.text::to_lower with (nil.std.text::trim with (encodings at 0))) does not equal "identity" then
+        give no
+    end when
+    value lengths is field-values with fields, "Content-Length"
+    when (the length of lengths) equals 1 then
+        value length-value is Convert.try_to_i64 with (nil.std.text::trim with (lengths at 0))
+        when length-value.is-ok with nothing then set job.declared-bytes to Option.Some holding (length-value.unwrap with nothing) end when
+    end when
+    give yes
+end paragraph
+
+!!! Process a returned fragment before reading terminal. A final nonempty
+!!! fragment and the terminal "done" state may arrive in the same turn.
+public advance-comfy-video receives job as Comfy-video-request returns text begin paragraph
+    when job.terminal does not equal "" then give "" end when
+    value present is nil.std.datetime::monotonic_milliseconds with nothing
+    when present is at least job.deadline then
+        evaluate settle with job, "failed", "ComfyUI did not finish the render in time."
+        give ""
+    end when
+    when job.stage equals "waiting" then
+        when present is at least job.poll-at then
+            value opened is step-exchange with job, "history", "GET", ("/history/" plus (encode-component with job.remote-id)), "", present
+            when opened.is-error with nothing then evaluate settle with job, "failed", "Could not read ComfyUI render history." end when
+        end when
+        give ""
+    end when
+    when job.exchange.is-none with nothing then
+        evaluate settle with job, "failed", "The ComfyUI connection ended early."
+        give ""
+    end when
+    value response is poll-exchange with (job.exchange.unwrap with nothing)
+    value downloading is job.stage equals "downloading"
+    when response.is-error with nothing then
+        value failure is when downloading give "Could not download a complete ComfyUI video within the chosen size limit."
+            otherwise give "The ComfyUI status request failed or exceeded 1 MiB." end when
+        evaluate settle with job, "failed", failure
+        give ""
+    end when
+    value batch is response.unwrap with nothing
+    when batch.head-ready and (batch.status is less than 200 or batch.status is greater than 299 or (downloading and batch.status does not equal 200)) then
+        evaluate settle with job, "failed", ("ComfyUI returned HTTP " plus (batch.status becomes text) plus ".")
+        give ""
+    end when
+    when downloading then
+        when batch.head-ready and not (read-media-head with job, batch.fields) then
+            evaluate settle with job, "failed", "ComfyUI returned an incompatible video response."
+            give ""
+        end when
+        set job.received to job.received plus (nil.std.text::length with batch.body)
+        when batch.complete then
+            set job.exchange to Option.None
+            when job.received equals 0 then
+                evaluate settle with job, "failed", "ComfyUI returned an empty video."
+                give ""
+            end when
+            evaluate settle with job, "done", ""
+        end when
+        give batch.body
+    end when
+    when batch.body does not equal "" then append batch.body to job.json-parts end when
+    when batch.complete then
+        value body is nil.std.text::join with (nil.std.collections::vec_from with job.json-parts), ""
+        set job.exchange to Option.None
+        set job.json-parts to []
+        evaluate receive-json with job, body, present
+    end when
+    give ""
+end paragraph

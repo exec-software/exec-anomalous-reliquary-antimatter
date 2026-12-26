@@ -1,0 +1,180 @@
+book antimatter.model_order
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read inspect-rooted-directory, probe-verified-rooted-path, is-private-regular-file, read-versioned-rooted-snapshot,
+    capture-owned-rooted-missing-revision, create-versioned-owned-rooted-file, replace-versioned-owned-rooted-file from nil.std.io
+read nil.std.text
+read member-of, shape-of from antimatter.preferences
+read json-field from antimatter.projects
+read read-bounded-state, store-state from antimatter.state
+
+constant order-file as text is "library-order.json"
+constant maximum-order-file as number is 262144
+constant maximum-order-entries as number is 2000
+constant order-limit-error as text is "The Library order exceeds its storage limit."
+constant order-changed as text is "The saved Library order could not be updated. Try the import again."
+constant empty-order as text is begin text
+    {"order":[]}
+end text
+constant no-import as text is begin text
+    {"imported":0}
+end text
+
+order-key-is-bounded receives key as text returns boolean begin paragraph
+    give key does not equal "" and (nil.std.text::utf16-length with key) is at most 512
+end paragraph
+
+!!! Equal keys from the stable index sort remain in original file order.
+first-ranks receives keys as array of text returns array of boolean begin paragraph
+    variable first as array of boolean is []
+    repeat for each key in keys append no to first end repeat
+    variable previous as text is ""
+    repeat for each position in (stable-sort-indices-text with keys, no)
+        value key is keys at position
+        when key does not equal previous then set first at position to yes end when
+        set previous to key
+    end repeat
+    give first
+end paragraph
+
+pack-ranks receives keys as array of text, enforce-limit as boolean returns Result of `Value`, text begin paragraph
+    value first is first-ranks with keys
+    variable output as array of text is []
+    repeat for index from 0 to (the length of keys)
+        when not (first at index) then continue repeating end when
+        when (the length of output) is at least maximum-order-entries then
+            when enforce-limit then give Result.Error holding order-limit-error end when
+            stop repeating
+        end when
+        append ((string-value with (keys at index)).unwrap with nothing).encoded to output
+    end repeat
+    give from-json with ("[" plus (nil.std.text::join with (nil.std.collections::vec-from with output), ",") plus "]")
+end paragraph
+
+normalize-order receives input as `Value`, strict as boolean returns Result of `Value`, text begin paragraph
+    value order is member-of with input, "order"
+    when (shape-of with order) does not equal "array" then give new-array with nothing end when
+    value count is (size with order).unwrap with nothing
+    when strict and count is greater than maximum-order-entries then give Result.Error holding order-limit-error end when
+    value opened is array-items with order, count
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    value rows is opened.unwrap with nothing
+    variable keys as array of text is []
+    repeat for index from 0 to count
+        value item is (rows.get with index).unwrap with nothing
+        value value-text is text-value with item
+        value key is nil.std.text::trim with (value-text.unwrap-or with "")
+        when not (order-key-is-bounded with key) then
+            when strict then give Result.Error holding "The Library order contains an invalid model key." end when
+            continue repeating
+        end when
+        append key to keys
+    end repeat
+    give pack-ranks with keys, strict
+end paragraph
+
+order-view receives order as `Value` returns text begin paragraph
+    give "{" plus (json-field with "order", order.encoded) plus "}"
+end paragraph
+
+order-document receives order as `Value` returns text begin paragraph
+    give "{" plus (json-field with "version", "1") plus "," plus (json-field with "order", order.encoded) plus "}"
+end paragraph
+
+decode-import-order receives source as text returns Result of `Value`, text begin paragraph
+    when (the length of source) is greater than maximum-order-file then give Result.Error holding order-limit-error end when
+    value decoded is from-json with source
+    when decoded.is-error with nothing then give Result.Error holding "The Library order file is unreadable." end when
+    value document is decoded.unwrap with nothing
+    value order is member-of with document, "order"
+    value version is (as-i64 with (member-of with document, "version")).unwrap-or with 0
+    when version does not equal 1 or (shape-of with order) does not equal "array" then
+        give Result.Error holding "Choose a version 1 library-order.json file from Antimatter v55."
+    end when
+    give normalize-order with document, yes
+end paragraph
+
+Library-order-merge begin record
+    field order as `Value`
+    field imported as number
+end record
+
+merge-library-order receives current as `Value`, incoming as `Value` returns Result of Library-order-merge, text begin paragraph
+    variable keys as array of text is []
+    value prior-count is (size with current).unwrap with nothing
+    repeat for each list in [current, incoming]
+        value rows is (array-items with list, maximum-order-entries).unwrap with nothing
+        repeat for index from 0 to rows.total-length
+            append (text-value with ((rows.get with index).unwrap with nothing)).unwrap with nothing to keys
+        end repeat
+    end repeat
+    value packed is pack-ranks with keys, yes
+    when packed.is-error with nothing then give Result.Error holding (packed.unwrap-error with nothing) end when
+    value merged is packed.unwrap with nothing
+    give Result.Ok holding (build Library-order-merge with order being merged, imported being (((size with merged).unwrap with nothing) minus prior-count))
+end paragraph
+
+public import-v55-model-order receives state-root as text, source as text returns Result of text, text begin paragraph
+    value imported is decode-import-order with source
+    when imported.is-error with nothing then give Result.Error holding (imported.unwrap-error with nothing) end when
+    value incoming is imported.unwrap with nothing
+    when (size with incoming).unwrap with nothing equals 0 then give Result.Ok holding no-import end when
+    value opened is inspect-rooted-directory with state-root
+    when opened.is-error with nothing then give Result.Error holding order-changed end when
+    value root is opened.unwrap with nothing
+    value kind is (probe-verified-rooted-path with root.path, root.identity, order-file).unwrap-or with ""
+    variable original is (new-array with nothing).unwrap with nothing
+    variable revision as text is ""
+    variable checksum as text is ""
+    when kind equals "missing" then
+        value absent is capture-owned-rooted-missing-revision with root.path, root.identity, order-file
+        when absent.is-error with nothing then give Result.Error holding order-changed end when
+        set revision to absent.unwrap with nothing
+    otherwise when kind equals "file" and ((is-private-regular-file with (root.path plus "/" plus order-file)).unwrap-or with no) then
+        value loaded is read-versioned-rooted-snapshot with root.path, root.identity, order-file, maximum-order-file
+        when loaded.is-error with nothing then give Result.Error holding order-changed end when
+        value snapshot is loaded.unwrap with nothing
+        value decoded is nil.std.text::decode-utf8 with snapshot.content, no
+        when decoded.is-error with nothing then give Result.Error holding order-changed end when
+        value current is decode-import-order with (decoded.unwrap with nothing)
+        when current.is-error with nothing then give Result.Error holding order-changed end when
+        set original to current.unwrap with nothing
+        set revision to snapshot.revision
+        set checksum to snapshot.sha256
+    otherwise give Result.Error holding order-changed end when
+    value planned is merge-library-order with original, incoming
+    when planned.is-error with nothing then give Result.Error holding (planned.unwrap-error with nothing) end when
+    value merged is planned.unwrap with nothing
+    when merged.imported equals 0 then give Result.Ok holding no-import end when
+    value data is order-document with merged.order
+    when (the length of data) is greater than maximum-order-file then give Result.Error holding order-limit-error end when
+    value bytes is nil.std.text::to-bytes with data
+    value saved is when checksum equals "" give (create-versioned-owned-rooted-file with root.path, root.identity, order-file, revision, bytes, maximum-order-file)
+        otherwise give (replace-versioned-owned-rooted-file with root.path, root.identity, order-file, checksum, revision, bytes, maximum-order-file) end when
+    when saved.is-error with nothing then give Result.Error holding order-changed end when
+    give Result.Ok holding ("{" plus (json-field with "imported", (merged.imported becomes text)) plus "}")
+end paragraph
+
+public read-model-order receives state-root as text returns text begin paragraph
+    value stored is read-bounded-state with state-root, order-file, "{}", maximum-order-file
+    when stored.is-error with nothing then give empty-order end when
+    value decoded is from-json with (stored.unwrap with nothing)
+    when decoded.is-error with nothing then give empty-order end when
+    value file is decoded.unwrap with nothing
+    value version is (as-i64 with (member-of with file, "version")).unwrap-or with 0
+    when version does not equal 1 then give empty-order end when
+    value order is normalize-order with file, no
+    give when order.is-ok with nothing give (order-view with (order.unwrap with nothing)) otherwise give empty-order end when
+end paragraph
+
+public save-model-order receives state-root as text, input as `Value` returns Result of text, text begin paragraph
+    value decoded is normalize-order with input, no
+    when decoded.is-error with nothing then give nil.std.core::Result.Error holding (decoded.unwrap-error with nothing) end when
+    value order is decoded.unwrap with nothing
+    value data is order-document with order
+    when (the length of data) is greater than maximum-order-file then give nil.std.core::Result.Error holding order-limit-error end when
+    value saved is store-state with state-root, order-file, data
+    when saved.is-error with nothing then give nil.std.core::Result.Error holding (saved.unwrap-error with nothing) end when
+    give nil.std.core::Result.Ok holding (order-view with order)
+end paragraph

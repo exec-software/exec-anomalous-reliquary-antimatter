@@ -1,0 +1,795 @@
+book antimatter.audio_documents
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.audio.wav
+read PcmWave from nil.std.audio
+read nil.std.collections
+read nil.std.datetime
+read nil.std.io
+read RootedDirectory from nil.std.io
+read nil.std.io.checksum
+read nil.std.io.path
+read nil.std.text
+read audio-text, audio-number, audio-integer, valid-audio-id, valid-audio-file, validate-audio-document,
+    audio-asset-bytes, audio-asset-limit, audio-sample-limit, audio-total-bytes, audio-revision-limit from antimatter.audio_document_schema
+read new-uuid from antimatter.identifiers
+read shape-of from antimatter.preferences
+read audio-member, audio-document-bytes, audio-session-bytes from antimatter.audio_json
+read apply-audio-model-edits from antimatter.audio_model_edits
+read json-field, json-text from antimatter.projects
+read read-bounded-state, state-bytes, store-state from antimatter.state
+read merge-workbench-panels from antimatter.workbench_layout
+
+constant history-limit as number is 50
+constant history-bytes as number is 16777216
+constant unavailable as text is "This Audio session is unavailable."
+constant changed as text is "The Audio session changed. Reopen it and try again."
+constant layout-file as text is "audio-layout.json"
+
+Audio-tree begin record
+    field path as text
+    field identity as text
+end record
+
+Audio-session begin record
+    field document as `Value`
+    field fingerprint as text
+    field revision as number
+    field undo as array of text
+    field redo as array of text
+end record
+
+child-directory receives directory as Audio-tree, name as text, create as boolean returns Result of Audio-tree, text begin paragraph
+    value path is directory.path plus "/" plus name
+    when directory.identity equals "" then give nil.std.core::Result.Ok holding (build Audio-tree with path being path, identity being "") end when
+    value entry is nil.std.io::probe_verified_rooted_path with directory.path, directory.identity, name
+    when entry.is-error with nothing then give nil.std.core::Result.Error holding "The Audio profile directory is unavailable." end when
+    when (entry.unwrap with nothing) equals "missing" then
+        when not create then give nil.std.core::Result.Ok holding (build Audio-tree with path being path, identity being "") end when
+        value created is nil.std.io::create_private_directory with path
+        when created.is-error with nothing then give nil.std.core::Result.Error holding "Could not create the private Audio directory." end when
+        value synced is nil.std.io::sync_directory with directory.path
+        when synced.is-error with nothing then give nil.std.core::Result.Error holding (synced.unwrap-error with nothing) end when
+    end when
+    when not ((nil.std.io::is_private_directory with path).unwrap-or with no) then
+        give nil.std.core::Result.Error holding "The Audio directory must be private."
+    end when
+    value opened is nil.std.io::inspect_rooted_directory with path
+    when opened.is-error with nothing or (opened.unwrap with nothing).path does not equal path then
+        give nil.std.core::Result.Error holding "The Audio directory moved or uses a symbolic link."
+    end when
+    give nil.std.core::Result.Ok holding (build Audio-tree with path being path, identity being (opened.unwrap with nothing).identity)
+end paragraph
+
+audio-directory receives state-root as text, create as boolean returns Result of Audio-tree, text begin paragraph
+    value root is nil.std.io::inspect_rooted_directory with state-root
+    when root.is-error with nothing then give nil.std.core::Result.Error holding "The Antimatter profile directory is unavailable." end when
+    value physical is root.unwrap with nothing
+    give child-directory with (build Audio-tree with path being physical.path, identity being physical.identity), "audio-documents", create
+end paragraph
+
+json-list receives items as array of text returns text begin paragraph
+    give "[" plus (nil.std.text::join with (nil.std.collections::vec_from with items), ",") plus "]"
+end paragraph
+
+history-from receives node as `Value` returns Result of array of text, text begin paragraph
+    value listed is array-items-bounded with node, history-limit, audio-session-bytes
+    when listed.is-error with nothing then give nil.std.core::Result.Error holding "This stored Audio history is invalid." end when
+    value rows is listed.unwrap with nothing
+    when rows.total-length is greater than history-limit then give nil.std.core::Result.Error holding "This stored Audio history is too large." end when
+    variable history as array of text is []
+    repeat for index from 0 to rows.total-length
+        value document is (rows.get with index).unwrap with nothing
+        append document.encoded to history
+    end repeat
+    give nil.std.core::Result.Ok holding history
+end paragraph
+
+deletion-record receives id as text returns text begin paragraph
+    give "{" plus (json-field with "deleted", "true") plus "," plus (json-field with "id", (json-text with id)) plus "}"
+end paragraph
+
+is-deletion-record receives directory as Audio-tree, id as text returns boolean begin paragraph
+    when directory.identity equals "" or not (valid-audio-id with id) then give no end when
+    value found is nil.std.io::read_verified_rooted_snapshot_with_permissions with directory.path, directory.identity, (id plus ".json"), 256
+    when found.is-error with nothing then give no end when
+    value marker is found.unwrap with nothing
+    give marker.permissions equals 384 and (nil.std.text::from_bytes with marker.content) equals (deletion-record with id)
+end paragraph
+
+Audio-file-snapshot begin record
+    field data as text
+    field fingerprint as text
+end record
+
+load-audio-file receives directory as Audio-tree, id as text returns Result of Audio-file-snapshot, text begin paragraph
+    when directory.identity equals "" or not (valid-audio-id with id) then give nil.std.core::Result.Error holding unavailable end when
+    value loaded is nil.std.io::read_verified_rooted_snapshot_with_permissions with directory.path, directory.identity, (id plus ".json"), audio-session-bytes
+    when loaded.is-error with nothing then give nil.std.core::Result.Error holding unavailable end when
+    value snapshot is loaded.unwrap with nothing
+    when snapshot.permissions does not equal 384 then give nil.std.core::Result.Error holding "This Audio session must be a private file." end when
+    value contents is nil.std.text::from_bytes with snapshot.content
+    when contents equals (deletion-record with id) then give nil.std.core::Result.Error holding unavailable end when
+    give nil.std.core::Result.Ok holding (build Audio-file-snapshot with data being contents, fingerprint being snapshot.sha256)
+end paragraph
+
+load-session receives directory as Audio-tree, id as text returns Result of Audio-session, text begin paragraph
+    value read-back is load-audio-file with directory, id
+    when read-back.is-error with nothing then give nil.std.core::Result.Error holding (read-back.unwrap-error with nothing) end when
+    value snapshot is read-back.unwrap with nothing
+    value parsed is from-json-bounded with snapshot.data, audio-session-bytes
+    when parsed.is-error with nothing then give nil.std.core::Result.Error holding "This stored Audio session is invalid." end when
+    value stored is parsed.unwrap with nothing
+    value document is audio-member with stored, "document"
+    value revision is audio-integer with document, "revision"
+    when (audio-integer with stored, "version") does not equal 1 then give nil.std.core::Result.Error holding "This stored Audio version is unsupported." end when
+    value validated is validate-audio-document with document, id, revision
+    when validated.is-error with nothing then give nil.std.core::Result.Error holding (validated.unwrap-error with nothing) end when
+    value before is history-from with (audio-member with stored, "undo")
+    value after is history-from with (audio-member with stored, "redo")
+    when before.is-error with nothing or after.is-error with nothing then give nil.std.core::Result.Error holding "This stored Audio history is invalid." end when
+    give nil.std.core::Result.Ok holding (build Audio-session with document being document, fingerprint being snapshot.fingerprint, revision being revision,
+        undo being (before.unwrap with nothing), redo being (after.unwrap with nothing))
+end paragraph
+
+view-json receives session as Audio-session returns text begin paragraph
+    value can-undo is when (the length of session.undo) is greater than 0 give "true" otherwise give "false" end when
+    value can-redo is when (the length of session.redo) is greater than 0 give "true" otherwise give "false" end when
+    give "{" plus (json-field with "document", session.document.encoded) plus "," plus (json-field with "canUndo", can-undo)
+        plus "," plus (json-field with "canRedo", can-redo) plus "}"
+end paragraph
+
+store-json receives session as Audio-session returns text begin paragraph
+    give "{" plus (json-field with "version", "1") plus "," plus (json-field with "document", session.document.encoded)
+        plus "," plus (json-field with "undo", (json-list with session.undo)) plus "," plus (json-field with "redo", (json-list with session.redo)) plus "}"
+end paragraph
+
+put-field receives document as `Value`, key as text, node as `Value` returns `Value` begin paragraph
+    give (object-set-bounded with document, key, node, audio-session-bytes).unwrap with nothing
+end paragraph
+
+metadata receives document as `Value`, revision as number, created as text, updated as text returns `Value` begin paragraph
+    value with-revision is put-field with document, "revision", ((integer-value with (revision becomes text)).unwrap with nothing)
+    value with-created is put-field with with-revision, "createdAt", ((string-value with created).unwrap with nothing)
+    give put-field with with-created, "updatedAt", ((string-value with updated).unwrap with nothing)
+end paragraph
+
+timestamp returns text begin paragraph
+    give (nil.std.datetime::format_utc_iso8601 with (now in milliseconds)).unwrap-or with "1970-01-01T00:00:00.000Z"
+end paragraph
+
+audio-asset receives document as `Value`, id as text returns `Value` begin paragraph
+    value listed is array-items with (audio-member with document, "assets"), audio-asset-limit
+    when listed.is-error with nothing then give (null-value with nothing).unwrap with nothing end when
+    value assets is listed.unwrap with nothing
+    when assets.total-length is greater than audio-asset-limit then give (null-value with nothing).unwrap with nothing end when
+    repeat for index from 0 to assets.total-length
+        value asset is (assets.get with index).unwrap with nothing
+        when (audio-text with asset, "id") equals id then give asset end when
+    end repeat
+    give (null-value with nothing).unwrap with nothing
+end paragraph
+
+retain-assets receives document as `Value`, known as `Value` returns Result of `Value`, text begin paragraph
+    value listed is array-items with (audio-member with document, "assets"), audio-asset-limit
+    when listed.is-error with nothing then give nil.std.core::Result.Error holding "This stored Audio source list is invalid." end when
+    value assets is listed.unwrap with nothing
+    when assets.total-length is greater than audio-asset-limit then give nil.std.core::Result.Error holding "This stored Audio source list is too large." end when
+    variable retained is known
+    repeat for index from 0 to assets.total-length
+        value asset is (assets.get with index).unwrap with nothing
+        value id is audio-text with asset, "id"
+        when not (valid-audio-file with id) then give nil.std.core::Result.Error holding "This stored Audio source list is invalid." end when
+        when not ((object-has with retained, id).unwrap-or with no) then
+            set retained to put-field with retained, id, asset
+        end when
+    end repeat
+    give nil.std.core::Result.Ok holding retained
+end paragraph
+
+retain-history receives history as array of text, known as `Value` returns Result of `Value`, text begin paragraph
+    variable retained is known
+    repeat for each item in history
+        value parsed is from-json-bounded with item, audio-document-bytes
+        when parsed.is-error with nothing then give nil.std.core::Result.Error holding "This stored Audio history is invalid." end when
+        value sources is retain-assets with (parsed.unwrap with nothing), retained
+        when sources.is-error with nothing then give sources end when
+        set retained to sources.unwrap with nothing
+    end repeat
+    give nil.std.core::Result.Ok holding retained
+end paragraph
+
+reap-assets receives directory as Audio-tree, id as text, session as Audio-session returns nothing begin paragraph
+    value inspected is child-directory with directory, ("assets-" plus id), no
+    when inspected.is-error with nothing or (inspected.unwrap with nothing).identity equals "" then give nothing end when
+    value assets is inspected.unwrap with nothing
+    value current is retain-assets with session.document, ((new-object with nothing).unwrap with nothing)
+    when current.is-error with nothing then give nothing end when
+    value before is retain-history with session.undo, (current.unwrap with nothing)
+    when before.is-error with nothing then give nothing end when
+    value after is retain-history with session.redo, (before.unwrap with nothing)
+    when after.is-error with nothing then give nothing end when
+    value retained is after.unwrap with nothing
+    value entries is nil.std.io::list_verified_rooted_directory with assets.path, assets.identity, "", 512
+    when entries.is-error with nothing then give nothing end when
+    repeat for each entry in (entries.unwrap with nothing)
+        when entry.kind equals "file" and (valid-audio-file with entry.name) and not ((object-has with retained, entry.name).unwrap-or with yes) then
+            evaluate nil.std.io::remove_verified_rooted_entry with assets.path, assets.identity, entry.name
+        end when
+    end repeat
+end paragraph
+
+private-size receives directory as Audio-tree returns number begin paragraph
+    value entries is nil.std.io::list_verified_rooted_directory with directory.path, directory.identity, "", 512
+    when entries.is-error with nothing then give audio-total-bytes end when
+    variable total as number is 0
+    repeat for each entry in (entries.unwrap with nothing)
+        when entry.kind equals "file" and (valid-audio-file with entry.name) then
+            set total to total plus entry.size
+        end when
+    end repeat
+    give total
+end paragraph
+
+new-history receives history as array of text, previous as text, reserved as number returns array of text begin paragraph
+    variable total as number is reserved plus (the length of previous) plus 1
+    value length is the length of history
+    variable start as number is when length is at least history-limit give (length minus history-limit plus 1) otherwise give 0 end when
+    repeat for index from start to length
+        set total to total plus (the length of (history at index)) plus 1
+    end repeat
+    repeat while start is less than length and total is greater than history-bytes
+        set total to total minus (the length of (history at start)) minus 1
+        set start to start plus 1
+    end repeat
+    variable kept as array of text is []
+    repeat for index from start to length
+        append (history at index) to kept
+    end repeat
+    when total is at most history-bytes then append previous to kept end when
+    give kept
+end paragraph
+
+persist-audio receives directory as Audio-tree, id as text, session as Audio-session returns Result of text, text begin paragraph
+    value next is state-bytes with (store-json with session)
+    when (the length of next) is greater than audio-session-bytes then give nil.std.core::Result.Error holding "This Audio history is too large." end when
+    value saved is nil.std.io::replace_verified_rooted_snapshot with directory.path, directory.identity, (id plus ".json"), session.fingerprint, next, audio-session-bytes
+    when saved.is-error with nothing then give nil.std.core::Result.Error holding changed end when
+    evaluate reap-assets with directory, id, session
+    give nil.std.core::Result.Ok holding (view-json with session)
+end paragraph
+
+advance-audio receives directory as Audio-tree, id as text, session as Audio-session, document as `Value` returns Result of text, text begin paragraph
+    value before is new-history with session.undo, session.document.encoded, 0
+    give persist-audio with directory, id, (build Audio-session with document being document, fingerprint being session.fingerprint,
+        revision being (session.revision plus 1), undo being before, redo being [])
+end paragraph
+
+travel-audio receives directory as Audio-tree, id as text, session as Audio-session, undoing as boolean returns Result of text, text begin paragraph
+    value source is when undoing give session.undo otherwise give session.redo end when
+    value destination is when undoing give session.redo otherwise give session.undo end when
+    value count is the length of source
+    when count equals 0 then give nil.std.core::Result.Ok holding (view-json with session) end when
+    value parsed is from-json-bounded with (source at (count minus 1)), audio-document-bytes
+    when parsed.is-error with nothing then give nil.std.core::Result.Error holding "This stored Audio history is invalid." end when
+    value target is parsed.unwrap with nothing
+    value checked is validate-audio-document with target, id, (audio-integer with target, "revision")
+    when checked.is-error with nothing then give nil.std.core::Result.Error holding (checked.unwrap-error with nothing) end when
+    variable remaining as array of text is []
+    variable reserved as number is 0
+    repeat for index from 0 to (count minus 1)
+        value item is source at index
+        append item to remaining
+        set reserved to reserved plus (the length of item) plus 1
+    end repeat
+    value moved is new-history with destination, session.document.encoded, reserved
+    value revision is session.revision plus 1
+    value next is metadata with target, revision, (audio-text with session.document, "createdAt"), (timestamp with nothing)
+    value before is when undoing give remaining otherwise give moved end when
+    value after is when undoing give moved otherwise give remaining end when
+    give persist-audio with directory, id, (build Audio-session with document being next, fingerprint being session.fingerprint,
+        revision being revision, undo being before, redo being after)
+end paragraph
+
+asset-members-preserved receives current as `Value`, next as `Value` returns boolean begin paragraph
+    !!! Renderer edits may remove unreferenced sources. Only the native import can add or change one.
+    value listed is (array-items with (audio-member with next, "assets"), audio-asset-limit).unwrap with nothing
+    repeat for index from 0 to listed.total-length
+        value asset is (listed.get with index).unwrap with nothing
+        value stored-asset is audio-asset with current, (audio-text with asset, "id")
+        repeat for each key in ["id", "format", "name"]
+            when (audio-text with asset, key) does not equal (audio-text with stored-asset, key) then give no end when
+        end repeat
+        repeat for each key in ["channels", "sampleRate", "frames", "bitsPerSample", "bytes"]
+            when (audio-integer with asset, key) does not equal (audio-integer with stored-asset, key) then give no end when
+        end repeat
+        when (audio-number with (audio-member with asset, "duration")) does not equal (audio-number with (audio-member with stored-asset, "duration")) then give no end when
+    end repeat
+    give yes
+end paragraph
+
+audio-summary receives document as `Value` returns text begin paragraph
+    value tracks is (nil.std.nildata::size with (audio-member with document, "tracks")).unwrap with nothing
+    value clips is (array-items-bounded with (audio-member with document, "clips"), 1024, audio-document-bytes).unwrap with nothing
+    variable duration as floating is 0.0
+    repeat for index from 0 to clips.total-length
+        value clip is (clips.get with index).unwrap with nothing
+        value end-at is (audio-number with (audio-member with clip, "start")) plus (audio-number with (audio-member with clip, "duration"))
+        when end-at is greater than duration then set duration to end-at end when
+    end repeat
+    give "{" plus (json-field with "id", (audio-member with document, "id").encoded)
+        plus "," plus (json-field with "title", (audio-member with document, "title").encoded)
+        plus "," plus (json-field with "tempo", (audio-member with document, "tempo").encoded)
+        plus "," plus (json-field with "updatedAt", (audio-member with document, "updatedAt").encoded)
+        plus "," plus (json-field with "trackCount", (tracks becomes text))
+        plus "," plus (json-field with "clipCount", (clips.total-length becomes text))
+        plus "," plus (json-field with "duration", (duration becomes text)) plus "}"
+end paragraph
+
+clear-deleted-audio-layout receives state-root as text, id as text returns nothing begin paragraph
+    value loaded is read-bounded-state with state-root, layout-file, "{}", 4096
+    when loaded.is-error with nothing then give nothing end when
+    value parsed is from-json with (loaded.unwrap with nothing)
+    when parsed.is-error with nothing then give nothing end when
+    value layout is parsed.unwrap with nothing
+    when (audio-text with layout, "documentId") equals id then
+        value next is put-field with layout, "documentId", ((null-value with nothing).unwrap with nothing)
+        evaluate store-state with state-root, layout-file, next.encoded
+    end when
+end paragraph
+
+!!! A crash or filesystem error can interrupt physical deletion after the
+!!! compare-and-swap has removed the session from all app entry points.
+resume-audio-deletion receives directory as Audio-tree, state-root as text, id as text returns nothing begin paragraph
+    evaluate clear-deleted-audio-layout with state-root, id
+    value folder is "assets-" plus id
+    value checked is child-directory with directory, folder, no
+    when checked.is-error with nothing then give nothing end when
+    when (checked.unwrap with nothing).identity does not equal "" then
+        value removed is nil.std.io::remove_verified_rooted_entry with directory.path, directory.identity, folder
+        when removed.is-error with nothing then give nothing end when
+    end when
+    value synced is nil.std.io::sync_directory with directory.path
+    when synced.is-error with nothing then give nothing end when
+    evaluate nil.std.io::remove_verified_rooted_entry with directory.path, directory.identity, (id plus ".json")
+    evaluate nil.std.io::sync_directory with directory.path
+end paragraph
+
+list-audio receives directory as Audio-tree, state-root as text returns Result of text, text begin paragraph
+    when directory.identity equals "" then give nil.std.core::Result.Ok holding "[]" end when
+    value entries is nil.std.io::list_verified_rooted_directory with directory.path, directory.identity, "", 512
+    when entries.is-error with nothing then give nil.std.core::Result.Error holding "Could not list private Audio sessions." end when
+    variable rows as array of text is []
+    repeat for each entry in (entries.unwrap with nothing)
+        when entry.kind does not equal "file" or not (nil.std.text::ends_with with entry.name, ".json") then continue repeating end when
+        value id is nil.std.text::remove_suffix with entry.name, ".json"
+        when entry.size is at most 256 and (is-deletion-record with directory, id) then
+            evaluate resume-audio-deletion with directory, state-root, id
+            continue repeating
+        end when
+        value loaded is load-session with directory, id
+        when loaded.is-ok with nothing then append (audio-summary with (loaded.unwrap with nothing).document) to rows end when
+    end repeat
+    give nil.std.core::Result.Ok holding (json-list with rows)
+end paragraph
+
+public audio-layout receives state-root as text, writing as boolean, patch as `Value` returns Result of text, text begin paragraph
+    value loaded is read-bounded-state with state-root, layout-file, "{}", 4096
+    when loaded.is-error with nothing then give loaded end when
+    value parsed is from-json with (loaded.unwrap with nothing)
+    when parsed.is-error with nothing or (shape-of with (parsed.unwrap with nothing)) does not equal "object" then
+        give nil.std.core::Result.Error holding "The Audio workbench layout is invalid."
+    end when
+    variable layout is parsed.unwrap with nothing
+    when not writing then
+        value id is audio-text with layout, "documentId"
+        when (valid-audio-id with id) then
+            value located is audio-directory with state-root, no
+            when located.is-ok with nothing then
+                value directory is located.unwrap with nothing
+                value deleted is is-deletion-record with directory, id
+                when deleted then
+                    evaluate resume-audio-deletion with directory, state-root, id
+                    value cleared is put-field with layout, "documentId", ((null-value with nothing).unwrap with nothing)
+                    give nil.std.core::Result.Ok holding cleared.encoded
+                end when
+            end when
+        end when
+        give nil.std.core::Result.Ok holding layout.encoded
+    end when
+    when (shape-of with patch) does not equal "object" or (the length of patch.encoded) is greater than 4096 then
+        give nil.std.core::Result.Error holding "Choose an Audio session layout."
+    end when
+    value panels is merge-workbench-panels with layout, patch, "Audio"
+    when panels.is-error with nothing then give nil.std.core::Result.Error holding (panels.unwrap-error with nothing) end when
+    set layout to panels.unwrap with nothing
+    when (object-has with patch, "documentId").unwrap-or with no then
+        value selected is audio-member with patch, "documentId"
+        when (shape-of with selected) does not equal "null" then
+            value located is audio-directory with state-root, no
+            when located.is-error with nothing then give nil.std.core::Result.Error holding (located.unwrap-error with nothing) end when
+            value opened is load-session with (located.unwrap with nothing), ((text-value with selected).unwrap-or with "")
+            when opened.is-error with nothing then give nil.std.core::Result.Error holding (opened.unwrap-error with nothing) end when
+        end when
+        set layout to put-field with layout, "documentId", selected
+    end when
+    value next is layout.encoded
+    when (the length of next) is greater than 4096 then give nil.std.core::Result.Error holding "The Audio workbench layout is too large." end when
+    when next equals (parsed.unwrap with nothing).encoded then give nil.std.core::Result.Ok holding next end when
+    value saved is store-state with state-root, layout-file, next
+    when saved.is-error with nothing then give nil.std.core::Result.Error holding (saved.unwrap-error with nothing) end when
+    give nil.std.core::Result.Ok holding next
+end paragraph
+
+public audio-action receives state-root as text, action as text, id as text, revision as number, input as `Value` returns Result of text, text begin paragraph
+    when (action equals "create" or action equals "commit") and ((kind-bounded with input, audio-document-bytes).unwrap-or with "") does not equal "object" then
+        give nil.std.core::Result.Error holding "Choose a valid Audio session document."
+    end when
+    value located is audio-directory with state-root, (action equals "create")
+    when located.is-error with nothing then give nil.std.core::Result.Error holding (located.unwrap-error with nothing) end when
+    value directory is located.unwrap with nothing
+    when action equals "list" then give list-audio with directory, state-root end when
+    when not (valid-audio-id with id) then give nil.std.core::Result.Error holding unavailable end when
+    when action equals "create" then
+        value now-at is timestamp with nothing
+        value document is metadata with input, 0, now-at, now-at
+        value checked is validate-audio-document with document, id, 0
+        when checked.is-error with nothing then give nil.std.core::Result.Error holding (checked.unwrap-error with nothing) end when
+        when ((nil.std.nildata::size with (audio-member with document, "assets")).unwrap-or with 1) does not equal 0 then
+            give nil.std.core::Result.Error holding "Add WAV sources using the native Import WAV picker."
+        end when
+        value session is build Audio-session with document being document, fingerprint being "", revision being 0, undo being [], redo being []
+        value saved is nil.std.io::create_verified_rooted_file with directory.path, directory.identity, (id plus ".json"), (state-bytes with (store-json with session)), no
+        when saved.is-error with nothing then give nil.std.core::Result.Error holding "Could not create the private Audio session." end when
+        give nil.std.core::Result.Ok holding (view-json with session)
+    end when
+    value loaded is load-session with directory, id
+    when loaded.is-error with nothing then give nil.std.core::Result.Error holding (loaded.unwrap-error with nothing) end when
+    give apply-session-action with directory, state-root, id, (loaded.unwrap with nothing), action, revision, input
+end paragraph
+
+!!! Audio model calls enter here with the directory identity captured by the
+!!! trusted desktop. The renderer can only enter through audio-action.
+public audio-model-action receives state-root as text, admitted as RootedDirectory, id as text, action as text,
+    revision as number, input as `Value` returns Result of text, text begin paragraph
+    value checked is audio-directory with state-root, no
+    when checked.is-error with nothing then give nil.std.core::Result.Error holding unavailable end when
+    value directory is checked.unwrap with nothing
+    when directory.identity does not equal admitted.identity or directory.path does not equal admitted.path then
+        give nil.std.core::Result.Error holding "The selected Audio directory changed."
+    end when
+    value loaded is load-session with directory, id
+    when loaded.is-error with nothing then give nil.std.core::Result.Error holding (loaded.unwrap-error with nothing) end when
+    give apply-session-action with directory, state-root, id, (loaded.unwrap with nothing), action, revision, input
+end paragraph
+
+apply-session-action receives directory as Audio-tree, state-root as text, id as text, session as Audio-session,
+    action as text, revision as number, input as `Value` returns Result of text, text begin paragraph
+    when action equals "read" then give nil.std.core::Result.Ok holding (view-json with session) end when
+    when revision does not equal session.revision then give nil.std.core::Result.Error holding changed end when
+    when action equals "remove" then
+        value deleted is nil.std.io::replace_verified_rooted_snapshot with directory.path, directory.identity, (id plus ".json"),
+            session.fingerprint, (state-bytes with (deletion-record with id)), audio-session-bytes
+        when deleted.is-error with nothing then give nil.std.core::Result.Error holding "Could not remove this Audio session. Reopen it and try again." end when
+        evaluate resume-audio-deletion with directory, state-root, id
+        give list-audio with directory, state-root
+    end when
+    when revision is at least audio-revision-limit then give nil.std.core::Result.Error holding "This Audio session has reached its revision limit." end when
+    when action equals "undo" or action equals "redo" then give travel-audio with directory, id, session, (action equals "undo") end when
+    when action equals "commit" or action equals "model-edit" then
+        value draft as Result of `Value`, text is when action equals "model-edit"
+            give (apply-audio-model-edits with session.document, input) otherwise give (nil.std.core::Result.Ok holding input) end when
+        when draft.is-error with nothing then give nil.std.core::Result.Error holding (draft.unwrap-error with nothing) end when
+        value next is metadata with (draft.unwrap with nothing), (revision plus 1), (audio-text with session.document, "createdAt"), (timestamp with nothing)
+        value checked is validate-audio-document with next, id, (revision plus 1)
+        when checked.is-error with nothing then give nil.std.core::Result.Error holding (checked.unwrap-error with nothing) end when
+        when not (asset-members-preserved with session.document, next) then
+            give nil.std.core::Result.Error holding "Add or replace WAV sources using the native Import WAV picker."
+        end when
+        give advance-audio with directory, id, session, next
+    end when
+    give nil.std.core::Result.Error holding "This Audio session operation is unavailable."
+end paragraph
+
+asset-json receives id as text, label as text, rate as number, channels as number, bits as number, frames as number,
+    encoding as text, bytes as number, seconds as text returns text begin paragraph
+    give "{" plus (json-field with "id", (json-text with id)) plus "," plus (json-field with "name", (json-text with label))
+        plus "," plus (json-field with "sampleRate", (rate becomes text)) plus "," plus (json-field with "channels", (channels becomes text))
+        plus "," plus (json-field with "frames", (frames becomes text)) plus "," plus (json-field with "bytes", (bytes becomes text))
+        plus "," plus (json-field with "format", (json-text with encoding)) plus "," plus (json-field with "bitsPerSample", (bits becomes text))
+        plus "," plus (json-field with "duration", seconds) plus "}"
+end paragraph
+
+clip-json receives id as text, label as text, asset as text, track as text, start as floating, seconds as text returns text begin paragraph
+    give "{" plus (json-field with "id", (json-text with id)) plus "," plus (json-field with "name", (json-text with label))
+        plus "," plus (json-field with "trackId", (json-text with track)) plus "," plus (json-field with "assetId", (json-text with asset))
+        plus "," plus (json-field with "start", (start becomes text)) plus "," plus (json-field with "duration", seconds)
+        plus "," plus (json-field with "offset", "0") plus "," plus (json-field with "gain", "1")
+        plus "," plus (json-field with "fadeIn", "0") plus "," plus (json-field with "fadeOut", "0") plus "}"
+end paragraph
+
+import-to-track receives document as `Value`, chosen-track as text returns Result of `Value`, text begin paragraph
+    when chosen-track does not equal "" then give nil.std.core::Result.Ok holding document end when
+    value tracks is audio-member with document, "tracks"
+    when ((nil.std.nildata::size with tracks).unwrap-or with 0) is greater than 0 then give nil.std.core::Result.Ok holding document end when
+    value minted is new-uuid with nothing
+    when minted.is-error with nothing then give nil.std.core::Result.Error holding (minted.unwrap-error with nothing) end when
+    value defaults as text is begin text
+        {"name":"Track 1","color":"#8b7cf8","gain":1,"pan":0,"mute":false,"solo":false}
+    end text
+    value row is put-field with ((from-json with defaults).unwrap with nothing), "id",
+        ((string-value with (minted.unwrap with nothing)).unwrap with nothing)
+    give nil.std.core::Result.Ok holding (put-field with document, "tracks", ((array-append with tracks, row).unwrap with nothing))
+end paragraph
+
+public audio-project-document receives state-root as text, id as text, revision as number returns Result of `Value`, text begin paragraph
+    value directory is audio-directory with state-root, no
+    when directory.is-error with nothing then give nil.std.core::Result.Error holding (directory.unwrap-error with nothing) end when
+    value opened is load-session with (directory.unwrap with nothing), id
+    when opened.is-error with nothing then give nil.std.core::Result.Error holding (opened.unwrap-error with nothing) end when
+    value session is opened.unwrap with nothing
+    when session.revision does not equal revision then give nil.std.core::Result.Error holding changed end when
+    give nil.std.core::Result.Ok holding session.document
+end paragraph
+
+public audio-export-title receives state-root as text, id as text, revision as number returns Result of text, text begin paragraph
+    value loaded is audio-project-document with state-root, id, revision
+    when loaded.is-error with nothing then give nil.std.core::Result.Error holding (loaded.unwrap-error with nothing) end when
+    value document is loaded.unwrap with nothing
+    when ((nil.std.nildata::size with (audio-member with document, "clips")).unwrap-or with 0) equals 0 then
+        give nil.std.core::Result.Error holding "Add a clip before exporting a mix."
+    end when
+    give nil.std.core::Result.Ok holding (audio-text with document, "title")
+end paragraph
+
+public attach-audio receives state-root as text, id as text, revision as number, path as text, chosen-track as text, start as floating
+    returns Result of text, text begin paragraph
+    value located is audio-directory with state-root, no
+    when located.is-error with nothing then give nil.std.core::Result.Error holding (located.unwrap-error with nothing) end when
+    value directory is located.unwrap with nothing
+    value opened is load-session with directory, id
+    when opened.is-error with nothing then give nil.std.core::Result.Error holding (opened.unwrap-error with nothing) end when
+    value current is opened.unwrap with nothing
+    when revision does not equal current.revision then give nil.std.core::Result.Error holding changed end when
+    when revision is at least audio-revision-limit then give nil.std.core::Result.Error holding "This Audio session has reached its revision limit." end when
+    value folder is nil.std.io::dirname with path
+    value parent is nil.std.io::inspect_rooted_directory with folder
+    when parent.is-error with nothing or (parent.unwrap with nothing).path does not equal folder then
+        give nil.std.core::Result.Error holding "Choose a WAV in its physical local folder."
+    end when
+    value selected is parent.unwrap with nothing
+    value file is nil.std.io::basename with path
+    value loaded is nil.std.io::read_verified_rooted_snapshot with selected.path, selected.identity, file, audio-asset-bytes
+    when loaded.is-error with nothing then give nil.std.core::Result.Error holding "Choose a regular WAV no larger than 128 MiB." end when
+    value source is loaded.unwrap with nothing
+    value inspected is nil.std.audio::inspect_pcm_wav with source.content, audio-sample-limit
+    when inspected.is-error with nothing then give nil.std.core::Result.Error holding (inspected.unwrap-error with nothing) end when
+    value label is when (the length of file) is at most 160 give file otherwise give "Imported WAV" end when
+    value attached is attach-validated-wav with directory, id, current, source.content, source.sha256,
+        (inspected.unwrap with nothing), label, chosen-track, start
+    when attached.is-error with nothing then give Result.Error holding (attached.unwrap-error with nothing) end when
+    give Result.Ok holding (attached.unwrap with nothing).session-view
+end paragraph
+
+public Audio-generation-destination begin record
+    field directory as RootedDirectory
+    field document-id as text
+    field track-id as text
+    field start as floating
+end record
+
+public Audio-attachment begin record
+    field clip-id as text
+    field duration as floating
+    field session-view as text
+end record
+
+active-audio-track receives document as `Value`, track-id as text returns boolean begin paragraph
+    when not (valid-audio-id with track-id) then give no end when
+    value tracks is audio-member with document, "tracks"
+    repeat for index from 0 to ((nil.std.nildata::size with tracks).unwrap-or with 0)
+        value track is ((array-get with tracks, index).unwrap with nothing).unwrap with nothing
+        when (audio-text with track, "id") equals track-id then give yes end when
+    end repeat
+    give no
+end paragraph
+
+public prepare-audio-generation receives state-root as text, id as text, track-id as text, start as floating
+    returns Result of Audio-generation-destination, text begin paragraph
+    value opened is audio-directory with state-root, no
+    when opened.is-error with nothing then give Result.Error holding unavailable end when
+    value directory is opened.unwrap with nothing
+    value session is load-session with directory, id
+    when session.is-error with nothing then give Result.Error holding (session.unwrap-error with nothing) end when
+    when not (active-audio-track with (session.unwrap with nothing).document, track-id) then
+        give Result.Error holding "Choose an Audio track for the generated clip."
+    end when
+    value admitted is build RootedDirectory with path being directory.path, identity being directory.identity
+    give Result.Ok holding (build Audio-generation-destination with directory being admitted, document-id being id,
+        track-id being track-id, start being start)
+end paragraph
+
+public attach-generated-audio receives state-root as text, target as Audio-generation-destination, bytes as array of override byte,
+    title as text, sample-rate as number, channels as number, duration-limit as floating returns Result of Audio-attachment, text begin paragraph
+    value located is audio-directory with state-root, no
+    when located.is-error with nothing then give Result.Error holding unavailable end when
+    value directory is located.unwrap with nothing
+    when directory.path does not equal target.directory.path or directory.identity does not equal target.directory.identity then
+        give Result.Error holding "The generation destination changed."
+    end when
+    value opened is load-session with directory, target.document-id
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    value current is opened.unwrap with nothing
+    when current.revision is at least audio-revision-limit then give Result.Error holding "This Audio session has reached its revision limit." end when
+    when not (active-audio-track with current.document, target.track-id) then give Result.Error holding "The destination track is unavailable." end when
+    when (the length of bytes) is greater than audio-asset-bytes then give Result.Error holding "The generated WAV exceeds the Audio source limit." end when
+    value inspected is nil.std.audio::inspect_pcm_wav with bytes, audio-sample-limit
+    when inspected.is-error with nothing then give Result.Error holding (inspected.unwrap-error with nothing) end when
+    value wave is inspected.unwrap with nothing
+    value maximum-frames is (duration-limit times (sample-rate becomes floating)) plus 1.0
+    when wave.encoding does not equal "pcm" or wave.bits-per-sample does not equal 16 or wave.sample-rate does not equal sample-rate
+        or wave.channels does not equal channels or (wave.frames becomes floating) is greater than maximum-frames then
+        give Result.Error holding "Generated audio does not match the requested PCM WAV format or duration limit."
+    end when
+    value digest is nil.std.io::sha256_hex with bytes
+    when digest.is-error with nothing then give Result.Error holding "Could not verify the generated WAV." end when
+    value label is nil.std.text::prefix_utf16 with title, 100
+    give attach-validated-wav with directory, target.document-id, current, bytes, (digest.unwrap with nothing), wave, label, target.track-id, target.start
+end paragraph
+
+attach-validated-wav receives directory as Audio-tree, id as text, current as Audio-session, bytes as array of override byte,
+    digest as text, wave as PcmWave, label as text, chosen-track as text, start as floating returns Result of Audio-attachment, text begin paragraph
+    value asset is "asset-" plus digest plus ".wav"
+    value revision is current.revision
+    value seconds is Convert.f64_to_text_precision with ((wave.frames becomes floating) over (wave.sample-rate becomes floating)), 15
+    value prepared is import-to-track with current.document, chosen-track
+    when prepared.is-error with nothing then give nil.std.core::Result.Error holding (prepared.unwrap-error with nothing) end when
+    variable document is prepared.unwrap with nothing
+    when (shape-of with (audio-asset with document, asset)) equals "null" then
+        value row is asset-json with asset, label, wave.sample-rate, wave.channels, wave.bits-per-sample, wave.frames,
+            wave.encoding, (the length of bytes), seconds
+        value next is (from-json with row).unwrap with nothing
+        set document to put-field with document, "assets", ((array-append with (audio-member with document, "assets"), next).unwrap with nothing)
+    end when
+    value first-track is (array-get with (audio-member with document, "tracks"), 0).unwrap-or with Option.None
+    value track is when chosen-track does not equal "" give chosen-track otherwise give (audio-text with (first-track.unwrap with nothing), "id") end when
+    value minted is new-uuid with nothing
+    when minted.is-error with nothing then give Result.Error holding (minted.unwrap-error with nothing) end when
+    value clip-id is minted.unwrap with nothing
+    value clip is (from-json with (clip-json with clip-id, label, asset, track, start, seconds)).unwrap with nothing
+    set document to put-field with document, "clips", ((array-append-bounded with (audio-member with document, "clips"), clip, audio-session-bytes).unwrap with nothing)
+    value next is metadata with document, (revision plus 1), (audio-text with current.document, "createdAt"), (timestamp with nothing)
+    value valid is validate-audio-document with next, id, (revision plus 1)
+    when valid.is-error with nothing then give nil.std.core::Result.Error holding (valid.unwrap-error with nothing) end when
+
+    value location is child-directory with directory, ("assets-" plus id), yes
+    when location.is-error with nothing then give nil.std.core::Result.Error holding (location.unwrap-error with nothing) end when
+    value destination is location.unwrap with nothing
+    value existing is nil.std.io::probe_verified_rooted_path with destination.path, destination.identity, asset
+    when existing.is-error with nothing then give nil.std.core::Result.Error holding "The private WAV path is unavailable." end when
+    when (existing.unwrap with nothing) equals "missing" then
+        evaluate reap-assets with directory, id, current
+        when (private-size with destination) plus (the length of bytes) is greater than audio-total-bytes then
+            give nil.std.core::Result.Error holding "This Audio session and its undo history have reached the source storage limit."
+        end when
+        value copied is nil.std.io::create_verified_rooted_file with destination.path, destination.identity, asset, bytes, no
+        when copied.is-error with nothing then give nil.std.core::Result.Error holding "Could not copy the WAV into the private profile." end when
+    otherwise
+        value saved is nil.std.io::read_verified_rooted_snapshot_with_permissions with destination.path, destination.identity, asset, audio-asset-bytes
+        when saved.is-error with nothing or (saved.unwrap with nothing).sha256 does not equal digest or (saved.unwrap with nothing).permissions does not equal 384 then
+            give nil.std.core::Result.Error holding "This stored WAV is invalid."
+        end when
+    end when
+    value written is advance-audio with directory, id, current, next
+    when written.is-error with nothing then give Result.Error holding (written.unwrap-error with nothing) end when
+    give Result.Ok holding (build Audio-attachment with clip-id being clip-id,
+        duration being ((wave.frames becomes floating) over (wave.sample-rate becomes floating)), session-view being (written.unwrap with nothing))
+end paragraph
+
+read-owned-wav receives directory as Audio-tree, id as text, source as `Value` returns Result of array of override byte, text begin paragraph
+    value asset is audio-text with source, "id"
+    when not (valid-audio-id with id) or not (valid-audio-file with asset) then
+        give nil.std.core::Result.Error holding "Choose a WAV belonging to this Audio session."
+    end when
+    value location is child-directory with directory, ("assets-" plus id), no
+    when location.is-error with nothing or (location.unwrap with nothing).identity equals "" then
+        give nil.std.core::Result.Error holding "This private WAV is unavailable."
+    end when
+    value assets is location.unwrap with nothing
+    value read-back is nil.std.io::read_verified_rooted_snapshot_with_permissions with assets.path, assets.identity, asset, audio-asset-bytes
+    when read-back.is-error with nothing then give nil.std.core::Result.Error holding "This private WAV is unavailable." end when
+    value snapshot is read-back.unwrap with nothing
+    when snapshot.permissions does not equal 384 or (nil.std.text::substring with asset, 6, 64) does not equal snapshot.sha256
+        or (the length of snapshot.content) does not equal (audio-integer with source, "bytes") then
+        give nil.std.core::Result.Error holding "This private WAV is changed or damaged."
+    end when
+    give nil.std.core::Result.Ok holding snapshot.content
+end paragraph
+
+public read-audio-project-wav receives state-root as text, id as text, source as `Value` returns Result of array of override byte, text begin paragraph
+    value directory is audio-directory with state-root, no
+    when directory.is-error with nothing then give nil.std.core::Result.Error holding (directory.unwrap-error with nothing) end when
+    give read-owned-wav with (directory.unwrap with nothing), id, source
+end paragraph
+
+public read-audio-source receives state-root as text, id as text, asset as text returns Result of text, text begin paragraph
+    when not (valid-audio-id with id) or not (valid-audio-file with asset) then give nil.std.core::Result.Error holding "Choose a WAV belonging to this Audio session." end when
+    value located is audio-directory with state-root, no
+    when located.is-error with nothing then give nil.std.core::Result.Error holding (located.unwrap-error with nothing) end when
+    value directory is located.unwrap with nothing
+    !!! Resolve membership in the current snapshot. Clip and undo validation
+    !!! belong to edit/load, and need not block verified byte delivery.
+    value opened is load-audio-file with directory, id
+    when opened.is-error with nothing then give nil.std.core::Result.Error holding (opened.unwrap-error with nothing) end when
+    value snapshot is build `Value` with encoded being (opened.unwrap with nothing).data
+    value document is audio-member with snapshot, "document"
+    when (the length of document.encoded) is greater than audio-document-bytes or (audio-text with document, "id") does not equal id
+        or (audio-integer with document, "version") does not equal 1 then give nil.std.core::Result.Error holding unavailable end when
+    value stored-asset is audio-asset with document, asset
+    when (shape-of with stored-asset) equals "null" then give nil.std.core::Result.Error holding "This WAV does not belong to the selected Audio session." end when
+    value loaded is read-owned-wav with directory, id, stored-asset
+    when loaded.is-error with nothing then give nil.std.core::Result.Error holding (loaded.unwrap-error with nothing) end when
+    give nil.std.core::Result.Ok holding (nil.std.text::from_bytes with (loaded.unwrap with nothing))
+end paragraph
+
+public Imported-audio-source begin record
+    field id as text
+    field bytes as array of override byte
+end record
+
+discard-imported-sources receives directory as Audio-tree, folder as text, assets as Audio-tree, names as array of text returns nothing begin paragraph
+    repeat for each asset in names
+        evaluate nil.std.io::remove_verified_rooted_entry with assets.path, assets.identity, asset
+    end repeat
+    evaluate nil.std.io::remove_verified_rooted_entry with directory.path, directory.identity, folder
+end paragraph
+
+!!! Portable import validates every source and its metadata before allocating the
+!!! new session. The manifest is published only after all owned WAVs are durable.
+public create-imported-audio receives state-root as text, original as `Value`, sources as array of Imported-audio-source
+    returns Result of text, text begin paragraph
+    value minted is new-uuid with nothing
+    when minted.is-error with nothing then give minted end when
+    value id is "audio-" plus (minted.unwrap with nothing)
+    value stamp is timestamp with nothing
+    value relocated is put-field with original, "id", ((string-value with id).unwrap with nothing)
+    value document is metadata with relocated, 0, stamp, stamp
+    value checked is validate-audio-document with document, id, 0
+    when checked.is-error with nothing then give nil.std.core::Result.Error holding (checked.unwrap-error with nothing) end when
+    value located is audio-directory with state-root, yes
+    when located.is-error with nothing then give nil.std.core::Result.Error holding (located.unwrap-error with nothing) end when
+    value directory is located.unwrap with nothing
+    value folder is "assets-" plus id
+    value filename is id plus ".json"
+    value occupied is nil.std.io::probe_verified_rooted_path with directory.path, directory.identity, folder
+    when occupied.is-error with nothing or (occupied.unwrap with nothing) does not equal "missing" then
+        give nil.std.core::Result.Error holding "Could not allocate a private Audio session."
+    end when
+    value located-assets is child-directory with directory, folder, ((the length of sources) is greater than 0)
+    when located-assets.is-error with nothing then give nil.std.core::Result.Error holding (located-assets.unwrap-error with nothing) end when
+    value assets is located-assets.unwrap with nothing
+    variable staged as array of text is []
+    repeat for each source in sources
+        when not (valid-audio-file with source.id) then
+            evaluate discard-imported-sources with directory, folder, assets, staged
+            give nil.std.core::Result.Error holding "A portable WAV has an invalid source identifier."
+        end when
+        append source.id to staged
+        value written is nil.std.io::create_verified_rooted_file with assets.path, assets.identity, source.id, source.bytes, no
+        when written.is-error with nothing then
+            evaluate discard-imported-sources with directory, folder, assets, staged
+            give nil.std.core::Result.Error holding "Could not store the Audio project's embedded WAV files."
+        end when
+    end repeat
+    value session is build Audio-session with document being document, fingerprint being "", revision being 0, undo being [], redo being []
+    value saved is nil.std.io::create_verified_rooted_file with directory.path, directory.identity, filename, (state-bytes with (store-json with session)), no
+    when saved.is-error with nothing then
+        value visible is nil.std.io::probe_verified_rooted_path with directory.path, directory.identity, filename
+        when (the length of staged) is greater than 0 and visible.is-ok with nothing and (visible.unwrap with nothing) equals "missing" then
+            evaluate discard-imported-sources with directory, folder, assets, staged
+        end when
+        give nil.std.core::Result.Error holding "Could not publish the imported Audio session."
+    end when
+    give nil.std.core::Result.Ok holding (view-json with session)
+end paragraph

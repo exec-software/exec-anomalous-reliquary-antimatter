@@ -1,0 +1,243 @@
+book antimatter.impulse_gate
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.collections
+read nil.std.math
+read nil.std.text
+read Impulse-bus, Impulse-input, impulse-queue-limit, make-impulse-bus, publish-impulse, pending-impulses from antimatter.impulse_bus
+read member-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+
+constant minimum-gap-ms as number is 90000
+constant salience-floor as floating is 0.3
+constant maximum-vitals-bytes as number is 1048576
+constant signal-rows as number is 2048
+constant fresh-milliseconds as number is 10000
+constant no-vitals as text is "No recent Vitals reading. Open Vitals, then try again."
+constant mount-separators is (nil.std.text::compile-pattern with "[^a-zA-Z0-9]+").unwrap with nothing
+constant drive-names as array of text is ["vigilance", "curiosity", "diligence", "company", "rest"]
+constant drive-thresholds as array of floating is [0.35, 0.45, 0.4, 0.6]
+
+public Impulse-gate-signal begin record
+    field key as text
+    field summary as text
+    field weight as floating
+end record
+
+public Impulse-gate-concern begin record
+    field summary as text
+    field visits as number
+end record
+
+public Impulse-gate-verdict begin record
+    field deliberate as boolean
+    field reason as text
+    field driver as text
+    field salience as floating
+end record
+
+fresh-signal receives signals as array of Impulse-gate-signal, concerns as array of Impulse-gate-concern returns boolean begin paragraph
+    repeat for each signal in signals
+        variable visits as number is 0
+        repeat for each concern in concerns
+            when signal.summary equals concern.summary then
+                set visits to concern.visits
+                stop repeating
+            end when
+        end repeat
+        when visits is less than 3 then give yes end when
+    end repeat
+    give no
+end paragraph
+
+!!! Evaluation takes the five drive levels in their v55 order, after decay and feeding.
+public evaluate-impulse-gate receives levels as array of floating, signals as array of Impulse-gate-signal,
+    concerns as array of Impulse-gate-concern, now-ms as number, previous-ms as number, budget as number,
+    spent as number returns Impulse-gate-verdict begin paragraph
+    variable best as floating is 0.0
+    variable driver as text is ""
+    repeat for index from 0 to (the length of drive-thresholds)
+        value level is levels at index
+        when level is at least (drive-thresholds at index) and level is greater than best then
+            set best to level
+            set driver to drive-names at index
+        end when
+    end repeat
+    value rest is levels at 4
+    value score is nil.std.math::max with 0.0, (best minus rest)
+    value remaining is minimum-gap-ms minus (now-ms minus previous-ms)
+    variable reason as text is ""
+    when budget is at most 0 then set reason to "Deliberation budget is zero."
+    otherwise when spent is at least budget then
+        set reason to "Hourly budget spent (" plus (spent becomes text) plus "/" plus (budget becomes text) plus ")."
+    otherwise when previous-ms is greater than 0 and remaining is greater than 0 then
+        value seconds is (remaining plus 999) over 1000
+        set reason to "Too soon after the last one; " plus (seconds becomes text) plus "s to go."
+    otherwise when (the length of signals) equals 0 then set reason to "Nothing on the bus."
+    otherwise when driver equals "" then set reason to "Impulses are below every drive threshold."
+    otherwise when score is less than salience-floor then
+        set reason to when rest is greater than 0.5 give ("Resting after recent work (rest " plus (Convert.f64_to_text_precision with rest, 2) plus ").")
+            otherwise give ("Not salient enough (" plus (Convert.f64_to_text_precision with score, 2) plus " < 0.3).") end when
+    otherwise when not (fresh-signal with signals, concerns) then
+        set reason to "Everything on the bus is already a visited concern."
+    end when
+    when reason does not equal "" then
+        give build Impulse-gate-verdict with deliberate being no, reason being reason, driver being driver, salience being score
+    end when
+    give build Impulse-gate-verdict with deliberate being yes, reason being (driver plus " at " plus (Convert.f64_to_text_precision with score, 2) plus "."),
+        driver being driver, salience being score
+end paragraph
+
+number-field receives row as `Value`, field-name as text, fallback as floating returns floating begin paragraph
+    value raw is (numeric-text with (member-of with row, field-name)).unwrap-or with ""
+    value result is Convert.try-to-f64 with raw
+    when result.is-error with nothing then give fallback end when
+    value received is result.unwrap with nothing
+    give when nil.std.math::is-finite with received give received otherwise give fallback end when
+end paragraph
+
+text-field receives row as `Value`, field-name as text returns text begin paragraph
+    give (text-value with (member-of with row, field-name)).unwrap-or with ""
+end paragraph
+
+vitals-field receives node as `Value`, key as text returns `Value` begin paragraph
+    give ((object-get-bounded with node, key, maximum-vitals-bytes).unwrap-or with Option.None).unwrap-or with ((null-value with nothing).unwrap with nothing)
+end paragraph
+
+scaled receives observed as floating, low as floating, high as floating returns floating begin paragraph
+    value width is nil.std.math::max with 1.0, (high minus low)
+    give nil.std.math::min with 1.0, (nil.std.math::max with 0.0, ((observed minus low) over width))
+end paragraph
+
+rounded-percent receives fraction as floating returns text begin paragraph
+    give (((nil.std.math::floor with ((fraction times 100.0) plus 0.5)) becomes number) becomes text)
+end paragraph
+
+used-fraction receives reading as `Value` returns floating begin paragraph
+    value total is number-field with reading, "total", 0.0
+    when total is at most 0.0 then give 0.0 end when
+    value used is number-field with reading, "used", 0.0
+    when used is less than 0.0 or used is greater than total then give 0.0 end when
+    give used over total
+end paragraph
+
+vitals-input receives key as text, summary as text, weight as floating, sampled as number, detail as text returns Impulse-input begin paragraph
+    give build Impulse-input with kind being "vitals", key being key, summary being summary,
+        weight being (Option.Some holding weight), timestamp being (Option.Some holding sampled), detail being detail
+end paragraph
+
+fraction-detail receives used as floating returns text begin paragraph
+    variable rounded is Convert.f64_to_text_precision with used, 3
+    repeat while nil.std.text::ends-with with rounded, "0"
+        set rounded to nil.std.text::substring with rounded, 0, ((the length of rounded) minus 1)
+    end repeat
+    when nil.std.text::ends-with with rounded, "." then
+        set rounded to nil.std.text::substring with rounded, 0, ((the length of rounded) minus 1)
+    end when
+    give json-field with "usedFraction", rounded
+end paragraph
+
+mount-key receives mount as text returns text begin paragraph
+    variable key is (nil.std.text::replace-matches with mount-separators, mount, "-").unwrap-or with ""
+    when nil.std.text::starts-with with key, "-" then set key to nil.std.text::substring with key, 1, ((the length of key) minus 1) end when
+    when nil.std.text::ends-with with key, "-" then set key to nil.std.text::substring with key, 0, ((the length of key) minus 1) end when
+    give "vitals.disk." plus (when key equals "" give "root" otherwise give key end when)
+end paragraph
+
+public impulse-vitals-inputs receives snapshot as `Value` returns Result of array of Impulse-input, text begin paragraph
+    value temperature-items is array-items-bounded with (vitals-field with snapshot, "temperatures"), signal-rows, maximum-vitals-bytes
+    value mount-items is array-items-bounded with (vitals-field with snapshot, "mounts"), signal-rows, maximum-vitals-bytes
+    when temperature-items.is-error with nothing or mount-items.is-error with nothing then give Result.Error holding no-vitals end when
+    value temperatures is temperature-items.unwrap with nothing
+    value mounts is mount-items.unwrap with nothing
+    when temperatures.total-length is greater than signal-rows or mounts.total-length is greater than signal-rows then give Result.Error holding no-vitals end when
+    value sampled is (as-i64 with (vitals-field with snapshot, "at")).unwrap-or with 0
+    variable inputs as array of Impulse-input is []
+    repeat for index from 0 to (temperatures.length with nothing)
+        value row is (temperatures.get with index).unwrap with nothing
+        value source is text-field with row, "source"
+        when source does not equal "gpu" and source does not equal "cpu" then continue repeating end when
+        value warm is when source equals "gpu" give 80.0 otherwise give 90.0 end when
+        value celsius is number-field with row, "celsius", 0.0
+        when celsius is less than warm then continue repeating end when
+        value ceiling is number-field with row, "critical", (warm plus 20.0)
+        value temperature is Convert.f64_to_text_precision with (nil.std.math::floor with (celsius plus 0.5)), 0
+        value critical is (numeric-text with (member-of with row, "critical")).unwrap-or with "null"
+        value detail is "{" plus (json-field with "celsius", temperature) plus "," plus (json-field with "critical", critical) plus "}"
+        append (vitals-input with ("vitals." plus source plus ".hot"), ((text-field with row, "label") plus " is at " plus temperature plus "°C."),
+            (0.4 plus (0.6 times (scaled with celsius, warm, ceiling))), sampled, detail) to inputs
+    end repeat
+    value memory-used is used-fraction with (vitals-field with snapshot, "memory")
+    when memory-used is at least 0.9 then
+        value detail is "{" plus (fraction-detail with memory-used) plus "}"
+        append (vitals-input with "vitals.memory.pressure", ("System memory is " plus (rounded-percent with memory-used) plus "% used."),
+            (0.4 plus (0.6 times (scaled with memory-used, 0.9, 1.0))), sampled, detail) to inputs
+    end when
+    repeat for index from 0 to (mounts.length with nothing)
+        value row is (mounts.get with index).unwrap with nothing
+        value used is used-fraction with row
+        when used is less than 0.92 then continue repeating end when
+        value mount is text-field with row, "mount"
+        when mount equals "" then continue repeating end when
+        value detail is "{" plus (json-field with "mount", (json-text with mount)) plus "," plus (fraction-detail with used) plus "}"
+        append (vitals-input with (mount-key with mount), (mount plus " is " plus (rounded-percent with used) plus "% full."),
+            (0.5 plus (0.5 times (scaled with used, 0.92, 1.0))), sampled, detail) to inputs
+    end repeat
+    give Result.Ok holding inputs
+end paragraph
+
+public impulse-vitals-signals receives snapshot as `Value` returns Result of array of Impulse-gate-signal, text begin paragraph
+    value inputs is impulse-vitals-inputs with snapshot
+    when inputs.is-error with nothing then give Result.Error holding (inputs.unwrap-error with nothing) end when
+    value sampled is (as-i64 with (vitals-field with snapshot, "at")).unwrap-or with 0
+    value bus is make-impulse-bus with impulse-queue-limit
+    repeat for each offered in (inputs.unwrap with nothing)
+        evaluate publish-impulse with bus, offered, sampled, offered.key
+    end repeat
+    variable signals as array of Impulse-gate-signal is []
+    repeat for each item in (pending-impulses with bus)
+        append (build Impulse-gate-signal with key being item.key, summary being item.summary, weight being item.weight) to signals
+    end repeat
+    give Result.Ok holding signals
+end paragraph
+
+public fresh-impulse-vitals receives raw as text, sampled as number, now-tick as number returns Result of `Value`, text begin paragraph
+    when raw equals "" or sampled is at most 0 or sampled is greater than now-tick or now-tick minus sampled is greater than fresh-milliseconds then
+        give Result.Error holding no-vitals
+    end when
+    value decoded is from-json-bounded with raw, maximum-vitals-bytes
+    when decoded.is-error with nothing then give Result.Error holding no-vitals end when
+    value snapshot is decoded.unwrap with nothing
+    value sample-at is (as-i64 with (vitals-field with snapshot, "at")).unwrap-or with 0
+    when sample-at is at most 0 then give Result.Error holding no-vitals end when
+    give decoded
+end paragraph
+
+public preview-impulse-gate receives raw as text, sampled as number, now-tick as number, budget as number returns Result of text, text begin paragraph
+    value decoded is fresh-impulse-vitals with raw, sampled, now-tick
+    when decoded.is-error with nothing then give Result.Error holding (decoded.unwrap-error with nothing) end when
+    value snapshot is decoded.unwrap with nothing
+    value sample-at is (as-i64 with (vitals-field with snapshot, "at")).unwrap-or with 0
+    value produced is impulse-vitals-signals with snapshot
+    when produced.is-error with nothing then give Result.Error holding (produced.unwrap-error with nothing) end when
+    value signals is produced.unwrap with nothing
+    variable vigilance as floating is 0.0
+    repeat for each item in signals
+        set vigilance to nil.std.math::min with 1.0, (vigilance plus ((1.0 minus vigilance) times item.weight))
+    end repeat
+    value levels as array of floating is [vigilance, 0.0, 0.0, 0.0, 0.0]
+    value verdict is evaluate-impulse-gate with levels, signals, [], sample-at, 0, budget, 0
+    variable drives as array of text is []
+    repeat for index from 0 to (the length of drive-names)
+        append ("{" plus (json-field with "id", (json-text with (drive-names at index))) plus ","
+            plus (json-field with "level", (Convert.f64_to_text_precision with (levels at index), 3)) plus ","
+            plus (json-field with "updatedAt", (sample-at becomes text)) plus "}") to drives
+    end repeat
+    value driver is when verdict.driver equals "" give "null" otherwise give (json-text with verdict.driver) end when
+    value output is "{" plus (json-field with "deliberate", (when verdict.deliberate give "true" otherwise give "false" end when)) plus ","
+        plus (json-field with "driver", driver) plus "," plus (json-field with "salience", (Convert.f64_to_text_precision with verdict.salience, 3)) plus ","
+        plus (json-field with "reason", (json-text with verdict.reason)) plus "," plus (json-field with "signalCount", ((the length of signals) becomes text)) plus ","
+        plus (json-field with "drives", ("[" plus (nil.std.text::join with (nil.std.collections::vec-from with drives), ",") plus "]")) plus "}"
+    give Result.Ok holding output
+end paragraph

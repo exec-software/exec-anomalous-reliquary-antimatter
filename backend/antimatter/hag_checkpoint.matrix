@@ -1,0 +1,130 @@
+book antimatter.hag_checkpoint
+
+read everything from nil.std.core
+read RootedDirectory from nil.std.io
+read nil.std.io
+read nil.std.text
+read nil.std.collections
+read json-text from antimatter.projects
+read hag-model-id from antimatter.hag_chat_policy
+
+public constant hag-checkpoint-relative as text is "hag/models/Qwen3-0.6B-Q8_0.gguf"
+constant window-bytes as number is 1048576
+constant checkpoint-size as number is 639447744
+constant checkpoint-digest as text is "e150ed544dfe6016930c026a93913a5e3184181ebfe6ab2223ae01dd0491784c"
+constant checkpoint-required as text is "HAG requires the pinned Qwen3-0.6B Q8_0 checkpoint."
+constant checkpoint-changed as text is "The HAG checkpoint identity did not match."
+constant recovered-checkpoint is (nil.std.text::compile-pattern with "hag/models/Qwen3-0[.]6B-Q8_0-verified-[0-9a-f]{32}[.]gguf").unwrap with nothing
+
+public Hag-checkpoint-pins begin record
+    field bytes as number
+    field sha256 as text
+end record
+
+public Hag-checkpoint-check begin record
+    field token as number
+    field profile as RootedDirectory
+    field bytes as number
+    field verified as boolean
+    field model as text
+    field device as text
+end record
+
+public hag-release-checkpoint-pins returns Hag-checkpoint-pins begin paragraph
+    give build Hag-checkpoint-pins with bytes being checkpoint-size, sha256 being checkpoint-digest
+end paragraph
+
+!!! Match the v55 JSON.stringify spelling for control characters while
+!!! leaving ordinary quotes, literal backslashes and UTF-8 to NILData.
+yaml-quoted-path receives path as text returns text begin paragraph
+    value encoded is json-text with path
+    value width is the length of encoded
+    value slash is nil.std.text::from-byte with 92
+    variable pieces as array of text is []
+    variable start as number is 0
+    variable cursor as number is 0
+    repeat while cursor is less than width
+        when (nil.std.text::byte_at with encoded, cursor) does not equal 92 then
+            set cursor to cursor plus 1
+            continue repeating
+        end when
+        value escape is nil.std.text::substring with encoded, (cursor plus 1), 5
+        value short-escape is consider escape
+            when "u0008" give "b"
+            when "u0009" give "t"
+            when "u000a" give "n"
+            when "u000c" give "f"
+            when "u000d" give "r"
+            otherwise give ""
+        end consider
+        when short-escape equals "" then
+            set cursor to cursor plus 2
+            continue repeating
+        end when
+        append (nil.std.text::substring with encoded, start, (cursor minus start)) to pieces
+        append (slash plus short-escape) to pieces
+        set cursor to cursor plus 6
+        set start to cursor
+    end repeat
+    append (nil.std.text::substring with encoded, start, (width minus start)) to pieces
+    give nil.std.text::join with (nil.std.collections::vec-from with pieces), ""
+end paragraph
+
+public hag-preview-config receives model as text, device as text returns text begin paragraph
+    value lines as array of text is ["memory_budget_bytes: 6442450944", "runtime_headroom_bytes: 134217728", "models:",
+        "  - id: " plus hag-model-id, "    path: " plus (yaml-quoted-path with model), "    execution_backend: hag", "    hag:",
+        "      device: " plus (yaml-quoted-path with device), "      context_capacity: 16384", "      memory_budget_bytes: 4831838208",
+        "    weight_mode: streaming", "    fit_policy: exact", "    allow_unsafe_storage: false", "    pinned_cache_bytes: 0",
+        "    demand_cache_bytes: 0", "    prefetch_bytes: 0", "    prefetch_queue_depth: 0", "    prefetch_workers: 0",
+        "    near_miss_prefetch: false"]
+    give (nil.std.text::join with (nil.std.collections::vec-from with lines), newline) plus newline
+end paragraph
+
+public valid-hag-checkpoint-path receives relative as text returns boolean begin paragraph
+    give relative equals hag-checkpoint-relative or
+        ((nil.std.text::full-match with recovered-checkpoint, relative).unwrap-or with Option.None).is-some with nothing
+end paragraph
+
+public begin-hag-checkpoint-check receives profile as RootedDirectory, device as text, pins as Hag-checkpoint-pins
+    returns Result of Hag-checkpoint-check, text begin paragraph
+    give begin-hag-checkpoint-at with profile, device, pins, hag-checkpoint-relative
+end paragraph
+
+public begin-hag-checkpoint-at receives profile as RootedDirectory, device as text, pins as Hag-checkpoint-pins,
+    relative as text returns Result of Hag-checkpoint-check, text begin paragraph
+    when not (valid-hag-checkpoint-path with relative) or not ((nil.std.io::is-private-directory with profile.path).unwrap-or with no)
+        or not (nil.std.text::starts-with with device, "/") then give Result.Error holding checkpoint-required end when
+    value opened is nil.std.io::open-rooted-file-check with profile.path, profile.identity, relative, pins.bytes, pins.sha256
+    when opened.is-error with nothing then give Result.Error holding checkpoint-required end when
+    give Result.Ok holding (build Hag-checkpoint-check with token being (opened.unwrap with nothing), profile being profile, bytes being pins.bytes,
+        verified being no, model being (profile.path plus "/" plus relative), device being device)
+end paragraph
+
+public cancel-hag-checkpoint-check receives check as Hag-checkpoint-check returns nothing begin paragraph
+    when check.token equals 0 then give nothing end when
+    evaluate nil.std.io::close-rooted-file-stage with check.token, no
+    set check.token to 0
+    set check.verified to no
+end paragraph
+
+public hag-checkpoint-current receives check as Hag-checkpoint-check returns boolean begin paragraph
+    give check.token does not equal 0 and check.verified and ((nil.std.io::check-rooted-file-witness with check.token).unwrap-or with no)
+end paragraph
+
+!!! Each call hashes at most 1 MiB. A completed check retains its descriptor
+!!! until its Settings caller closes it or transfers it to a qualified owner.
+public advance-hag-checkpoint-witness receives check as Hag-checkpoint-check returns Option of Result of text, text begin paragraph
+    when check.token equals 0 then give Option.Some holding (Result.Error holding checkpoint-changed) end when
+    value progress is nil.std.io::verify-rooted-file-stage with check.token, window-bytes
+    when progress.is-error with nothing then
+        evaluate cancel-hag-checkpoint-check with check
+        give Option.Some holding (Result.Error holding checkpoint-changed)
+    end when
+    when (progress.unwrap with nothing) is less than check.bytes then give Option.None end when
+    set check.verified to yes
+    when not (hag-checkpoint-current with check) then
+        evaluate cancel-hag-checkpoint-check with check
+        give Option.Some holding (Result.Error holding checkpoint-changed)
+    end when
+    give Option.Some holding (Result.Ok holding (hag-preview-config with check.model, check.device))
+end paragraph

@@ -1,0 +1,495 @@
+book antimatter.memory_store
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.io.checksum
+read nil.std.io.file
+read nil.std.text
+read member-of, shape-of from antimatter.preferences
+read ui-length, ui-trim from antimatter.desktop_preferences
+read json-field, json-text from antimatter.projects
+read read-bounded-state, store-state from antimatter.state
+
+constant settings-file as text is "memory.json"
+constant maximum-note-bytes as number is 65536
+constant maximum-notes as number is 100
+constant initial-settings as text is begin text
+    {"version":1,"revision":0,"enabled":true,"instructions":true}
+end text
+
+constant assignment-pattern as text is begin text
+    (^|[^a-z0-9_])(api[_-]?key|secret|passwd|password|token)\s*[:=]\s*["'][^"'\s]{8,}["']
+end text
+constant url-pattern as text is begin text
+    (^|[^a-z0-9_])[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s:@]+@
+end text
+constant token-pattern as text is begin text
+    (^|[^a-z0-9_])(akia[0-9a-z]{16}|gh[pousr]_[a-z0-9]{20,}|xox[abprs]-[a-z0-9-]{10,}|sk-[a-z0-9_-]{20,}|eyj[a-z0-9_-]{10,}\.[a-z0-9_-]{10,}\.[a-z0-9_-]{10,})([^a-z0-9_]|$)|-----begin (rsa |ec |openssh |pgp )?private key-----
+end text
+constant whitespace-pattern as text is begin text
+    \s+
+end text
+
+public Memory-note begin record
+    field id as text
+    field scope as text
+    field name as text
+    field description as text
+    field content as text
+    field updated-at as number
+end record
+
+public Note-list means array of Memory-note
+
+public Memory-location begin record
+    field root as text
+    field directory as text
+    field notes as number
+    field updated-at as number
+end record
+
+public Location-list means array of Memory-location
+
+public Memory-preferences begin record
+    field enabled as boolean
+    field instructions as boolean
+    field revision as number
+end record
+
+memory-text receives document as `Value`, field-name as text returns text begin paragraph
+    give (text-value with (member-of with document, field-name)).unwrap-or with ""
+end paragraph
+
+public memory-flag receives enabled as boolean returns text begin paragraph
+    give when enabled give "true" otherwise give "false" end when
+end paragraph
+
+public memory-settings-json receives settings as Memory-preferences returns text begin paragraph
+    give "{" plus (json-field with "enabled", (memory-flag with settings.enabled)) plus "," plus
+        (json-field with "instructions", (memory-flag with settings.instructions)) plus "}"
+end paragraph
+
+public read-memory-settings receives state-root as text returns Result of Memory-preferences, text begin paragraph
+    value stored is read-bounded-state with state-root, settings-file, initial-settings, 8192
+    when stored.is-error with nothing then give nil.std.core::Result.Error holding (stored.unwrap-error with nothing) end when
+    value parsed is from-json with (stored.unwrap with nothing)
+    when parsed.is-error with nothing then give nil.std.core::Result.Error holding "Saved Memory settings are unreadable." end when
+    value document is parsed.unwrap with nothing
+    value schema is (as-i64 with (member-of with document, "version")).unwrap-or with 0
+    value revision is (as-i64 with (member-of with document, "revision")).unwrap-or with -1
+    value enabled is bool-value with (member-of with document, "enabled")
+    value instructions is bool-value with (member-of with document, "instructions")
+    when schema does not equal 1 or revision is less than 0 or revision is greater than 9007199254740990
+        or enabled.is-error with nothing or instructions.is-error with nothing then
+        give nil.std.core::Result.Error holding "Saved Memory settings have an invalid format."
+    end when
+    give nil.std.core::Result.Ok holding (build Memory-preferences with enabled being (enabled.unwrap with nothing),
+        instructions being (instructions.unwrap with nothing), revision being revision)
+end paragraph
+
+public save-memory-settings receives state-root as text, patch as `Value` returns Result of text, text begin paragraph
+    when (shape-of with patch) does not equal "object" then give nil.std.core::Result.Error holding "Expected Memory settings." end when
+    value stored is read-memory-settings with state-root
+    when stored.is-error with nothing then give nil.std.core::Result.Error holding (stored.unwrap-error with nothing) end when
+    value settings is stored.unwrap with nothing
+    repeat for each field-name in ["enabled", "instructions"]
+        when not ((object-has with patch, field-name).unwrap-or with no) then continue repeating end when
+        value changed is bool-value with (member-of with patch, field-name)
+        when changed.is-error with nothing then give nil.std.core::Result.Error holding "Choose on or off for Memory settings." end when
+        when field-name equals "enabled" then
+            set settings.enabled to changed.unwrap with nothing
+        otherwise
+            set settings.instructions to changed.unwrap with nothing
+        end when
+    end repeat
+    when settings.revision is at least 9007199254740990 then give nil.std.core::Result.Error holding "The Memory settings revision limit is reached." end when
+    value response is memory-settings-json with settings
+    value source is "{" plus (json-field with "version", "1") plus "," plus
+        (json-field with "revision", ((settings.revision plus 1) becomes text)) plus "," plus
+        (nil.std.text::substring with response, 1, ((the length of response) minus 1))
+    value written is store-state with state-root, settings-file, source
+    when written.is-error with nothing then give nil.std.core::Result.Error holding (written.unwrap-error with nothing) end when
+    give nil.std.core::Result.Ok holding response
+end paragraph
+
+private-child receives parent as text, name as text, create as boolean returns Result of text, text begin paragraph
+    value inspected is nil.std.io::inspect_rooted_directory with parent
+    when inspected.is-error with nothing then give nil.std.core::Result.Error holding "The Memory profile directory is unavailable." end when
+    value root is inspected.unwrap with nothing
+    value path is root.path plus "/" plus name
+    value found is nil.std.io::probe_verified_rooted_path with root.path, root.identity, name
+    when found.is-error with nothing then give nil.std.core::Result.Error holding "Memory requires private profile directories." end when
+    when (found.unwrap with nothing) equals "missing" then
+        when not create then give nil.std.core::Result.Ok holding "" end when
+        value made is nil.std.io::create_private_directory with path
+        when made.is-error with nothing then give nil.std.core::Result.Error holding (made.unwrap-error with nothing) end when
+        value synced is nil.std.io::sync_directory with root.path
+        when synced.is-error with nothing then give nil.std.core::Result.Error holding (synced.unwrap-error with nothing) end when
+    end when
+    when not ((nil.std.io::is_private_directory with path).unwrap-or with no) then
+        give nil.std.core::Result.Error holding "Memory requires private profile directories."
+    end when
+    give nil.std.core::Result.Ok holding path
+end paragraph
+
+memory-readable-root receives workspace as text returns text begin paragraph
+    variable name as text is ""
+    repeat for position from 0 to (the length of workspace)
+        value octet is nil.std.text::byte_at with workspace, position
+        value ascii-letter is (octet is at least 65 and octet is at most 90) or (octet is at least 97 and octet is at most 122)
+        value digit is octet is at least 48 and octet is at most 57
+        set name to name plus (when ascii-letter or digit give (nil.std.text::from_byte with octet) otherwise give "-" end when)
+    end repeat
+    give name
+end paragraph
+
+project-marker receives directory as text returns Result of text, text begin paragraph
+    value loaded is read-bounded-state with directory, "project.json", "", 16384
+    when loaded.is-error with nothing then give loaded end when
+    when (loaded.unwrap with nothing) equals "" then give nil.std.core::Result.Ok holding "" end when
+    value parsed is from-json with (loaded.unwrap with nothing)
+    when parsed.is-error with nothing then give nil.std.core::Result.Error holding "Invalid Memory project marker." end when
+    value root is memory-text with (parsed.unwrap with nothing), "root"
+    when not (nil.std.text::starts_with with root, "/") then give nil.std.core::Result.Error holding "Invalid Memory project marker." end when
+    give nil.std.core::Result.Ok holding root
+end paragraph
+
+public locate-memory-project receives state-root as text, workspace as text, create as boolean returns Result of text, text begin paragraph
+    when workspace equals "" then give nil.std.core::Result.Error holding "Confirm a chat folder before accessing project notes." end when
+    value readable is memory-readable-root with workspace
+    value digest is nil.std.io::sha256_hex with (nil.std.text::to_bytes with workspace)
+    when digest.is-error with nothing then give digest end when
+    value short-hash is nil.std.text::substring with (digest.unwrap with nothing), 0, 8
+    value short-name is nil.std.text::prefix_utf16 with readable, 150
+    value hashed is short-name plus "-" plus short-hash
+    value names is when (the length of readable) is at most 160 give [readable, hashed] otherwise give [hashed] end when
+    value parent-result is private-child with state-root, "projects", create
+    when parent-result.is-error with nothing then give parent-result end when
+    value parents is parent-result.unwrap with nothing
+    when parents equals "" then give nil.std.core::Result.Ok holding (state-root plus "/projects/" plus (names at 0) plus "/memory") end when
+    repeat for each name in names
+        value located is private-child with parents, name, create
+        when located.is-error with nothing then continue repeating end when
+        value container is located.unwrap with nothing
+        when container equals "" then give nil.std.core::Result.Ok holding (parents plus "/" plus name plus "/memory") end when
+        value marker is project-marker with container
+        when marker.is-error with nothing then continue repeating end when
+        value recorded is marker.unwrap with nothing
+        when recorded does not equal "" and recorded does not equal workspace then continue repeating end when
+        when recorded equals "" and create then
+            value encoded is "{" plus (json-field with "version", "1") plus "," plus (json-field with "root", (json-text with workspace)) plus "}"
+            value written is store-state with container, "project.json", encoded
+            when written.is-error with nothing then give nil.std.core::Result.Error holding (written.unwrap-error with nothing) end when
+        end when
+        value memory is private-child with container, "memory", create
+        when memory.is-error with nothing then give memory end when
+        give nil.std.core::Result.Ok holding (container plus "/memory")
+    end repeat
+    give nil.std.core::Result.Error holding "The selected project has an invalid Memory directory."
+end paragraph
+
+public locate-user-memory receives state-root as text, create as boolean returns Result of text, text begin paragraph
+    value found is private-child with state-root, "memory", create
+    when found.is-error with nothing then give found end when
+    give nil.std.core::Result.Ok holding (state-root plus "/memory")
+end paragraph
+
+suffix-is-note receives filename as text returns boolean begin paragraph
+    give (nil.std.text::ends_with with filename, ".md") and (nil.std.text::to_lower with filename) does not equal "memory.md"
+end paragraph
+
+valid-note-id receives id as text returns boolean begin paragraph
+    when (nil.std.text::contains with id, "..") or (nil.std.text::to_lower with id) equals "memory" then give no end when
+    value pattern is (nil.std.text::compile_pattern with "[A-Za-z0-9_][A-Za-z0-9 ._-]{0,119}").unwrap with nothing
+    value matched is nil.std.text::full_match with pattern, id
+    give matched.is-ok with nothing and (matched.unwrap with nothing).is-some with nothing
+end paragraph
+
+one-line receives content as text returns text begin paragraph
+    value pattern is (nil.std.text::compile_pattern with whitespace-pattern).unwrap with nothing
+    value replaced is nil.std.text::replace_matches with pattern, content, " "
+    give ui-trim with (replaced.unwrap-or with content)
+end paragraph
+
+public secret-like receives input as text returns boolean begin paragraph
+    value normalized is nil.std.text::to_lower with input
+    repeat for each source in [token-pattern, assignment-pattern, url-pattern]
+        value pattern is nil.std.text::compile_pattern with source
+        when pattern.is-error with nothing then give yes end when
+        value hit is nil.std.text::first_match with (pattern.unwrap with nothing), normalized
+        when hit.is-error with nothing or (hit.unwrap with nothing).is-some with nothing then give yes end when
+    end repeat
+    give no
+end paragraph
+
+public note-may-enter-context receives item as Memory-note returns boolean begin paragraph
+    give not (secret-like with (item.name plus newline plus item.description plus newline plus item.content))
+end paragraph
+
+normalized-lines receives source as text returns text begin paragraph
+    value changed is nil.std.text::replace with source, ((nil.std.text::from_byte with 13) plus newline), newline
+    give ui-trim with changed
+end paragraph
+
+summarize receives content as text returns text begin paragraph
+    value ending is nil.std.text::index_of with content, newline
+    value line is when ending is less than 0 give content otherwise give (nil.std.text::substring with content, 0, ending) end when
+    value trim-prefix is (nil.std.text::compile_pattern with "^[#>* -]+").unwrap with nothing
+    value cleaned is (nil.std.text::replace_matches with trim-prefix, line, "").unwrap-or with line
+    value length-in-bytes is the length of cleaned
+    repeat for position from 0 to length-in-bytes
+        value octet is nil.std.text::byte_at with cleaned, position
+        when octet does not equal 46 and octet does not equal 33 and octet does not equal 63 then continue repeating end when
+        value after is position plus 1
+        value next is nil.std.text::byte_at with cleaned, after
+        when after equals length-in-bytes or next equals 32 or next equals 9 then
+            give nil.std.text::prefix_utf16 with (one-line with (nil.std.text::substring with cleaned, 0, after)), 200
+        end when
+    end repeat
+    give nil.std.text::prefix_utf16 with (one-line with cleaned), 200
+end paragraph
+
+frontmatter-field receives header as text, name as text returns text begin paragraph
+    value prefix is name plus ":"
+    variable start as number is 0
+    value width is the length of header
+    repeat while start is less than width
+        value found is nil.std.text::index_of_from with header, newline, start
+        value ending is when found is less than 0 give width otherwise give found end when
+        value line is nil.std.text::substring with header, start, (ending minus start)
+        set start to ending plus 1
+        when not (nil.std.text::starts_with with line, prefix) then continue repeating end when
+        value token is ui-trim with (nil.std.text::substring with line, (the length of prefix), ((the length of line) minus (the length of prefix)))
+        when nil.std.text::starts_with with token, quote then
+            value opened is from-json with token
+            when opened.is-error with nothing then give "" end when
+            give (text-value with (opened.unwrap with nothing)).unwrap-or with ""
+        end when
+        when (the length of token) is at least 2 and (nil.std.text::starts_with with token, "'") and (nil.std.text::ends_with with token, "'") then
+            give nil.std.text::replace with (nil.std.text::substring with token, 1, ((the length of token) minus 2)), "''", "'"
+        end when
+        give token
+    end repeat
+    give ""
+end paragraph
+
+read-note-markdown receives id as text, scope as text, raw as text, updated as number returns Memory-note begin paragraph
+    variable body is normalized-lines with raw
+    variable header as text is ""
+    value marker is "---" plus newline
+    when nil.std.text::starts_with with body, "﻿" then
+        set body to nil.std.text::substring with body, 3, ((the length of body) minus 3)
+    end when
+    when nil.std.text::starts_with with body, marker then
+        value closing is nil.std.text::index_of_from with body, (newline plus marker), 3
+        when closing is at least 3 then
+            set header to nil.std.text::substring with body, 4, (closing minus 4)
+            set body to ui-trim with (nil.std.text::substring with body, (closing plus 5), ((the length of body) minus closing minus 5))
+        end when
+    end when
+    value stored-name is one-line with (frontmatter-field with header, "name")
+    value label is when stored-name equals "" give (nil.std.text::replace with (nil.std.text::replace with id, "-", " "), "_", " ") otherwise give stored-name end when
+    value stored-description is one-line with (frontmatter-field with header, "description")
+    value description is when stored-description equals "" give (summarize with body) otherwise give stored-description end when
+    give build Memory-note with id being id, scope being scope, name being (nil.std.text::prefix_utf16 with label, 80),
+        description being (nil.std.text::prefix_utf16 with description, 200), content being body, updated-at being updated
+end paragraph
+
+public read-memory-notes receives directory as text, scope as text returns Result of Note-list, text begin paragraph
+    variable notes as Note-list is []
+    when directory equals "" then give nil.std.core::Result.Ok holding notes end when
+    value trusted is nil.std.io::is_private_directory with directory
+    when trusted.is-error with nothing then give nil.std.core::Result.Ok holding notes end when
+    when not (trusted.unwrap with nothing) then
+        give nil.std.core::Result.Error holding "Memory requires a private note directory."
+    end when
+    value inspected is nil.std.io::inspect_rooted_directory with directory
+    when inspected.is-error with nothing then give nil.std.core::Result.Error holding "Memory notes are unavailable." end when
+    value root is inspected.unwrap with nothing
+    value listed is nil.std.io::list_verified_rooted_directory with root.path, root.identity, "", 512
+    when listed.is-error with nothing then give nil.std.core::Result.Error holding "Could not list Memory notes." end when
+    repeat for each entry in (listed.unwrap with nothing)
+        when entry.kind does not equal "file" or entry.size is greater than maximum-note-bytes or not (suffix-is-note with entry.name) then continue repeating end when
+        value id is nil.std.text::substring with entry.name, 0, ((the length of entry.name) minus 3)
+        when not (valid-note-id with id) then continue repeating end when
+        when (the length of notes) is at least maximum-notes then give nil.std.core::Result.Error holding "This Memory folder has more than 100 notes." end when
+        value found is nil.std.io::read_verified_rooted_snapshot with root.path, root.identity, entry.name, maximum-note-bytes
+        when found.is-error with nothing then continue repeating end when
+        value document is found.unwrap with nothing
+        value decoded is nil.std.text::from_bytes with document.content
+        when (string-value with decoded).is-error with nothing then continue repeating end when
+        value item is read-note-markdown with id, scope, decoded, document.modified-ms
+        append item to notes
+    end repeat
+    repeat for offset from 1 to (the length of notes)
+        value moved is notes at offset
+        variable cursor is offset
+        repeat while cursor is greater than 0
+            value prior is notes at (cursor minus 1)
+            when prior.updated-at is greater than moved.updated-at or
+                (prior.updated-at equals moved.updated-at and prior.name is at most moved.name) then stop repeating end when
+            set notes at cursor to prior
+            set cursor to cursor minus 1
+        end repeat
+        set notes at cursor to moved
+    end repeat
+    give nil.std.core::Result.Ok holding notes
+end paragraph
+
+public known-memory-projects receives state-root as text returns Result of Location-list, text begin paragraph
+    variable projects as Location-list is []
+    value located is private-child with state-root, "projects", no
+    when located.is-error with nothing then give nil.std.core::Result.Error holding (located.unwrap-error with nothing) end when
+    value directory is located.unwrap with nothing
+    when directory equals "" then give nil.std.core::Result.Ok holding projects end when
+    value root is nil.std.io::inspect_rooted_directory with directory
+    when root.is-error with nothing then give nil.std.core::Result.Error holding "Memory projects are unavailable." end when
+    value projects-root is root.unwrap with nothing
+    value listed is nil.std.io::list_verified_rooted_directory with projects-root.path, projects-root.identity, "", 256
+    when listed.is-error with nothing then give nil.std.core::Result.Error holding "Could not list Memory projects." end when
+    repeat for each entry in (listed.unwrap with nothing)
+        when entry.kind does not equal "directory" then continue repeating end when
+        value project-directory is directory plus "/" plus entry.name
+        when not ((nil.std.io::is_private_directory with project-directory).unwrap-or with no) then continue repeating end when
+        value marker is project-marker with project-directory
+        when marker.is-error with nothing then continue repeating end when
+        value workspace is marker.unwrap with nothing
+        when workspace equals "" then continue repeating end when
+        value memory is private-child with project-directory, "memory", no
+        when memory.is-error with nothing or (memory.unwrap with nothing) equals "" then continue repeating end when
+        value memory-path is memory.unwrap with nothing
+        value notes is nil.std.io::list_rooted_directory with memory-path, "", 512
+        when notes.is-error with nothing then continue repeating end when
+        variable count as number is 0
+        variable latest as number is 0
+        repeat for each item in (notes.unwrap with nothing)
+            when item.kind does not equal "file" or item.size is greater than maximum-note-bytes or not (suffix-is-note with item.name) then continue repeating end when
+            value id is nil.std.text::substring with item.name, 0, ((the length of item.name) minus 3)
+            when not (valid-note-id with id) then continue repeating end when
+            set count to count plus 1
+            when item.modified-ms is greater than latest then set latest to item.modified-ms end when
+        end repeat
+        when count is greater than 0 then
+            append (build Memory-location with root being workspace, directory being memory-path, notes being count, updated-at being latest) to projects
+        end when
+    end repeat
+    repeat for offset from 1 to (the length of projects)
+        value moved is projects at offset
+        variable cursor is offset
+        repeat while cursor is greater than 0
+            value prior is projects at (cursor minus 1)
+            when prior.updated-at is greater than moved.updated-at or
+                (prior.updated-at equals moved.updated-at and prior.root is at most moved.root) then stop repeating end when
+            set projects at cursor to prior
+            set cursor to cursor minus 1
+        end repeat
+        set projects at cursor to moved
+    end repeat
+    give nil.std.core::Result.Ok holding projects
+end paragraph
+
+public memory-note-json receives item as Memory-note returns text begin paragraph
+    give "{" plus (json-field with "id", (json-text with item.id))
+        plus "," plus (json-field with "scope", (json-text with item.scope))
+        plus "," plus (json-field with "name", (json-text with item.name))
+        plus "," plus (json-field with "description", (json-text with item.description))
+        plus "," plus (json-field with "content", (json-text with item.content))
+        plus "," plus (json-field with "updatedAt", (item.updated-at becomes text)) plus "}"
+end paragraph
+
+slug-for receives title as text returns Result of text, text begin paragraph
+    value lower is nil.std.text::to_lower with title
+    variable stem as text is ""
+    variable joining as boolean is no
+    repeat for position from 0 to (the length of lower)
+        value octet is nil.std.text::byte_at with lower, position
+        when (octet is at least 97 and octet is at most 122) or (octet is at least 48 and octet is at most 57) then
+            when joining and stem does not equal "" then set stem to stem plus "-" end when
+            set stem to stem plus (nil.std.text::from_byte with octet)
+            set joining to no
+        otherwise
+            set joining to yes
+        end when
+    end repeat
+    when stem does not equal "" and stem does not equal "memory" then
+        value prefix is nil.std.text::prefix_utf16 with stem, 64
+        when nil.std.text::ends_with with prefix, "-" then give nil.std.core::Result.Ok holding (nil.std.text::substring with prefix, 0, 63) end when
+        give nil.std.core::Result.Ok holding prefix
+    end when
+    value digest is nil.std.io::sha256_hex with (nil.std.text::to_bytes with title)
+    when digest.is-error with nothing then give digest end when
+    give nil.std.core::Result.Ok holding ("note-" plus (nil.std.text::substring with (digest.unwrap with nothing), 0, 8))
+end paragraph
+
+find-unused-note receives root as text, identity as text, base as text returns Result of text, text begin paragraph
+    repeat for index from 1 to 513
+        value id is when index equals 1 give base otherwise give (base plus "-" plus (index becomes text)) end when
+        value stored is nil.std.io::probe_verified_rooted_path with root, identity, (id plus ".md")
+        when stored.is-ok with nothing and (stored.unwrap with nothing) equals "missing" then give nil.std.core::Result.Ok holding id end when
+    end repeat
+    give nil.std.core::Result.Error holding "Could not choose a new Memory note name."
+end paragraph
+
+public save-memory-note receives directory as text, scope as text, input as `Value` returns Result of text, text begin paragraph
+    value name is nil.std.text::prefix_utf16 with (one-line with (memory-text with input, "name")), 80
+    value raw-description is nil.std.text::prefix_utf16 with (one-line with (memory-text with input, "description")), 200
+    value content is normalized-lines with (memory-text with input, "content")
+    when name equals "" or content equals "" then give nil.std.core::Result.Error holding "Enter a name and text for the note." end when
+    when (ui-length with content) is greater than 16000 then give nil.std.core::Result.Error holding "A Memory note holds up to 16,000 UTF-16 units." end when
+    when secret-like with (name plus newline plus raw-description plus newline plus content) then
+        give nil.std.core::Result.Error holding "This note looks like it contains a credential. Describe where it is stored."
+    end when
+    value description is when raw-description equals "" give (summarize with content) otherwise give raw-description end when
+    value opened is nil.std.io::inspect_rooted_directory with directory
+    when opened.is-error with nothing then give nil.std.core::Result.Error holding "The Memory note directory is unavailable." end when
+    value root is opened.unwrap with nothing
+    value supplied is memory-text with input, "id"
+    variable id as text is supplied
+    when supplied does not equal "" and not (valid-note-id with supplied) then give nil.std.core::Result.Error holding "Invalid Memory note identity." end when
+    when supplied equals "" then
+        value listed is read-memory-notes with directory, scope
+        when listed.is-error with nothing then give nil.std.core::Result.Error holding (listed.unwrap-error with nothing) end when
+        when (the length of (listed.unwrap with nothing)) is at least maximum-notes then give nil.std.core::Result.Error holding "This Memory folder already has 100 notes." end when
+        value generated is slug-for with name
+        when generated.is-error with nothing then give generated end when
+        value chosen is find-unused-note with root.path, root.identity, (generated.unwrap with nothing)
+        when chosen.is-error with nothing then give chosen end when
+        set id to chosen.unwrap with nothing
+    end when
+    value filename is id plus ".md"
+    value source is "---" plus newline plus "name: " plus (json-text with name) plus newline plus "description: " plus (json-text with description)
+        plus newline plus "---" plus newline plus newline plus content plus newline
+    value bytes is nil.std.text::to_bytes with source
+    when supplied equals "" then
+        value written is nil.std.io::create_verified_rooted_file with root.path, root.identity, filename, bytes, no
+        when written.is-error with nothing then give nil.std.core::Result.Error holding (written.unwrap-error with nothing) end when
+    otherwise
+        value previous is nil.std.io::read_verified_rooted_snapshot with root.path, root.identity, filename, maximum-note-bytes
+        when previous.is-error with nothing then give nil.std.core::Result.Error holding "This note changed or was removed. Refresh Memory before saving." end when
+        value revision is (previous.unwrap with nothing).sha256
+        value written is nil.std.io::replace_verified_rooted_snapshot with root.path, root.identity, filename, revision, bytes, maximum-note-bytes
+        when written.is-error with nothing then give nil.std.core::Result.Error holding (written.unwrap-error with nothing) end when
+    end when
+    value saved is nil.std.io::read_verified_rooted_snapshot with root.path, root.identity, filename, maximum-note-bytes
+    when saved.is-error with nothing then give nil.std.core::Result.Error holding "The saved note could not be read." end when
+    value result is build Memory-note with id being id, scope being scope, name being name, description being description, content being content,
+        updated-at being (saved.unwrap with nothing).modified-ms
+    give nil.std.core::Result.Ok holding (memory-note-json with result)
+end paragraph
+
+public remove-memory-note receives directory as text, id as text returns Result of text, text begin paragraph
+    when not (valid-note-id with id) then give nil.std.core::Result.Error holding "Invalid Memory note identity." end when
+    value trusted is nil.std.io::is_private_directory with directory
+    when trusted.is-error with nothing then give nil.std.core::Result.Ok holding "false" end when
+    when not (trusted.unwrap with nothing) then give nil.std.core::Result.Error holding "Memory requires a private note directory." end when
+    value opened is nil.std.io::inspect_rooted_directory with directory
+    when opened.is-error with nothing then give nil.std.core::Result.Error holding "The Memory note directory is unavailable." end when
+    value root is opened.unwrap with nothing
+    value filename is id plus ".md"
+    value found is nil.std.io::probe_verified_rooted_path with root.path, root.identity, filename
+    when found.is-error with nothing then give nil.std.core::Result.Error holding (found.unwrap-error with nothing) end when
+    when (found.unwrap with nothing) does not equal "file" then give nil.std.core::Result.Ok holding "false" end when
+    value removed is nil.std.io::remove_verified_rooted_entry with root.path, root.identity, filename
+    when removed.is-error with nothing then give nil.std.core::Result.Error holding (removed.unwrap-error with nothing) end when
+    give nil.std.core::Result.Ok holding (memory-flag with (removed.unwrap with nothing))
+end paragraph

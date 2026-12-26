@@ -1,0 +1,579 @@
+book antimatter.project_jobs
+
+read everything from nil.std.core
+read nil.std.datetime
+read nil.std.io.path
+read nil.std.process.process
+read ProcessOutput, ProcessResult from nil.std.process
+read nil.std.text
+read random-hex from nil.std.security
+read everything from antimatter.projects
+read restore-project-sdk, save-project-sdk from antimatter.project_sdk
+read Confirmed-root, inspect-workspace-folder, relative-to-root, workspace-admit-expected from antimatter.workspace
+read require-editor-root from antimatter.thread_workspace
+
+constant in-progress as text is begin text
+    {"done":false}
+end text
+constant process-slots as number is 4
+constant receipt-slots as number is 16
+constant completion-lifetime-ms as number is 60000
+constant run-deadline-ms as number is 3600000
+constant run-capture-limit as number is 4194304
+constant terminal-write-limit as number is 8192
+
+public Terminal-size begin record
+    field columns as number
+    field rows as number
+end record
+
+public valid-terminal-size receives columns as number, rows as number returns boolean begin paragraph
+    give columns is at least 2 and columns is at most 4096 and rows is at least 2 and rows is at most 4096
+end paragraph
+
+Project-job begin record
+    field receipt as text
+    field handle as number
+    field mode as text
+    field workspace as Confirmed-root
+    field thread as text
+    field manifest as text
+    field source as text
+    field interactive as boolean
+    field native as boolean
+    field pending as boolean
+    field finished-at as number
+    field outcome as Result of text, text
+    field compiler-output-digest as text
+    field final-stdout-offset as number
+    field final-stderr-offset as number
+end record
+
+public Project-jobs begin record
+    field tools as Project-tools
+    field chosen-sdk as Option of Confirmed-root
+    field sdk-preference-error as text
+    field initializer as text
+    field file-driver as text
+    field bundled-interpreter as text
+    field entries as array of Project-job
+end record
+
+public make-project-jobs receives sdk as text, bundled-builder as text, configured-initializer as text,
+    bundled-interpreter as text, state-root as text returns Project-jobs begin paragraph
+    value saved is restore-project-sdk with state-root
+    value chosen as Option of Confirmed-root is when saved.is-error with nothing give Option.None otherwise give (saved.unwrap with nothing).selection end when
+    value tools is when chosen.is-none with nothing give (discover-project-tools with sdk)
+        otherwise give ((discover-verified-project-tools with (chosen.unwrap with nothing)).unwrap-or with (discover-project-tools with "")) end when
+    value initializer is when configured-initializer does not equal "" give configured-initializer otherwise give bundled-builder end when
+    give build Project-jobs with tools being tools, chosen-sdk being chosen, sdk-preference-error being (when saved.is-error with nothing give (saved.unwrap-error with nothing) otherwise give "" end when),
+        initializer being initializer, file-driver being bundled-builder, bundled-interpreter being bundled-interpreter, entries being []
+end paragraph
+
+public current-project-tools receives jobs as Project-jobs returns Result of Project-tools, text begin paragraph
+    when jobs.sdk-preference-error does not equal "" then give Result.Error holding jobs.sdk-preference-error end when
+    when jobs.chosen-sdk.is-none with nothing then give Result.Ok holding jobs.tools end when
+    give discover-verified-project-tools with (jobs.chosen-sdk.unwrap with nothing)
+end paragraph
+
+public choose-project-sdk receives jobs as Project-jobs, state-root as text, selected as Confirmed-root returns Result of boolean, text begin paragraph
+    value saved is save-project-sdk with state-root, selected
+    when saved.is-error with nothing then give Result.Error holding (saved.unwrap-error with nothing) end when
+    set jobs.chosen-sdk to Option.Some holding selected
+    set jobs.sdk-preference-error to ""
+    set jobs.tools to saved.unwrap with nothing
+    give Result.Ok holding yes
+end paragraph
+
+public file-tool-driver receives jobs as Project-jobs, tools as Project-tools returns text begin paragraph
+    give when jobs.file-driver does not equal "" give jobs.file-driver otherwise give tools.builder end when
+end paragraph
+
+initializer-for receives jobs as Project-jobs, tools as Project-tools returns text begin paragraph
+    give when jobs.initializer does not equal "" give jobs.initializer otherwise give tools.builder end when
+end paragraph
+
+file-interpreter receives jobs as Project-jobs, tools as Project-tools returns text begin paragraph
+    when jobs.chosen-sdk.is-some with nothing then give tools.interpreter end when
+    give when jobs.bundled-interpreter does not equal "" give jobs.bundled-interpreter otherwise give tools.interpreter end when
+end paragraph
+
+public project-job-status receives jobs as Project-jobs, can-select-sdk as boolean returns text begin paragraph
+    value inspected is current-project-tools with jobs
+    value configured is when jobs.chosen-sdk.is-some with nothing give (jobs.chosen-sdk.unwrap with nothing).root otherwise give "" end when
+    value tools is inspected.unwrap-or with (discover-project-tools with "")
+    when configured does not equal "" and inspected.is-error with nothing then set tools.configured-path to configured end when
+    value has-driver is (file-tool-driver with jobs, tools) does not equal ""
+    value can-run-artifact is inspected.is-ok with nothing and has-driver and (file-interpreter with jobs, tools) does not equal ""
+    value problem is when inspected.is-error with nothing give (inspected.unwrap-error with nothing) otherwise give "" end when
+    give project-status with tools, ((initializer-for with jobs, tools) does not equal ""), has-driver, can-run-artifact, can-select-sdk, problem
+end paragraph
+
+finished-response receives payload as text returns text begin paragraph
+    give "{" plus quote plus "done" plus quote plus ":true," plus quote plus "result" plus quote plus ":" plus payload plus "}"
+end paragraph
+
+job-receipt receives receipt as text, extra as text returns text begin paragraph
+    !!! Receipts are lowercase hex generated by the host.
+    give "{" plus quote plus "done" plus quote plus ":false," plus quote plus "receipt" plus quote plus ":" plus quote plus receipt plus quote plus extra plus "}"
+end paragraph
+
+run-state receives id as text, directory as text, name as text, command as text, arguments as array of text, interactive as boolean,
+    native as boolean returns text begin paragraph
+    variable args as text is ""
+    repeat for each argument in arguments
+        when args does not equal "" then set args to args plus "," end when
+        set args to args plus (json-text with argument)
+    end repeat
+    value label is json-text with (when native give name otherwise give (name plus " · run (NIL VM)") end when)
+    value spec is "{" plus (json-field with "command", (json-text with command)) plus ","
+        plus (json-field with "args", ("[" plus args plus "]")) plus ","
+        plus (json-field with "cwd", (json-text with directory)) plus "," plus (json-field with "label", label) plus "}"
+    value stamp is (now in milliseconds) becomes text
+    value terminal is when interactive give ("," plus (json-field with "terminal", "true")) otherwise give "" end when
+    give json-field with "run", ("{" plus (json-field with "id", (json-text with id)) plus ","
+        plus (json-field with "spec", spec) plus "," plus (json-field with "startedAt", stamp) plus ","
+        plus (json-field with "pid", "null") plus "," plus (json-field with "exit", "null") plus terminal plus "}")
+end paragraph
+
+release-completed-job receives jobs as Project-jobs, needs-handle as boolean returns nothing begin paragraph
+    variable retained as array of Project-job is []
+    variable released as boolean is no
+    repeat for each job in jobs.entries
+        when not released and not job.pending and (not needs-handle or job.handle does not equal 0) then
+            when job.handle does not equal 0 then evaluate nil.std.process::poll with job.handle end when
+            set released to yes
+        otherwise
+            append job to retained
+        end when
+    end repeat
+    set jobs.entries to retained
+end paragraph
+
+queue-project-tool receives jobs as Project-jobs, mode as text, workspace as Confirmed-root, thread as text, manifest as text,
+    source as text, executable as text, arguments as array of text, terminal as Option of Terminal-size, native as boolean returns Result of text, text begin paragraph
+    variable active as number is 0
+    variable allocated as number is 0
+    repeat for each existing in jobs.entries
+        when existing.handle does not equal 0 then set allocated to allocated plus 1 end when
+        when existing.pending then
+            set active to active plus 1
+            when mode does not equal "describe" and existing.mode does not equal "describe"
+                and existing.workspace.identity equals workspace.identity then
+                give Result.Error holding "A project task is already running in this workspace."
+            end when
+        end when
+    end repeat
+    when active is at least process-slots then give Result.Error holding "Wait for another Code tool request to finish." end when
+    when allocated is at least process-slots then evaluate release-completed-job with jobs, yes end when
+    when (the length of jobs.entries) is at least receipt-slots then evaluate release-completed-job with jobs, no end when
+
+    value receipt-result is random-hex with 24
+    when receipt-result.is-error with nothing then give Result.Error holding (receipt-result.unwrap-error with nothing) end when
+    value receipt is receipt-result.unwrap with nothing
+    variable deadline as number is 300000
+    when mode equals "describe" or mode equals "create" then set deadline to 15000 end when
+    when mode equals "run" then set deadline to run-deadline-ms end when
+    value capture is when mode equals "run" give run-capture-limit otherwise give 786432 end when
+    value interactive is terminal.is-some with nothing
+    value dimensions is terminal.unwrap-or with (build Terminal-size with columns being 0, rows being 0)
+    value started is when interactive give (nil.std.process::start_terminal_verified with workspace.root, workspace.identity, executable,
+        arguments, dimensions.columns, dimensions.rows, deadline, capture) otherwise give (nil.std.process::start_verified with
+        workspace.root, workspace.identity, executable, arguments, "", deadline, capture) end when
+    when started.is-error with nothing then give Result.Error holding (started.unwrap-error with nothing) end when
+    append (build Project-job with receipt being receipt, handle being (started.unwrap with nothing), mode being mode,
+        workspace being workspace, thread being thread, manifest being manifest, source being source,
+        interactive being interactive, native being native, pending being yes,
+        finished-at being 0, outcome being (Result.Ok holding "null"), compiler-output-digest being "", final-stdout-offset being -1,
+        final-stderr-offset being -1) to jobs.entries
+    variable extra as text is ""
+    when mode equals "run" then
+        value directory is when manifest equals "" give workspace.root otherwise give (nil.std.io::dirname with manifest) end when
+        variable name is nil.std.io::basename with (when manifest equals "" give source otherwise give directory end when)
+        when native and manifest does not equal "" then set name to name plus " · run (Native)" end when
+        set extra to "," plus (run-state with receipt, directory, name, executable, arguments, interactive, native)
+    end when
+    give Result.Ok holding (job-receipt with receipt, extra)
+end paragraph
+
+public start-native-project-run receives jobs as Project-jobs, workspace as Confirmed-root, thread as text, name as text,
+    executable as text, arguments as array of text, terminal as Option of Terminal-size returns Result of text, text begin paragraph
+    give queue-project-tool with jobs, "run", workspace, thread, "", name, executable, arguments, terminal, yes
+end paragraph
+
+public start-project-creation receives jobs as Project-jobs, parent as Confirmed-root, name as text, language as text returns Result of text, text begin paragraph
+    value tools is (current-project-tools with jobs).unwrap-or with (discover-project-tools with "")
+    value initializer is initializer-for with jobs, tools
+    when initializer equals "" then
+        give Result.Error holding "Start Antimatter with its pinned NIL project initializer."
+    end when
+    when language does not equal "matrix" and language does not equal "ny" and language does not equal "mixed" then
+        give Result.Error holding "Choose Ny, Matrix, or a mixed project."
+    end when
+    value path is project-starter-file with parent, name
+    when path.is-error with nothing then give path end when
+    value entry is when language equals "ny" give "src/main.ny" otherwise give "src/main.matrix" end when
+    value arguments is ["init", "--workspace-root", parent.root, "--workspace-root-identity", parent.identity,
+        "--name", name, "--language", language, "--format", "json"]
+    give queue-project-tool with jobs, "create", parent, "", (path.unwrap with nothing), entry, initializer, arguments, Option.None, no
+end paragraph
+
+start-file-job receives jobs as Project-jobs, mode as text, workspace as Confirmed-root, thread as text,
+    path as text, artifact as boolean, terminal as Option of Terminal-size returns Result of text, text begin paragraph
+    value resolved is relative-to-root with workspace.root, path, no
+    when resolved.is-error with nothing then give resolved end when
+    value source is resolved.unwrap with nothing
+    when not artifact and (project-entry-language with source) equals "" then
+        give Result.Error holding "Open a Ny or Matrix file, or a folder with a NIL project manifest."
+    end when
+    value checked is current-project-tools with jobs
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    value tools is checked.unwrap with nothing
+    value driver is file-tool-driver with jobs, tools
+    when driver equals "" then give Result.Error holding "Start Antimatter with its NIL project driver." end when
+    value interpreter is file-interpreter with jobs, tools
+    when mode equals "run" and interpreter equals "" then give Result.Error holding "A NIL interpreter is required to run this file." end when
+    variable arguments as array of text is [mode, "--source", source, "--workspace-root", workspace.root,
+        "--workspace-root-identity", workspace.identity]
+    when not artifact then
+        when tools.compiler equals "" or tools.standard-path equals "" then
+            give Result.Error holding "Set NIL_SDK_PATH to a trusted NIL SDK with nilcompiler and nilstd."
+        end when
+        append "--sdk" to arguments
+        append tools.standard-path to arguments
+        append "--compiler" to arguments
+        append tools.compiler to arguments
+        when mode does not equal "check" then
+            append "--artifact-directory" to arguments
+            append ".antimatter/build" to arguments
+        end when
+    end when
+    when mode equals "check" then
+        append "--format" to arguments
+        append "json" to arguments
+    otherwise
+        append "--target" to arguments
+        append "vm" to arguments
+    end when
+    when mode equals "run" then
+        append "--interpreter" to arguments
+        append interpreter to arguments
+        append "--no-ai" to arguments
+    end when
+    give queue-project-tool with jobs, mode, workspace, thread, "", source, driver, arguments, terminal, no
+end paragraph
+
+public start-project-job receives jobs as Project-jobs, mode as text, workspace as Confirmed-root,
+    thread as text, source as text, target as text, terminal as Option of Terminal-size returns Result of text, text begin paragraph
+    value produces-artifact is mode equals "build" or mode equals "run"
+    when mode does not equal "describe" and mode does not equal "check" and not produces-artifact then
+        give Result.Error holding "Choose a project action."
+    end when
+    value native is target equals "native"
+    when target does not equal "" and (not produces-artifact or (target does not equal "vm" and not native)) then
+        give Result.Error holding "Choose a supported NIL project action and target."
+    end when
+    when not native and mode equals "run" and (nil.std.text::ends_with with (nil.std.text::to_lower with source), ".nil") then
+        give start-file-job with jobs, mode, workspace, thread, source, yes, terminal
+    end when
+    value selected is project-manifest with workspace, source
+    when selected.is-error with nothing then give selected end when
+    value manifest is selected.unwrap with nothing
+    when manifest equals "" then
+        when native then give Result.Error holding "Open a NIL project manifest to build or run a native program." end when
+        when mode equals "describe" then give Result.Ok holding (finished-response with "null") end when
+        give start-file-job with jobs, mode, workspace, thread, source, no, terminal
+    end when
+    value checked is current-project-tools with jobs
+    when checked.is-error with nothing then
+        when mode equals "describe" then give Result.Ok holding (finished-response with "null") end when
+        give Result.Error holding (checked.unwrap-error with nothing)
+    end when
+    value tools is checked.unwrap with nothing
+    when tools.builder equals "" or tools.compiler equals "" or tools.standard-path equals "" then
+        when mode equals "describe" then give Result.Ok holding (finished-response with "null") end when
+        give Result.Error holding "Set NIL_SDK_PATH to a trusted NIL SDK with nilbuild, nilcompiler, and nilstd."
+    end when
+    when mode equals "run" and not native and tools.interpreter equals "" then
+        give Result.Error holding "The selected NIL SDK also needs nilinterpreter to run projects."
+    end when
+    variable arguments as array of text is [mode, "--workspace-root", workspace.root,
+        "--workspace-root-identity", workspace.identity, "--project", manifest,
+        "--sdk", tools.standard-path, "--compiler", tools.compiler]
+    when produces-artifact then
+        append "--target" to arguments
+        append (when native give "native" otherwise give "vm" end when) to arguments
+        append "--jobs" to arguments
+        append "1" to arguments
+    otherwise
+        append "--format" to arguments
+        append "json" to arguments
+    end when
+    when mode equals "run" and not native then
+        append "--interpreter" to arguments
+        append tools.interpreter to arguments
+        append "--no-ai" to arguments
+    end when
+    give queue-project-tool with jobs, mode, workspace, thread, manifest, source, tools.builder, arguments, terminal, native
+end paragraph
+
+joined-output receives status as ProcessResult, fallback as text returns text begin paragraph
+    value errors is nil.std.text::trim with status.stderr
+    value output is nil.std.text::trim with status.stdout
+    when errors equals "" and output equals "" then give fallback end when
+    when output equals "" then give errors end when
+    when errors equals "" then give output end when
+    give errors plus (nil.std.text::from_byte with 10) plus output
+end paragraph
+
+complete-project-creation receives job as Project-job, state-root as text, status as ProcessResult returns Result of text, text begin paragraph
+    when status.exit-code does not equal 0 then give Result.Error holding (joined-output with status, "NIL could not create the project.") end when
+    value checked-parent is inspect-workspace-folder with job.workspace.root
+    when checked-parent.is-error with nothing then give Result.Error holding "The selected parent folder changed on disk." end when
+    value parent is checked-parent.unwrap with nothing
+    when parent.root does not equal job.workspace.root or parent.identity does not equal job.workspace.identity then
+        give Result.Error holding "The selected parent folder changed on disk."
+    end when
+    value directory is nil.std.io::dirname with job.manifest
+    value received is created-project with directory, job.source, status.stdout
+    when received.is-error with nothing then give Result.Error holding (received.unwrap-error with nothing) end when
+    value folder is received.unwrap with nothing
+    value admitted is workspace-admit-expected with state-root, folder.root, folder.identity
+    when admitted.is-error with nothing then
+        give Result.Error holding ("The project was created in " plus folder.root plus ". Code could not open it. " plus (admitted.unwrap-error with nothing))
+    end when
+    give Result.Ok holding ("{" plus (json-field with "root", (json-text with folder.root)) plus ","
+        plus (json-field with "entry", (json-text with job.source)) plus "}")
+end paragraph
+
+complete-project-job receives job as Project-job, state-root as text, status as ProcessResult returns Result of text, text begin paragraph
+    when status.cancelled then give Result.Error holding "Project operation cancelled." end when
+    when status.timed-out then give Result.Error holding "The NIL project operation exceeded its deadline." end when
+    when status.output-limited then give Result.Error holding "The NIL project output exceeded the editor limit." end when
+    when status.signal does not equal 0 then give Result.Error holding "The NIL project tool stopped unexpectedly." end when
+    when job.mode equals "create" then give complete-project-creation with job, state-root, status end when
+
+    value verified is require-editor-root with state-root, job.workspace.root, job.thread, job.workspace.identity
+    when verified.is-error with nothing then give Result.Error holding (verified.unwrap-error with nothing) end when
+    value workspace is verified.unwrap with nothing
+    value succeeded is status.exit-code equals 0
+    when job.mode equals "describe" then
+        when not succeeded then
+            give Result.Error holding (joined-output with status, "NIL could not describe this project.")
+        end when
+        give project-description with workspace, job.manifest, status.stdout
+    end when
+
+    when job.mode equals "check" then
+        when succeeded and job.manifest does not equal "" then
+            value stdout-digest is nil.std.io::sha256_hex with (nil.std.text::to-bytes with status.stdout)
+            value stderr-digest is nil.std.io::sha256_hex with (nil.std.text::to-bytes with status.stderr)
+            when stdout-digest.is-ok with nothing and stderr-digest.is-ok with nothing then
+                set job.compiler-output-digest to (stdout-digest.unwrap with nothing) plus (stderr-digest.unwrap with nothing)
+            end when
+        end when
+        variable banner is when succeeded give "Project check completed." otherwise give "Project check found errors. See Problems." end when
+        when job.manifest equals "" then
+            set banner to when succeeded give "NIL file check completed." otherwise give "NIL file check found errors. See Problems." end when
+        end when
+        value checked-output is nil.std.text::trim with status.stderr
+        when checked-output does not equal "" then set banner to checked-output end when
+        give project-build-result with workspace, job.source, succeeded, banner, status.stdout, ""
+    end when
+
+    when not succeeded and job.manifest equals "" then
+        value output is nil.std.text::trim with status.stderr
+        value banner is when output equals "" give "NIL file build failed." otherwise give output end when
+        give project-build-result with workspace, job.source, no, banner, status.stdout, ""
+    end when
+
+    variable artifact as text is ""
+    when succeeded then
+        value output is verified-built-artifact with workspace, (nil.std.text::trim with status.stdout), job.native
+        when output.is-error with nothing then give output end when
+        set artifact to output.unwrap with nothing
+    end when
+    give project-build-result with workspace, job.source, succeeded,
+        (joined-output with status, "NIL project build did not produce an artifact."), "", artifact
+end paragraph
+
+settle-project-job receives job as Project-job, stamp as number, outcome as Result of text, text returns nothing begin paragraph
+    set job.pending to no
+    set job.handle to 0
+    set job.finished-at to stamp
+    set job.outcome to outcome
+end paragraph
+
+run-chunk receives output as ProcessOutput, errors as text, exit as text returns text begin paragraph
+    give "{" plus (json-field with "stdout", (json-text with output.stdout)) plus ","
+        plus (json-field with "stderr", (json-text with errors)) plus ","
+        plus (json-field with "stdoutNext", (output.stdout-next becomes text)) plus ","
+        plus (json-field with "stderrNext", (output.stderr-next becomes text)) plus ","
+        plus (json-field with "exit", exit) plus "}"
+end paragraph
+
+run-completion receives handle as number, output as ProcessOutput returns Result of text, text begin paragraph
+    value collected is nil.std.process::poll with handle
+    when collected.is-error with nothing then give Result.Error holding (collected.unwrap-error with nothing) end when
+    consider collected.unwrap with nothing
+        when Option.Some holding status then begin block
+            variable errors as text is output.stderr
+            variable exit-code as number is status.exit-code
+            variable signal as number is status.signal
+            when status.timed-out then
+                set errors to errors plus (from-byte with 10) plus "Run reached its one-hour time limit." plus (from-byte with 10)
+                when exit-code equals 0 then set exit-code to 124 end when
+            end when
+            when status.output-limited then
+                set errors to errors plus (from-byte with 10) plus "Run reached its 4 MiB output limit." plus (from-byte with 10)
+                when exit-code equals 0 then set exit-code to 1 end when
+            end when
+            when status.cancelled then
+                when signal equals 0 then set signal to 15 end when
+                when exit-code equals 0 then set exit-code to 143 end when
+            end when
+            value exit is "{" plus (json-field with "code", (exit-code becomes text))
+            value encoded is when signal equals 0 give exit otherwise give (exit plus "," plus (json-field with "signal", (signal becomes text))) end when
+            give Result.Ok holding (run-chunk with output, errors, (encoded plus "}"))
+        end block
+        otherwise give Result.Error holding "The NIL process did not report an exit status."
+    end consider
+end paragraph
+
+public read-project-run receives jobs as Project-jobs, receipt as text, stdout-offset as number, stderr-offset as number returns Result of text, text begin paragraph
+    repeat for each job in jobs.entries
+        when job.mode does not equal "run" or job.receipt does not equal receipt then continue repeating end when
+        when job.handle equals 0 then
+            when job.final-stdout-offset equals stdout-offset and job.final-stderr-offset equals stderr-offset then give job.outcome end when
+            give Result.Error holding "This Code run has already been read."
+        end when
+        value readout is nil.std.process::read_output with job.handle, stdout-offset, stderr-offset, 32768
+        when readout.is-error with nothing then give Result.Error holding (readout.unwrap-error with nothing) end when
+        value output is readout.unwrap with nothing
+        when not output.drained then give Result.Ok holding (run-chunk with output, output.stderr, "null") end when
+        value completion is run-completion with job.handle, output
+        evaluate settle-project-job with job, (nil.std.datetime::monotonic_milliseconds with nothing), completion
+        set job.final-stdout-offset to stdout-offset
+        set job.final-stderr-offset to stderr-offset
+        give completion
+    end repeat
+    give Result.Error holding "This Code run has expired."
+end paragraph
+
+terminal-handle receives jobs as Project-jobs, receipt as text returns Result of number, text begin paragraph
+    repeat for each job in jobs.entries
+        when job.receipt equals receipt and job.interactive and job.pending then give Result.Ok holding job.handle end when
+    end repeat
+    give Result.Error holding "This Code run has no open terminal."
+end paragraph
+
+public write-project-terminal receives jobs as Project-jobs, receipt as text, encoded as text returns Result of text, text begin paragraph
+    value handle is terminal-handle with jobs, receipt
+    when handle.is-error with nothing then give Result.Error holding (handle.unwrap-error with nothing) end when
+    when (the length of encoded) is greater than terminal-write-limit then
+        give Result.Error holding "Send at most 4096 terminal input bytes at a time."
+    end when
+    value bytes is Convert.try_hex_to_bytes with encoded
+    when bytes.is-error with nothing then give Result.Error holding "Invalid terminal input encoding." end when
+    value input is nil.std.text::from_bytes with (bytes.unwrap with nothing)
+    value accepted is nil.std.process::write_terminal with (handle.unwrap with nothing), input
+    when accepted.is-error with nothing then give Result.Error holding (accepted.unwrap-error with nothing) end when
+    give Result.Ok holding ((accepted.unwrap with nothing) becomes text)
+end paragraph
+
+public resize-project-terminal receives jobs as Project-jobs, receipt as text, columns as number, rows as number returns Result of text, text begin paragraph
+    value handle is terminal-handle with jobs, receipt
+    when handle.is-error with nothing then give Result.Error holding (handle.unwrap-error with nothing) end when
+    value resized is nil.std.process::resize_terminal with (handle.unwrap with nothing), columns, rows
+    when resized.is-error with nothing then give Result.Error holding (resized.unwrap-error with nothing) end when
+    give Result.Ok holding "null"
+end paragraph
+
+advance-run receives job as Project-job, stamp as number returns nothing begin paragraph
+    value readout is nil.std.process::read_output with job.handle, 0, 0, 4
+    when readout.is-ok with nothing and (readout.unwrap with nothing).finished then
+        set job.pending to no
+        set job.finished-at to stamp
+    end when
+end paragraph
+
+public advance-project-jobs receives jobs as Project-jobs, state-root as text returns nothing begin paragraph
+    when (the length of jobs.entries) equals 0 then give nothing end when
+    value stamp is nil.std.datetime::monotonic_milliseconds with nothing
+    variable retained as array of Project-job is []
+    repeat for each job in jobs.entries
+        when job.pending then
+            when job.mode equals "run" then
+                evaluate advance-run with job, stamp
+            otherwise
+                consider nil.std.process::poll with job.handle
+                    when Result.Error holding failure then evaluate settle-project-job with job, stamp, (Result.Error holding failure)
+                    when Result.Ok holding completion then consider completion
+                        when Option.Some holding status then evaluate settle-project-job with job, stamp, (complete-project-job with job, state-root, status)
+                        otherwise begin block end block
+                    end consider
+                end consider
+            end when
+        end when
+        when job.pending or stamp minus job.finished-at is less than completion-lifetime-ms then
+            append job to retained
+            continue repeating
+        end when
+        when job.mode equals "run" and job.handle does not equal 0 then
+            evaluate nil.std.process::poll with job.handle
+        end when
+    end repeat
+    set jobs.entries to retained
+end paragraph
+
+public has-project-jobs receives jobs as Project-jobs returns boolean begin paragraph
+    repeat for each job in jobs.entries
+        when job.pending then give yes end when
+    end repeat
+    give no
+end paragraph
+
+public stop-project-jobs receives jobs as Project-jobs returns nothing begin paragraph
+    repeat for each job in jobs.entries
+        when job.pending then evaluate nil.std.process::cancel with job.handle end when
+    end repeat
+end paragraph
+
+!!! Only the owning application can read this digest before consuming the job.
+public project-check-output-digest receives jobs as Project-jobs, receipt as text returns text begin paragraph
+    repeat for each job in jobs.entries
+        when job.receipt equals receipt and not job.pending and job.mode equals "check" and job.outcome.is-ok with nothing then
+            give job.compiler-output-digest
+        end when
+    end repeat
+    give ""
+end paragraph
+
+public read-project-job receives jobs as Project-jobs, receipt as text returns Result of text, text begin paragraph
+    variable remaining as array of Project-job is []
+    variable outcome as Result of text, text is Result.Error holding "This Code tool request has expired."
+    repeat for each job in jobs.entries
+        when job.receipt equals receipt then
+            when job.mode equals "run" then give Result.Error holding "Read Code run output with its output cursor." end when
+            when job.pending then give Result.Ok holding in-progress end when
+            consider job.outcome
+                when Result.Ok holding payload then set outcome to Result.Ok holding (finished-response with payload)
+                when Result.Error holding failure then set outcome to Result.Error holding failure
+            end consider
+        otherwise append job to remaining
+        end when
+    end repeat
+    set jobs.entries to remaining
+    give outcome
+end paragraph
+
+public cancel-project-job receives jobs as Project-jobs, receipt as text returns Result of text, text begin paragraph
+    repeat for each job in jobs.entries
+        when job.receipt equals receipt and job.pending then
+            value request is nil.std.process::cancel with job.handle
+            when request.is-error with nothing then give Result.Error holding (request.unwrap-error with nothing) end when
+            give Result.Ok holding "null"
+        end when
+    end repeat
+    give Result.Ok holding "null"
+end paragraph

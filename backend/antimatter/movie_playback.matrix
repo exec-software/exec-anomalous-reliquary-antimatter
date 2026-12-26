@@ -1,0 +1,260 @@
+book antimatter.movie_playback
+
+read everything from nil.std.core
+read nil.std.datetime
+read nil.std.io
+read nil.std.text
+read everything from nilweb.http.headers
+read everything from nilweb.http.method
+read everything from nilweb.http.request
+read everything from nilweb.http.response
+read everything from nilweb.server.engine
+read range-of from nilweb.static.files
+read new-uuid from antimatter.identifiers
+read Movie-reader, open-movie-reader, movie-reader-current from antimatter.movie_media
+read window-authorized from antimatter.window_exchange
+
+constant playback-prefix as text is "/api/movie/video/"
+constant playback-unavailable as text is "This private Movie clip is unavailable."
+constant grant-lifetime-ms as number is 1800000
+!!! Leave most of the shared rooted token registry available to other services.
+constant grant-limit as number is 24
+
+Movie-playback-grant begin record
+    field key as text
+    field owner as text
+    field production-id as text
+    field shot-id as text
+    field take-id as text
+    field reader as Movie-reader
+    field expires as number
+end record
+
+Movie-playback-transfer begin record
+    field grant as Movie-playback-grant
+    field handle as number
+    field receipt as number
+    field offset as number
+end record
+
+public Movie-playback begin record
+    field grants as array of Movie-playback-grant
+    field transfers as array of Movie-playback-transfer
+end record
+
+public Movie-playback-response begin record
+    field response as http-response
+    field grant as Option of Movie-playback-grant
+    field offset as number
+    field length as number
+end record
+
+public make-movie-playback returns Movie-playback begin paragraph
+    give build Movie-playback with grants being [], transfers being []
+end paragraph
+
+public revoke-one-off-playback receives service as Movie-playback, take-id as text returns nothing begin paragraph
+    repeat for each grant in service.grants
+        when grant.production-id equals "" and grant.shot-id equals "" and grant.take-id equals take-id then
+            set grant.expires to 0
+        end when
+    end repeat
+    give nothing
+end paragraph
+
+public revoke-movie-production-playback receives service as Movie-playback, production-id as text returns nothing begin paragraph
+    when production-id equals "" then give nothing end when
+    repeat for each grant in service.grants
+        when grant.production-id equals production-id then set grant.expires to 0 end when
+    end repeat
+    give nothing
+end paragraph
+
+prune-movie-playback receives service as Movie-playback, present as number returns nothing begin paragraph
+    variable remaining as array of Movie-playback-grant is []
+    repeat for each grant in service.grants
+        when grant.expires is greater than present then
+            append grant to remaining
+        otherwise
+            evaluate nil.std.io::close_rooted_file_stage with grant.reader.token, no
+        end when
+    end repeat
+    set service.grants to remaining
+    give nothing
+end paragraph
+
+playback-grant-in-use receives service as Movie-playback, grant as Movie-playback-grant returns boolean begin paragraph
+    repeat for each transfer in service.transfers
+        when transfer.grant.key equals grant.key then give yes end when
+    end repeat
+    give no
+end paragraph
+
+playback-room receives service as Movie-playback, present as number returns boolean begin paragraph
+    evaluate prune-movie-playback with service, present
+    when (the length of service.grants) is less than grant-limit then give yes end when
+    variable oldest as Option of Movie-playback-grant is Option.None
+    repeat for each grant in service.grants
+        when not (playback-grant-in-use with service, grant) then
+            when oldest.is-none with nothing or grant.expires is less than (oldest.unwrap with nothing).expires then
+                set oldest to Option.Some holding grant
+            end when
+        end when
+    end repeat
+    when oldest.is-none with nothing then give no end when
+    set (oldest.unwrap with nothing).expires to 0
+    evaluate prune-movie-playback with service, present
+    give yes
+end paragraph
+
+public mint-movie-video-url receives service as Movie-playback, state-root as text, owner as text,
+    production-id as text, shot-id as text, take-id as text returns Result of text, text begin paragraph
+    value present is nil.std.datetime::monotonic_milliseconds with nothing
+    repeat for each grant in service.grants
+        when grant.expires is greater than present and grant.owner equals owner and grant.take-id equals take-id
+            and grant.production-id equals production-id and grant.shot-id equals shot-id then
+            when movie-reader-current with grant.reader, state-root, production-id, shot-id, take-id then
+                set grant.expires to present plus grant-lifetime-ms
+                give Result.Ok holding (playback-prefix plus grant.key)
+            end when
+            set grant.expires to 0
+        end when
+    end repeat
+    when not (playback-room with service, present) then give Result.Error holding playback-unavailable end when
+    value minted is new-uuid with nothing
+    when minted.is-error with nothing then give Result.Error holding playback-unavailable end when
+    value opened is open-movie-reader with state-root, production-id, shot-id, take-id
+    when opened.is-error with nothing then give Result.Error holding playback-unavailable end when
+    value key is minted.unwrap with nothing
+    append (build Movie-playback-grant with key being key, owner being owner, production-id being production-id,
+        shot-id being shot-id, take-id being take-id, reader being (opened.unwrap with nothing),
+        expires being present plus grant-lifetime-ms) to service.grants
+    give Result.Ok holding (playback-prefix plus key)
+end paragraph
+
+public movie-video-route receives path as text returns boolean begin paragraph
+    give nil.std.text::starts-with with path, playback-prefix
+end paragraph
+
+plain-playback-response receives response as http-response returns Movie-playback-response begin paragraph
+    give build Movie-playback-response with response being response, grant being Option.None, offset being 0, length being 0
+end paragraph
+
+unavailable-playback returns Movie-playback-response begin paragraph
+    give plain-playback-response with (error-response with 404, playback-unavailable)
+end paragraph
+
+playback-header receives fields as array of header-field, name as text, expected as text returns boolean begin paragraph
+    value values is field-values with fields, name
+    give (the length of values) equals 0 or ((the length of values) equals 1 and (values at 0) equals expected)
+end paragraph
+
+grant-for-request receives service as Movie-playback, key as text, exchange as text, state-root as text
+    returns Option of Movie-playback-grant begin paragraph
+    value present is nil.std.datetime::monotonic_milliseconds with nothing
+    repeat for each grant in service.grants
+        when grant.key equals key and grant.expires is greater than present then
+            when (window-authorized with exchange, grant.owner)
+                and (movie-reader-current with grant.reader, state-root, grant.production-id, grant.shot-id, grant.take-id) then
+                set grant.expires to present plus grant-lifetime-ms
+                give Option.Some holding grant
+            end when
+            set grant.expires to 0
+            give Option.None
+        end when
+    end repeat
+    give Option.None
+end paragraph
+
+public prepare-movie-playback receives service as Movie-playback, request as http-request, authority as text, exchange as text,
+    state-root as text returns Movie-playback-response begin paragraph
+    when not request.well-formed then give plain-playback-response with (error-response with 400, "Malformed request.") end when
+    value hosts is field-values with request.fields, "Host"
+    when (the length of hosts) does not equal 1 or (hosts at 0) does not equal authority then
+        give plain-playback-response with (error-response with 403, "Invalid loopback host.")
+    end when
+    value verb is method-name with request.verb
+    when verb does not equal "GET" and verb does not equal "HEAD" then
+        give plain-playback-response with (method-not-allowed-response with "GET, HEAD")
+    end when
+    when request.target does not equal request.path or not (playback-header with request.fields, "Origin", ("http://" plus authority))
+        or not (playback-header with request.fields, "Sec-Fetch-Site", "same-origin") then give unavailable-playback with nothing end when
+    value key is nil.std.text::remove-prefix with request.path, playback-prefix
+    when (the length of key) does not equal 36 then give unavailable-playback with nothing end when
+    value checked is grant-for-request with service, key, exchange, state-root
+    when checked.is-none with nothing then give unavailable-playback with nothing end when
+    value grant is checked.unwrap with nothing
+    value size is grant.reader.size
+    value ranges is field-values with request.fields, "Range"
+    value offered is when verb equals "GET" and (the length of ranges) equals 1 and not (has-field with request.fields, "If-Range")
+        give (ranges at 0) otherwise give "" end when
+    value wanted is range-of with offered, size
+    when wanted.present and not wanted.satisfiable then
+        value refusal is with-header with (empty-response with 416), "Content-Range", ("bytes */" plus (size becomes text))
+        give plain-playback-response with (with-header with refusal, "Accept-Ranges", "bytes")
+    end when
+    value code is when wanted.present give 206 otherwise give 200 end when
+    value offset is when wanted.present give wanted.first-byte otherwise give 0 end when
+    value length is when wanted.present give (wanted.last-byte minus offset plus 1) otherwise give size end when
+    variable response is with-header with (make-response with code, grant.reader.mime, ""), "Accept-Ranges", "bytes"
+    when wanted.present then
+        value interval is "bytes " plus (offset becomes text) plus "-" plus (wanted.last-byte becomes text) plus "/" plus (size becomes text)
+        set response to with-header with response, "Content-Range", interval
+    end when
+    give build Movie-playback-response with response being response, grant being checked, offset being offset, length being length
+end paragraph
+
+public send-movie-playback receives service as Movie-playback, server as engine, ready as pumped, verb as request-method,
+    delivery as Movie-playback-response, response as http-response returns nothing begin paragraph
+    value receipt is begin-stream-reply with server, ready.handle, response, verb, delivery.length, ready.keep-alive
+    when receipt is greater than 0 and (stream-reply-budget with server, ready.handle, receipt) is at least 0 then
+        append (build Movie-playback-transfer with handle being ready.handle, receipt being receipt, offset being delivery.offset,
+            grant being (delivery.grant.unwrap with nothing)) to service.transfers
+    end when
+    give nothing
+end paragraph
+
+advance-movie-transfer receives transfer as Movie-playback-transfer, server as engine, present as number returns boolean begin paragraph
+    value budget is stream-reply-budget with server, transfer.handle, transfer.receipt
+    when budget is less than 0 then give no end when
+    when transfer.grant.expires is at most present then
+        evaluate abort-stream-reply with server, transfer.handle, transfer.receipt
+        give no
+    end when
+    when budget equals 0 then give yes end when
+    value loaded is nil.std.io::read_rooted_file_text with transfer.grant.reader.token, transfer.offset, budget
+    when loaded.is-ok with nothing then
+        value bytes is loaded.unwrap with nothing
+        when (the length of bytes) equals budget
+            and (write-stream-reply with server, transfer.handle, transfer.receipt, bytes) then
+            set transfer.offset to transfer.offset plus budget
+            give yes
+        end when
+    end when
+    set transfer.grant.expires to 0
+    evaluate abort-stream-reply with server, transfer.handle, transfer.receipt
+    give no
+end paragraph
+
+public pump-movie-playback receives service as Movie-playback, server as engine returns nothing begin paragraph
+    value present is nil.std.datetime::monotonic_milliseconds with nothing
+    variable remaining as array of Movie-playback-transfer is []
+    repeat for each transfer in service.transfers
+        when advance-movie-transfer with transfer, server, present then append transfer to remaining end when
+    end repeat
+    set service.transfers to remaining
+    evaluate prune-movie-playback with service, present
+    give nothing
+end paragraph
+
+public stop-movie-playback receives service as Movie-playback, server as engine returns nothing begin paragraph
+    repeat for each transfer in service.transfers
+        evaluate abort-stream-reply with server, transfer.handle, transfer.receipt
+    end repeat
+    set service.transfers to []
+    repeat for each grant in service.grants
+        evaluate nil.std.io::close_rooted_file_stage with grant.reader.token, no
+    end repeat
+    set service.grants to []
+    give nothing
+end paragraph

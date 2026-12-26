@@ -1,0 +1,711 @@
+book antimatter.hag_transient
+
+read everything from nil.std.core
+read nil.std.collections
+read nil.std.datetime
+read nil.std.io
+read RootedDirectory from nil.std.io
+read nil.std.net.socket
+read nil.std.process
+read OwnedLoopbackProcess from nil.std.process
+read nil.std.security
+read parse-cgroup-controllers from nil.std.system
+read nil.std.text
+read ordinary-command-word from antimatter.runtime_units
+read Hag-preexec-receipt, hag-attestation-marker, parse-hag-preexec-receipt, valid-hag-group, check-hag-worker-containment,
+    hag-worker-memory-max, hag-worker-memory-high, hag-worker-tasks-max, hag-worker-cpu-percent, hag-worker-lease-seconds
+    from antimatter.hag_worker_containment
+
+constant changed as text is "The HAG launch artifacts or service identity changed."
+constant uncertain as text is "Retirement of the HAG service could not be verified."
+constant occupied as text is "The HAG loopback port is already bound."
+constant failed as text is "The user manager did not create the HAG service."
+constant properties as text is "--property=Id,Description,LoadState,ActiveState,MainPID,ControlPID,ControlGroup,InvocationID,Job,Transient,ExecStart"
+constant binary-relative as text is "bin/beholdd"
+public constant hag-worker-config-relative as text is "hag/config.yaml"
+constant unit-prefix as text is "antimatter-hag-"
+public constant hag-worker-config-limit as number is 65536
+constant maximum-payload as number is 16777216
+constant hex-invocation is (nil.std.text::compile-pattern with "[0-9a-f]{32}").unwrap with nothing
+constant attestation-error as text is "The HAG pre-exec cgroup attestation could not be verified."
+constant preexec-relative as text is "bin/hag-private-launch"
+constant preexec-limit as number is 8192
+constant preexec-digest as text is "213ac7d8507940d547811af5b2c88e97d80b49e1482f3125b84394a5edd0d044"
+constant unsupported-manager as text is "The packaged HAG runtime needs systemd user cgroup support."
+constant bad-preexec as text is "The packaged HAG startup helper could not be verified."
+
+public Hag-service-host begin record
+    field proc-path as text
+    field cgroup-path as text
+    field manager as text
+    field controller as text
+    field environment as text
+    field shell as text
+end record
+
+public Hag-service-resources begin record
+    field proc-root as RootedDirectory
+    field cgroups as RootedDirectory
+    field payload as RootedDirectory
+    field manager as text
+    field controller as text
+end record
+
+public Hag-transient-plan begin record
+    field profile as RootedDirectory
+    field payload as RootedDirectory
+    field cgroups as RootedDirectory
+    field proc-root as RootedDirectory
+    field manager as text
+    field controller as text
+    field executable-bytes as number
+    field executable-sha as text
+    field config-sha as text
+    field config-revision as text
+    field port as number
+    field runtime-seconds as number
+end record
+
+public Hag-reviewed-worker begin record
+    field binary-revision as text
+    field command as array of text
+    field engine as array of text
+    field plan as Hag-transient-plan
+end record
+
+public Hag-owner-receipt begin record
+    field unit as text
+    field invocation as text
+    field control-group as text
+    field group-identity as text
+    field pid as number
+    field baseline as number
+    field process as OwnedLoopbackProcess
+end record
+
+Hag-unit-view begin record
+    field active as text
+    field loaded as text
+    field invocation as text
+    field group as text
+    field job as number
+    field pid as number
+    field control-pid as number
+end record
+
+Hag-transient-run begin record
+    field plan as Hag-transient-plan
+    field binary-revision as text
+    field unit as text
+    field description as text
+    field command as array of text
+    field engine as array of text
+    field phase as text
+    field task as number
+    field launcher as number
+    field launcher-cursor as number
+    field launcher-tail as text
+    field invalid-attestation as boolean
+    field attestation as Option of Hag-preexec-receipt
+    field created as boolean
+    field stopping as boolean
+    field expires as number
+    field next-query as number
+    field invocation as text
+    field group as text
+    field group-identity as text
+    field cancelled-job as number
+    field receipt as Option of Hag-owner-receipt
+    field error as text
+end record
+
+public Hag-transient-supervisor begin record
+    field current as Option of Hag-transient-run
+end record
+
+public make-hag-transient-supervisor returns Hag-transient-supervisor begin paragraph
+    give build Hag-transient-supervisor with current being Option.None
+end paragraph
+
+public Hag-transient-snapshot begin record
+    field phase as text
+    field stopping as boolean
+    field unit as text
+    field receipt as Option of Hag-owner-receipt
+    field error as text
+end record
+
+public hag-transient-state receives service as Hag-transient-supervisor returns Hag-transient-snapshot begin paragraph
+    when service.current.is-none with nothing then
+        give build Hag-transient-snapshot with phase being "idle", stopping being no, unit being "", receipt being Option.None, error being ""
+    end when
+    value active is service.current.unwrap with nothing
+    give build Hag-transient-snapshot with phase being active.phase, stopping being active.stopping, unit being active.unit, receipt being active.receipt, error being active.error
+end paragraph
+
+time-now returns number begin paragraph
+    give nil.std.datetime::monotonic-milliseconds with nothing
+end paragraph
+
+plain-absolute receives path as text returns boolean begin paragraph
+    give (ordinary-command-word with path) and (nil.std.text::starts-with with path, "/")
+        and not (nil.std.text::contains with path, "%") and not (nil.std.text::contains with path, "$")
+        and not (nil.std.text::contains with path, (nil.std.text::from-byte with 92))
+end paragraph
+
+current-directory receives held as RootedDirectory returns boolean begin paragraph
+    value inspected is nil.std.io::inspect-rooted-directory with held.path
+    give inspected.is-ok with nothing and (inspected.unwrap with nothing).path equals held.path and (inspected.unwrap with nothing).identity equals held.identity
+end paragraph
+
+verified-hag-binary receives plan as Hag-transient-plan returns Result of text, text begin paragraph
+    when plan.executable-bytes is less than 1 or plan.executable-bytes is greater than maximum-payload then give Result.Error holding changed end when
+    value snapshot is nil.std.io::read-versioned-rooted-snapshot with plan.payload.path, plan.payload.identity, binary-relative, plan.executable-bytes
+    when snapshot.is-error with nothing then give Result.Error holding changed end when
+    value artifact is snapshot.unwrap with nothing
+    when (the length of artifact.content) does not equal plan.executable-bytes or artifact.sha256 does not equal plan.executable-sha
+        or not (nil.std.io::is-executable with (plan.payload.path plus "/" plus binary-relative)) then give Result.Error holding changed end when
+    give Result.Ok holding artifact.revision
+end paragraph
+
+verified-hag-config receives plan as Hag-transient-plan returns boolean begin paragraph
+    when not (current-directory with plan.profile) or not ((nil.std.io::is-private-directory with plan.profile.path).unwrap-or with no)
+        or not ((nil.std.io::is-private-directory with (plan.profile.path plus "/hag")).unwrap-or with no)
+        or not ((nil.std.io::is-private-regular-file with (plan.profile.path plus "/" plus hag-worker-config-relative)).unwrap-or with no) then give no end when
+    value config is nil.std.io::read-versioned-rooted-snapshot with plan.profile.path, plan.profile.identity, hag-worker-config-relative, hag-worker-config-limit
+    give config.is-ok with nothing and (config.unwrap with nothing).sha256 equals plan.config-sha
+        and (config.unwrap with nothing).revision equals plan.config-revision
+end paragraph
+
+verified-preexec receives payload as RootedDirectory returns boolean begin paragraph
+    value artifact is nil.std.io::read-verified-rooted-snapshot with payload.path, payload.identity, preexec-relative, preexec-limit
+    give artifact.is-ok with nothing and (artifact.unwrap with nothing).sha256 equals preexec-digest
+end paragraph
+
+public hag-controller-set-present receives contents as array of override byte returns boolean begin paragraph
+    when not (nil.std.text::is-valid-utf8 with contents, no) then give no end when
+    value parsed is parse-cgroup-controllers with (nil.std.text::from-bytes with contents)
+    when parsed.is-error with nothing then give no end when
+    variable cpu as boolean is no
+    variable memory as boolean is no
+    variable processes as boolean is no
+    repeat for each controller in (parsed.unwrap with nothing)
+        when controller equals "cpu" then set cpu to yes end when
+        when controller equals "memory" then set memory to yes end when
+        when controller equals "pids" then set processes to yes end when
+    end repeat
+    give cpu and memory and processes
+end paragraph
+
+cgroup-mount-present receives mounts as text, target as text returns boolean begin paragraph
+    value lines is nil.std.text::split-lines with mounts
+    variable found as boolean is no
+    repeat for index from 0 to (lines.length with nothing)
+        value row is nil.std.text::split-whitespace with ((lines.get with index).unwrap with nothing)
+        when ((row.get with 4).unwrap-or with "") does not equal target then continue repeating end when
+        value count is row.length with nothing
+        when found or count is less than 10 or ((row.get with 3).unwrap with nothing) does not equal "/"
+            or ((row.get with (count minus 4)).unwrap with nothing) does not equal "-"
+            or ((row.get with (count minus 3)).unwrap with nothing) does not equal "cgroup2" then give no end when
+        set found to yes
+    end repeat
+    give found
+end paragraph
+
+!!! Read-only prerequisites for the fixed launcher. A manager session and its
+!!! eventual service limits must still be established by the owned supervisor.
+public inspect-hag-service-resources receives host as Hag-service-host, payload-path as text returns Result of Hag-service-resources, text begin paragraph
+    value installed is nil.std.io::inspect-rooted-directory with payload-path
+    when installed.is-error with nothing or (installed.unwrap with nothing).path does not equal payload-path
+        or not (verified-preexec with (installed.unwrap with nothing)) then give Result.Error holding bad-preexec end when
+    repeat for each executable in [host.manager, host.controller, host.environment, host.shell]
+        when not (plain-absolute with executable) or not (nil.std.io::is-executable with executable) then
+            give Result.Error holding unsupported-manager
+        end when
+    end repeat
+    value proc is nil.std.io::inspect-rooted-directory with host.proc-path
+    value groups is nil.std.io::inspect-rooted-directory with host.cgroup-path
+    when proc.is-error with nothing or groups.is-error with nothing then give Result.Error holding unsupported-manager end when
+    value proc-root is proc.unwrap with nothing
+    value cgroups is groups.unwrap with nothing
+    when proc-root.path does not equal host.proc-path or cgroups.path does not equal host.cgroup-path then
+        give Result.Error holding unsupported-manager
+    end when
+    !!! The kernel's fixed self entry resolves to this process's mount namespace.
+    value mounts is nil.std.io::read-regular-stream with (proc-root.path plus "/self/mountinfo"), 1048576
+    value controllers is nil.std.io::read-verified-rooted-stream with cgroups.path, cgroups.identity, "cgroup.controllers", 1024
+    when mounts.is-error with nothing or not (nil.std.text::is-valid-utf8 with (mounts.unwrap with nothing), no)
+        or not (cgroup-mount-present with (nil.std.text::from-bytes with (mounts.unwrap with nothing)), cgroups.path)
+        or controllers.is-error with nothing or not (hag-controller-set-present with (controllers.unwrap with nothing))
+        or not (current-directory with proc-root) then give Result.Error holding unsupported-manager end when
+    give Result.Ok holding (build Hag-service-resources with proc-root being proc-root,
+        cgroups being cgroups, payload being (installed.unwrap with nothing), manager being host.manager, controller being host.controller)
+end paragraph
+
+engine-arguments receives plan as Hag-transient-plan returns array of text begin paragraph
+    give [plan.payload.path plus "/" plus binary-relative, "serve", "--config", plan.profile.path plus "/" plus hag-worker-config-relative,
+        "--host", "127.0.0.1", "--port", (plan.port becomes text)]
+end paragraph
+
+transient-command receives plan as Hag-transient-plan, unit as text, engine as array of text returns array of text begin paragraph
+    give ["/usr/bin/env", "HAG_TRACE_SUBMISSION=0", "HAG_SERVING_AUDIT=1", "RAYON_NUM_THREADS=1", "OMP_NUM_THREADS=1",
+        "OPENBLAS_NUM_THREADS=1", "TOKIO_WORKER_THREADS=1", "/bin/sh", plan.payload.path plus "/" plus preexec-relative,
+        unit, (engine at 0), (engine at 3), (plan.port becomes text), (hag-worker-memory-max becomes text), (hag-worker-memory-high becomes text),
+        (hag-worker-tasks-max becomes text), (hag-worker-cpu-percent becomes text)]
+end paragraph
+
+hag-start-artifacts receives plan as Hag-transient-plan returns Result of text, text begin paragraph
+    when plan.runtime-seconds is less than 30 or plan.runtime-seconds is greater than hag-worker-lease-seconds or plan.port is less than 1 or plan.port is greater than 65535
+        or not (plain-absolute with plan.payload.path) or not (plain-absolute with plan.profile.path)
+        or not (current-directory with plan.cgroups) or not (current-directory with plan.proc-root)
+        or not (verified-preexec with plan.payload) or not (verified-hag-config with plan) then give Result.Error holding changed end when
+    give verified-hag-binary with plan
+end paragraph
+
+public review-hag-worker receives plan as Hag-transient-plan, unit as text returns Result of Hag-reviewed-worker, text begin paragraph
+    value verified is hag-start-artifacts with plan
+    when verified.is-error with nothing then give Result.Error holding (verified.unwrap-error with nothing) end when
+    value engine is engine-arguments with plan
+    give Result.Ok holding (build Hag-reviewed-worker with binary-revision being (verified.unwrap with nothing),
+        command being (transient-command with plan, unit, engine), engine being engine, plan being plan)
+end paragraph
+
+launch-arguments receives run as Hag-transient-run returns array of text begin paragraph
+    variable args as array of text is ["--user", "--quiet", "--collect", "--wait", "--pipe", "--service-type=exec", "--expand-environment=no",
+        "--unit=" plus run.unit, "--description=" plus run.description,
+        "-p", "MemoryMax=6G", "-p", "MemoryHigh=5632M", "-p", "MemorySwapMax=0", "-p", "TasksMax=64", "-p", "CPUQuota=25%",
+        "-p", "CPUAffinity=0 1", "-p", "NoNewPrivileges=yes", "-p", "OOMPolicy=stop", "-p", "Restart=no",
+        "-p", ("RuntimeMaxSec=" plus (run.plan.runtime-seconds becomes text)), "-p", "TimeoutStopSec=65", "-p", "KillMode=control-group",
+        "-p", "UnsetEnvironment=BEHOLDD_HAG_PRIVATE_CGROUP", "--"]
+    repeat for each argument in run.command
+        append argument to args
+    end repeat
+    give args
+end paragraph
+
+manager-job receives run as Hag-transient-run, program as text, args as array of text, phase as text, milliseconds as number
+    returns boolean begin paragraph
+    value launched is nil.std.process::start-verified with run.plan.profile.path, run.plan.profile.identity, program, args, "", milliseconds, 16384
+    when launched.is-error with nothing then give no end when
+    set run.task to launched.unwrap with nothing
+    set run.phase to phase
+    give yes
+end paragraph
+
+!!! Require a prequalified plan from the native controller. There is no
+!!! renderer entry point and this worker never grants inference readiness.
+public begin-hag-transient receives service as Hag-transient-supervisor, plan as Hag-transient-plan returns Result of boolean, text begin paragraph
+    when service.current.is-some with nothing then
+        value current is service.current.unwrap with nothing
+        when current.phase does not equal "retired" and current.phase does not equal "failed" then
+            give Result.Error holding "A HAG service launch or retirement is still held."
+        end when
+    end when
+    when not (plain-absolute with plan.manager) or not (plain-absolute with plan.controller) then give Result.Error holding changed end when
+    value executable is hag-start-artifacts with plan
+    when executable.is-error with nothing then give Result.Error holding changed end when
+    value free is nil.std.net::ipv4-loopback-port-available with plan.port
+    when free.is-error with nothing then give Result.Error holding "The HAG loopback port could not be checked." end when
+    when not (free.unwrap with nothing) then give Result.Error holding occupied end when
+    value nonce is nil.std.security::random-hex with 16
+    when nonce.is-error with nothing then give Result.Error holding failed end when
+    value unit is unit-prefix plus (nonce.unwrap with nothing) plus ".service"
+    value engine is engine-arguments with plan
+    value run is build Hag-transient-run with plan being plan, binary-revision being (executable.unwrap with nothing), unit being unit,
+        description being ("Antimatter HAG " plus unit), engine being engine, command being (transient-command with plan, unit, engine),
+        phase being "inspect", task being 0, launcher being 0, launcher-cursor being 0, launcher-tail being "",
+        invalid-attestation being no, attestation being Option.None, created being no, stopping being no, expires being ((time-now with nothing) plus 25000),
+        next-query being 0, invocation being "", group being "", group-identity being "", cancelled-job being 0, receipt being Option.None, error being ""
+    value started is nil.std.process::start-background-verified with plan.profile.path, plan.profile.identity,
+        plan.manager, (launch-arguments with run), 16384
+    when started.is-error with nothing then give Result.Error holding failed end when
+    set run.launcher to (started.unwrap with nothing).job
+    set service.current to Option.Some holding run
+    give Result.Ok holding yes
+end paragraph
+
+set-uncertain receives run as Hag-transient-run, message as text returns nothing begin paragraph
+    set run.phase to "uncertain"
+    set run.error to message
+end paragraph
+
+property-text receives output as text, key as text returns Option of text begin paragraph
+    value prefix is key plus "="
+    value lines is nil.std.text::split with output, newline
+    variable found as Option of text is Option.None
+    repeat for index from 0 to (lines.length with nothing)
+        value line is (lines.get with index).unwrap with nothing
+        when not (nil.std.text::starts-with with line, prefix) then continue repeating end when
+        when found.is-some with nothing then give Option.None end when
+        set found to Option.Some holding (nil.std.text::remove-prefix with line, prefix)
+    end repeat
+    give found
+end paragraph
+
+quiet-unit receives facts as Hag-unit-view returns boolean begin paragraph
+    give (facts.active equals "inactive" or facts.active equals "failed") and facts.pid equals 0 and facts.control-pid equals 0 and facts.job equals 0
+end paragraph
+
+inspect-transient-view receives run as Hag-transient-run, output as text returns Result of Hag-unit-view, text begin paragraph
+    when (the length of output) is greater than 16384 then give Result.Error holding changed end when
+    repeat for each key in ["Id", "LoadState", "ActiveState", "MainPID", "ControlPID", "ControlGroup", "InvocationID", "Job"]
+        when (property-text with output, key).is-none with nothing then give Result.Error holding changed end when
+    end repeat
+    when ((property-text with output, "Id").unwrap-or with "") does not equal run.unit then give Result.Error holding changed end when
+    value loaded is (property-text with output, "LoadState").unwrap-or with ""
+    value active is (property-text with output, "ActiveState").unwrap-or with ""
+    value invocation is (property-text with output, "InvocationID").unwrap-or with ""
+    value group is (property-text with output, "ControlGroup").unwrap-or with ""
+    value job-text is (property-text with output, "Job").unwrap-or with "?"
+    value job is when job-text equals "" give 0 otherwise give ((Convert.try-to-i64 with job-text).unwrap-or with -1) end when
+    value pid is (Convert.try-to-i64 with ((property-text with output, "MainPID").unwrap-or with "")).unwrap-or with -1
+    value control is (Convert.try-to-i64 with ((property-text with output, "ControlPID").unwrap-or with "")).unwrap-or with -1
+    when job is less than 0 or job is greater than 4294967295 or pid is less than 0 or pid equals 1 or pid is greater than 2147483647
+        or control is less than 0 or control equals 1 or control is greater than 2147483647 then
+        give Result.Error holding changed
+    end when
+    value facts is build Hag-unit-view with active being active, loaded being loaded, invocation being invocation, group being group, job being job,
+        pid being pid, control-pid being control
+    when (loaded equals "not-found" and (quiet-unit with facts) and group equals "") then give Result.Ok holding facts end when
+    when loaded does not equal "loaded" or ((property-text with output, "Transient").unwrap-or with "") does not equal "yes"
+        or ((property-text with output, "Description").unwrap-or with "") does not equal run.description then give Result.Error holding changed end when
+    value published is (property-text with output, "ExecStart").unwrap-or with ""
+    value fields is nil.std.text::split with published, " ; "
+    value wanted is "argv[]=" plus (nil.std.text::join with (nil.std.collections::vec-from with run.command), " ")
+    when ((fields.get with 0).unwrap-or with "") does not equal "{ path=/usr/bin/env" or ((fields.get with 1).unwrap-or with "") does not equal wanted
+        or ((fields.get with 2).unwrap-or with "") does not equal "ignore_errors=no"
+        or not (nil.std.text::ends-with with published, " }") or (nil.std.text::contains with published, "} {") then give Result.Error holding changed end when
+    when group does not equal "" and not (valid-hag-group with group, run.unit) then give Result.Error holding changed end when
+    when invocation equals "00000000000000000000000000000000" then set facts.invocation to "" end when
+    when facts.invocation does not equal "" and ((nil.std.text::full-match with hex-invocation, facts.invocation).unwrap-or with Option.None).is-none with nothing then
+        give Result.Error holding changed
+    end when
+    give Result.Ok holding facts
+end paragraph
+
+public hag-worker-group-empty receives cgroups as RootedDirectory, path as text, identity as text returns boolean begin paragraph
+    when path equals "" then give yes end when
+    value relative is nil.std.text::remove-prefix with path, "/"
+    value located is nil.std.io::probe-verified-rooted-path with cgroups.path, cgroups.identity, relative
+    when located.is-error with nothing then give no end when
+    when (located.unwrap with nothing) equals "missing" then give yes end when
+    when (located.unwrap with nothing) does not equal "directory" then give no end when
+    value before is nil.std.io::inspect-verified-rooted-directory with cgroups.path, cgroups.identity, relative
+    when before.is-error with nothing then give no end when
+    value group is before.unwrap with nothing
+    when identity does not equal "" and group.identity does not equal identity then give no end when
+    value events is nil.std.io::read-verified-rooted-stream with group.path, group.identity, "cgroup.events", 4096
+    value after is nil.std.io::inspect-verified-rooted-directory with cgroups.path, cgroups.identity, relative
+    when events.is-error with nothing or after.is-error with nothing or (after.unwrap with nothing).identity does not equal group.identity then give no end when
+    value contents is events.unwrap with nothing
+    when not (nil.std.text::is-valid-utf8 with contents, no) then give no end when
+    value lines is nil.std.text::split with (nil.std.text::from-bytes with contents), newline
+    variable populated as boolean is no
+    repeat for index from 0 to (lines.length with nothing)
+        value line is (lines.get with index).unwrap with nothing
+        when not (nil.std.text::starts-with with line, "populated ") then continue repeating end when
+        when populated or line does not equal "populated 0" then give no end when
+        set populated to yes
+    end repeat
+    give populated
+end paragraph
+
+public inspect-hag-worker-process receives plan as Hag-transient-plan, engine as array of text, pid as number returns Result of OwnedLoopbackProcess, text begin paragraph
+    value observed is nil.std.process::inspect-owned-ipv4-loopback-listener with pid, plan.port
+    when observed.is-error with nothing then give Result.Error holding changed end when
+    value listener is observed.unwrap with nothing
+    value nul is nil.std.text::from-byte with 0
+    value args is (nil.std.text::join with (nil.std.collections::vec-from with engine), nul) plus nul
+    when listener.arguments does not equal args or not (nil.std.io::same-regular-file with listener.executable, (engine at 0)) then
+        give Result.Error holding changed
+    end when
+    give observed
+end paragraph
+
+current-owned-process receives run as Hag-transient-run, pid as number returns Result of OwnedLoopbackProcess, text begin paragraph
+    give inspect-hag-worker-process with run.plan, run.engine, pid
+end paragraph
+
+public same-hag-worker-process receives earlier as OwnedLoopbackProcess, current as OwnedLoopbackProcess returns boolean begin paragraph
+    give earlier.generation equals current.generation and earlier.executable-identity equals current.executable-identity
+        and earlier.listener equals current.listener and earlier.arguments equals current.arguments
+end paragraph
+
+request-inspection receives run as Hag-transient-run, phase as text returns nothing begin paragraph
+    when not (manager-job with run, run.plan.controller, ["--user", "show", "--all", properties, run.unit], phase, 3000) then
+        evaluate set-uncertain with run, uncertain
+    end when
+end paragraph
+
+finish-retirement receives run as Hag-transient-run returns nothing begin paragraph
+    when run.launcher does not equal 0 then
+        set run.phase to "retirement"
+        give nothing
+    end when
+    when not (hag-worker-group-empty with run.plan.cgroups, run.group, run.group-identity) then
+        evaluate set-uncertain with run, uncertain
+        give nothing
+    end when
+    when run.receipt.is-some with nothing then
+        value receipt is run.receipt.unwrap with nothing
+        value live is current-owned-process with run, receipt.pid
+        when live.is-ok with nothing and (same-hag-worker-process with receipt.process, (live.unwrap with nothing)) then
+            evaluate set-uncertain with run, uncertain
+            give nothing
+        end when
+    end when
+    set run.phase to "retired"
+    set run.receipt to Option.None
+end paragraph
+
+poll-owner receives run as Hag-transient-run, facts as Hag-unit-view returns nothing begin paragraph
+    when quiet-unit with facts then
+        when not run.created and run.launcher does not equal 0 then give nothing end when
+        set run.error to "The HAG service stopped before an owned listener could be verified."
+        when not run.created then
+            set run.phase to "failed"
+            set run.error to failed
+            give nothing
+        end when
+        evaluate finish-retirement with run
+        give nothing
+    end when
+    when facts.active does not equal "active" or facts.pid is less than 2 or facts.control-pid does not equal 0
+        or facts.invocation equals "" or facts.group equals "" then give nothing end when
+    value observed is current-owned-process with run, facts.pid
+    when observed.is-error with nothing then give nothing end when
+    when run.invalid-attestation then evaluate set-uncertain with run, attestation-error give nothing end when
+    when run.attestation.is-none with nothing then give nothing end when
+    value proof is run.attestation.unwrap with nothing
+    when proof.pid does not equal facts.pid or proof.group does not equal facts.group then
+        evaluate set-uncertain with run, attestation-error
+        give nothing
+    end when
+    value cgroups is run.plan.cgroups
+    value relative is nil.std.text::remove-prefix with facts.group, "/"
+    value group-directory is nil.std.io::inspect-verified-rooted-directory with cgroups.path, cgroups.identity, relative
+    when group-directory.is-error with nothing then give nothing end when
+    value directory is group-directory.unwrap with nothing
+    value limits is check-hag-worker-containment with directory, run.plan.proc-root, facts.pid
+    value group-again is nil.std.io::inspect-verified-rooted-directory with cgroups.path, cgroups.identity, relative
+    value process-again is current-owned-process with run, facts.pid
+    when group-again.is-error with nothing or (group-again.unwrap with nothing).identity does not equal directory.identity
+        or process-again.is-error with nothing or not (same-hag-worker-process with (observed.unwrap with nothing), (process-again.unwrap with nothing)) then
+        evaluate set-uncertain with run, changed
+        give nothing
+    end when
+    set run.group-identity to directory.identity
+    value binary is verified-hag-binary with run.plan
+    when limits.is-error with nothing or binary.is-error with nothing or (binary.unwrap with nothing) does not equal run.binary-revision
+        or not (verified-hag-config with run.plan) or not (verified-preexec with run.plan.payload) then
+        set run.error to when limits.is-error with nothing give (limits.unwrap-error with nothing) otherwise give changed end when
+        set run.stopping to yes
+        set run.expires to (time-now with nothing) plus 82000
+        give nothing
+    end when
+    set run.receipt to Option.Some holding (build Hag-owner-receipt with unit being run.unit, invocation being facts.invocation,
+        control-group being facts.group, group-identity being directory.identity,
+        pid being facts.pid, baseline being proof.baseline, process being (process-again.unwrap with nothing))
+    set run.phase to "owned"
+    set run.next-query to (time-now with nothing) plus 1000
+    set run.expires to (time-now with nothing) plus (run.plan.runtime-seconds times 1000)
+end paragraph
+
+verify-observed-owner receives run as Hag-transient-run, facts as Hag-unit-view returns nothing begin paragraph
+    when quiet-unit with facts then evaluate finish-retirement with run give nothing end when
+    value owner is run.receipt.unwrap with nothing
+    when facts.active does not equal "active" or facts.pid does not equal owner.pid or facts.control-pid does not equal 0
+        or facts.invocation does not equal owner.invocation or facts.group does not equal owner.control-group then
+        evaluate set-uncertain with run, changed
+        give nothing
+    end when
+    value cgroups is run.plan.cgroups
+    value relative is nil.std.text::remove-prefix with owner.control-group, "/"
+    value directory is nil.std.io::inspect-verified-rooted-directory with cgroups.path, cgroups.identity, relative
+    when directory.is-error with nothing or (directory.unwrap with nothing).identity does not equal owner.group-identity then
+        evaluate set-uncertain with run, changed
+        give nothing
+    end when
+    value limits is check-hag-worker-containment with (directory.unwrap with nothing), run.plan.proc-root, owner.pid
+    value process is current-owned-process with run, owner.pid
+    value group-again is nil.std.io::inspect-verified-rooted-directory with cgroups.path, cgroups.identity, relative
+    when process.is-error with nothing or not (same-hag-worker-process with owner.process, (process.unwrap with nothing))
+        or group-again.is-error with nothing or (group-again.unwrap with nothing).identity does not equal owner.group-identity then
+        evaluate set-uncertain with run, changed
+        give nothing
+    end when
+    when limits.is-error with nothing then
+        set run.error to limits.unwrap-error with nothing
+        set run.stopping to yes
+        set run.expires to (time-now with nothing) plus 82000
+    end when
+    set run.phase to "owned"
+    set run.next-query to (time-now with nothing) plus 1000
+end paragraph
+
+stop-observed-unit receives run as Hag-transient-run, facts as Hag-unit-view returns nothing begin paragraph
+    when quiet-unit with facts then
+        when not run.created and run.launcher does not equal 0 then give nothing end when
+        evaluate finish-retirement with run
+        give nothing
+    end when
+    when facts.active equals "deactivating" then set run.phase to "retirement" give nothing end when
+    when facts.active does not equal "active" and facts.active does not equal "activating" then
+        evaluate set-uncertain with run, changed
+        give nothing
+    end when
+    when facts.job is greater than 0 and facts.pid equals 0 and facts.control-pid equals 0 and facts.invocation equals "" then
+        when run.cancelled-job equals facts.job then give nothing end when
+        set run.cancelled-job to facts.job
+        when not (manager-job with run, run.plan.controller, ["--user", "cancel", (facts.job becomes text)], "cancelling", 3000) then
+            evaluate set-uncertain with run, uncertain
+        end when
+        give nothing
+    end when
+    when facts.invocation equals "" or facts.group equals "" then give nothing end when
+    when run.receipt.is-some with nothing then
+        value receipt is run.receipt.unwrap with nothing
+        when facts.pid does not equal receipt.pid or facts.invocation does not equal receipt.invocation or facts.group does not equal receipt.control-group then
+            evaluate set-uncertain with run, changed
+            give nothing
+        end when
+        value observed is current-owned-process with run, facts.pid
+        value cgroups is run.plan.cgroups
+        value directory is nil.std.io::inspect-verified-rooted-directory with cgroups.path, cgroups.identity,
+            (nil.std.text::remove-prefix with facts.group, "/")
+        when observed.is-error with nothing or not (same-hag-worker-process with receipt.process, (observed.unwrap with nothing))
+            or directory.is-error with nothing or (directory.unwrap with nothing).identity does not equal receipt.group-identity then
+            evaluate set-uncertain with run, changed
+            give nothing
+        end when
+    end when
+    when run.receipt.is-none with nothing and facts.pid is greater than 1 then
+        value process is current-owned-process with run, facts.pid
+        when process.is-error with nothing then evaluate set-uncertain with run, changed give nothing end when
+    end when
+    when not (manager-job with run, run.plan.controller, ["--user", "stop", run.unit], "stopping", 72000) then
+        evaluate set-uncertain with run, uncertain
+    end when
+end paragraph
+
+public request-hag-transient-stop receives service as Hag-transient-supervisor returns nothing begin paragraph
+    when service.current.is-none with nothing then give nothing end when
+    value run is service.current.unwrap with nothing
+    when run.phase equals "failed" or run.phase equals "retired" or run.phase equals "uncertain" or run.stopping then give nothing end when
+    set run.stopping to yes
+    set run.expires to (time-now with nothing) plus 82000
+end paragraph
+
+read-attestation-lines receives run as Hag-transient-run, contents as text returns nothing begin paragraph
+    value lines is nil.std.text::split with (run.launcher-tail plus contents), newline
+    value count is lines.length with nothing
+    set run.launcher-tail to (lines.get with (count minus 1)).unwrap-or with ""
+    when (the length of run.launcher-tail) is greater than 2048 then
+        set run.invalid-attestation to yes
+        set run.launcher-tail to ""
+    end when
+    repeat for index from 0 to (count minus 1)
+        value line is (lines.get with index).unwrap with nothing
+        when not (nil.std.text::starts-with with line, hag-attestation-marker) then continue repeating end when
+        value parsed is parse-hag-preexec-receipt with line, run.unit
+        when run.invalid-attestation or run.attestation.is-some with nothing or parsed.is-none with nothing then
+            set run.invalid-attestation to yes
+            give nothing
+        end when
+        set run.attestation to parsed
+    end repeat
+end paragraph
+
+pump-hag-launcher receives run as Hag-transient-run returns nothing begin paragraph
+    when run.launcher equals 0 then give nothing end when
+    value held is nil.std.process::read-background with run.launcher, run.launcher-cursor, 4096
+    when held.is-error with nothing then evaluate set-uncertain with run, uncertain give nothing end when
+    value output is held.unwrap with nothing
+    when run.receipt.is-none with nothing and not run.invalid-attestation then
+        when output.start does not equal run.launcher-cursor then set run.invalid-attestation to yes
+        otherwise evaluate read-attestation-lines with run, output.data end when
+    end when
+    set run.launcher-cursor to output.next
+    when not output.drained then give nothing end when
+    value retired is nil.std.process::poll with run.launcher
+    when retired.is-error with nothing then evaluate set-uncertain with run, uncertain give nothing end when
+    when (retired.unwrap with nothing).is-none with nothing then give nothing end when
+    set run.launcher to 0
+    value completed is (retired.unwrap with nothing).unwrap with nothing
+    when not run.created and (completed.signal is greater than 0 or completed.cancelled) then evaluate set-uncertain with run, uncertain end when
+end paragraph
+
+public advance-hag-transient receives service as Hag-transient-supervisor returns nothing begin paragraph
+    when service.current.is-none with nothing then give nothing end when
+    value run is service.current.unwrap with nothing
+    when run.phase equals "failed" or run.phase equals "retired" or run.phase equals "uncertain" then give nothing end when
+    evaluate pump-hag-launcher with run
+    when run.phase equals "uncertain" then give nothing end when
+    value present is time-now with nothing
+    when run.phase equals "owned" and not run.stopping then
+        when run.launcher equals 0 then set run.error to "The owned HAG launcher exited." end when
+        when run.launcher equals 0 or present is at least run.expires then evaluate request-hag-transient-stop with service end when
+        when not run.stopping then
+            when present is at least run.next-query then evaluate request-inspection with run, "verify-owned" end when
+            give nothing
+        end when
+    end when
+    when present is at least run.expires and run.task equals 0 then
+        when not run.stopping and run.created then
+            set run.error to "The HAG listener did not become ready in time."
+            evaluate request-hag-transient-stop with service
+        otherwise evaluate set-uncertain with run, uncertain end when
+        give nothing
+    end when
+    when run.task equals 0 then
+        when present is at least run.next-query then
+            value phase is when run.phase equals "retirement" give "retirement" otherwise give "inspect" end when
+            evaluate request-inspection with run, phase
+        end when
+        give nothing
+    end when
+    value readout is nil.std.process::poll with run.task
+    when readout.is-error with nothing then
+        evaluate set-uncertain with run, uncertain
+        give nothing
+    end when
+    value answer is readout.unwrap with nothing
+    when answer.is-none with nothing then give nothing end when
+    set run.task to 0
+    value result is answer.unwrap with nothing
+    when result.cancelled or result.timed-out or result.output-limited or result.signal is greater than 0 then
+        evaluate set-uncertain with run, uncertain
+        give nothing
+    end when
+    when run.phase equals "cancelling" or run.phase equals "stopping" then
+        set run.phase to when run.phase equals "cancelling" and result.exit-code does not equal 0 give "inspect" otherwise give "retirement" end when
+        give nothing
+    end when
+    value checked is inspect-transient-view with run, result.stdout
+    when checked.is-error with nothing then
+        evaluate set-uncertain with run, changed
+        give nothing
+    end when
+    value facts is checked.unwrap with nothing
+    when facts.loaded equals "loaded" then set run.created to yes end when
+    when result.exit-code does not equal 0 and facts.loaded does not equal "not-found" then
+        evaluate set-uncertain with run, uncertain
+        give nothing
+    end when
+    when not (quiet-unit with facts) then
+        when (run.invocation does not equal "" and run.invocation does not equal facts.invocation)
+            or (run.group does not equal "" and run.group does not equal facts.group) then
+            evaluate set-uncertain with run, changed
+            give nothing
+        end when
+        set run.invocation to facts.invocation
+        set run.group to facts.group
+    end when
+    set run.next-query to present plus 200
+    when run.phase equals "retirement" then
+        when quiet-unit with facts then evaluate finish-retirement with run end when
+    otherwise when run.stopping then evaluate stop-observed-unit with run, facts
+    otherwise when run.phase equals "verify-owned" then evaluate verify-observed-owner with run, facts
+    otherwise evaluate poll-owner with run, facts
+    end when
+end paragraph

@@ -1,0 +1,470 @@
+book antimatter.chat_coordination
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read everything from antimatter.chat_json
+read nil.std.collections
+read nil.std.datetime
+read nil.std.io
+read nil.std.text
+read RootedDirectory from nil.std.io
+read clean-bot-text, id-valid, number-field, string-field from antimatter.bot_chat
+read read-conversation-state from antimatter.threads
+read live-thread-root from antimatter.thread_workspace
+read remove-journal-lease from antimatter.journal_process_lease
+read new-uuid from antimatter.identifiers
+read ui-trim from antimatter.desktop_preferences
+read json-field, json-text from antimatter.projects
+read member-of, shape-of from antimatter.preferences
+
+constant record-name as text is "chat-coordination.json"
+public constant coordination-bytes as number is 16777216
+public constant maximum-notes as number is 1000
+constant maximum-links as number is 1000
+constant maximum-threads as number is 200
+constant timestamp-limit as number is 8640000000000000
+public constant invalid-coordination as text is "Chat connections could not be read. The saved file was left unchanged."
+public constant save-coordination-error as text is "Chat connections could not be saved. Reload and try again."
+public constant connection-required as text is "Connect these chats in Connected chats to share notes or history."
+constant initial-state as text is begin text
+{"version":1,"links":[],"messages":[]}
+end text
+
+public Coordination-thread begin record
+    field id as text
+    field title as text
+    field directory as text
+    field grant as text
+    field node as `Value`
+end record
+
+public Coordination-store begin record
+    field root as RootedDirectory
+    field revision as text
+    field sha as text
+    field threads as array of Coordination-thread
+    field links as `Value`
+    field notes as `Value`
+end record
+
+public coordination-title receives source as text returns text begin paragraph
+    give nil.std.text::prefix-utf16 with (clean-bot-text with source), 240
+end paragraph
+
+public coordination-document receives values as array of text returns Result of `Value`, text begin paragraph
+    give from-json-bounded with ("[" plus (nil.std.text::join with (nil.std.collections::vec-from with values), ",") plus "]"), coordination-bytes
+end paragraph
+
+public coordination-notes receives store as Coordination-store returns Result of ArrayItems, text begin paragraph
+    give array-items-bounded with store.notes, maximum-notes, coordination-bytes
+end paragraph
+
+coordination-field receives item as `Value`, key as text returns `Value` begin paragraph
+    give ((object-get-bounded with item, key, coordination-bytes).unwrap-or with Option.None).unwrap-or with ((null-value with nothing).unwrap with nothing)
+end paragraph
+
+read-coordination-threads receives state-root as text returns Result of array of Coordination-thread, text begin paragraph
+    value opened is read-conversation-state with state-root
+    when opened.is-error with nothing then give Result.Error holding "Saved conversations are unavailable." end when
+    value selected is chat-json-items with (chat-member with (opened.unwrap with nothing), "threads"), maximum-threads
+    when selected.is-error with nothing then give Result.Error holding "Saved conversations are unavailable." end when
+    value entries is selected.unwrap with nothing
+    variable threads as array of Coordination-thread is []
+    repeat for index from 0 to (entries.length with nothing)
+        value node is (entries.get with index).unwrap with nothing
+        value identifier is (chat-json-text with (chat-member with node, "id")).unwrap-or with ""
+        when not (id-valid with identifier) then continue repeating end when
+        value checked is live-thread-root with state-root, node
+        value directory is when checked.is-ok with nothing give (checked.unwrap with nothing).root otherwise give "" end when
+        value binding is chat-member with node, "workspaceBinding"
+        value grant-id is (chat-json-text with (chat-member with binding, "grantId")).unwrap-or with ""
+        value grant is when directory equals "" give "" otherwise when grant-id equals "" give (checked.unwrap with nothing).identity
+            otherwise give grant-id end when
+        value title is coordination-title with ((chat-json-text with (chat-member with node, "title")).unwrap-or with "")
+        append (build Coordination-thread with id being identifier, title being title, directory being directory, grant being grant, node being node) to threads
+    end repeat
+    give Result.Ok holding threads
+end paragraph
+
+public find-coordination-thread receives store as Coordination-store, identifier as text returns Option of Coordination-thread begin paragraph
+    repeat for each thread in store.threads
+        when thread.id equals identifier then give Option.Some holding thread end when
+    end repeat
+    give Option.None
+end paragraph
+
+public load-coordination-store receives state-root as text returns Result of Coordination-store, text begin paragraph
+    value opened is nil.std.io::inspect-rooted-directory with state-root
+    when opened.is-error with nothing then give Result.Error holding invalid-coordination end when
+    value root is opened.unwrap with nothing
+    when root.path does not equal state-root or not ((nil.std.io::is-private-directory with state-root).unwrap-or with no) then
+        give Result.Error holding invalid-coordination
+    end when
+    value path is nil.std.io::probe-verified-rooted-path with root.path, root.identity, record-name
+    when path.is-error with nothing then give Result.Error holding invalid-coordination end when
+    variable raw as text is initial-state
+    variable revision as text is ""
+    variable sha as text is ""
+    when (path.unwrap with nothing) does not equal "missing" then
+        when (path.unwrap with nothing) does not equal "file"
+            or not ((nil.std.io::is-private-regular-file with (root.path plus "/" plus record-name)).unwrap-or with no) then
+            give Result.Error holding invalid-coordination
+        end when
+        value loaded is nil.std.io::read-versioned-rooted-snapshot with root.path, root.identity, record-name, coordination-bytes
+        when loaded.is-error with nothing then give Result.Error holding invalid-coordination end when
+        value stored is loaded.unwrap with nothing
+        set raw to nil.std.text::from-bytes with stored.content
+        set revision to stored.revision
+        set sha to stored.sha256
+    end when
+    value parsed is from-json-bounded with raw, coordination-bytes
+    when parsed.is-error with nothing then give Result.Error holding invalid-coordination end when
+    value document is parsed.unwrap with nothing
+    value links is coordination-field with document, "links"
+    value messages is coordination-field with document, "messages"
+    when ((as-i64 with (coordination-field with document, "version")).unwrap-or with 0) does not equal 1
+        or ((kind-bounded with links, coordination-bytes).unwrap-or with "") does not equal "array"
+        or ((size-bounded with links, coordination-bytes).unwrap-or with (maximum-links plus 1)) is greater than maximum-links
+        or ((kind-bounded with messages, coordination-bytes).unwrap-or with "") does not equal "array"
+        or ((size-bounded with messages, coordination-bytes).unwrap-or with (maximum-notes plus 1)) is greater than maximum-notes then
+        give Result.Error holding invalid-coordination
+    end when
+    when not (valid-coordination-rows with links, messages) then give Result.Error holding invalid-coordination end when
+    value threads is read-coordination-threads with state-root
+    when threads.is-error with nothing then give Result.Error holding (threads.unwrap-error with nothing) end when
+    give Result.Ok holding (build Coordination-store with root being root, revision being revision, sha being sha,
+        threads being (threads.unwrap with nothing), links being links, notes being messages)
+end paragraph
+
+public save-coordination-store receives store as Coordination-store, links as `Value`, notes as `Value` returns boolean begin paragraph
+    value document is "{" plus (json-field with "version", "1") plus "," plus (json-field with "links", links.encoded)
+        plus "," plus (json-field with "messages", notes.encoded) plus "}"
+    when (the length of document) is greater than coordination-bytes then give no end when
+    value bytes is nil.std.text::to-bytes with document
+    value root is store.root
+    when store.revision equals "" then
+        value lease is nil.std.io::capture-owned-rooted-missing-revision with root.path, root.identity, record-name
+        when lease.is-error with nothing then give no end when
+        give (nil.std.io::create-versioned-owned-rooted-file with root.path, root.identity, record-name,
+            (lease.unwrap with nothing), bytes, coordination-bytes).is-ok with nothing
+    end when
+    give (nil.std.io::replace-versioned-owned-rooted-file with root.path, root.identity, record-name,
+        store.sha, store.revision, bytes, coordination-bytes).is-ok with nothing
+end paragraph
+
+link-thread receives row as `Value`, index as number returns text begin paragraph
+    value ids is member-of with row, "threadIds"
+    value selected is (array-get with ids, index).unwrap-or with Option.None
+    give when selected.is-some with nothing give ((text-value with (selected.unwrap with nothing)).unwrap-or with "") otherwise give "" end when
+end paragraph
+
+unique-coordination-keys receives keys as array of text returns boolean begin paragraph
+    value ordered is stable-sort-indices-text with keys, no
+    variable previous as text is ""
+    repeat for each index in ordered
+        value current is keys at index
+        when current equals previous then give no end when
+        set previous to current
+    end repeat
+    give yes
+end paragraph
+
+optional-coordination-id receives row as `Value`, key as text returns boolean begin paragraph
+    give not ((object-has with row, key).unwrap-or with no) or (id-valid with (string-field with row, key))
+end paragraph
+
+valid-coordination-rows receives links as `Value`, messages as `Value` returns boolean begin paragraph
+    value opened-links is array-items-bounded with links, maximum-links, coordination-bytes
+    value opened-notes is array-items-bounded with messages, maximum-notes, coordination-bytes
+    when opened-links.is-error with nothing or opened-notes.is-error with nothing then give no end when
+    value link-rows is opened-links.unwrap with nothing
+    value note-rows is opened-notes.unwrap with nothing
+    variable keys as array of text is []
+    repeat for index from 0 to (link-rows.length with nothing)
+        value row is (link-rows.get with index).unwrap with nothing
+        value identifier is string-field with row, "id"
+        value left is link-thread with row, 0
+        value right is link-thread with row, 1
+        value path is string-field with row, "workspace"
+        value created is number-field with row, "createdAt"
+        value ordered is stable-sort-indices-text with [left, right], no
+        when not (id-valid with identifier) or not (id-valid with left) or not (id-valid with right) or left equals right
+            or (ordered at 0) does not equal 0 or ((nil.std.nildata::size with (member-of with row, "threadIds")).unwrap-or with 0) does not equal 2
+            or not (nil.std.text::starts_with with path, "/") or (nil.std.text::utf16-length with path) is greater than 4096
+            or created is less than 1 or created is greater than timestamp-limit
+            or not (optional-coordination-id with row, "firstGrant") or not (optional-coordination-id with row, "secondGrant") then give no end when
+        append ("link:" plus identifier) to keys
+        append ("pair:[" plus (json-text with left) plus "," plus (json-text with right) plus "]") to keys
+    end repeat
+    repeat for index from 0 to (note-rows.length with nothing)
+        value row is (note-rows.get with index).unwrap with nothing
+        value origin is string-field with row, "sourceThreadId"
+        value run-id is string-field with row, "sourceRunId"
+        value occurrence is string-field with row, "clientMessageId"
+        value body is string-field with row, "body"
+        value created is number-field with row, "createdAt"
+        value phase is string-field with row, "status"
+        repeat for each label in ["id", "sourceThreadId", "targetThreadId", "sourceRunId", "linkId", "clientMessageId"]
+            when not (id-valid with (string-field with row, label)) then give no end when
+        end repeat
+        repeat for each label in ["sourceTitle", "targetTitle"]
+            value name is text-value with (member-of with row, label)
+            when name.is-error with nothing or (nil.std.text::utf16-length with (name.unwrap with nothing)) is greater than 240 then give no end when
+        end repeat
+        when (ui-trim with body) equals "" or (the length of body) is greater than 8192 or (clean-bot-text with body) does not equal body
+            or created is less than 1 or created is greater than timestamp-limit
+            or (phase does not equal "queued" and phase does not equal "dismissed" and phase does not equal "delivered")
+            or not (optional-coordination-id with row, "leaseRunId") then give no end when
+        when (object-has with row, "deliveredAt").unwrap-or with no then
+            value delivered is number-field with row, "deliveredAt"
+            when delivered is less than 1 or delivered is greater than timestamp-limit then give no end when
+        end when
+        append ("note:" plus (string-field with row, "id")) to keys
+        append ("send:[" plus (json-text with origin) plus "," plus (json-text with run-id) plus "," plus (json-text with occurrence) plus "]") to keys
+    end repeat
+    give unique-coordination-keys with keys
+end paragraph
+
+public coordination-link receives store as Coordination-store, left as text, right as text returns Option of `Value` begin paragraph
+    when left equals right then give Option.None end when
+    value listed is array-items-bounded with store.links, maximum-links, coordination-bytes
+    when listed.is-error with nothing then give Option.None end when
+    value entries is listed.unwrap with nothing
+    repeat for index from 0 to (entries.length with nothing)
+        value row is (entries.get with index).unwrap with nothing
+        value first is link-thread with row, 0
+        value second is link-thread with row, 1
+        when (left equals first and right equals second) or (left equals second and right equals first) then
+            give Option.Some holding row
+        end when
+    end repeat
+    give Option.None
+end paragraph
+
+live-link receives store as Coordination-store, row as `Value` returns boolean begin paragraph
+    value left is link-thread with row, 0
+    value right is link-thread with row, 1
+    value directory is string-field with row, "workspace"
+    when not (id-valid with (string-field with row, "id")) or not (id-valid with left) or not (id-valid with right)
+        or left equals right or directory equals "" then give no end when
+    value first is find-coordination-thread with store, left
+    value second is find-coordination-thread with store, right
+    when first.is-none with nothing or second.is-none with nothing then give no end when
+    value a is first.unwrap with nothing
+    value b is second.unwrap with nothing
+    value first-grant is string-field with row, "firstGrant"
+    value second-grant is string-field with row, "secondGrant"
+    give a.directory equals directory and b.directory equals directory and
+        (first-grant equals "" or first-grant equals a.grant) and (second-grant equals "" or second-grant equals b.grant)
+end paragraph
+
+link-with-current-grants receives store as Coordination-store, row as `Value` returns `Value` begin paragraph
+    value first is (find-coordination-thread with store, (link-thread with row, 0)).unwrap with nothing
+    value second is (find-coordination-thread with store, (link-thread with row, 1)).unwrap with nothing
+    value phased is (object-set with row, "firstGrant", ((string-value with first.grant).unwrap with nothing)).unwrap with nothing
+    give (object-set with phased, "secondGrant", ((string-value with second.grant).unwrap with nothing)).unwrap with nothing
+end paragraph
+
+public coordination-status receives row as `Value`, status as text returns Result of `Value`, text begin paragraph
+    value setting is object-set with row, "status", ((string-value with status).unwrap with nothing)
+    when setting.is-error with nothing then give setting end when
+    give remove-journal-lease with (setting.unwrap with nothing), coordination-bytes
+end paragraph
+
+public reconcile-coordination receives store as Coordination-store, revoked as text returns Result of boolean, text begin paragraph
+    value rows is array-items-bounded with store.links, maximum-links, coordination-bytes
+    value notes is coordination-notes with store
+    when rows.is-error with nothing or notes.is-error with nothing then give Result.Error holding invalid-coordination end when
+    value current is rows.unwrap with nothing
+    variable changed as boolean is no
+    variable active-ids as array of text is []
+    variable links as array of text is []
+    repeat for index from 0 to (current.length with nothing)
+        value row is (current.get with index).unwrap with nothing
+        value identifier is string-field with row, "id"
+        when identifier equals revoked or not (live-link with store, row) then
+            set changed to yes
+            continue repeating
+        end when
+        value updated is link-with-current-grants with store, row
+        set changed to changed or updated.encoded does not equal row.encoded
+        append identifier to active-ids
+        append updated.encoded to links
+    end repeat
+    value present is nil.std.collections::vec-from with active-ids
+    value messages is notes.unwrap with nothing
+    variable updated-notes as array of text is []
+    repeat for index from 0 to (messages.length with nothing)
+        value row is (messages.get with index).unwrap with nothing
+        when (string-field with row, "status") equals "queued" and not (present.contains with (string-field with row, "linkId")) then
+            value next is coordination-status with row, "dismissed"
+            when next.is-error with nothing then give Result.Error holding invalid-coordination end when
+            append (next.unwrap with nothing).encoded to updated-notes
+            set changed to yes
+        otherwise append row.encoded to updated-notes end when
+    end repeat
+    when not changed then give Result.Ok holding no end when
+    value link-data is coordination-document with links
+    value note-data is coordination-document with updated-notes
+    when link-data.is-error with nothing or note-data.is-error with nothing
+        or not (save-coordination-store with store, (link-data.unwrap with nothing), (note-data.unwrap with nothing)) then
+        give Result.Error holding save-coordination-error
+    end when
+    give Result.Ok holding yes
+end paragraph
+
+public current-coordination-store receives state-root as text returns Result of Coordination-store, text begin paragraph
+    value initial is load-coordination-store with state-root
+    when initial.is-error with nothing then give initial end when
+    value refreshed is reconcile-coordination with (initial.unwrap with nothing), ""
+    when refreshed.is-error with nothing then give Result.Error holding (refreshed.unwrap-error with nothing) end when
+    when refreshed.unwrap with nothing then give load-coordination-store with state-root end when
+    give initial
+end paragraph
+
+public visible-coordination-note receives row as `Value` returns Result of text, text begin paragraph
+    value identifier is string-field with row, "id"
+    value current is string-field with row, "status"
+    value created is number-field with row, "createdAt"
+    value body is string-field with row, "body"
+    when not (id-valid with identifier) or (ui-trim with body) equals "" or (the length of body) is greater than 8192
+        or created is less than 1 or created is greater than timestamp-limit
+        or (current does not equal "queued" and current does not equal "delivered" and current does not equal "dismissed") then
+        give Result.Error holding invalid-coordination
+    end when
+    variable encoded as text is ""
+    repeat for each key in ["id", "sourceThreadId", "targetThreadId", "sourceRunId", "status"]
+        value value-text is string-field with row, key
+        when not (id-valid with value-text) then give Result.Error holding invalid-coordination end when
+        set encoded to encoded plus (json-field with key, (json-text with value-text)) plus ","
+    end repeat
+    repeat for each key in ["sourceTitle", "targetTitle"]
+        set encoded to encoded plus (json-field with key, (json-text with (coordination-title with (string-field with row, key)))) plus ","
+    end repeat
+    value delivered is number-field with row, "deliveredAt"
+    value receipt is when delivered is greater than 0 and delivered is at most timestamp-limit
+        give ("," plus (json-field with "deliveredAt", (delivered becomes text))) otherwise give "" end when
+    give Result.Ok holding ("{" plus encoded plus (json-field with "body", (json-text with (clean-bot-text with body))) plus ","
+        plus (json-field with "createdAt", (created becomes text)) plus receipt plus "}")
+end paragraph
+
+public coordination-peers receives store as Coordination-store, origin as Coordination-thread, active as array of text,
+    connected-only as boolean returns array of text begin paragraph
+    variable projected as array of text is []
+    when origin.directory equals "" then give projected end when
+    value running is nil.std.collections::vec-from with active
+    repeat for each candidate in store.threads
+        when candidate.id equals origin.id or candidate.directory does not equal origin.directory then continue repeating end when
+        value link is coordination-link with store, origin.id, candidate.id
+        value paired is link.is-some with nothing
+        when connected-only and not paired then continue repeating end when
+        value linked-field is when paired give ("," plus (json-field with "linkId", (json-text with (string-field with (link.unwrap with nothing), "id"))))
+            otherwise give "" end when
+        value directory-field is when connected-only give "" otherwise give ("," plus (json-field with "directory", (json-text with origin.directory))) end when
+        value encoded is "{" plus (json-field with "id", (json-text with candidate.id)) plus "," plus (json-field with "title", (json-text with candidate.title))
+            plus "," plus (json-field with "connected", (when paired give "true" otherwise give "false" end when))
+            plus "," plus (json-field with "running", (when running.contains with candidate.id give "true" otherwise give "false" end when))
+            plus directory-field plus linked-field plus "}"
+        append encoded to projected
+    end repeat
+    give projected
+end paragraph
+
+coordination-state-json receives store as Coordination-store, origin as Coordination-thread, active as array of text returns Result of text, text begin paragraph
+    value peers is coordination-peers with store, origin, active, no
+    value opened is coordination-notes with store
+    when opened.is-error with nothing then give Result.Error holding invalid-coordination end when
+    value note-items is opened.unwrap with nothing
+    variable history as array of text is []
+    repeat for index from 0 to (note-items.length with nothing)
+        value row is (note-items.get with index).unwrap with nothing
+        when (string-field with row, "sourceThreadId") does not equal origin.id and (string-field with row, "targetThreadId") does not equal origin.id then
+            continue repeating
+        end when
+        value visible is visible-coordination-note with row
+        when visible.is-error with nothing then give visible end when
+        append (visible.unwrap with nothing) to history
+    end repeat
+    value directory is when origin.directory equals "" give "null" otherwise give (json-text with origin.directory) end when
+    give Result.Ok holding ("{" plus (json-field with "threadId", (json-text with origin.id)) plus "," plus (json-field with "workspace", directory)
+        plus "," plus (json-field with "peers", ("[" plus (nil.std.text::join with (nil.std.collections::vec-from with peers), ",") plus "]"))
+        plus "," plus (json-field with "messages", ("[" plus (nil.std.text::join with (nil.std.collections::vec-from with history), ",") plus "]")) plus "}")
+end paragraph
+
+connect-coordination receives store as Coordination-store, origin as Coordination-thread, peer as text returns Result of boolean, text begin paragraph
+    when origin.id equals peer then give Result.Error holding "Choose another chat to connect." end when
+    value destination is find-coordination-thread with store, peer
+    when destination.is-none with nothing or origin.directory equals "" or origin.directory does not equal (destination.unwrap with nothing).directory then
+        give Result.Error holding "Both chats must have the same selected project folder."
+    end when
+    when (coordination-link with store, origin.id, peer).is-some with nothing then give Result.Ok holding no end when
+    when ((size-bounded with store.links, coordination-bytes).unwrap-or with maximum-links) is at least maximum-links then
+        give Result.Error holding "There are too many chat connections. Disconnect an unused pair first."
+    end when
+    value identifier is new-uuid with nothing
+    when identifier.is-error with nothing then give Result.Error holding save-coordination-error end when
+    value pair as array of text is [origin.id, peer]
+    value order is stable-sort-indices-text with pair, no
+    value stamp is now in milliseconds
+    value encoded is "{" plus (json-field with "id", (json-text with (identifier.unwrap with nothing))) plus ","
+        plus (json-field with "threadIds", ("[" plus (json-text with (pair at (order at 0))) plus "," plus (json-text with (pair at (order at 1))) plus "]"))
+        plus "," plus (json-field with "workspace", (json-text with origin.directory))
+        plus "," plus (json-field with "createdAt", (stamp becomes text)) plus "}"
+    value original is (from-json with encoded).unwrap with nothing
+    value added is array-append-bounded with store.links, (link-with-current-grants with store, original), coordination-bytes
+    when added.is-error with nothing or not (save-coordination-store with store, (added.unwrap with nothing), store.notes) then
+        give Result.Error holding save-coordination-error
+    end when
+    give Result.Ok holding yes
+end paragraph
+
+dismiss-coordination receives store as Coordination-store, origin as Coordination-thread, id as text returns Result of boolean, text begin paragraph
+    value opened is coordination-notes with store
+    when opened.is-error with nothing then give Result.Error holding invalid-coordination end when
+    value entries is opened.unwrap with nothing
+    repeat for index from 0 to (entries.length with nothing)
+        value item is (entries.get with index).unwrap with nothing
+        when (string-field with item, "id") does not equal id or (string-field with item, "targetThreadId") does not equal origin.id then
+            continue repeating
+        end when
+        when (string-field with item, "status") does not equal "queued" then give Result.Ok holding no end when
+        value updated is coordination-status with item, "dismissed"
+        when updated.is-error with nothing then give Result.Error holding invalid-coordination end when
+        value staged is array-set-bounded with store.notes, index, (updated.unwrap with nothing), coordination-bytes
+        when staged.is-error with nothing or not (save-coordination-store with store, store.links, (staged.unwrap with nothing)) then
+            give Result.Error holding save-coordination-error
+        end when
+        give Result.Ok holding yes
+    end repeat
+    give Result.Error holding "That received note is no longer available."
+end paragraph
+
+disconnect-coordination receives store as Coordination-store, origin as Coordination-thread, peer as text returns Result of boolean, text begin paragraph
+    value link is coordination-link with store, origin.id, peer
+    when link.is-none with nothing then give Result.Ok holding no end when
+    give reconcile-coordination with store, (string-field with (link.unwrap with nothing), "id")
+end paragraph
+
+public coordination-route receives state-root as text, route as text, thread-id as text, second as text, active as array of text
+    returns Result of text, text begin paragraph
+    when not (id-valid with thread-id) or (route does not equal "chat-coordination:state" and not (id-valid with second)) then
+        give Result.Error holding "Choose a saved conversation."
+    end when
+    value loaded is current-coordination-store with state-root
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    value store is loaded.unwrap with nothing
+    value selected is find-coordination-thread with store, thread-id
+    when selected.is-none with nothing then give Result.Error holding "That chat is no longer available." end when
+    value origin is selected.unwrap with nothing
+    value changed is consider route
+        when "chat-coordination:connect" give (connect-coordination with store, origin, second)
+        when "chat-coordination:disconnect" give (disconnect-coordination with store, origin, second)
+        when "chat-coordination:dismiss" give (dismiss-coordination with store, origin, second)
+        otherwise give Result.Ok holding no
+    end consider
+    when changed.is-error with nothing then give Result.Error holding (changed.unwrap-error with nothing) end when
+    when not (changed.unwrap with nothing) then give coordination-state-json with store, origin, active end when
+    value next is load-coordination-store with state-root
+    when next.is-error with nothing then give Result.Error holding (next.unwrap-error with nothing) end when
+    give coordination-state-json with (next.unwrap with nothing), origin, active
+end paragraph

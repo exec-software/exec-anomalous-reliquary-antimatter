@@ -1,0 +1,134 @@
+book antimatter.remote_creation_effects
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.io
+read nil.std.text
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read Remote-receipt-history from antimatter.remote_command_receipts
+
+constant creation-limit as number is 2048
+constant invalid-history as text is "The Remote creation history could not be verified."
+constant digest-pattern is (nil.std.text::compile-pattern with "[0-9a-f]{64}").unwrap with nothing
+constant id-pattern is (nil.std.text::compile-pattern with "[A-Za-z0-9_-][A-Za-z0-9._:-]{0,127}").unwrap with nothing
+
+public Remote-creation-effect begin record
+    field fingerprint as text
+    field client as text
+    field thread as text
+    field accepted as number
+end record
+
+field-text receives row as `Value`, name as text returns text begin paragraph
+    give (text-value with (member-of with row, name)).unwrap-or with ""
+end paragraph
+
+public creation-key receives device as text, command as text returns text begin paragraph
+    give (nil.std.io::sha256_hex with (nil.std.text::to_bytes with (device plus newline plus command))).unwrap-or with ""
+end paragraph
+
+public decode-creation-effect receives node as `Value` returns Result of Remote-creation-effect, text begin paragraph
+    value opened is json-object-fields with node.encoded, 1048576, 32
+    when opened.is-error with nothing then give Result.Error holding invalid-history end when
+    value fields is opened.unwrap with nothing
+    variable fingerprint as text is ""
+    variable client as text is ""
+    variable thread as text is ""
+    variable accepted as number is -1
+    repeat for position from 0 to (fields.length with nothing)
+        value entry is (fields.get with position).unwrap with nothing
+        when entry.kind equals "string" then
+            when entry.name equals "fingerprint" then set fingerprint to entry.contents
+            otherwise when entry.name equals "clientThreadId" then set client to entry.contents
+            otherwise when entry.name equals "threadId" then set thread to entry.contents end when
+        otherwise when entry.name equals "acceptedAt" and entry.kind equals "number" then
+            set accepted to (Convert.try_to_i64 with entry.contents).unwrap-or with -1
+        end when
+    end repeat
+    when accepted is less than 0 or
+        not (((nil.std.text::full-match with digest-pattern, fingerprint).unwrap-or with Option.None).is-some with nothing) or
+        not (((nil.std.text::full-match with id-pattern, client).unwrap-or with Option.None).is-some with nothing) or
+        not (((nil.std.text::full-match with id-pattern, thread).unwrap-or with Option.None).is-some with nothing) then
+        give Result.Error holding invalid-history
+    end when
+    give Result.Ok holding (build Remote-creation-effect with fingerprint being fingerprint, client being client, thread being thread, accepted being accepted)
+end paragraph
+
+public encode-creation-effect receives fingerprint as text, client as text, thread as text, accepted as number returns `Value` begin paragraph
+    value document is "{" plus (json-field with "fingerprint", (json-text with fingerprint))
+        plus "," plus (json-field with "clientThreadId", (json-text with client))
+        plus "," plus (json-field with "threadId", (json-text with thread))
+        plus "," plus (json-field with "acceptedAt", (accepted becomes text)) plus "}"
+    give (from-json with document).unwrap with nothing
+end paragraph
+
+with-effects receives history as Remote-receipt-history, effects as `Value` returns Remote-receipt-history begin paragraph
+    value version is when history.version is at least 2 give history.version otherwise give 2 end when
+    give build Remote-receipt-history with version being version, hot being history.hot, slot being history.slot, digest being history.digest,
+        creation-effects being effects, metadata-effects being history.metadata-effects, effect-index being history.effect-index
+end paragraph
+
+public creation-effect receives history as Remote-receipt-history, device as text, command as text returns Result of Option of Remote-creation-effect, text begin paragraph
+    when history.version is less than 2 then give Result.Ok holding Option.None end when
+    value effect-key is creation-key with device, command
+    when effect-key equals "" then give Result.Error holding invalid-history end when
+    value found is object-get with history.creation-effects, effect-key
+    when found.is-error with nothing then give Result.Error holding invalid-history end when
+    value entry is found.unwrap with nothing
+    when entry.is-none with nothing then give Result.Ok holding Option.None end when
+    value decoded is decode-creation-effect with (entry.unwrap with nothing)
+    when decoded.is-error with nothing then give Result.Error holding invalid-history end when
+    give Result.Ok holding (Option.Some holding (decoded.unwrap with nothing))
+end paragraph
+
+public remember-creation-effect receives history as Remote-receipt-history, device as text, command as text, fingerprint as text,
+    client as text, thread as text, accepted as number returns Result of Remote-receipt-history, text begin paragraph
+    value previous is creation-effect with history, device, command
+    when previous.is-error with nothing then give Result.Error holding invalid-history end when
+    value found is previous.unwrap with nothing
+    when found.is-some with nothing then
+        value old is found.unwrap with nothing
+        when old.fingerprint does not equal fingerprint or old.client does not equal client or old.thread does not equal thread then
+            give Result.Error holding invalid-history
+        end when
+        give Result.Ok holding history
+    end when
+    value effects is when history.version is at least 2 give history.creation-effects otherwise give ((new-object with nothing).unwrap with nothing) end when
+    when ((nil.std.nildata::size with effects).unwrap-or with creation-limit) is at least creation-limit then
+        give Result.Error holding "The Remote creation history is full."
+    end when
+    value effect-key is creation-key with device, command
+    when effect-key equals "" then give Result.Error holding invalid-history end when
+    value row is encode-creation-effect with fingerprint, client, thread, accepted
+    when (decode-creation-effect with row).is-error with nothing then give Result.Error holding invalid-history end when
+    value updated is object-set with effects, effect-key, row
+    when updated.is-error with nothing then give Result.Error holding invalid-history end when
+    give Result.Ok holding (with-effects with history, (updated.unwrap with nothing))
+end paragraph
+
+!!! Read the physical rows before the seven-day receipt filter removes them.
+!!! The metadata archive never moved creation receipts out of this hot bank.
+public carry-creation-effects receives history as Remote-receipt-history returns Result of Remote-receipt-history, text begin paragraph
+    when history.version is at least 2 then give Result.Ok holding history end when
+    variable indexed is history
+    repeat for offset from 0 to (history.hot.length with nothing)
+        value row is (history.hot.get with offset).unwrap with nothing
+        value client is field-text with row, "clientThreadId"
+        when client equals "" then continue repeating end when
+        value outcome is member-of with row, "outcome"
+        value receipt is member-of with outcome, "receipt"
+        value result is member-of with receipt, "result"
+        value command is field-text with row, "commandId"
+        value device is field-text with row, "deviceId"
+        when (field-text with outcome, "state") does not equal "applied" or (shape-of with (member-of with receipt, "requestId")) does not equal "null" or
+            command equals "" or device equals "" or command does not equal (field-text with receipt, "commandId") or
+            client does not equal (field-text with result, "clientThreadId") then give Result.Error holding invalid-history end when
+        value accepted is (as-i64 with (member-of with receipt, "acceptedAt")).unwrap-or with -1
+        value saved is remember-creation-effect with indexed, device, command, (field-text with row, "fingerprint"), client,
+            (field-text with result, "threadId"), accepted
+        when saved.is-error with nothing then give saved end when
+        set indexed to saved.unwrap with nothing
+    end repeat
+    give Result.Ok holding indexed
+end paragraph

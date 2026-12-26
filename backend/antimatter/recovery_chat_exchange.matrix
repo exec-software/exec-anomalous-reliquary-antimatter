@@ -1,0 +1,207 @@
+book antimatter.recovery_chat_exchange
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read new-uuid from antimatter.identifiers
+read member-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read Recovery-mailbox, Recovery-slot, open-mailbox, read-slot, save-slot, valid-id, member-text, recovery-chat-current-grant from antimatter.recovery_exchange
+read Recovery-chat-command, parse-chat-recovery-command from antimatter.recovery_shell
+read Confirmed-root from antimatter.workspace
+read active-workspace-thread from antimatter.threads
+read has-workspace-binding, live-thread-root from antimatter.thread_workspace
+
+constant query-file as text is "recovery-chat-query.json"
+constant query-lifetime as number is 5000
+constant approval-lifetime as number is 30000
+constant reply-limit as number is 32768
+constant unavailable as text is "The native Recovery request expired or is unavailable."
+
+public Recovery-chat-query begin record
+    field mailbox as Recovery-mailbox
+    field id as text
+    field expires as number
+    field approval as boolean
+    field workspace-grant as Option of text
+end record
+
+public Recovery-chat-request begin record
+    field query as Recovery-chat-query
+    field slot as Recovery-slot
+    field thread as text
+    field owner as text
+    field root as Option of Confirmed-root
+    field command as Recovery-chat-command
+end record
+
+query-expiry receives stored as Recovery-slot returns number begin paragraph
+    give (as-i64 with (member-of with stored.payload, "expires")).unwrap-or with 0
+end paragraph
+
+public recovery-chat-scope-current receives state-root as text, thread as text, scope as Option of Confirmed-root, match-unbound as boolean returns boolean begin paragraph
+    value selected is active-workspace-thread with state-root
+    when selected.is-error with nothing or (member-text with (selected.unwrap with nothing), "id") does not equal thread then give no end when
+    when scope.is-none with nothing then
+        give not match-unbound or not (has-workspace-binding with (selected.unwrap with nothing))
+    end when
+    value expected is scope.unwrap with nothing
+    value admitted is live-thread-root with state-root, (selected.unwrap with nothing)
+    give admitted.is-ok with nothing and (admitted.unwrap with nothing).root equals expected.root
+        and (admitted.unwrap with nothing).identity equals expected.identity
+end paragraph
+
+public recovery-chat-change-request receives command as Recovery-chat-command returns boolean begin paragraph
+    give command.name equals "/model" or (command.name equals "/workspace" and command.arguments does not equal "")
+end paragraph
+
+public recovery-chat-query-scope-current receives state-root as text, thread as text, scope as Option of Confirmed-root,
+    query as Recovery-chat-query returns boolean begin paragraph
+    when query.workspace-grant.is-none with nothing then give recovery-chat-scope-current with state-root, thread, scope, query.approval end when
+    when scope.is-none with nothing then give no end when
+    value grant is recovery-chat-current-grant with state-root, thread, (scope.unwrap with nothing)
+    give grant.is-ok with nothing and (grant.unwrap with nothing) equals (query.workspace-grant.unwrap with nothing)
+end paragraph
+
+public begin-recovery-chat-query receives exchange as text, state-root as text, owner as text, thread as text,
+    scope as Option of Confirmed-root, command as Recovery-chat-command returns Result of Recovery-chat-query, text begin paragraph
+    value opened is open-mailbox with exchange
+    when opened.is-error with nothing then give Result.Error holding unavailable end when
+    value mailbox is opened.unwrap with nothing
+    value stored is read-slot with mailbox, query-file
+    when stored.is-error with nothing then give Result.Error holding unavailable end when
+    value slot is stored.unwrap with nothing
+    value stamp is nil.std.datetime::monotonic-milliseconds with nothing
+    when (valid-id with (member-text with slot.payload, "id")) and (query-expiry with slot) is greater than stamp then
+        give Result.Error holding "A native Recovery request is already pending."
+    end when
+    value minted is new-uuid with nothing
+    when minted.is-error with nothing then give Result.Error holding unavailable end when
+    value id is minted.unwrap with nothing
+    value approval is recovery-chat-change-request with command
+    value lifetime is when approval give approval-lifetime otherwise give query-lifetime end when
+    value expires is stamp plus lifetime
+    value line is when command.arguments equals "" give command.name otherwise give (command.name plus " " plus command.arguments) end when
+    value root is when scope.is-some with nothing give (scope.unwrap with nothing).root otherwise give "" end when
+    value identity is when scope.is-some with nothing give (scope.unwrap with nothing).identity otherwise give "" end when
+    variable grant as Option of text is Option.None
+    when command.name equals "/workspace" and approval then
+        when scope.is-none with nothing or command.arguments does not equal root then
+            give Result.Error holding "Choose the exact workspace already confirmed for this conversation."
+        end when
+        value checked is recovery-chat-current-grant with state-root, thread, (scope.unwrap with nothing)
+        when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+        set grant to Option.Some holding (checked.unwrap with nothing)
+    end when
+    value binding is when grant.is-some with nothing give ("," plus (json-field with "workspaceGrant", (json-text with (grant.unwrap with nothing))))
+        otherwise give "" end when
+    value body is "{" plus (json-field with "id", (json-text with id))
+        plus "," plus (json-field with "expires", (expires becomes text))
+        plus "," plus (json-field with "phase", (json-text with "request"))
+        plus "," plus (json-field with "owner", (json-text with owner))
+        plus "," plus (json-field with "thread", (json-text with thread))
+        plus "," plus (json-field with "path", (json-text with root))
+        plus "," plus (json-field with "identity", (json-text with identity))
+        plus "," plus (json-field with "line", (json-text with line)) plus binding plus "}"
+    when (save-slot with mailbox, query-file, slot, body).is-error with nothing then give Result.Error holding unavailable end when
+    give Result.Ok holding (build Recovery-chat-query with mailbox being mailbox, id being id, expires being expires, approval being approval, workspace-grant being grant)
+end paragraph
+
+public read-recovery-chat-request receives mailbox as Recovery-mailbox, owner as text, stamp as number returns Option of Recovery-chat-request begin paragraph
+    value stored is read-slot with mailbox, query-file
+    when stored.is-error with nothing then give Option.None end when
+    value slot is stored.unwrap with nothing
+    value expires is query-expiry with slot
+    when expires is at most stamp or expires is greater than (stamp plus approval-lifetime)
+        or (member-text with slot.payload, "phase") does not equal "request"
+        or (member-text with slot.payload, "owner") does not equal owner then give Option.None end when
+    value id is member-text with slot.payload, "id"
+    value thread is member-text with slot.payload, "thread"
+    value path is member-text with slot.payload, "path"
+    value identity is member-text with slot.payload, "identity"
+    value parsed is parse-chat-recovery-command with (member-text with slot.payload, "line")
+    when not (valid-id with id) or thread equals "" or (the length of thread) is greater than 256
+        or (path equals "" and identity does not equal "") or (path does not equal "" and identity equals "")
+        or parsed.is-error with nothing then give Option.None end when
+    value command is parsed.unwrap with nothing
+    value approval is recovery-chat-change-request with command
+    when not approval and expires is greater than (stamp plus query-lifetime) then give Option.None end when
+    value root as Option of Confirmed-root is when path equals "" give Option.None
+        otherwise give (Option.Some holding (build Confirmed-root with root being path, identity being identity)) end when
+    variable grant as Option of text is Option.None
+    when approval and command.name equals "/workspace" then
+        value stored-grant is text-value with (member-of with slot.payload, "workspaceGrant")
+        when root.is-none with nothing or command.arguments does not equal path or stored-grant.is-error with nothing then give Option.None end when
+        set grant to Option.Some holding (stored-grant.unwrap with nothing)
+    end when
+    value query is build Recovery-chat-query with mailbox being mailbox, id being id, expires being expires, approval being approval, workspace-grant being grant
+    give Option.Some holding (build Recovery-chat-request with query being query, slot being slot, thread being thread, owner being owner,
+        root being root, command being command)
+end paragraph
+
+public recovery-chat-request-current receives request as Recovery-chat-request returns boolean begin paragraph
+    value query is request.query
+    when (nil.std.datetime::monotonic-milliseconds with nothing) is at least query.expires then give no end when
+    value status is read-slot with query.mailbox, query-file
+    give status.is-ok with nothing and (status.unwrap with nothing).checksum equals request.slot.checksum
+end paragraph
+
+!!! Claim the exact pending request before performing an approved change.
+!!! A cancellation or competing request that wins the slot prevents the action.
+public claim-recovery-chat-approval receives request as Recovery-chat-request returns boolean begin paragraph
+    value query is request.query
+    when not query.approval or not (recovery-chat-request-current with request) then give no end when
+    value body is "{" plus (json-field with "id", (json-text with query.id))
+        plus "," plus (json-field with "expires", (query.expires becomes text))
+        plus "," plus (json-field with "phase", (json-text with "committing")) plus "}"
+    when (save-slot with query.mailbox, query-file, request.slot, body).is-error with nothing then give no end when
+    value observed is read-slot with query.mailbox, query-file
+    when observed.is-error with nothing then give no end when
+    value claimed is observed.unwrap with nothing
+    when (member-text with claimed.payload, "id") does not equal query.id
+        or (member-text with claimed.payload, "phase") does not equal "committing" then give no end when
+    set request.slot to claimed
+    give yes
+end paragraph
+
+!!! The native result replaces precisely its request. A competing cancellation
+!!! or later request changes the snapshot and prevents the stale publication.
+public finish-recovery-chat-request receives request as Recovery-chat-request, result as Result of text, text returns nothing begin paragraph
+    value query is request.query
+    when (nil.std.datetime::monotonic-milliseconds with nothing) is at least query.expires then give nothing end when
+    value output is when result.is-ok with nothing give (result.unwrap with nothing) otherwise give (result.unwrap-error with nothing) end when
+    value bounded is (the length of output) is at most reply-limit
+    value body is "{" plus (json-field with "id", (json-text with query.id))
+        plus "," plus (json-field with "expires", (query.expires becomes text))
+        plus "," plus (json-field with "phase", (json-text with (when bounded and result.is-ok with nothing give "done" otherwise give "failed" end when)))
+        plus "," plus (json-field with "output", (json-text with (when bounded give output otherwise give "Recovery output exceeded its limit." end when))) plus "}"
+    evaluate save-slot with query.mailbox, query-file, request.slot, body
+end paragraph
+
+public poll-recovery-chat-query receives query as Recovery-chat-query returns Option of Result of text, text begin paragraph
+    value stored is read-slot with query.mailbox, query-file
+    when (nil.std.datetime::monotonic-milliseconds with nothing) is at least query.expires or stored.is-error with nothing then
+        give Option.Some holding (Result.Error holding unavailable)
+    end when
+    value payload is (stored.unwrap with nothing).payload
+    when (member-text with payload, "id") does not equal query.id then give Option.Some holding (Result.Error holding unavailable) end when
+    value phase is member-text with payload, "phase"
+    when phase equals "request" or phase equals "committing" then give Option.None end when
+    value output is member-text with payload, "output"
+    when output equals "" or (the length of output) is greater than reply-limit then give Option.Some holding (Result.Error holding unavailable) end when
+    when phase equals "failed" then give Option.Some holding (Result.Error holding output) end when
+    when phase equals "done" then give Option.Some holding (Result.Ok holding output) end when
+    give Option.Some holding (Result.Error holding unavailable)
+end paragraph
+
+public stop-recovery-chat-query receives query as Recovery-chat-query returns nothing begin paragraph
+    !!! The reader can transition request to reply once while cancellation takes
+    !!! its snapshot. Retry the same receipt to clear either phase.
+    repeat for sample-index from 0 to 2
+        value stored is read-slot with query.mailbox, query-file
+        when stored.is-error with nothing then continue repeating end when
+        value slot is stored.unwrap with nothing
+        when (member-text with slot.payload, "id") does not equal query.id then give nothing end when
+        when (save-slot with query.mailbox, query-file, slot, "{}").is-ok with nothing then give nothing end when
+    end repeat
+end paragraph

@@ -1,0 +1,351 @@
+book antimatter.hag_manager_supervisor
+
+read everything from nil.std.core
+read nil.std.io
+read nil.std.net.dbus
+read nil.std.net.socket
+read nil.std.text
+read Hag-config-handoff, cancel-hag-handoff, hag-handoff-current, retire-hag-manager-handoff from antimatter.hag_config_handoff
+read Hag-manager-call, advance-hag-manager-call, continue-hag-manager-call from antimatter.hag_manager_call
+read Hag-manager-facts, Hag-facts-query, begin-hag-manager-facts, advance-hag-manager-facts from antimatter.hag_manager_facts
+read check-hag-host-pressure, sample-hag-host-pressure, valid-hag-pressure-clock from antimatter.hag_host_pressure
+read Hag-render-receipt from antimatter.hag_preview
+read Hag-user-manager-receipt, hag-process-retired from antimatter.hag_session
+read Hag-owner-receipt, Hag-transient-snapshot, hag-worker-group-empty, inspect-hag-worker-process, same-hag-worker-process,
+    review-hag-worker from antimatter.hag_transient
+read Hag-unit-start, begin-hag-unit-start, advance-hag-unit-start, close-hag-unit-start-transports, hag-manager-group-current,
+    hag-job-id, read-hag-start-output from antimatter.hag_unit_start
+read check-hag-worker-containment from antimatter.hag_worker_containment
+read encode-hag-job-call, encode-hag-stop-call from antimatter.hag_worker_properties
+
+constant changed as text is "The HAG launch artifacts or service identity changed."
+constant uncertain as text is "Retirement of the HAG service could not be verified."
+constant attestation-error as text is "The HAG pre-exec cgroup attestation could not be verified."
+constant no-job as text is "org.freedesktop.systemd1.NoSuchJob"
+
+Hag-worker-observation begin record
+    field verified as boolean
+    field receipt as Option of Hag-owner-receipt
+end record
+
+public Hag-manager-supervisor begin record
+    field start as Hag-unit-start
+    field query as Option of Hag-facts-query
+    field owner as Option of Hag-owner-receipt
+    field phase as text
+    field action as text
+    field error as text
+    field group-identity as text
+    field invocation as text
+    field process-pid as number
+    field process-generation as text
+    field deadline as number
+    field last-tick as number
+    field next-check as number
+    field stop-job as number
+    field cancel-sent as boolean
+    field jobs-checked as boolean
+    field stopping as boolean
+    field output-ended as boolean
+end record
+
+public manage-hag-unit-start receives staged as Hag-unit-start, present as number returns Hag-manager-supervisor begin paragraph
+    give build Hag-manager-supervisor with start being staged, query being Option.None, owner being Option.None,
+        phase being "launch", action being "", error being "", group-identity being "", invocation being "", process-pid being 0, process-generation being "",
+        deadline being (present plus 25000), last-tick being present, next-check being present,
+        stop-job being 0, cancel-sent being no, jobs-checked being no, stopping being no, output-ended being no
+end paragraph
+
+public begin-hag-manager-supervisor receives handoff as Hag-config-handoff, pinned as Hag-render-receipt, live as Hag-render-receipt,
+    manager as Hag-user-manager-receipt, present as number returns Result of Hag-manager-supervisor, text begin paragraph
+    !!! StartTransientUnit uses fail mode. A fixed per-manager name fences
+    !!! the fixed loopback port across launchers and interrupted sessions.
+    value unit is "antimatter-hag-ff4652daac5f148b2aa63ba090cf203d.service"
+    value staged is begin-hag-unit-start with handoff, pinned, live, manager, unit, present
+    when staged.is-error with nothing then give Result.Error holding (staged.unwrap-error with nothing) end when
+    give Result.Ok holding (manage-hag-unit-start with (staged.unwrap with nothing), present)
+end paragraph
+
+public hag-manager-supervisor-state receives service as Hag-manager-supervisor returns Hag-transient-snapshot begin paragraph
+    value usable is not service.stopping and (service.phase equals "owned" or service.phase equals "verify-owned")
+    give build Hag-transient-snapshot with phase being service.phase, stopping being service.stopping, unit being service.start.unit,
+        receipt being (when usable give service.owner otherwise give Option.None end when), error being service.error
+end paragraph
+
+uncertain-manager receives service as Hag-manager-supervisor, reason as text returns nothing begin paragraph
+    set service.phase to "uncertain"
+    set service.error to reason
+    set service.owner to Option.None
+    evaluate close-hag-unit-start-transports with service.start
+end paragraph
+
+public request-hag-manager-stop receives service as Hag-manager-supervisor, present as number returns nothing begin paragraph
+    when service.stopping or service.phase equals "uncertain" or service.phase equals "retired" or service.phase equals "failed" then give nothing end when
+    set service.stopping to yes
+    set service.deadline to present plus 82000
+    set service.next-check to present
+    evaluate cancel-hag-handoff with service.start.handoff
+end paragraph
+
+manager-command receives service as Hag-manager-supervisor, action as text, request as Result of text, text, present as number returns nothing begin paragraph
+    when request.is-error with nothing or not (continue-hag-manager-call with service.start.call, (request.unwrap with nothing), present, 3000) then
+        evaluate uncertain-manager with service, uncertain
+        give nothing
+    end when
+    set service.action to action
+    set service.phase to "command"
+end paragraph
+
+begin-facts receives service as Hag-manager-supervisor, present as number returns nothing begin paragraph
+    value requested is begin-hag-manager-facts with service.start.call, service.start.unit, service.start.worker.command, present
+    when requested.is-error with nothing then
+        evaluate uncertain-manager with service, (requested.unwrap-error with nothing)
+        give nothing
+    end when
+    set service.query to Option.Some holding (requested.unwrap with nothing)
+    set service.phase to when service.stopping give "retirement"
+        otherwise when service.owner.is-some with nothing give "verify-owned" otherwise give "inspect" end when
+end paragraph
+
+take-output receives service as Hag-manager-supervisor returns nothing begin paragraph
+    when service.output-ended or service.start.call.pipe equals 0 then give nothing end when
+    when service.owner.is-none with nothing and not service.stopping then
+        value preexec is read-hag-start-output with service.start
+        when preexec.is-error with nothing then evaluate uncertain-manager with service, (preexec.unwrap-error with nothing)
+        otherwise set service.output-ended to preexec.unwrap with nothing end when
+        give nothing
+    end when
+    value taken is nil.std.net::receive-output-pipe with service.start.call.pipe, 4096
+    when taken.is-error with nothing then evaluate uncertain-manager with service, uncertain give nothing end when
+    when (taken.unwrap with nothing) equals 0 then set service.output-ended to yes end when
+end paragraph
+
+finish-manager-retirement receives service as Hag-manager-supervisor, present as number returns nothing begin paragraph
+    value scoped is service.start
+    value plan is scoped.worker.plan
+    when not service.output-ended then set service.next-check to present plus 100 give nothing end when
+    when not (hag-manager-group-current with scoped.handoff, scoped.manager)
+        or not (hag-worker-group-empty with plan.cgroups, scoped.expected-group, service.group-identity)
+        or (service.process-pid is greater than 1 and not (hag-process-retired with plan.proc-root, service.process-pid, service.process-generation)) then
+        evaluate uncertain-manager with service, uncertain
+        give nothing
+    end when
+    when service.owner.is-some with nothing then
+        value held is service.owner.unwrap with nothing
+        value still-listening is inspect-hag-worker-process with plan, scoped.worker.engine, held.pid
+        when still-listening.is-ok with nothing and (same-hag-worker-process with held.process, (still-listening.unwrap with nothing)) then
+            evaluate uncertain-manager with service, uncertain
+            give nothing
+        end when
+    end when
+    evaluate close-hag-unit-start-transports with scoped
+    evaluate retire-hag-manager-handoff with scoped.handoff
+    set service.phase to "retired"
+    set service.owner to Option.None
+    when service.error equals "" then set service.error to scoped.handoff.error end when
+end paragraph
+
+attest-live-worker receives service as Hag-manager-supervisor, facts as Hag-manager-facts, live as Hag-render-receipt, present as number
+    returns Result of Hag-worker-observation, text begin paragraph
+    value scoped is service.start
+    value plan is scoped.worker.plan
+    when not (hag-manager-group-current with scoped.handoff, scoped.manager) then give Result.Error holding changed end when
+    value attestation is scoped.attestation
+    when not service.stopping and (attestation.is-none with nothing or (attestation.unwrap with nothing).pid does not equal facts.pid
+        or (attestation.unwrap with nothing).group does not equal facts.group) then give Result.Error holding attestation-error end when
+    value first is inspect-hag-worker-process with plan, scoped.worker.engine, facts.pid
+    when first.is-error with nothing and service.owner.is-none with nothing then
+        give Result.Ok holding (build Hag-worker-observation with verified being no, receipt being Option.None)
+    end when
+    when first.is-error with nothing then give Result.Error holding changed end when
+    value relative is nil.std.text::remove-prefix with facts.group, "/"
+    value located is nil.std.io::inspect-verified-rooted-directory with plan.cgroups.path, plan.cgroups.identity, relative
+    when located.is-error with nothing then give Result.Error holding changed end when
+    value group is located.unwrap with nothing
+    when service.group-identity does not equal "" and service.group-identity does not equal group.identity then give Result.Error holding changed end when
+    set service.group-identity to group.identity
+    value limits as Result of boolean, text is when service.stopping give (Result.Ok holding yes)
+        otherwise give (check-hag-worker-containment with group, plan.proc-root, facts.pid) end when
+    value second is inspect-hag-worker-process with plan, scoped.worker.engine, facts.pid
+    value group-again is nil.std.io::inspect-verified-rooted-directory with plan.cgroups.path, plan.cgroups.identity, relative
+    when second.is-error with nothing or not (same-hag-worker-process with (first.unwrap with nothing), (second.unwrap with nothing))
+        or group-again.is-error with nothing or (group-again.unwrap with nothing).identity does not equal group.identity then
+        give Result.Error holding changed
+    end when
+    value process is second.unwrap with nothing
+    when service.process-pid is greater than 1 and (service.process-pid does not equal facts.pid or service.process-generation does not equal process.generation) then
+        give Result.Error holding changed
+    end when
+    set service.process-pid to facts.pid
+    set service.process-generation to process.generation
+    when service.owner.is-some with nothing then
+        value held is service.owner.unwrap with nothing
+        when held.pid does not equal facts.pid or not (same-hag-worker-process with held.process, process) then give Result.Error holding changed end when
+    end when
+    when service.stopping then give Result.Ok holding (build Hag-worker-observation with verified being yes, receipt being Option.None) end when
+    value host is sample-hag-host-pressure with scoped.handoff.qualification.host
+    value pressure is when host.is-ok with nothing give (check-hag-host-pressure with (host.unwrap with nothing), no)
+        otherwise give (Result.Error holding (host.unwrap-error with nothing)) end when
+    value binary is review-hag-worker with plan, scoped.unit
+    when limits.is-error with nothing or pressure.is-error with nothing or binary.is-error with nothing
+        or (binary.unwrap with nothing).binary-revision does not equal scoped.worker.binary-revision
+        or live.identity does not equal scoped.render.identity or not (hag-handoff-current with scoped.handoff, live.path) then
+        set service.error to when limits.is-error with nothing give (limits.unwrap-error with nothing)
+            otherwise when pressure.is-error with nothing give (pressure.unwrap-error with nothing) otherwise give changed end when
+        evaluate request-hag-manager-stop with service, present
+        give Result.Ok holding (build Hag-worker-observation with verified being no, receipt being Option.None)
+    end when
+    value owner is build Hag-owner-receipt with unit being scoped.unit, invocation being facts.invocation,
+        control-group being facts.group, group-identity being group.identity, pid being facts.pid,
+        baseline being (attestation.unwrap with nothing).baseline, process being process
+    give Result.Ok holding (build Hag-worker-observation with verified being yes, receipt being (Option.Some holding owner))
+end paragraph
+
+active-manager-facts receives service as Hag-manager-supervisor, facts as Hag-manager-facts, live as Hag-render-receipt,
+    present as number returns nothing begin paragraph
+    value scoped is service.start
+    value next-serial is scoped.call.serial plus 1
+    set service.next-check to present plus 100
+    when service.stopping and service.stop-job is greater than 0 then give nothing end when
+    when facts.active equals "deactivating" then
+        evaluate request-hag-manager-stop with service, present
+        give nothing
+    end when
+    when service.owner.is-some with nothing then
+        value held is service.owner.unwrap with nothing
+        when facts.active does not equal "active" or facts.pid does not equal held.pid or facts.control-pid does not equal 0 then
+            evaluate uncertain-manager with service, changed
+            give nothing
+        end when
+    end when
+    when facts.pid equals 0 and facts.control-pid equals 0 and facts.invocation equals "" and facts.group equals "" then
+        when service.stopping and not service.cancel-sent and facts.active equals "activating" and facts.job equals scoped.queued-job then
+            set service.cancel-sent to yes
+            evaluate manager-command with service, "cancel", (encode-hag-job-call with "CancelJob", facts.job, next-serial), present
+        end when
+        give nothing
+    end when
+    when facts.group does not equal scoped.expected-group or facts.invocation equals "" or
+        (service.invocation does not equal "" and service.invocation does not equal facts.invocation) then
+        evaluate uncertain-manager with service, changed
+        give nothing
+    end when
+    when facts.active does not equal "active" or facts.pid is less than 2 or facts.control-pid does not equal 0 then give nothing end when
+    value checked is attest-live-worker with service, facts, live, present
+    when checked.is-error with nothing then evaluate uncertain-manager with service, (checked.unwrap-error with nothing) give nothing end when
+    set service.invocation to facts.invocation
+    when service.stopping then
+        when (checked.unwrap with nothing).verified then
+            evaluate manager-command with service, "stop", (encode-hag-stop-call with scoped.unit, next-serial), present
+        end when
+        give nothing
+    end when
+    value receipt is (checked.unwrap with nothing).receipt
+    when receipt.is-none with nothing then give nothing end when
+    when service.owner.is-none with nothing then set service.deadline to present plus scoped.worker.plan.runtime-seconds times 1000 end when
+    set service.owner to receipt
+    set service.next-check to present plus 1000
+    set service.phase to "owned"
+end paragraph
+
+handle-manager-facts receives service as Hag-manager-supervisor, observation as Option of Hag-manager-facts, live as Hag-render-receipt,
+    present as number returns nothing begin paragraph
+    when observation.is-some with nothing then
+        value facts is observation.unwrap with nothing
+        when (facts.active equals "inactive" or facts.active equals "failed") and facts.pid equals 0 and facts.control-pid equals 0 and facts.job equals 0 then
+            when (facts.group does not equal "" and facts.group does not equal service.start.expected-group)
+                or (service.invocation does not equal "" and facts.invocation does not equal "" and facts.invocation does not equal service.invocation) then
+                evaluate uncertain-manager with service, changed
+                give nothing
+            end when
+            evaluate request-hag-manager-stop with service, present
+            evaluate finish-manager-retirement with service, present
+        otherwise
+            evaluate active-manager-facts with service, facts, live, present
+        end when
+        give nothing
+    end when
+    when not service.stopping then
+        set service.error to "The HAG service stopped before an owned listener could be verified."
+        evaluate request-hag-manager-stop with service, present
+    end when
+    when not service.jobs-checked then
+        value job is when service.stop-job is greater than 0 give service.stop-job otherwise give service.start.queued-job end when
+        evaluate manager-command with service, "absent", (encode-hag-job-call with "GetJob", job, (service.start.call.serial plus 1)), present
+        give nothing
+    end when
+    evaluate finish-manager-retirement with service, present
+end paragraph
+
+advance-manager-command receives service as Hag-manager-supervisor, present as number returns nothing begin paragraph
+    value call is service.start.call
+    evaluate advance-hag-manager-call with call, present
+    when call.outcome.is-none with nothing then give nothing end when
+    value wire is call.outcome.unwrap with nothing
+    when wire.is-error with nothing then evaluate uncertain-manager with service, uncertain give nothing end when
+    value reply is wire.unwrap with nothing
+    when service.action equals "cancel" then
+        when (reply.error-name does not equal "" and reply.error-name does not equal no-job)
+            or (reply.error-name equals "" and reply.signature does not equal "") then evaluate uncertain-manager with service, uncertain give nothing end when
+    otherwise
+        value decoded is dbus-path-from-reply with reply
+        when decoded.is-error with nothing then evaluate uncertain-manager with service, uncertain give nothing end when
+        value path is decoded.unwrap with nothing
+        value job is hag-job-id with path.path
+        when service.action equals "stop" then
+            when path.error-name does not equal "" or job equals 0 then evaluate uncertain-manager with service, uncertain give nothing end when
+            set service.stop-job to job
+        otherwise when path.error-name equals no-job then
+            set service.jobs-checked to yes
+        otherwise
+            value expected is when service.stop-job is greater than 0 give service.stop-job otherwise give service.start.queued-job end when
+            when path.error-name does not equal "" or job does not equal expected then evaluate uncertain-manager with service, uncertain give nothing end when
+        end when
+    end when
+    set service.phase to "retirement"
+    set service.next-check to present plus 100
+end paragraph
+
+public advance-hag-manager-supervisor receives service as Hag-manager-supervisor, live as Hag-render-receipt, present as number returns nothing begin paragraph
+    when service.phase equals "retired" or service.phase equals "failed" or service.phase equals "uncertain" then give nothing end when
+    when present is less than service.last-tick or not (valid-hag-pressure-clock with present) then
+        evaluate uncertain-manager with service, changed
+        give nothing
+    end when
+    set service.last-tick to present
+    when service.phase equals "launch" then
+        evaluate advance-hag-unit-start with service.start, live, present
+        when service.start.outcome.is-none with nothing then give nothing end when
+        value staged is service.start.outcome.unwrap with nothing
+        when staged.is-error with nothing then
+            set service.error to staged.unwrap-error with nothing
+            when not service.start.dispatched then
+                evaluate cancel-hag-handoff with service.start.handoff
+                set service.phase to "failed"
+                give nothing
+            end when
+            when service.start.queued-job equals 0 then evaluate uncertain-manager with service, service.error give nothing end when
+            evaluate request-hag-manager-stop with service, present
+        end when
+        evaluate begin-facts with service, present
+        give nothing
+    end when
+    when present is at least service.deadline then
+        when service.stopping then evaluate uncertain-manager with service, uncertain give nothing end when
+        evaluate request-hag-manager-stop with service, present
+    end when
+    evaluate take-output with service
+    when service.phase equals "uncertain" then give nothing end when
+    when service.phase equals "command" then evaluate advance-manager-command with service, present give nothing end when
+    when service.query.is-some with nothing then
+        value query is service.query.unwrap with nothing
+        evaluate advance-hag-manager-facts with query, present
+        when query.outcome.is-none with nothing then give nothing end when
+        value result is query.outcome.unwrap with nothing
+        set service.query to Option.None
+        when result.is-error with nothing then evaluate uncertain-manager with service, (result.unwrap-error with nothing) give nothing end when
+        evaluate handle-manager-facts with service, (result.unwrap with nothing).observation, live, present
+        give nothing
+    end when
+    when present is at least service.next-check then evaluate begin-facts with service, present end when
+end paragraph

@@ -1,0 +1,513 @@
+book antimatter.snitch_pipeline_receipts
+
+read everything from nil.std.core
+read nil.std.collections
+read nil.std.datetime
+read nil.std.io
+read nil.std.text
+read nil.std.nildata
+read random-hex from nil.std.security
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read Local-snitch-snapshot, read-local-snitch-snapshot, replace-local-snitch-snapshot,
+    local-pipeline-hold-field, local-pipeline-proof-field, local-pipeline-worker-field, local-pipeline-fix-field, valid-snitch-identity,
+    snitch-header-edit, snitch-header-key, snitch-header-matches-item from antimatter.snitch_local
+read Confirmed-root, workspace-root, relative-to-root from antimatter.workspace
+read Workspace-file-mutation, workspace-mutation-arguments, prepare-workspace-mutation,
+    publish-workspace-mutation-with-receipt from antimatter.workspace_edit_tools
+read Workspace-history-session from antimatter.workspace_history
+
+constant maximum-cycles as number is 3
+constant maximum-stage-failures as number is 3
+
+public Local-snitch-run begin record
+    field id as text
+    field worker-generation as text
+    field claimed-revision as text
+    field kind as text
+    field item-id as text
+    field workspace as text
+    field stage as text
+    field generation as number
+    field attempt-index as number
+end record
+
+public Local-snitch-fix-review begin record
+    field id as text
+    field path as text
+    field old-string as text
+    field new-string as text
+    field before-sha256 as text
+    field before-revision as text
+    field after-sha256 as text
+end record
+
+Prepared-local-snitch-fix begin record
+    field review-id as text
+    field state-root as text
+    field run as Local-snitch-run
+    field change as Workspace-file-mutation
+    field after-sha256 as text
+end record
+
+public Local-snitch-fix-review-session begin record
+    field pending as Option of Prepared-local-snitch-fix
+end record
+
+public Local-snitch-fix-result begin record
+    field path as text
+    field before-sha256 as text
+    field after-sha256 as text
+    field advanced as boolean
+    field complaint as text
+end record
+
+public Snitch-context-file begin record
+    field path as text
+    field before-sha256 as text
+    field sha256 as text
+    field revision as text
+    field contents as text
+end record
+
+public constant snitch-evidence-file-limit as number is 32768
+
+Held-pipeline begin record
+    field header as text
+    field body as text
+    field line-break as text
+    field stage as text
+    field generation as number
+    field attempt-index as number
+    field failures as number
+    field note-text as text
+    field proof as text
+    field worker-generation as text
+    field fix-evidence as text
+end record
+
+Active-local-snitch-claim begin record
+    field current as Local-snitch-snapshot
+    field workspace as Confirmed-root
+    field pipeline as Held-pipeline
+end record
+
+pipeline-fields returns array of text begin paragraph
+    give ["pipeline", "pipeline_generation", "pipeline_attempt", "pipeline_failures",
+        "pipeline_updated", "pipeline_note", local-pipeline-hold-field, local-pipeline-proof-field, local-pipeline-worker-field, local-pipeline-fix-field]
+end paragraph
+
+held-pipeline-for receives source as text, item-id as text returns Result of Held-pipeline, text begin paragraph
+    value crlf is (nil.std.text::from_byte with 13) plus newline
+    value line-break is when nil.std.text::starts_with with source, ("---" plus crlf) give crlf otherwise give newline end when
+    value separator is line-break plus "---" plus line-break
+    value parts is nil.std.text::split_n with source, separator, 2
+    when (parts.length with nothing) does not equal 2 or not (nil.std.text::starts_with with source, ("---" plus line-break)) then
+        give Result.Error holding "The saved Snitch item has unreadable metadata."
+    end when
+    value header is nil.std.text::replace with ((parts.get with 0).unwrap with nothing), crlf, newline
+    when not (snitch-header-matches-item with header, item-id) then
+        give Result.Error holding "The saved Snitch item has a different identity."
+    end when
+    value pipeline is build Held-pipeline with header being "", body being ((parts.get with 1).unwrap with nothing),
+        line-break being line-break, stage being "", generation being 0, attempt-index being 0, failures being 0,
+        note-text being "", proof being "", worker-generation being "", fix-evidence being ""
+    value lines is nil.std.text::split with header, newline
+    value fields is pipeline-fields with nothing
+    variable kept-lines as array of text is []
+    variable held as boolean is no
+    variable seen as text is "|"
+    repeat for index from 0 to (lines.length with nothing)
+        value line is (lines.get with index).unwrap with nothing
+        value key is snitch-header-key with line
+        variable pipeline-key as boolean is no
+        repeat for each field-name in fields
+            when key equals field-name then set pipeline-key to yes end when
+        end repeat
+        when not pipeline-key then
+            append line to kept-lines
+            continue repeating
+        end when
+        when nil.std.text::contains with seen, ("|" plus key plus "|") then
+            give Result.Error holding "The saved Snitch pipeline has ambiguous state."
+        end when
+        set seen to seen plus key plus "|"
+        value first is (nil.std.text::index_of with line, ":") plus 1
+        value contents is nil.std.text::trim with (nil.std.text::substring with line, first, ((the length of line) minus first))
+        when key equals local-pipeline-hold-field then set held to contents equals "true" end when
+        when key equals local-pipeline-proof-field then
+            when not (valid-snitch-identity with contents, 64) then give Result.Error holding "Invalid Snitch run proof." end when
+            set pipeline.proof to contents
+        end when
+        when key equals local-pipeline-worker-field then
+            when not (valid-snitch-identity with contents, 48) then give Result.Error holding "Invalid Snitch worker generation." end when
+            set pipeline.worker-generation to contents
+        end when
+        when key equals local-pipeline-fix-field then set pipeline.fix-evidence to contents end when
+        consider key
+            when "pipeline" then set pipeline.stage to contents
+            when "pipeline_generation" then set pipeline.generation to (Convert.try_to_i64 with contents).unwrap-or with -1
+            when "pipeline_attempt" then set pipeline.attempt-index to (Convert.try_to_i64 with contents).unwrap-or with -1
+            when "pipeline_failures" then set pipeline.failures to (Convert.try_to_i64 with contents).unwrap-or with -1
+            when "pipeline_note" then set pipeline.note-text to contents
+            otherwise begin block end block
+        end consider
+    end repeat
+    when not held or pipeline.generation is less than 1 or pipeline.generation is greater than 9007199254740991 or
+        pipeline.attempt-index is less than 0 or pipeline.attempt-index is greater than maximum-cycles or
+        pipeline.failures is less than 0 or pipeline.failures is greater than maximum-stage-failures
+        or (pipeline.worker-generation does not equal "" and pipeline.proof equals "") then
+        give Result.Error holding "The item does not have a valid held Local Snitch pipeline."
+    end when
+    set pipeline.header to nil.std.text::join with (nil.std.collections::vec_from with kept-lines), newline
+    give Result.Ok holding pipeline
+end paragraph
+
+save-claim receives current as Local-snitch-snapshot, pipeline as Held-pipeline, resolved as boolean returns Result of text, text begin paragraph
+    value stamp is (nil.std.datetime::format_utc_iso8601 with (now in milliseconds)).unwrap with nothing
+    variable header is snitch-header-edit with pipeline.header, "updated", stamp
+    when resolved then set header to snitch-header-edit with header, "status", "resolved" end when
+    set header to header plus newline plus "pipeline: " plus pipeline.stage
+        plus newline plus "pipeline_generation: " plus (pipeline.generation becomes text)
+        plus newline plus "pipeline_attempt: " plus (pipeline.attempt-index becomes text)
+        plus newline plus "pipeline_updated: " plus stamp
+        plus newline plus local-pipeline-hold-field plus ": true"
+    when pipeline.failures is greater than 0 then
+        set header to header plus newline plus "pipeline_failures: " plus (pipeline.failures becomes text)
+    end when
+    when pipeline.note-text does not equal "" then set header to header plus newline plus "pipeline_note: " plus pipeline.note-text end when
+    when pipeline.fix-evidence does not equal "" then
+        set header to header plus newline plus local-pipeline-fix-field plus ": " plus pipeline.fix-evidence
+    end when
+    when pipeline.proof does not equal "" then
+        set header to header plus newline plus local-pipeline-proof-field plus ": " plus pipeline.proof
+            plus newline plus local-pipeline-worker-field plus ": " plus pipeline.worker-generation
+    end when
+    value line-break is pipeline.line-break
+    value document is (nil.std.text::replace with header, newline, line-break) plus line-break plus "---" plus line-break plus pipeline.body
+    give replace-local-snitch-snapshot with current, document
+end paragraph
+
+proof-for receives run as Local-snitch-run, current as Local-snitch-snapshot, workspace as Confirmed-root returns Result of text, text begin paragraph
+    value key is run.id plus newline plus run.worker-generation plus newline plus current.root.root plus newline plus current.root.identity plus newline
+        plus workspace.root plus newline plus workspace.identity plus newline
+        plus run.kind plus newline plus run.item-id plus newline plus run.stage plus newline
+        plus (run.generation becomes text) plus newline plus (run.attempt-index becomes text)
+    give nil.std.io::sha256_hex with (nil.std.text::to_bytes with key)
+end paragraph
+
+!!! Internal to a trusted producer after an explicit operator decision. This
+!!! claims a specific stage in an admitted workspace and has no execution side effect.
+public begin-local-snitch-run receives state-root as text, workspace-path as text, kind as text, item-id as text,
+    revision as text, worker-generation as text returns Result of Local-snitch-run, text begin paragraph
+    give claim-local-snitch-run with state-root, workspace-path, kind, item-id, revision, worker-generation, ""
+end paragraph
+
+public begin-local-snitch-fix receives state-root as text, workspace-path as text, kind as text, item-id as text,
+    revision as text, worker-generation as text returns Result of Local-snitch-run, text begin paragraph
+    give claim-local-snitch-run with state-root, workspace-path, kind, item-id, revision, worker-generation, "fixing"
+end paragraph
+
+public begin-local-snitch-qa receives state-root as text, workspace-path as text, kind as text, item-id as text,
+    revision as text, worker-generation as text returns Result of Local-snitch-run, text begin paragraph
+    give claim-local-snitch-run with state-root, workspace-path, kind, item-id, revision, worker-generation, "qa"
+end paragraph
+
+claim-local-snitch-run receives state-root as text, workspace-path as text, kind as text, item-id as text,
+    revision as text, worker-generation as text, required-stage as text returns Result of Local-snitch-run, text begin paragraph
+    when not (valid-snitch-identity with worker-generation, 48) then give Result.Error holding "Invalid Snitch worker generation." end when
+    value confirmed is workspace-root with state-root, workspace-path
+    when confirmed.is-error with nothing then give Result.Error holding (confirmed.unwrap-error with nothing) end when
+    value selected is read-local-snitch-snapshot with state-root, kind, item-id
+    when selected.is-error with nothing then give Result.Error holding (selected.unwrap-error with nothing) end when
+    value current is selected.unwrap with nothing
+    when revision does not equal current.revision then give Result.Error holding "The Snitch item changed before the run could start." end when
+    value parsed is held-pipeline-for with current.source, item-id
+    when parsed.is-error with nothing then give Result.Error holding (parsed.unwrap-error with nothing) end when
+    value pipeline is parsed.unwrap with nothing
+    when pipeline.stage equals "queued" then set pipeline.stage to "fixing" end when
+    when pipeline.proof does not equal "" or (pipeline.stage does not equal "fixing" and pipeline.stage does not equal "qa")
+        or (required-stage does not equal "" and pipeline.stage does not equal required-stage)
+        or pipeline.attempt-index is at least maximum-cycles or pipeline.failures is at least maximum-stage-failures then
+        give Result.Error holding "The Local Snitch stage is not ready for a new run."
+    end when
+    value generated is random-hex with 24
+    when generated.is-error with nothing then give Result.Error holding "Could not issue a Snitch run identity." end when
+    value workspace is confirmed.unwrap with nothing
+    value run is build Local-snitch-run with id being (generated.unwrap with nothing), worker-generation being worker-generation,
+        claimed-revision being "", kind being kind,
+        item-id being item-id, workspace being workspace.root, stage being pipeline.stage,
+        generation being pipeline.generation, attempt-index being pipeline.attempt-index
+    value proof is proof-for with run, current, workspace
+    when proof.is-error with nothing then give Result.Error holding (proof.unwrap-error with nothing) end when
+    set pipeline.proof to proof.unwrap with nothing
+    set pipeline.worker-generation to worker-generation
+    value saved is save-claim with current, pipeline, no
+    when saved.is-error with nothing then give Result.Error holding (saved.unwrap-error with nothing) end when
+    set run.claimed-revision to saved.unwrap with nothing
+    give Result.Ok holding run
+end paragraph
+
+evidence-field receives evidence as `Value`, key as text returns text begin paragraph
+    give (nil.std.nildata::text-value with (member-of with evidence, key)).unwrap-or with ""
+end paragraph
+
+read-local-snitch-evidence receives pipeline as Held-pipeline, workspace as Confirmed-root returns Result of Snitch-context-file, text begin paragraph
+    value data is nil.std.nildata::from-json-bounded with pipeline.fix-evidence, 16384
+    when data.is-error with nothing then give Result.Error holding "Review and apply a new fix before running QA on this item." end when
+    value evidence is data.unwrap with nothing
+    value root is evidence-field with evidence, "workspace"
+    value identity is evidence-field with evidence, "workspaceIdentity"
+    value version is evidence-field with evidence, "fileRevision"
+    when (shape-of with evidence) does not equal "object" or root equals "" or identity equals "" or version equals "" then
+        give Result.Error holding "This fix has no saved workspace or file revision. Review and apply a new fix before running QA."
+    end when
+    when workspace.root does not equal root or workspace.identity does not equal identity then
+        give Result.Error holding "Open the same confirmed workspace where the reviewed fix was applied."
+    end when
+    value path is evidence-field with evidence, "path"
+    value before is evidence-field with evidence, "beforeSha256"
+    value after is evidence-field with evidence, "afterSha256"
+    value checked is relative-to-root with workspace.root, path, no
+    when checked.is-error with nothing or (checked.unwrap with nothing) does not equal path
+        or (nil.std.text::contains with ("/" plus path plus "/"), "/.git/")
+        or not (valid-snitch-identity with before, 64) or not (valid-snitch-identity with after, 64) or before equals after then
+        give Result.Error holding "The saved reviewed fix evidence is invalid."
+    end when
+    value snapshot is nil.std.io::read_versioned_rooted_snapshot with workspace.root, workspace.identity, path, snitch-evidence-file-limit
+    when snapshot.is-error with nothing or (snapshot.unwrap with nothing).sha256 does not equal after
+        or (snapshot.unwrap with nothing).revision does not equal version then
+        give Result.Error holding "The reviewed file or its path changed after the fix. Review and apply a new fix before running QA."
+    end when
+    value contents is nil.std.text::decode-utf8 with (snapshot.unwrap with nothing).content, no
+    when contents.is-error with nothing or nil.std.text::contains with (contents.unwrap with nothing), (nil.std.text::from-byte with 0) then
+        give Result.Error holding "QA needs the original reviewed UTF-8 file."
+    end when
+    give Result.Ok holding (build Snitch-context-file with path being path, before-sha256 being before, sha256 being after,
+        revision being version, contents being (contents.unwrap with nothing))
+end paragraph
+
+public read-local-snitch-qa-file receives current as Local-snitch-snapshot, item-id as text, workspace as Confirmed-root
+    returns Result of Snitch-context-file, text begin paragraph
+    value parsed is held-pipeline-for with current.source, item-id
+    when parsed.is-error with nothing then give Result.Error holding (parsed.unwrap-error with nothing) end when
+    value pipeline is parsed.unwrap with nothing
+    when pipeline.stage does not equal "qa" or pipeline.proof does not equal "" then
+        give Result.Error holding "Only a held QA stage without a live run can start verification."
+    end when
+    give read-local-snitch-evidence with pipeline, workspace
+end paragraph
+
+verify-local-snitch-claim receives state-root as text, worker-generation as text, run as Local-snitch-run
+    returns Result of Active-local-snitch-claim, text begin paragraph
+    when not (valid-snitch-identity with run.id, 48) or not (valid-snitch-identity with run.claimed-revision, 64) then
+        give Result.Error holding "Invalid Snitch run identity or revision."
+    end when
+    when not (valid-snitch-identity with worker-generation, 48) or run.worker-generation does not equal worker-generation then
+        give Result.Error holding "This Snitch result belongs to an interrupted worker."
+    end when
+    value confirmed is workspace-root with state-root, run.workspace
+    when confirmed.is-error with nothing then give Result.Error holding (confirmed.unwrap-error with nothing) end when
+    value selected is read-local-snitch-snapshot with state-root, run.kind, run.item-id
+    when selected.is-error with nothing then give Result.Error holding (selected.unwrap-error with nothing) end when
+    value current is selected.unwrap with nothing
+    when current.revision does not equal run.claimed-revision then give Result.Error holding "This Snitch item changed during the run." end when
+    value parsed is held-pipeline-for with current.source, run.item-id
+    when parsed.is-error with nothing then give Result.Error holding (parsed.unwrap-error with nothing) end when
+    value pipeline is parsed.unwrap with nothing
+    value proof is proof-for with run, current, (confirmed.unwrap with nothing)
+    when proof.is-error with nothing or pipeline.proof does not equal (proof.unwrap with nothing) or
+        pipeline.worker-generation does not equal worker-generation or pipeline.stage does not equal run.stage or pipeline.generation does not equal run.generation or pipeline.attempt-index does not equal run.attempt-index then
+        give Result.Error holding "This Snitch result no longer matches the active run."
+    end when
+    when run.stage does not equal "fixing" and run.stage does not equal "qa" then
+        give Result.Error holding "This Snitch result has no active stage."
+    end when
+    when pipeline.attempt-index is at least maximum-cycles or pipeline.failures is at least maximum-stage-failures then
+        give Result.Error holding "This Snitch result cannot update a completed stage."
+    end when
+    give Result.Ok holding (build Active-local-snitch-claim with current being current,
+        workspace being (confirmed.unwrap with nothing), pipeline being pipeline)
+end paragraph
+
+!!! Only trusted worker callbacks can use this operation. A result advances the
+!!! exact stored claim once. Status notes contain no worker or transcript text.
+public settle-local-snitch-run receives state-root as text, worker-generation as text, run as Local-snitch-run, outcome as text
+    returns Result of boolean, text begin paragraph
+    value checked is verify-local-snitch-claim with state-root, worker-generation, run
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    give settle-verified-local-claim with (checked.unwrap with nothing), outcome, ""
+end paragraph
+
+!!! A model verdict is accepted only against the exact reviewed postimage.
+public settle-local-snitch-qa receives state-root as text, worker-generation as text, run as Local-snitch-run,
+    captured as Snitch-context-file, outcome as text, reason as text returns Result of boolean, text begin paragraph
+    value checked is verify-local-snitch-claim with state-root, worker-generation, run
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    value claim is checked.unwrap with nothing
+    when claim.pipeline.stage does not equal "qa" or (outcome does not equal "qa-passed" and outcome does not equal "qa-failed" and outcome does not equal "qa-no-verdict") then
+        give Result.Error holding "The verdict does not belong to the active Snitch QA stage."
+    end when
+    value checked-file is read-local-snitch-evidence with claim.pipeline, claim.workspace
+    when checked-file.is-error with nothing then give Result.Error holding (checked-file.unwrap-error with nothing) end when
+    value file-now is checked-file.unwrap with nothing
+    when file-now.path does not equal captured.path or file-now.revision does not equal captured.revision
+        or file-now.before-sha256 does not equal captured.before-sha256 or file-now.sha256 does not equal captured.sha256 then
+        give Result.Error holding "The reviewed fix evidence changed during QA."
+    end when
+    give settle-verified-local-claim with claim, outcome, reason
+end paragraph
+
+settle-verified-local-claim receives claim as Active-local-snitch-claim, outcome as text, reason as text returns Result of boolean, text begin paragraph
+    value pipeline is claim.pipeline
+    variable resolved as boolean is no
+    when outcome equals "fix-completed" then
+        give Result.Error holding "A Snitch fix needs a verified workspace edit before it can advance to QA."
+    otherwise when outcome equals "qa-passed" and pipeline.stage equals "qa" then
+        set pipeline.stage to "verified"
+        set pipeline.failures to 0
+        set pipeline.note-text to quote plus "QA passed." plus quote
+        set resolved to yes
+    otherwise when outcome equals "qa-failed" and pipeline.stage equals "qa" then
+        set pipeline.attempt-index to pipeline.attempt-index plus 1
+        set pipeline.failures to 0
+        set pipeline.stage to when pipeline.attempt-index is at least maximum-cycles give "failed" otherwise give "fixing" end when
+        set pipeline.note-text to json-text with (when reason equals "" give "QA failed." otherwise give ("QA failed. " plus reason) end when)
+    otherwise when outcome equals "qa-no-verdict" and pipeline.stage equals "qa" then
+        set pipeline.failures to pipeline.failures plus 1
+        when pipeline.failures is at least maximum-stage-failures then set pipeline.stage to "failed" end when
+        set pipeline.note-text to json-text with "QA ended without a final PASS or FAIL verdict."
+    otherwise when outcome equals "run-failed" then
+        set pipeline.failures to pipeline.failures plus 1
+        when pipeline.failures is at least maximum-stage-failures then set pipeline.stage to "failed" end when
+        set pipeline.note-text to quote plus "The run failed." plus quote
+    otherwise when outcome does not equal "cancelled" then
+        give Result.Error holding "The Snitch result does not match the active stage."
+    end when
+    set pipeline.proof to ""
+    set pipeline.worker-generation to ""
+    value saved is save-claim with claim.current, pipeline, resolved
+    when saved.is-error with nothing then give Result.Error holding (saved.unwrap-error with nothing) end when
+    give Result.Ok holding yes
+end paragraph
+
+public new-local-snitch-fix-review-session returns Local-snitch-fix-review-session begin paragraph
+    give build Local-snitch-fix-review-session with pending being Option.None
+end paragraph
+
+!!! Trusted code prepares one literal change. The display copy carries no
+!!! authority to change the captured file revision or submit different bytes.
+public prepare-local-snitch-fix receives state-root as text, worker-generation as text, run as Local-snitch-run,
+    edit-json as text, reviews as Local-snitch-fix-review-session returns Result of Local-snitch-fix-review, text begin paragraph
+    when reviews.pending.is-some with nothing then give Result.Error holding "Review or discard the pending Snitch edit first." end when
+    value checked is verify-local-snitch-claim with state-root, worker-generation, run
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    when run.stage does not equal "fixing" then give Result.Error holding "Only an active Snitch fix can propose a workspace edit." end when
+    value parsed is workspace-mutation-arguments with "edit_file", edit-json
+    when parsed.is-error with nothing then give Result.Error holding (parsed.unwrap-error with nothing) end when
+    value arguments is parsed.unwrap with nothing
+    when (nil.std.nildata::size with arguments).unwrap with nothing does not equal 3 then
+        give Result.Error holding "A Snitch fix needs exactly path, old_string, and new_string."
+    end when
+    value path is (nil.std.nildata::text-value with (member-of with arguments, "path")).unwrap with nothing
+    when (the length of path) is greater than 1024 or (nil.std.text::starts-with with path, "/") then
+        give Result.Error holding "Choose a workspace-relative path of at most 1024 bytes."
+    end when
+    repeat for index from 0 to (the length of path)
+        value octet is nil.std.text::byte-at with path, index
+        when octet is less than 32 or octet equals 127 then
+            give Result.Error holding "The reviewed path contains an invalid character."
+        end when
+    end repeat
+    value old-string is (nil.std.nildata::text-value with (member-of with arguments, "old_string")).unwrap with nothing
+    value new-string is (nil.std.nildata::text-value with (member-of with arguments, "new_string")).unwrap with nothing
+    when old-string equals new-string then give Result.Error holding "The Snitch proposal does not change the file." end when
+    value claim is checked.unwrap with nothing
+    value prepared is prepare-workspace-mutation with state-root, "", claim.workspace, "edit_file", arguments
+    when prepared.is-error with nothing then give Result.Error holding (prepared.unwrap-error with nothing) end when
+    value change is prepared.unwrap with nothing
+    when (the length of change.content) is greater than snitch-evidence-file-limit then
+        give Result.Error holding "The reviewed replacement must leave a file of at most 32 KiB for QA."
+    end when
+    value after is nil.std.io::sha256_hex with (nil.std.text::to-bytes with change.content)
+    value nonce is random-hex with 24
+    when after.is-error with nothing or nonce.is-error with nothing then
+        give Result.Error holding "Could not prepare the Snitch review."
+    end when
+    value review-id is nonce.unwrap with nothing
+    value next-sha is after.unwrap with nothing
+    value captured is build Local-snitch-run with id being run.id, worker-generation being run.worker-generation,
+        claimed-revision being run.claimed-revision, kind being run.kind, item-id being run.item-id, workspace being run.workspace,
+        stage being run.stage, generation being run.generation, attempt-index being run.attempt-index
+    set reviews.pending to Option.Some holding (build Prepared-local-snitch-fix with review-id being review-id,
+        state-root being state-root, run being captured, change being change, after-sha256 being next-sha)
+    give Result.Ok holding (build Local-snitch-fix-review with id being review-id, path being change.relative,
+        old-string being old-string, new-string being new-string, before-sha256 being change.expected-sha,
+        before-revision being change.expected-revision, after-sha256 being next-sha)
+end paragraph
+
+public discard-local-snitch-fix-review receives reviews as Local-snitch-fix-review-session, review-id as text returns boolean begin paragraph
+    when reviews.pending.is-none with nothing or (reviews.pending.unwrap with nothing).review-id does not equal review-id then give no end when
+    set reviews.pending to Option.None
+    give yes
+end paragraph
+
+record-reviewed-local-snitch-fix receives state-root as text, worker-generation as text, run as Local-snitch-run,
+    change as Workspace-file-mutation, after-sha as text returns Result of text, text begin paragraph
+    value checked is verify-local-snitch-claim with state-root, worker-generation, run
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    value claim is checked.unwrap with nothing
+    value workspace is claim.workspace
+    value observed is nil.std.io::read_versioned_rooted_snapshot with workspace.root, workspace.identity,
+        change.relative, (the length of change.content)
+    when observed.is-error with nothing or (observed.unwrap with nothing).sha256 does not equal after-sha then
+        give Result.Error holding "The workspace file changed again before the Snitch record was saved."
+    end when
+    value pipeline is claim.pipeline
+    set pipeline.stage to "qa"
+    set pipeline.failures to 0
+    set pipeline.note-text to quote plus "Fix completed. Waiting for QA." plus quote
+    set pipeline.proof to ""
+    set pipeline.worker-generation to ""
+    set pipeline.fix-evidence to "{" plus (json-field with "path", (json-text with change.relative))
+        plus "," plus (json-field with "beforeSha256", (json-text with change.expected-sha))
+        plus "," plus (json-field with "afterSha256", (json-text with after-sha))
+        plus "," plus (json-field with "workspace", (json-text with workspace.root))
+        plus "," plus (json-field with "workspaceIdentity", (json-text with workspace.identity))
+        plus "," plus (json-field with "fileRevision", (json-text with (observed.unwrap with nothing).revision)) plus "}"
+    give save-claim with claim.current, pipeline, no
+end paragraph
+
+!!! Invoke only after the operator approves the exact displayed review in the
+!!! originating native session. Workspace and Snitch CASes are independent.
+public apply-reviewed-local-snitch-fix receives state-root as text, worker-generation as text, review-id as text,
+    reviews as Local-snitch-fix-review-session, history as Workspace-history-session returns Result of Local-snitch-fix-result, text begin paragraph
+    when reviews.pending.is-none with nothing then give Result.Error holding "This Snitch review is no longer pending." end when
+    value prepared is reviews.pending.unwrap with nothing
+    when prepared.review-id does not equal review-id or prepared.state-root does not equal state-root
+        or prepared.run.worker-generation does not equal worker-generation then
+        give Result.Error holding "This Snitch review belongs to a different approval or worker."
+    end when
+    set reviews.pending to Option.None
+    value run is prepared.run
+    value checked is verify-local-snitch-claim with state-root, worker-generation, run
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    value change is prepared.change
+    value written is publish-workspace-mutation-with-receipt with state-root, "", (checked.unwrap with nothing).workspace,
+        change, run.id, "edit_file", history
+    when written.is-error with nothing then give Result.Error holding (written.unwrap-error with nothing) end when
+    value after-sha is (written.unwrap with nothing).replacement-sha256
+    value result is build Local-snitch-fix-result with path being change.relative, before-sha256 being change.expected-sha,
+        after-sha256 being after-sha, advanced being no, complaint being ""
+    when after-sha does not equal prepared.after-sha256 then
+        set result.complaint to "The workspace edit was saved, but its receipt does not match the approved edit."
+        give Result.Ok holding result
+    end when
+    value recorded is record-reviewed-local-snitch-fix with state-root, worker-generation, run, change, after-sha
+    when recorded.is-error with nothing then
+        set result.complaint to "The workspace edit was saved, but the Snitch QA handoff could not be confirmed. " plus (recorded.unwrap-error with nothing)
+    otherwise
+        set result.advanced to yes
+    end when
+    give Result.Ok holding result
+end paragraph

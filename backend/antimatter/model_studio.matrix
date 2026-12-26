@@ -1,0 +1,244 @@
+book antimatter.model_studio
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read nil.std.security
+read nil.std.text
+read audio-member from antimatter.audio_json
+read audio-text, audio-integer from antimatter.audio_document_schema
+read everything from antimatter.model_studio_documents
+read everything from antimatter.model_studio_schema
+read everything from antimatter.model_studio_stack
+read Editor-session, start-native-save-pick, read-native-save-pick, write-native-save-target from antimatter.editor_bridge
+read export-file-stem, join-export-fragments from antimatter.binary_export
+read json-field, json-text from antimatter.projects
+read state-bytes from antimatter.state
+
+constant expired as text is "The 3D transfer expired or belongs to a different window."
+constant chunk-size as number is 589824
+constant save-purpose as text is "model-studio-export"
+
+Transfer begin record
+    field owner as text
+    field receipt as text
+    field operation as text
+    field document-id as text
+    field revision as number
+    field suffix as text
+    field length as number
+    field offset as number
+    field fragments as array of text
+    field expires as number
+end record
+
+Save-pick begin record
+    field owner as text
+    field receipt as text
+    field document-id as text
+    field revision as number
+    field asset as text
+    field expires as number
+end record
+
+public Model-studio begin record
+    field active as Option of Transfer
+    field saving as Option of Save-pick
+end record
+
+public make-model-studio returns Model-studio begin paragraph
+    give build Model-studio with active being Option.None, saving being Option.None
+end paragraph
+
+public expire-model-studio receives studio as Model-studio returns nothing begin paragraph
+    value now-at is nil.std.datetime::monotonic_milliseconds with nothing
+    when studio.active.is-some with nothing and now-at is at least (studio.active.unwrap with nothing).expires then set studio.active to Option.None end when
+    when studio.saving.is-some with nothing and now-at is at least (studio.saving.unwrap with nothing).expires then set studio.saving to Option.None end when
+end paragraph
+
+start-transfer receives studio as Model-studio, state-root as text, owner as text, args as `Value` returns Result of text, text begin paragraph
+    when studio.active.is-some with nothing then give Result.Error holding "Finish the active 3D transfer before starting another." end when
+    value id is audio-text with args, "id"
+    value action is audio-text with args, "operation"
+    value revision is audio-integer with args, "revision"
+    value suffix is audio-text with args, "suffix"
+    when not (valid-model-id with id) or not (model-choice with action, ["create", "commit", "asset", "download"]) then
+        give Result.Error holding "Invalid 3D transfer."
+    end when
+    variable size is audio-integer with args, "bytes"
+    variable fragments as array of text is []
+    when action equals "download" then
+        value readout is read-model-asset with state-root, id, (audio-text with args, "assetId")
+        when readout.is-error with nothing then give readout end when
+        value source is readout.unwrap with nothing
+        set size to the length of source
+        variable offset as number is 0
+        repeat while offset is less than size
+            value remaining is size minus offset
+            value count is when remaining is greater than chunk-size give chunk-size otherwise give remaining end when
+            append (nil.std.text::substring with source, offset, count) to fragments
+            set offset to offset plus count
+        end repeat
+    otherwise
+        value limit is when action equals "asset" give (when suffix equals "jpg" or suffix equals "png" give model-texture-bytes otherwise give model-mesh-bytes end when)
+            otherwise give model-document-bytes end when
+        when size is less than 1 or size is greater than limit then give Result.Error holding "The selected 3D file exceeds its size limit." end when
+        when action does not equal "create" then
+            value loaded is model-action with state-root, "read", id, 0, args
+            when loaded.is-error with nothing then give loaded end when
+            value document is audio-member with ((from-json-bounded with (loaded.unwrap with nothing), model-session-bytes).unwrap with nothing), "document"
+            when revision does not equal (audio-integer with document, "revision") then give Result.Error holding "The 3D model changed. Reopen it first." end when
+        end when
+    end when
+    value minted is nil.std.security::random_hex with 24
+    when minted.is-error with nothing then give minted end when
+    value receipt is minted.unwrap with nothing
+    set studio.active to Option.Some holding (build Transfer with owner being owner, receipt being receipt, operation being action,
+        document-id being id, revision being revision, suffix being suffix, length being size, offset being 0,
+        fragments being fragments, expires being ((nil.std.datetime::monotonic_milliseconds with nothing) plus 60000))
+    give Result.Ok holding ("{" plus (json-field with "receipt", (json-text with receipt)) plus "," plus (json-field with "bytes", (size becomes text)) plus "}")
+end paragraph
+
+continue-transfer receives studio as Model-studio, state-root as text, owner as text, action as text, args as `Value` returns Result of text, text begin paragraph
+    when studio.active.is-none with nothing then give Result.Error holding expired end when
+    value active is studio.active.unwrap with nothing
+    when active.owner does not equal owner or active.receipt does not equal (audio-text with args, "receipt") then give Result.Error holding expired end when
+    when action equals "discard" then
+        set studio.active to Option.None
+        give Result.Ok holding "true"
+    end when
+    set active.expires to (nil.std.datetime::monotonic_milliseconds with nothing) plus 60000
+    when action equals "chunk" then
+        when (audio-integer with args, "offset") does not equal active.offset then give Result.Error holding "3D chunks arrived out of order." end when
+        when active.operation equals "download" then
+            value index is active.offset over chunk-size
+            when index is at least (the length of active.fragments) then give Result.Error holding "The 3D asset is incomplete." end when
+            value part is active.fragments at index
+            value encoded is nil.std.security::encode_base64_bytes with (state-bytes with part)
+            when encoded.is-error with nothing then give encoded end when
+            set active.offset to active.offset plus (the length of part)
+            when active.offset equals active.length then set studio.active to Option.None end when
+            give Result.Ok holding (json-text with (encoded.unwrap with nothing))
+        end when
+        value encoded is audio-text with args, "data"
+        when encoded equals "" or (the length of encoded) is greater than 262144 or (the length of active.fragments) is at least 1024 then
+            give Result.Error holding "Invalid 3D upload chunk."
+        end when
+        value decoded is nil.std.security::decode_base64_bytes with encoded
+        when decoded.is-error with nothing then give Result.Error holding "Invalid 3D upload encoding." end when
+        value bytes is decoded.unwrap with nothing
+        value next is active.offset plus (the length of bytes)
+        when next is greater than active.length or next equals active.offset or (next is less than active.length and (the length of bytes) does not equal 196608) then
+            give Result.Error holding "Incorrect 3D upload length."
+        end when
+        append (nil.std.text::from_bytes with bytes) to active.fragments
+        set active.offset to next
+        give Result.Ok holding (next becomes text)
+    end when
+    when active.operation equals "download" or active.offset does not equal active.length then give Result.Error holding "Finish the 3D upload first." end when
+    set studio.active to Option.None
+    value source is join-export-fragments with active.fragments
+    when active.operation equals "asset" then
+        give stage-model-asset with state-root, active.document-id, active.revision, active.suffix, (state-bytes with source)
+    end when
+    value document is from-json-bounded with source, model-document-bytes
+    when document.is-error with nothing then give Result.Error holding "Invalid 3D document upload." end when
+    give model-action with state-root, active.operation, active.document-id, active.revision, (document.unwrap with nothing)
+end paragraph
+
+document-for-export receives state-root as text, id as text, revision as number returns Result of `Value`, text begin paragraph
+    value loaded is model-action with state-root, "read", id, 0, ((null-value with nothing).unwrap with nothing)
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    value parsed is from-json-bounded with (loaded.unwrap with nothing), model-session-bytes
+    when parsed.is-error with nothing then give Result.Error holding "Invalid 3D model." end when
+    value document is audio-member with (parsed.unwrap with nothing), "document"
+    when revision does not equal (audio-integer with document, "revision") then give Result.Error holding "The model changed during export." end when
+    give Result.Ok holding document
+end paragraph
+
+begin-save receives studio as Model-studio, editor as Editor-session, state-root as text, owner as text, args as `Value` returns Result of text, text begin paragraph
+    value id is audio-text with args, "id"
+    value revision is audio-integer with args, "revision"
+    value loaded is document-for-export with state-root, id, revision
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    value document is loaded.unwrap with nothing
+    value mesh-id is audio-text with args, "meshId"
+    variable asset as text is ""
+    variable suffix as text is "antimodel"
+    variable title is audio-text with document, "title"
+    when mesh-id does not equal "" then
+        value mesh is model-find with document, "meshes", mesh-id
+        set asset to audio-text with mesh, "assetId"
+        when not (valid-model-asset with asset) then give Result.Error holding "The mesh is not part of this model." end when
+        set title to audio-text with mesh, "name"
+        set suffix to audio-text with mesh, "format"
+    end when
+    value filename is (export-file-stem with title, "Model") plus "." plus suffix
+    value filters is "[{" plus (json-field with "name", (json-text with "3D Studio")) plus "," plus (json-field with "extensions", ("[" plus (json-text with suffix) plus "]")) plus "}]"
+    value started is start-native-save-pick with editor, "Export 3D Studio file", filename, filters, save-purpose
+    when started.is-error with nothing then give started end when
+    value receipt is started.unwrap with nothing
+    set studio.saving to Option.Some holding (build Save-pick with owner being owner, receipt being receipt, document-id being id, revision being revision, asset being asset,
+        expires being ((nil.std.datetime::monotonic_milliseconds with nothing) plus 300000))
+    give Result.Ok holding (json-text with receipt)
+end paragraph
+
+poll-save receives studio as Model-studio, editor as Editor-session, state-root as text, owner as text, receipt as text returns Result of text, text begin paragraph
+    when studio.saving.is-none with nothing then give Result.Error holding expired end when
+    value pending is studio.saving.unwrap with nothing
+    when pending.owner does not equal owner or pending.receipt does not equal receipt then give Result.Error holding expired end when
+    value reply is read-native-save-pick with editor, receipt, save-purpose, expired
+    when reply.problem does not equal "" then
+        set studio.saving to Option.None
+        give Result.Error holding reply.problem
+    end when
+    when reply.target.is-none with nothing then give Result.Ok holding "null" end when
+    set studio.saving to Option.None
+    value target is reply.target.unwrap with nothing
+    when target.path equals "" then give Result.Ok holding "false" end when
+    value loaded is document-for-export with state-root, pending.document-id, pending.revision
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    variable source as text is ""
+    when pending.asset equals "" then
+        set source to "{" plus (json-field with "format", (json-text with "antimatter-model")) plus "," plus (json-field with "version", "1")
+            plus "," plus (json-field with "document", (loaded.unwrap with nothing).encoded) plus "}"
+    otherwise
+        value mesh is read-model-asset with state-root, pending.document-id, pending.asset
+        when mesh.is-error with nothing then give mesh end when
+        set source to mesh.unwrap with nothing
+    end when
+    value written is write-native-save-target with target, source
+    when written.is-error with nothing then give written end when
+    give Result.Ok holding "true"
+end paragraph
+
+public model-studio-action receives studio as Model-studio, editor as Editor-session, state-root as text, owner as text, args as `Value` returns Result of text, text begin paragraph
+    evaluate expire-model-studio with studio
+    value action is audio-text with args, "action"
+    when action equals "begin" then give start-transfer with studio, state-root, owner, args end when
+    when action equals "chunk" or action equals "discard" or action equals "finish" then give continue-transfer with studio, state-root, owner, action, args end when
+    when action equals "export" then give begin-save with studio, editor, state-root, owner, args end when
+    when action equals "export-poll" then give poll-save with studio, editor, state-root, owner, (audio-text with args, "receipt") end when
+    when action equals "stack" then give inspect-model-stack with state-root, yes end when
+    when action equals "generation" or action equals "configure" then give model-generation-state with state-root, (action equals "configure"), (audio-member with args, "profile") end when
+    value id is audio-text with args, "id"
+    when action equals "select" then
+        when id equals "" and ((bool-value with (audio-member with args, "panel")).unwrap-or with no) then
+            give select-model with state-root, empty-studio-panel
+        end when
+        when id equals "" then
+            value previous is audio-text with args, "previous"
+            value expected is when previous equals "" give empty-studio-panel otherwise give previous end when
+            when (selected-model with state-root) does not equal expected then give Result.Ok holding "false" end when
+        end when
+        when id does not equal "" then
+            value opened is model-action with state-root, "read", id, 0, args
+            when opened.is-error with nothing then give opened end when
+        end when
+        give select-model with state-root, id
+    end when
+    when not (model-choice with action, ["list", "read", "create", "commit", "remove", "undo", "redo"]) then
+        give Result.Error holding "Unknown 3D Studio action."
+    end when
+    give model-action with state-root, action, id, (audio-integer with args, "revision"), (audio-member with args, "document")
+end paragraph

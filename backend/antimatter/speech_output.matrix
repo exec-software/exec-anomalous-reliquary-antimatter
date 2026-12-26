@@ -1,0 +1,426 @@
+book antimatter.speech_output
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.audio.wav
+read nil.std.datetime
+read nil.std.io
+read nil.std.security
+read nil.std.security.base64
+read nil.std.text
+read everything from nilweb.http.headers
+read split-on from nilweb.text.scan
+read Provider-session, Provider-target, provider-source-target, provider-target-current from antimatter.local_provider
+read Local-exchange, open-exchange, close-exchange, poll-exchange from antimatter.local_exchange
+read member-of, tool-fields-allowed from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read read-state, store-state from antimatter.state
+read workspace-thread from antimatter.threads
+read voice-text, voice-identifier, allowed-voice-source, remote-voice-consent, voice-consent-current, voice-source-list from antimatter.voice_sources
+
+read window-authorized from antimatter.window_exchange
+
+constant settings-file as text is "voice-output.json"
+constant maximum-speech-bytes as number is 25165824
+constant maximum-speech-frames as number is 17280000
+constant maximum-playback-chunk as number is 16384
+constant no-task as text is "This speech request has already ended."
+
+Speech-selection begin record
+    field endpoint as Provider-target
+    field model as text
+    field speaker as text
+    field remote as boolean
+end record
+
+Speech-task begin record
+    field owner as text
+    field id as text
+    field thread as text
+    field selection as Speech-selection
+    field upstream as Option of Local-exchange
+    field expires as number
+    field got-head as boolean
+    field contents as text
+    field streaming as boolean
+    field reader as Option of nil.std.audio::PcmStream
+    field sample-rate as number
+    field sequence as number
+    field delivered-bytes as number
+    field error as text
+end record
+
+public Speech-output begin record
+    field exchange as text
+    field trust-file as text
+    field current as Option of Speech-task
+end record
+
+public Speech-reply begin record
+    field mime as text
+    field contents as text
+end record
+
+public make-speech-output receives exchange as text, trust-file as text returns Speech-output begin paragraph
+    give build Speech-output with exchange being exchange, trust-file being trust-file, current being nil.std.core::Option.None
+end paragraph
+
+speech-settings-document receives state-root as text returns Result of `Value`, text begin paragraph
+    value stored is read-state with state-root, settings-file, "{}"
+    when stored.is-error with nothing then give nil.std.core::Result.Error holding "Could not read speech output settings." end when
+    give from-json with (stored.unwrap with nothing)
+end paragraph
+
+public speech-settings receives state-root as text returns Result of text, text begin paragraph
+    value saved is speech-settings-document with state-root
+    value sources is voice-source-list with state-root
+    when saved.is-error with nothing or sources.is-error with nothing then
+        give nil.std.core::Result.Error holding "Could not read speech output settings or sources."
+    end when
+    value stored is saved.unwrap with nothing
+    value option is when (object-has with stored, "allowRemote").unwrap-or with no
+        give ("," plus (json-field with "allowRemote", (when voice-consent-current with state-root, stored give "true" otherwise give "false" end when)))
+        otherwise give "" end when
+    give nil.std.core::Result.Ok holding ("{" plus (json-field with "sourceId", (json-text with (voice-text with stored, "sourceId")))
+        plus "," plus (json-field with "model", (json-text with (voice-text with stored, "model")))
+        plus "," plus (json-field with "voice", (json-text with (voice-text with stored, "voice")))
+        plus "," plus (json-field with "sources", (sources.unwrap with nothing)) plus option plus "}")
+end paragraph
+
+public configure-speech receives output as Speech-output, providers as Provider-session, state-root as text, settings as `Value` returns Result of text, text begin paragraph
+    when output.current.is-some with nothing then give nil.std.core::Result.Error holding "Stop the current speech request before changing its settings." end when
+    value remote-field is object-has with settings, "allowRemote"
+    value remote-value is bool-value with (member-of with settings, "allowRemote")
+    when not (tool-fields-allowed with settings, ["sourceId", "model", "voice", "allowRemote"])
+        or ((remote-field.unwrap-or with no) and remote-value.is-error with nothing) then
+        give nil.std.core::Result.Error holding "Choose a source, speech model and voice."
+    end when
+    repeat for each field-name in ["sourceId", "model", "voice"]
+        when (text-value with (member-of with settings, field-name)).is-error with nothing then
+            give nil.std.core::Result.Error holding "Choose a source, speech model and voice."
+        end when
+    end repeat
+    value source is voice-text with settings, "sourceId"
+    value model is nil.std.text::trim with (voice-text with settings, "model")
+    value speaker is nil.std.text::trim with (voice-text with settings, "voice")
+    variable approved-base as text is ""
+    when source does not equal "" or model does not equal "" or speaker does not equal "" then
+        when not (voice-identifier with source, 200) or not (voice-identifier with model, 300) or not (voice-identifier with speaker, 100) then
+            give nil.std.core::Result.Error holding "Choose a source, speech model and voice."
+        end when
+        value target is provider-source-target with providers, state-root, source
+        when target.is-error with nothing or not (allowed-voice-source with (target.unwrap with nothing), (remote-value.unwrap-or with no)) then
+            give nil.std.core::Result.Error holding "Choose a local speech source or explicitly allow the selected authenticated HTTPS source."
+        end when
+        value endpoint is target.unwrap with nothing
+        when endpoint.secure then set approved-base to endpoint.base-url end when
+    end when
+    value option is when remote-field.unwrap-or with no give ("," plus (json-field with "allowRemote",
+        (when approved-base does not equal "" give "true" otherwise give "false" end when))) otherwise give "" end when
+    value destination is when approved-base does not equal "" give ("," plus (json-field with "remoteBaseUrl", (json-text with approved-base)))
+        otherwise give "" end when
+    value saved is store-state with state-root, settings-file, ("{" plus (json-field with "sourceId", (json-text with source))
+        plus "," plus (json-field with "model", (json-text with model)) plus "," plus (json-field with "voice", (json-text with speaker)) plus option plus destination plus "}")
+    when saved.is-error with nothing then give nil.std.core::Result.Error holding "Could not save speech output settings." end when
+    give speech-settings with state-root
+end paragraph
+
+saved-speech-selection receives providers as Provider-session, state-root as text returns Result of Speech-selection, text begin paragraph
+    value settings is speech-settings-document with state-root
+    value failure is "Configure a permitted speech output source, model and voice in Voice settings."
+    when settings.is-error with nothing then give Result.Error holding failure end when
+    value stored is settings.unwrap with nothing
+    value model is voice-text with stored, "model"
+    value speaker is voice-text with stored, "voice"
+    value found is provider-source-target with providers, state-root, (voice-text with stored, "sourceId")
+    when found.is-error with nothing then give Result.Error holding failure end when
+    value endpoint is found.unwrap with nothing
+    value remote is remote-voice-consent with stored, endpoint
+    when not (allowed-voice-source with endpoint, remote) or not (voice-identifier with model, 300)
+        or not (voice-identifier with speaker, 100) then give Result.Error holding failure end when
+    give Result.Ok holding (build Speech-selection with endpoint being endpoint, model being model, speaker being speaker, remote being remote)
+end paragraph
+
+speech-binding receives selection as Speech-selection, owner as text, thread as text returns Result of text, text begin paragraph
+    value material is (json-text with owner) plus (json-text with thread) plus (json-text with selection.endpoint.source-snapshot)
+        plus (json-text with selection.model) plus (json-text with selection.speaker) plus (selection.endpoint.credential-revision becomes text)
+    give nil.std.io::sha256_hex with (nil.std.text::to-bytes with material)
+end paragraph
+
+public prepare-speech receives providers as Provider-session, state-root as text, owner as text, thread as text returns Result of text, text begin paragraph
+    when (workspace-thread with state-root, thread).is-error with nothing then give Result.Error holding "Choose a saved conversation for speech." end when
+    value selected is saved-speech-selection with providers, state-root
+    when selected.is-error with nothing then give Result.Error holding (selected.unwrap-error with nothing) end when
+    value binding is speech-binding with (selected.unwrap with nothing), owner, thread
+    when binding.is-error with nothing then give binding end when
+    give Result.Ok holding (json-text with (binding.unwrap with nothing))
+end paragraph
+
+public begin-speech receives output as Speech-output, providers as Provider-session, state-root as text, owner as text, thread as text,
+    content as text, binding as text, streaming as boolean returns Result of text, text begin paragraph
+    when output.current.is-some with nothing then give nil.std.core::Result.Error holding "Wait for the current speech request to finish." end when
+    when thread equals "" or (the length of thread) is greater than 200 or (workspace-thread with state-root, thread).is-error with nothing then
+        give nil.std.core::Result.Error holding "Choose a saved conversation for speech."
+    end when
+    value input is nil.std.text::trim with content
+    when input equals "" or (the length of input) is greater than 8000 then give nil.std.core::Result.Error holding "Choose a shorter reply for speech." end when
+    value selected is saved-speech-selection with providers, state-root
+    when selected.is-error with nothing then give Result.Error holding (selected.unwrap-error with nothing) end when
+    value selection is selected.unwrap with nothing
+    when (selection.remote or streaming) and (nil.std.text::utf16-length with input) is greater than 4000 then
+        give Result.Error holding "Choose a shorter reply for speech."
+    end when
+    when binding does not equal "" or selection.remote or streaming then
+        value current is speech-binding with selection, owner, thread
+        when current.is-error with nothing or (current.unwrap with nothing) does not equal binding then
+            give Result.Error holding "Voice output settings changed. Start speaking replies again."
+        end when
+    end when
+    value minted is nil.std.security::random_hex with 24
+    when minted.is-error with nothing then give minted end when
+    value endpoint is selection.endpoint
+    value raw-pcm is streaming and not selection.remote and
+        (selection.model equals "kokoro-v1" or selection.model equals "user.kokoro-v1" or selection.model equals "builtin.kokoro-v1")
+    value response-format is when raw-pcm give "pcm" otherwise give "wav" end when
+    value stream-format is when raw-pcm give ("," plus (json-field with "stream_format", (json-text with "audio"))) otherwise give "" end when
+    value body is "{" plus (json-field with "model", (json-text with selection.model)) plus "," plus (json-field with "voice", (json-text with selection.speaker))
+        plus "," plus (json-field with "input", (json-text with input)) plus "," plus (json-field with "response_format", (json-text with response-format))
+        plus stream-format plus "}"
+    value accept is when streaming give "audio/pcm, audio/L16, audio/wav" otherwise give "audio/wav" end when
+    value headers is add-field with (add-field with (no-headers with nothing), "Content-Type", "application/json"), "Accept", accept
+    value timeout is when streaming give 180000 otherwise give 30000 end when
+    value opened is open-exchange with endpoint, "POST", "/audio/speech", headers, body, output.trust-file, timeout, maximum-speech-bytes
+    when opened.is-error with nothing then give nil.std.core::Result.Error holding "Could not reach the saved speech source." end when
+    value receipt is minted.unwrap with nothing
+    value started-at is nil.std.datetime::monotonic_milliseconds with nothing
+    set output.current to Option.Some holding (build Speech-task with owner being owner, id being receipt, thread being thread,
+        selection being selection, upstream being (Option.Some holding (opened.unwrap with nothing)), expires being (started-at plus timeout plus 10000),
+        got-head being no, contents being "", streaming being streaming, reader being nil.std.core::Option.None,
+        sample-rate being 0, sequence being 0, delivered-bytes being 0, error being "")
+    give nil.std.core::Result.Ok holding (json-text with receipt)
+end paragraph
+
+retire-speech receives job as Speech-task, failure as text returns nothing begin paragraph
+    when job.upstream.is-some with nothing then evaluate close-exchange with (job.upstream.unwrap with nothing) end when
+    set job.upstream to nil.std.core::Option.None
+    set job.error to failure
+    set job.expires to (nil.std.datetime::monotonic_milliseconds with nothing) plus 10000
+    when failure does not equal "" then
+        set job.contents to ""
+        set job.delivered-bytes to 0
+    end when
+end paragraph
+
+public stop-speech receives output as Speech-output returns nothing begin paragraph
+    when output.current.is-some with nothing then
+        evaluate retire-speech with (output.current.unwrap with nothing), no-task
+        set output.current to nil.std.core::Option.None
+    end when
+end paragraph
+
+public cancel-speech receives output as Speech-output, owner as text, receipt as text returns Result of text, text begin paragraph
+    when output.current.is-some with nothing then
+        value current is output.current.unwrap with nothing
+        when current.owner equals owner and current.id equals receipt then evaluate stop-speech with output end when
+    end when
+    give nil.std.core::Result.Ok holding "true"
+end paragraph
+
+speech-wav-type receives kind as text returns boolean begin paragraph
+    give kind equals "audio/wav" or kind equals "audio/wave" or kind equals "audio/x-wav" or kind equals "audio/vnd.wave"
+        or kind equals "application/octet-stream"
+end paragraph
+
+speech-content-types receives fields as array of header-field returns array of text begin paragraph
+    value headers is field-values with fields, "Content-Type"
+    when (the length of headers) equals 0 then give ["audio/wav"] end when
+    when (the length of headers) does not equal 1 then give [""] end when
+    give split-on with (nil.std.text::to-lower with (headers at 0)), ";"
+end paragraph
+
+numeric-option receives supplied as text returns number begin paragraph
+    value digits is nil.std.text::trim with supplied
+    when (the length of digits) is greater than 5 or digits equals "" then give 0 end when
+    variable parsed as number is 0
+    repeat for index from 0 to (the length of digits)
+        value digit is (nil.std.text::byte-at with digits, index) minus 48
+        when digit is less than 0 or digit is greater than 9 then give 0 end when
+        set parsed to (parsed times 10) plus digit
+    end repeat
+    give parsed
+end paragraph
+
+open-speech-reader receives fields as array of header-field, parts as array of text, kind as text returns Result of nil.std.audio::PcmStream, text begin paragraph
+    when speech-wav-type with kind then give nil.std.audio::open-pcm-wav-stream with maximum-speech-bytes, maximum-speech-frames end when
+    when kind does not equal "audio/pcm" and kind does not equal "audio/l16" then give Result.Error holding "The speech source did not return PCM or WAV audio." end when
+    value rates is field-values with fields, "X-Moss-Sample-Rate"
+    value channel-counts is field-values with fields, "X-Moss-Channels"
+    when (the length of rates) is greater than 1 or (the length of channel-counts) is greater than 1 then
+        give Result.Error holding "The speech source repeated its PCM format."
+    end when
+    variable rate as number is when (the length of rates) equals 1 give (numeric-option with (rates at 0))
+        otherwise give (when kind equals "audio/pcm" give 24000 otherwise give 0 end when) end when
+    variable count as number is when (the length of channel-counts) equals 1 give (numeric-option with (channel-counts at 0))
+        otherwise give 1 end when
+    variable endian as text is when kind equals "audio/l16" give "big-endian" otherwise give "little-endian" end when
+    variable declared as array of text is []
+    repeat for index from 1 to (the length of parts)
+        value option is split-on with (parts at index), "="
+        when (the length of option) does not equal 2 then continue repeating end when
+        value name is nil.std.text::trim with (option at 0)
+        when name does not equal "rate" and name does not equal "channels" and name does not equal "endianness" then continue repeating end when
+        repeat for each used in declared
+            when name equals used then give Result.Error holding "The speech source repeated its PCM format." end when
+        end repeat
+        append name to declared
+        value configured is nil.std.text::trim with (option at 1)
+        when name equals "rate" then set rate to numeric-option with configured
+        otherwise when name equals "channels" then set count to numeric-option with configured
+        otherwise set endian to configured end when
+    end repeat
+    when endian does not equal "big-endian" and endian does not equal "little-endian" then
+        give Result.Error holding "The speech source returned an unsupported PCM byte order."
+    end when
+    give nil.std.audio::open-raw-pcm16-stream with rate, count, (endian equals "big-endian"), maximum-speech-bytes, maximum-speech-frames
+end paragraph
+
+speech-scope-current receives output as Speech-output, providers as Provider-session, state-root as text, job as Speech-task returns boolean begin paragraph
+    value selection is job.selection
+    when not (window-authorized with output.exchange, job.owner) or (workspace-thread with state-root, job.thread).is-error with nothing
+        or not (provider-target-current with providers, state-root, selection.endpoint) then give no end when
+    value saved is speech-settings-document with state-root
+    when saved.is-error with nothing then give no end when
+    value stored is saved.unwrap with nothing
+    give (voice-text with stored, "sourceId") equals selection.endpoint.provider-id and (voice-text with stored, "model") equals selection.model
+        and (voice-text with stored, "voice") equals selection.speaker and (remote-voice-consent with stored, selection.endpoint) equals selection.remote
+end paragraph
+
+public advance-speech receives output as Speech-output, providers as Provider-session, state-root as text returns nothing begin paragraph
+    when output.current.is-none with nothing then give nothing end when
+    value job is output.current.unwrap with nothing
+    when (nil.std.datetime::monotonic_milliseconds with nothing) is at least job.expires then
+        evaluate stop-speech with output
+        give nothing
+    end when
+    when job.upstream.is-none with nothing then give nothing end when
+    when not (speech-scope-current with output, providers, state-root, job) then
+        evaluate retire-speech with job, "Voice output settings or conversation changed. Start speaking replies again."
+        give nothing
+    end when
+    when job.streaming and job.contents does not equal "" then give nothing end when
+    value received is poll-exchange with (job.upstream.unwrap with nothing)
+    when received.is-error with nothing then
+        value failure is when job.streaming give "Could not receive the speech audio stream."
+            otherwise give "Could not receive the speech source's complete WAV reply." end when
+        evaluate retire-speech with job, failure
+        give nothing
+    end when
+    value batch is received.unwrap with nothing
+    when batch.head-ready then
+        value parts is speech-content-types with batch.fields
+        value kind is nil.std.text::trim with (parts at 0)
+        when batch.status is less than 200 or batch.status is at least 300 then
+            evaluate retire-speech with job, (when job.streaming give "The speech source did not return audio." otherwise give "The speech source did not return WAV audio." end when)
+            give nothing
+        end when
+        when job.streaming then
+            value opened is open-speech-reader with batch.fields, parts, kind
+            when opened.is-error with nothing then
+                evaluate retire-speech with job, (opened.unwrap-error with nothing)
+                give nothing
+            end when
+            set job.reader to Option.Some holding (opened.unwrap with nothing)
+        otherwise when not (speech-wav-type with kind) then
+            evaluate retire-speech with job, "The speech source did not return WAV audio."
+            give nothing
+        end when
+        set job.got-head to yes
+    end when
+    when job.streaming then
+        when job.reader.is-none with nothing then give nothing end when
+        value reader is job.reader.unwrap with nothing
+        value decoded is nil.std.audio::feed-pcm-stream with reader, (nil.std.text::to-bytes with batch.body)
+        when decoded.is-error with nothing then
+            evaluate retire-speech with job, (decoded.unwrap-error with nothing)
+            give nothing
+        end when
+        value pcm is decoded.unwrap with nothing
+        set job.reader to Option.Some holding pcm.stream
+        set job.sample-rate to pcm.stream.sample-rate
+        set job.contents to nil.std.text::from-bytes with pcm.pcm
+        when batch.complete then
+            value complete is nil.std.audio::finish-pcm-stream with pcm.stream
+            evaluate retire-speech with job, (when complete.is-error with nothing give (complete.unwrap-error with nothing) otherwise give "" end when)
+        end when
+        give nothing
+    end when
+    when batch.body does not equal "" then set job.contents to job.contents plus batch.body end when
+    when not batch.complete then give nothing end when
+    when not job.got-head then
+        evaluate retire-speech with job, "The speech source returned no audio."
+        give nothing
+    end when
+    value sealed is nil.std.audio::seal_streaming_pcm_wav with (nil.std.text::to_bytes with job.contents), maximum-speech-frames
+    when sealed.is-error with nothing then
+        evaluate retire-speech with job, (sealed.unwrap-error with nothing)
+        give nothing
+    end when
+    set job.contents to nil.std.text::from_bytes with (sealed.unwrap with nothing)
+    evaluate retire-speech with job, ""
+end paragraph
+
+public poll-speech receives output as Speech-output, providers as Provider-session, state-root as text, owner as text, receipt as text returns Result of Speech-reply, text begin paragraph
+    when output.current.is-none with nothing then give nil.std.core::Result.Error holding no-task end when
+    value job is output.current.unwrap with nothing
+    when job.owner does not equal owner or job.id does not equal receipt or job.streaming then give nil.std.core::Result.Error holding no-task end when
+    when job.upstream.is-some with nothing then
+        give nil.std.core::Result.Ok holding (build Speech-reply with mime being "", contents being "")
+    end when
+    value failure is job.error
+    value audio is job.contents
+    value current is speech-scope-current with output, providers, state-root, job
+    evaluate stop-speech with output
+    when failure does not equal "" then give nil.std.core::Result.Error holding failure end when
+    when not current then give Result.Error holding "Voice output settings or conversation changed. Start speaking replies again." end when
+    give nil.std.core::Result.Ok holding (build Speech-reply with mime being "audio/wav", contents being audio)
+end paragraph
+
+public poll-speech-stream receives output as Speech-output, providers as Provider-session, state-root as text, owner as text, receipt as text,
+    after as number returns Result of text, text begin paragraph
+    when output.current.is-none with nothing then give Result.Error holding no-task end when
+    value job is output.current.unwrap with nothing
+    when job.owner does not equal owner or job.id does not equal receipt or not job.streaming then give Result.Error holding no-task end when
+    when not (speech-scope-current with output, providers, state-root, job) then
+        evaluate stop-speech with output
+        give Result.Error holding "Voice output settings or conversation changed. Start speaking replies again."
+    end when
+    when job.error does not equal "" then
+        value failure is job.error
+        evaluate stop-speech with output
+        give Result.Error holding failure
+    end when
+    when after does not equal job.sequence then give Result.Error holding "Invalid speech playback cursor." end when
+    when job.delivered-bytes is greater than 0 then
+        set job.contents to nil.std.text::substring with job.contents, job.delivered-bytes, ((the length of job.contents) minus job.delivered-bytes)
+        set job.delivered-bytes to 0
+    end when
+    when job.contents equals "" then
+        when job.upstream.is-some with nothing then give Result.Ok holding "null" end when
+        evaluate stop-speech with output
+        give Result.Ok holding ("{" plus (json-field with "done", "true") plus "}")
+    end when
+    when job.delivered-bytes equals 0 then
+        value width is the length of job.contents
+        set job.delivered-bytes to when width is greater than maximum-playback-chunk give maximum-playback-chunk otherwise give width end when
+        set job.sequence to job.sequence plus 1
+    end when
+    value bytes is nil.std.text::substring with job.contents, 0, job.delivered-bytes
+    value encoded is nil.std.security::encode-base64-bytes with (nil.std.text::to-bytes with bytes)
+    when encoded.is-error with nothing then
+        evaluate stop-speech with output
+        give Result.Error holding "Could not deliver the speech audio."
+    end when
+    give Result.Ok holding ("{" plus (json-field with "cursor", (job.sequence becomes text)) plus "," plus
+        (json-field with "sampleRate", (job.sample-rate becomes text)) plus "," plus (json-field with "channels", "1") plus "," plus
+        (json-field with "format", (json-text with "pcm16le")) plus "," plus (json-field with "audioBase64", (json-text with (encoded.unwrap with nothing))) plus "}")
+end paragraph

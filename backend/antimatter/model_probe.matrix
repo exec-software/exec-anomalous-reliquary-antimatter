@@ -1,0 +1,141 @@
+book antimatter.model_probe
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read everything from nilweb.http.headers
+read everything from nilweb.http.response_framing
+read encode-component from nilweb.http.uri
+read everything from antimatter.local_exchange
+read Provider-target, Provider-session, maximum-models, provider-probe-finish from antimatter.local_provider
+read json-string, string-member from antimatter.chat_protocol
+read member-of, shape-of from antimatter.preferences
+
+constant anthropic-page-limit as number is 20
+
+public Model-probe begin record
+    field exchange as Local-exchange
+    field endpoint as Provider-target
+    field action as text
+    field owner as text
+    field downstream as number
+    field keep-alive as boolean
+    field started-at as number
+    field status as number
+    field body as text
+    field trust-file as text
+    field catalog as `Value`
+    field cursors as array of text
+    field transport-failure as text
+end record
+
+open-model-page receives endpoint as Provider-target, suffix as text, trust-file as text, timeout-ms as number
+    returns Result of Local-exchange, text begin paragraph
+    variable fields is no-headers with nothing
+    set fields to add-field with fields, "Accept", "application/json"
+    give open-exchange with endpoint, "GET", suffix, fields, "", trust-file, timeout-ms, 262144
+end paragraph
+
+public start-model-probe receives endpoint as Provider-target, action as text, owner as text, downstream as number, keep-alive as boolean, trust-file as text
+    returns Result of Model-probe, text begin paragraph
+    consider open-model-page with endpoint, "/models", trust-file, 5000
+        when Result.Error holding failure then give Result.Error holding failure
+        when Result.Ok holding connection then give Result.Ok holding (build Model-probe with
+            exchange being connection, endpoint being endpoint, action being action, owner being owner, downstream being downstream,
+            keep-alive being keep-alive, started-at being (nil.std.datetime::monotonic_milliseconds with nothing), status being 0,
+            body being "", trust-file being trust-file, catalog being ((new-array with nothing).unwrap with nothing),
+            cursors being [], transport-failure being "")
+    end consider
+end paragraph
+
+public probe-latency receives probe as Model-probe returns number begin paragraph
+    value delay is ((nil.std.datetime::monotonic_milliseconds with nothing)) minus probe.started-at
+    give when delay is less than 0 give 0 otherwise give delay end when
+end paragraph
+
+stop-model-probe receives probe as Model-probe, failure as text returns boolean begin paragraph
+    set probe.status to 0
+    set probe.body to ""
+    set probe.transport-failure to failure
+    give yes
+end paragraph
+
+finish-anthropic-catalog receives probe as Model-probe returns boolean begin paragraph
+    value body is to-json with probe.catalog
+    when body.is-error with nothing then give stop-model-probe with probe, "Anthropic returned a model catalog that exceeds the supported size." end when
+    set probe.body to "{" plus quote plus "data" plus quote plus ":" plus (body.unwrap with nothing) plus "}"
+    give yes
+end paragraph
+
+advance-anthropic-catalog receives probe as Model-probe returns boolean begin paragraph
+    value parsed is from-json with probe.body
+    when parsed.is-error with nothing then give stop-model-probe with probe, "Anthropic returned an invalid model catalog." end when
+    value page is parsed.unwrap with nothing
+    value entries is member-of with page, "data"
+    when (shape-of with entries) does not equal "array" then give stop-model-probe with probe, "Anthropic returned an invalid model catalog." end when
+
+    variable count is (size with probe.catalog).unwrap with nothing
+    repeat for index from 0 to ((size with entries).unwrap with nothing)
+        when count is at least maximum-models then stop repeating end when
+        value item is ((array-get with entries, index).unwrap with nothing).unwrap with nothing
+        value added is array-append with probe.catalog, item
+        when added.is-error with nothing then give stop-model-probe with probe, "Anthropic returned a model catalog that exceeds the supported size." end when
+        set probe.catalog to added.unwrap with nothing
+        set count to count plus 1
+    end repeat
+    value has-next is bool-value with (member-of with page, "has_more")
+    when has-next.is-error with nothing or not (has-next.unwrap with nothing) or count is at least maximum-models or (the length of probe.cursors) plus 1 is at least anthropic-page-limit then
+        give finish-anthropic-catalog with probe
+    end when
+
+    value cursor is string-member with page, "last_id"
+    when cursor equals "" or (the length of cursor) is greater than 512 then
+        give stop-model-probe with probe, "Anthropic returned an invalid model catalog cursor."
+    end when
+    repeat for each previous in probe.cursors
+        when previous equals cursor then give stop-model-probe with probe, "Anthropic repeated a model catalog cursor." end when
+    end repeat
+    value budget is 5000 minus (probe-latency with probe)
+    when budget is at most 0 then give stop-model-probe with probe, "The Anthropic model catalog check timed out." end when
+
+    value suffix is "/models?after_id=" plus (encode-component with cursor)
+    value opened is open-model-page with probe.endpoint, suffix, probe.trust-file, budget
+    when opened.is-error with nothing then give stop-model-probe with probe, (opened.unwrap-error with nothing) end when
+    append cursor to probe.cursors
+    set probe.body to ""
+    set probe.status to 0
+    set probe.exchange to opened.unwrap with nothing
+    give no
+end paragraph
+
+public advance-model-probe receives probe as Model-probe returns boolean begin paragraph
+    consider poll-exchange with probe.exchange
+        when Result.Error holding failure then give stop-model-probe with probe, failure
+        when Result.Ok holding batch then begin block
+            when batch.head-ready then set probe.status to batch.status end when
+            set probe.body to probe.body plus batch.body
+            when batch.complete and probe.endpoint.protocol equals "anthropic-messages" and probe.status is at least 200 and probe.status is less than 300 then
+                give advance-anthropic-catalog with probe
+            end when
+            give batch.complete
+        end block
+    end consider
+end paragraph
+
+public transport-probe-error receives action as text, latency as number, failure as text returns Result of text, text begin paragraph
+    value detail is json-string with failure
+    when action equals "readiness" then
+        give Result.Ok holding ("{" plus quote plus "state" plus quote plus ":" plus quote plus "unreachable" plus quote
+            plus "," plus quote plus "detail" plus quote plus ":" plus detail plus "}")
+    end when
+    give Result.Ok holding ("{" plus quote plus "ok" plus quote plus ":false," plus quote plus "models" plus quote plus ":[],"
+        plus quote plus "latencyMs" plus quote plus ":" plus (latency becomes text)
+        plus "," plus quote plus "error" plus quote plus ":" plus detail plus "}")
+end paragraph
+
+public finish-model-probe receives probe as Model-probe, session as Provider-session, state-root as text returns Result of text, text begin paragraph
+    when probe.endpoint.secure and probe.transport-failure does not equal "" then
+        give transport-probe-error with probe.action, (probe-latency with probe), probe.transport-failure
+    end when
+    give provider-probe-finish with session, state-root, probe.endpoint, probe.status, probe.body, (probe-latency with probe), probe.action
+end paragraph

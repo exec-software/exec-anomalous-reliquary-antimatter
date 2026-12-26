@@ -1,0 +1,475 @@
+book antimatter.workspace
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.io.file
+read FileSnapshot, RootedDirectoryEntry from nil.std.io
+read everything from nil.std.text
+read member-of, shape-of from antimatter.preferences
+read read-bounded-state, store-state from antimatter.state
+
+constant workspace-file as text is "workspaces.json"
+constant maximum-registry-bytes as number is 262144
+constant maximum-roots as number is 64
+constant maximum-path-bytes as number is 4096
+constant maximum-file-bytes as number is 4194304
+constant maximum-artifact-bytes as number is 16777216
+constant maximum-entries as number is 2048
+
+constant initial-registry as text is begin text
+    {"version":1,"roots":[]}
+end text
+
+public Confirmed-root begin record
+    field root as text
+    field identity as text
+end record
+
+string-member receives document as `Value`, key as text returns text begin paragraph
+    value checked is text-value with (member-of with document, key)
+    when checked.is-ok with nothing then give checked.unwrap with nothing end when
+    give ""
+end paragraph
+
+encoded-text receives token as text returns text begin paragraph
+    give ((string-value with token).unwrap with nothing).encoded
+end paragraph
+
+json-field receives key as text, encoded as text returns text begin paragraph
+    give quote plus key plus quote plus ":" plus encoded
+end paragraph
+
+json-flag receives flag as boolean returns text begin paragraph
+    give when flag give "true" otherwise give "false" end when
+end paragraph
+
+registry-item receives roots as `Value`, offset as number returns `Value` begin paragraph
+    give ((array-get with roots, offset).unwrap with nothing).unwrap with nothing
+end paragraph
+
+root-index receives roots as `Value`, path as text returns number begin paragraph
+    repeat for index from 0 to ((size with roots).unwrap with nothing)
+        when (string-member with (registry-item with roots, index), "path") equals path then give index end when
+    end repeat
+    give minus 1
+end paragraph
+
+registry receives state-root as text returns Result of `Value`, text begin paragraph
+    value loaded is read-bounded-state with state-root, workspace-file, initial-registry, maximum-registry-bytes
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    value document is from-json with (loaded.unwrap with nothing)
+    when document.is-error with nothing then give Result.Error holding "Workspace registrations are unreadable." end when
+    value candidate is document.unwrap with nothing
+    value version is as-i64 with (member-of with candidate, "version")
+    value roots is member-of with candidate, "roots"
+    when version.is-error with nothing or (version.unwrap with nothing) does not equal 1 or (shape-of with roots) does not equal "array" then
+        give Result.Error holding "Workspace registrations are invalid."
+    end when
+    when (size with roots).unwrap with nothing is greater than maximum-roots then
+        give Result.Error holding "There are too many registered workspaces."
+    end when
+    give document
+end paragraph
+
+!!! Keep path requests deliberately lexical. The framework independently walks the same
+!!! relative components by open directory descriptors and rejects links and special files.
+valid-relative receives path as text returns boolean begin paragraph
+    when (the length of path) is greater than maximum-path-bytes or (contains with path, (from-byte with 0))
+        or (contains with path, (from-byte with 92)) or (contains with path, ":") then give no end when
+    when path equals "" then give yes end when
+    value blocked is "/" plus path plus "/"
+    give not ((contains with blocked, "//") or (contains with blocked, "/./") or (contains with blocked, "/../"))
+end paragraph
+
+absolute-root receives candidate as text returns Result of text, text begin paragraph
+    when (the length of candidate) is greater than maximum-path-bytes or not (starts-with with candidate, "/") then
+        give Result.Error holding "Choose an absolute workspace folder."
+    end when
+    when candidate equals "/" then give Result.Ok holding "/" end when
+    variable root is candidate
+    when ends-with with root, "/" then
+        set root to substring with root, 0, ((the length of root) minus 1)
+    end when
+    value components is substring with root, 1, ((the length of root) minus 1)
+    when components equals "" or not (valid-relative with components) then
+        give Result.Error holding "Choose a workspace path without empty, dot, or dot-dot components."
+    end when
+    give Result.Ok holding root
+end paragraph
+
+public inspect-workspace-folder receives path as text returns Result of Confirmed-root, text begin paragraph
+    value checked is absolute-root with path
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    value inspected is nil.std.io::inspect_rooted_directory with (checked.unwrap with nothing)
+    when inspected.is-error with nothing then give Result.Error holding (inspected.unwrap-error with nothing) end when
+    value root-info is inspected.unwrap with nothing
+    value root-path is absolute-root with root-info.path
+    when root-path.is-error with nothing then
+        give Result.Error holding "The workspace's physical path cannot be represented by the editor."
+    end when
+    give Result.Ok holding (build Confirmed-root with root being root-info.path, identity being root-info.identity)
+end paragraph
+
+!!! Only the host route for the user's explicit folder selection can call admission.
+public workspace-admit receives state-root as text, path as text returns Result of text, text begin paragraph
+    give workspace-admit-expected with state-root, path, ""
+end paragraph
+
+public workspace-admit-expected receives state-root as text, path as text, identity as text returns Result of text, text begin paragraph
+    value inspected is inspect-workspace-folder with path
+    when inspected.is-error with nothing then give Result.Error holding (inspected.unwrap-error with nothing) end when
+    value root-info is inspected.unwrap with nothing
+    when identity does not equal "" and (root-info.identity does not equal identity or root-info.root does not equal path) then
+        give Result.Error holding "The new project folder changed on disk."
+    end when
+    value loaded is registry with state-root
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    value document is loaded.unwrap with nothing
+    value roots is member-of with document, "roots"
+    value offset is root-index with roots, root-info.root
+    when offset is at least 0 then
+        value previous is registry-item with roots, offset
+        when (string-member with previous, "identity") equals root-info.identity then give Result.Ok holding root-info.root end when
+    end when
+    when offset is less than 0 and (size with roots).unwrap with nothing is at least maximum-roots then
+        give Result.Error holding "The workspace registration limit has been reached."
+    end when
+    value encoded is "{" plus (json-field with "path", (encoded-text with root-info.root)) plus ","
+        plus (json-field with "identity", (encoded-text with root-info.identity)) plus "}"
+    value entry as `Value` is (from-json with encoded).unwrap with nothing
+    value updated is when offset is less than 0 give (array-append with roots, entry) otherwise give (array-set with roots, offset, entry) end when
+    when updated.is-error with nothing then give Result.Error holding "Workspace registrations exceed the storage limit." end when
+    value next is object-set with document, "roots", (updated.unwrap with nothing)
+    when next.is-error with nothing then give Result.Error holding "Workspace registrations exceed the storage limit." end when
+    value data is (next.unwrap with nothing).encoded
+    when (the length of data) is greater than maximum-registry-bytes then give Result.Error holding "Workspace registrations exceed the storage limit." end when
+    value saved is store-state with state-root, workspace-file, data
+    when saved.is-error with nothing then give Result.Error holding (saved.unwrap-error with nothing) end when
+    give Result.Ok holding root-info.root
+end paragraph
+
+public workspace-root receives state-root as text, path as text returns Result of Confirmed-root, text begin paragraph
+    value checked is absolute-root with path
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    value normalized is checked.unwrap with nothing
+    value loaded is registry with state-root
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    value roots is member-of with (loaded.unwrap with nothing), "roots"
+    value offset is root-index with roots, normalized
+    when offset is less than 0 then give Result.Error holding "Choose and confirm this folder before opening it in Code." end when
+    value expected is string-member with (registry-item with roots, offset), "identity"
+    when expected equals "" then give Result.Error holding "The saved workspace identity is missing. Choose the folder again." end when
+    value inspected is nil.std.io::inspect_rooted_directory with normalized
+    when inspected.is-error with nothing then
+        give Result.Error holding "The confirmed workspace is unavailable. Choose the folder again."
+    end when
+    value observation is inspected.unwrap with nothing
+    when observation.path does not equal normalized or observation.identity does not equal expected then
+        give Result.Error holding "The Code folder changed on disk. Choose the folder again."
+    end when
+    give Result.Ok holding (build Confirmed-root with root being normalized, identity being expected)
+end paragraph
+
+public default-workspace-record receives state-root as text returns Result of Confirmed-root, text begin paragraph
+    value stored is read-bounded-state with state-root, "default-workspace", "{}", 32768
+    when stored.is-error with nothing then give Result.Error holding (stored.unwrap-error with nothing) end when
+    value parsed is from-json with (stored.unwrap with nothing)
+    when parsed.is-error with nothing then give Result.Error holding "The saved Code folder is invalid." end when
+    value folder is parsed.unwrap with nothing
+    give Result.Ok holding (build Confirmed-root with root being (string-member with folder, "path"),
+        identity being (string-member with folder, "identity"))
+end paragraph
+
+!!! The saved default is an authority only while it agrees with the same registered physical root.
+public confirmed-default-workspace receives state-root as text returns Option of Confirmed-root begin paragraph
+    value stored is default-workspace-record with state-root
+    when stored.is-error with nothing then give Option.None end when
+    value expected is stored.unwrap with nothing
+    when expected.root equals "" or expected.identity equals "" then give Option.None end when
+    value live is workspace-root with state-root, expected.root
+    when live.is-error with nothing then give Option.None end when
+    value admitted is live.unwrap with nothing
+    when admitted.root does not equal expected.root or admitted.identity does not equal expected.identity then give Option.None end when
+    give Option.Some holding admitted
+end paragraph
+
+status-response receives path as text, confirmed as boolean, available as boolean, reason as text, identity as text returns text begin paragraph
+    variable payload is "{" plus (json-field with "path", (encoded-text with path)) plus ","
+        plus (json-field with "confirmed", (json-flag with confirmed)) plus ","
+        plus (json-field with "available", (json-flag with available))
+    when reason does not equal "" then set payload to payload plus "," plus (json-field with "reason", (encoded-text with reason)) end when
+    when identity does not equal "" then set payload to payload plus "," plus (json-field with "identity", (encoded-text with identity)) end when
+    give payload plus "}"
+end paragraph
+
+public workspace-status receives state-root as text, path as text, confirmed as boolean returns Result of text, text begin paragraph
+    give workspace-status-for with state-root, path, confirmed, ""
+end paragraph
+
+public workspace-status-for receives state-root as text, path as text, confirmed as boolean, identity as text returns Result of text, text begin paragraph
+    when path equals "" then give Result.Ok holding (status-response with "", no, no, "No workspace is configured.", "") end when
+    when not confirmed then give Result.Ok holding (status-response with path, no, no, "Confirm this folder before opening it in Code.", "") end when
+    value outcome is workspace-root with state-root, path
+    when outcome.is-error with nothing then
+        give Result.Ok holding (status-response with path, yes, no, (outcome.unwrap-error with nothing), "")
+    end when
+    value live is outcome.unwrap with nothing
+    when identity does not equal "" and identity does not equal live.identity then
+        give Result.Ok holding (status-response with path, yes, no, "The Code folder changed on disk. Choose the folder again.", "")
+    end when
+    give Result.Ok holding (status-response with live.root, yes, yes, "", identity)
+end paragraph
+
+public relative-to-root receives root as text, path as text, permit-root as boolean returns Result of text, text begin paragraph
+    variable relative is path
+    when starts-with with path, "/" then
+        when path equals root then
+            set relative to ""
+        otherwise
+            value prefix is when root equals "/" give "/" otherwise give (root plus "/") end when
+            when not (starts-with with path, prefix) then give Result.Error holding "The path is outside the confirmed workspace." end when
+            set relative to substring with path, (the length of prefix), ((the length of path) minus (the length of prefix))
+        end when
+    end when
+    when relative equals "" and not permit-root then give Result.Error holding "Choose a path under the confirmed workspace." end when
+    when not (valid-relative with relative) then give Result.Error holding "Use a safe workspace-relative path." end when
+    give Result.Ok holding relative
+end paragraph
+
+digit-byte receives octet as number returns boolean begin paragraph
+    give octet is at least 48 and octet is at most 57
+end paragraph
+
+!!! Use deterministic byte collation for names, with numeric runs ranked by significant width.
+natural-name receives name as text returns text begin paragraph
+    value lowered is to-lower with name
+    value width is the length of lowered
+    variable offset as number is 0
+    variable token as text is ""
+    repeat while offset is less than width
+        value current is byte-at with lowered, offset
+        when not (digit-byte with current) then
+            set token to token plus (substring with lowered, offset, 1)
+            set offset to offset plus 1
+            continue repeating
+        end when
+        variable end-run is offset
+        repeat while digit-byte with (byte-at with lowered, end-run)
+            set end-run to end-run plus 1
+        end repeat
+        repeat while offset is less than (end-run minus 1) and (byte-at with lowered, offset) equals 48
+            set offset to offset plus 1
+        end repeat
+        value digits is substring with lowered, offset, (end-run minus offset)
+        set token to token plus "0" plus (pad-left-char with ((the length of digits) becomes text), 4, "0") plus digits
+        set offset to end-run
+    end repeat
+    give token
+end paragraph
+
+entry-sort-key receives name as text, kind as text, offset as number returns text begin paragraph
+    value grouping is when kind equals "directory" give "0" otherwise give "1" end when
+    value dotted is when starts-with with name, "." give "1" otherwise give "0" end when
+    give grouping plus dotted plus (natural-name with name) plus (from-byte with 0) plus (pad-left-char with (offset becomes text), 4, "0")
+end paragraph
+
+entry-dto receives entry as RootedDirectoryEntry, relative as text returns text begin paragraph
+    give "{" plus (json-field with "name", (encoded-text with entry.name)) plus ","
+        plus (json-field with "path", (encoded-text with relative)) plus ","
+        plus (json-field with "kind", (encoded-text with entry.kind)) plus ","
+        plus (json-field with "size", (entry.size becomes text)) plus ","
+        plus (json-field with "modified", (entry.modified-ms becomes text)) plus "}"
+end paragraph
+
+workspace-entries receives root as Confirmed-root, directory as text returns Result of text, text begin paragraph
+    value inspected is nil.std.io::list_verified_rooted_directory with root.root, root.identity, directory, maximum-entries
+    when inspected.is-error with nothing then give Result.Error holding (inspected.unwrap-error with nothing) end when
+    value entries is inspected.unwrap with nothing
+    value prefix is when directory equals "" give "" otherwise give (directory plus "/") end when
+    variable indexes as array of text is []
+    repeat for index from 0 to (the length of entries)
+        value leaf is entries at index
+        when leaf.name equals "" or not (valid-relative with leaf.name) or (contains with leaf.name, "/") then continue repeating end when
+        append (entry-sort-key with leaf.name, leaf.kind, index) to indexes
+    end repeat
+    variable payload as text is "["
+    repeat for each ranking in (nil.std.core::sort_text with indexes)
+        value suffix is substring with ranking, ((the length of ranking) minus 4), 4
+        value offset is (Convert.try_to_i64 with suffix).unwrap with nothing
+        value leaf is entries at offset
+        when payload does not equal "[" then set payload to payload plus "," end when
+        set payload to payload plus (entry-dto with leaf, (prefix plus leaf.name))
+    end repeat
+    give Result.Ok holding (payload plus "]")
+end paragraph
+
+public workspace-open receives state-root as text, root as text returns Result of text, text begin paragraph
+    value checked is workspace-root with state-root, root
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    value path is checked.unwrap with nothing
+    value entries is workspace-entries with path, ""
+    when entries.is-error with nothing then give entries end when
+    give Result.Ok holding ("{" plus (json-field with "root", (encoded-text with path.root)) plus ","
+        plus (json-field with "identity", (encoded-text with path.identity)) plus ","
+        plus (json-field with "entries", (entries.unwrap with nothing)) plus "}")
+end paragraph
+
+public workspace-list receives state-root as text, root as text, directory as text returns Result of text, text begin paragraph
+    value checked is workspace-root with state-root, root
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    value path is checked.unwrap with nothing
+    value relative is relative-to-root with path.root, directory, yes
+    when relative.is-error with nothing then give relative end when
+    give workspace-entries with path, (relative.unwrap with nothing)
+end paragraph
+
+public workspace-create receives state-root as text, root as text, path as text, kind as text returns Result of text, text begin paragraph
+    when kind does not equal "file" and kind does not equal "directory" then give Result.Error holding "Invalid workspace entry type." end when
+    value selected is workspace-root with state-root, root
+    when selected.is-error with nothing then give Result.Error holding (selected.unwrap-error with nothing) end when
+    value confirmed is selected.unwrap with nothing
+    value local-path is relative-to-root with confirmed.root, path, no
+    when local-path.is-error with nothing then give local-path end when
+    value relative is local-path.unwrap with nothing
+    value created is nil.std.io::create_verified_rooted_entry with confirmed.root, confirmed.identity, relative, kind, yes
+    when created.is-error with nothing then give Result.Error holding (created.unwrap-error with nothing) end when
+    give Result.Ok holding (entry-dto with (created.unwrap with nothing), relative)
+end paragraph
+
+public workspace-rename receives state-root as text, root as text, from-path as text, to-path as text returns Result of text, text begin paragraph
+    value selected is workspace-root with state-root, root
+    when selected.is-error with nothing then give Result.Error holding (selected.unwrap-error with nothing) end when
+    value confirmed is selected.unwrap with nothing
+    value source is relative-to-root with confirmed.root, from-path, no
+    when source.is-error with nothing then give source end when
+    value destination is relative-to-root with confirmed.root, to-path, no
+    when destination.is-error with nothing then give destination end when
+    value relative is destination.unwrap with nothing
+    value renamed is nil.std.io::rename_verified_rooted_entry with confirmed.root, confirmed.identity, (source.unwrap with nothing), relative, yes
+    when renamed.is-error with nothing then give Result.Error holding (renamed.unwrap-error with nothing) end when
+    give Result.Ok holding (entry-dto with (renamed.unwrap with nothing), relative)
+end paragraph
+
+public workspace-remove receives state-root as text, root as text, path as text returns Result of text, text begin paragraph
+    value selected is workspace-root with state-root, root
+    when selected.is-error with nothing then give Result.Error holding (selected.unwrap-error with nothing) end when
+    value confirmed is selected.unwrap with nothing
+    value local-path is relative-to-root with confirmed.root, path, no
+    when local-path.is-error with nothing then give local-path end when
+    value removed is nil.std.io::remove_verified_rooted_entry with confirmed.root, confirmed.identity, (local-path.unwrap with nothing)
+    when removed.is-error with nothing then give Result.Error holding (removed.unwrap-error with nothing) end when
+    give Result.Ok holding "null"
+end paragraph
+
+!!! NILData strings validate UTF-8 strictly. Encode at UTF-8 boundaries in bounded chunks
+!!! so the file API can return a v55-sized read without parsing one huge JSON value internally.
+public encode-file-text receives contents as text returns Result of text, text begin paragraph
+    value width is the length of contents
+    variable offset as number is 0
+    variable encoded as text is quote
+    repeat while offset is less than width
+        value remaining is width minus offset
+        variable taken is when remaining is greater than 65536 give 65536 otherwise give remaining end when
+        value sample is substring with contents, offset, (taken plus 1)
+        when taken is less than remaining then
+            repeat for step from 0 to 3
+                value trailing is byte-at with sample, taken
+                when trailing is less than 128 or trailing is greater than 191 then stop repeating end when
+                set taken to taken minus 1
+            end repeat
+        end when
+        value packed is string-value with (substring with sample, 0, taken)
+        when packed.is-error with nothing then give Result.Error holding "The file is not UTF-8 text." end when
+        value chunk is (packed.unwrap with nothing).encoded
+        set encoded to encoded plus (substring with chunk, 1, ((the length of chunk) minus 2))
+        set offset to offset plus taken
+    end repeat
+    give Result.Ok holding (encoded plus quote)
+end paragraph
+
+snapshot-dto receives path as text, snapshot as FileSnapshot, rendered as text, binary as boolean, artifact as boolean returns text begin paragraph
+    value size-bytes is the length of snapshot.content
+    variable payload is "{" plus (json-field with "path", (encoded-text with path)) plus ","
+        plus (json-field with "text", rendered) plus ","
+        plus (json-field with "size", (size-bytes becomes text)) plus ","
+        plus (json-field with "modified", (snapshot.modified-ms becomes text)) plus ","
+        plus (json-field with "binary", (json-flag with binary))
+    when not artifact then set payload to payload plus "," plus (json-field with "revision", (encoded-text with snapshot.sha256)) end when
+    give payload plus "}"
+end paragraph
+
+file-dto receives path as text, snapshot as FileSnapshot returns text begin paragraph
+    value artifact is ends-with with (to-lower with path), ".nil"
+    when artifact then give snapshot-dto with path, snapshot, (quote plus quote), yes, yes end when
+    value encoded is encode-file-text with (from-bytes with snapshot.content)
+    when encoded.is-error with nothing then give snapshot-dto with path, snapshot, (quote plus quote), yes, no end when
+    give snapshot-dto with path, snapshot, (encoded.unwrap with nothing), no, no
+end paragraph
+
+public workspace-read receives state-root as text, root as text, path as text returns Result of text, text begin paragraph
+    value selected is workspace-root with state-root, root
+    when selected.is-error with nothing then give Result.Error holding (selected.unwrap-error with nothing) end when
+    value confirmed is selected.unwrap with nothing
+    value local-path is relative-to-root with confirmed.root, path, no
+    when local-path.is-error with nothing then give local-path end when
+    value relative is local-path.unwrap with nothing
+    value maximum-bytes is when ends-with with (to-lower with relative), ".nil" give maximum-artifact-bytes otherwise give maximum-file-bytes end when
+    value snapshot is nil.std.io::read_verified_rooted_snapshot with confirmed.root, confirmed.identity, relative, maximum-bytes
+    when snapshot.is-error with nothing then give Result.Error holding (snapshot.unwrap-error with nothing) end when
+    give Result.Ok holding (file-dto with relative, (snapshot.unwrap with nothing))
+end paragraph
+
+valid-revision receives token as text returns boolean begin paragraph
+    when (the length of token) does not equal 64 then give no end when
+    repeat for offset from 0 to 64
+        value octet is byte-at with token, offset
+        when not ((digit-byte with octet) or (octet is at least 97 and octet is at most 102)) then give no end when
+    end repeat
+    give yes
+end paragraph
+
+public workspace-write receives state-root as text, root as text, path as text, content as text, expected as `Value` returns Result of text, text begin paragraph
+    value selected is workspace-root with state-root, root
+    when selected.is-error with nothing then give Result.Error holding (selected.unwrap-error with nothing) end when
+    value confirmed is selected.unwrap with nothing
+    value local-path is relative-to-root with confirmed.root, path, no
+    when local-path.is-error with nothing then give local-path end when
+    value revision is string-member with expected, "revision"
+    when (shape-of with expected) does not equal "object" or (string-member with expected, "root") does not equal confirmed.root
+        or not (valid-revision with revision) then
+        give Result.Error holding "The Code folder or saved file revision changed. Reopen the file before saving."
+    end when
+    value relative is local-path.unwrap with nothing
+    when ends-with with (to-lower with relative), ".nil" then give Result.Error holding "NIL artifacts are read-only in the text editor." end when
+    when (the length of content) is greater than maximum-file-bytes then
+        give Result.Error holding "Code saves require UTF-8 text no larger than 4 MiB."
+    end when
+    value encoded is encode-file-text with content
+    when encoded.is-error with nothing then give Result.Error holding "Code saves require UTF-8 text no larger than 4 MiB." end when
+
+    value saved is nil.std.io::replace_verified_rooted_snapshot with confirmed.root, confirmed.identity, relative, revision,
+        (to-bytes with content), maximum-file-bytes
+    when saved.is-error with nothing then
+        value failure is saved.unwrap-error with nothing
+        when failure equals "file.replace_rooted_snapshot: content changed" then
+            give Result.Error holding "The file changed on disk. Reopen it or reconcile the changes before saving."
+        end when
+        give Result.Error holding failure
+    end when
+    value current is nil.std.io::read_verified_rooted_snapshot with confirmed.root, confirmed.identity, relative, maximum-file-bytes
+    when current.is-error with nothing or (current.unwrap with nothing).sha256 does not equal (saved.unwrap with nothing) then
+        give Result.Error holding "The file changed again after publication. Reopen it before continuing."
+    end when
+    give Result.Ok holding (snapshot-dto with relative, (current.unwrap with nothing), (encoded.unwrap with nothing), no, no)
+end paragraph
+
+public workspace-unchanged receives state-root as text, root as text, path as text, modified as number returns Result of text, text begin paragraph
+    value selected is workspace-root with state-root, root
+    when selected.is-error with nothing then give Result.Ok holding "false" end when
+    value confirmed is selected.unwrap with nothing
+    value local-path is relative-to-root with confirmed.root, path, no
+    when local-path.is-error with nothing then give Result.Ok holding "false" end when
+    value current is nil.std.io::read_verified_rooted_snapshot with confirmed.root, confirmed.identity, (local-path.unwrap with nothing), maximum-file-bytes
+    value unchanged is (current.is-ok with nothing) and (current.unwrap with nothing).modified-ms equals modified
+    give Result.Ok holding (json-flag with unchanged)
+end paragraph

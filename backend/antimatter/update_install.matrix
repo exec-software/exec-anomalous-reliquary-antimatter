@@ -1,0 +1,110 @@
+book antimatter.update_install
+
+read everything from nil.std.core
+read nil.std.io
+read RootedDirectory from nil.std.io
+read nil.std.process.process
+read nil.std.threading
+read new-uuid from antimatter.identifiers
+read json-field, json-text from antimatter.projects
+read Update-feed-root, Update-feed-artifact, check-update-feed from antimatter.update_feed
+
+constant archive-limit as number is 268435456
+constant copy-window as number is 1048576
+constant staged-name as text is "release.tar.gz"
+
+copy-artifact receives source as number, artifact as Update-feed-artifact, directory as RootedDirectory returns Result of text, text begin paragraph
+    value prepared is nil.std.io::open-rooted-anonymous-file-stage with directory.path, directory.identity,
+        staged-name, artifact.size, artifact.sha256
+    when prepared.is-error with nothing then give Result.Error holding "Could not open the private update stage." end when
+    value target is prepared.unwrap with nothing
+    variable offset as number is 0
+    repeat while offset is less than artifact.size
+        value copied is nil.std.io::copy-rooted-file-check with source, target, offset, copy-window
+        when copied.is-error with nothing or (copied.unwrap with nothing) is at most offset then
+            evaluate nil.std.io::close-rooted-file-stage with target, yes
+            give Result.Error holding "Could not copy the selected update into its private stage."
+        end when
+        set offset to copied.unwrap with nothing
+    end repeat
+    value size is nil.std.io::rooted-file-stage-size with source
+    when (size.unwrap-or with -1) does not equal artifact.size then
+        evaluate nil.std.io::close-rooted-file-stage with target, yes
+        give Result.Error holding "The published update changed while it was being copied."
+    end when
+    value published is nil.std.io::publish-rooted-file-stage with target
+    when published.is-error with nothing then
+        evaluate nil.std.io::close-rooted-file-stage with target, yes
+        give Result.Error holding "The private update could not be verified against its published SHA-256."
+    end when
+    give Result.Ok holding (directory.path plus "/" plus staged-name)
+end paragraph
+
+install-staged-update receives stage as RootedDirectory, executable as text, archive as text,
+    artifact as Update-feed-artifact, version as text returns Result of boolean, text begin paragraph
+    value arguments as array of text is [archive, artifact.sha256, (artifact.size becomes text), version]
+    value launched is nil.std.process::start_verified with stage.path, stage.identity, executable, arguments, "", 240000, 262144
+    when launched.is-error with nothing then give Result.Error holding "Could not start the installed update worker." end when
+    value job is launched.unwrap with nothing
+    repeat forever
+        value waiting is nil.std.process::poll with job
+        when waiting.is-error with nothing then give Result.Error holding "The installed update worker stopped unexpectedly." end when
+        value finished is waiting.unwrap with nothing
+        when finished.is-some with nothing then
+            value outcome is finished.unwrap with nothing
+            when outcome.exit-code equals 0 and outcome.signal equals 0 and not outcome.timed-out and not outcome.cancelled and not outcome.output-limited then
+                give Result.Ok holding yes
+            end when
+            give Result.Error holding "The installed update worker could not validate or install this release."
+        end when
+        evaluate nil.std.threading::sleep-ms with 30
+    end repeat
+end paragraph
+
+apply-release receives feed as Update-feed-root, running-version as text, wanted-version as text, wanted-build as text,
+    wanted-sha as text, application-session as text, executable as text returns Result of boolean, text begin paragraph
+    value checked is check-update-feed with feed, running-version
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    value available is (checked.unwrap with nothing).available
+    when available.is-none with nothing then give Result.Error holding "This release is no longer available. Check for updates again." end when
+    value build-file is available.unwrap with nothing
+    value artifact is build-file.artifact
+    when build-file.version does not equal wanted-version or build-file.build-id does not equal wanted-build
+        or artifact.sha256 does not equal wanted-sha then
+        give Result.Error holding "The selected release changed. Check for updates again."
+    end when
+    when artifact.size is less than 1 or artifact.size is greater than archive-limit then
+        give Result.Error holding "This update exceeds the 256 MiB installer archive limit."
+    end when
+    value session is nil.std.io::inspect_rooted_directory with application-session
+    when session.is-error with nothing then give Result.Error holding "Could not access the private Antimatter session directory." end when
+    value root is session.unwrap with nothing
+    value minted is new-uuid with nothing
+    when minted.is-error with nothing then give Result.Error holding (minted.unwrap-error with nothing) end when
+    value name is "update-" plus (minted.unwrap with nothing)
+    value created is nil.std.io::create-verified-rooted-private-directory with root.path, root.identity, name
+    when created.is-error with nothing then give Result.Error holding "Could not create a private update folder." end when
+    value stage is created.unwrap with nothing
+    value opened is nil.std.io::open-rooted-artifact-check with feed.path, feed.identity, artifact.relative-path, artifact.size, artifact.sha256
+    when opened.is-error with nothing then
+        evaluate nil.std.io::remove-verified-rooted-entry with root.path, root.identity, name
+        give Result.Error holding "Could not open the exact advertised update archive."
+    end when
+    value source is opened.unwrap with nothing
+    value copied is copy-artifact with source, artifact, stage
+    evaluate nil.std.io::close-rooted-file-stage with source, no
+    value installed as Result of boolean, text is when copied.is-ok with nothing
+        give (install-staged-update with stage, executable, (copied.unwrap with nothing), artifact, wanted-version)
+        otherwise give (Result.Error holding (copied.unwrap-error with nothing)) end when
+    evaluate nil.std.io::remove-verified-rooted-entry with stage.path, stage.identity, staged-name
+    evaluate nil.std.io::remove-verified-rooted-entry with root.path, root.identity, name
+    give installed
+end paragraph
+
+public run-update-install-worker receives feed-path as text, identity as text, running-version as text, version as text, build-id as text,
+    checksum as text, session as text, executable as text returns text begin paragraph
+    value feed is build Update-feed-root with path being feed-path, identity being identity
+    value installed is apply-release with feed, running-version, version, build-id, checksum, session, executable
+    when installed.is-error with nothing then give "{" plus (json-field with "error", (json-text with (installed.unwrap-error with nothing))) plus "}" end when
+    give "{" plus (json-field with "installedVersion", (json-text with version)) plus "}"
+end paragraph

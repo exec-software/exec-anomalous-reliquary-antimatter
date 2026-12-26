@@ -1,0 +1,178 @@
+book antimatter.preview_capture_host
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.io
+read nil.std.security
+read nilwebview
+read nilwebview.preview
+read nilwebview.screenshot
+read nilwebview.named_screenshot
+read everything from antimatter.preview_capture_exchange
+read publish-observation-reply from antimatter.preview_exchange
+read member-of from antimatter.preferences
+
+public Native-preview-capture begin record
+    field lease as Preview-lease
+    field ticket as text
+    field stage as number
+    field removal as number
+    field offset as number
+    field proof as Preview-capture-proof
+end record
+
+public begin-native-preview-capture receives owner as Window, lease as Preview-lease, native-selection as text, stamp as number
+    returns Result of Native-preview-capture, text begin paragraph
+    when not (preview-lease-current with lease, stamp) or (preview-observation-signal with lease) equals "release" then
+        give Result.Error holding (capture-lease-loss with lease)
+    end when
+    value screenshot is lease.action equals "screenshot"
+    value started is when lease.authorization equals "owned" give (begin-owned-named-window-screenshot with owner, native-selection)
+        otherwise when screenshot and lease.target equals "named" give (begin-named-window-screenshot with owner, native-selection)
+        otherwise when screenshot and lease.target equals "screen" give (nilwebview::begin-screen-screenshot with owner)
+        otherwise when screenshot give (nilwebview::begin-window-screenshot with owner)
+        otherwise give (begin-preview-snapshot with owner) end when
+    when started.is-error with nothing then
+        give Result.Error holding (when lease.target equals "named" give (started.unwrap-error with nothing)
+            otherwise when screenshot give "The operating system could not start the requested screenshot."
+            otherwise give "Keep the loaded native Preview pane visible before capturing it." end when)
+    end when
+    value proof is build Preview-capture-proof with phase being "", width being 0, height being 0, bytes being 0, sha being ""
+    give Result.Ok holding (build Native-preview-capture with lease being lease, ticket being (started.unwrap with nothing),
+        stage being 0, removal being 0, offset being 0, proof being proof)
+end paragraph
+
+public finish-native-preview-capture receives capture as Native-preview-capture, owner as Window, failure as text returns nothing begin paragraph
+    value lease is capture.lease
+    when lease.target equals "named" then
+        evaluate cancel-named-window-screenshot with owner, capture.ticket
+    otherwise when lease.action equals "screenshot" then
+        evaluate nilwebview::cancel-window-screenshot with owner, capture.ticket
+    otherwise evaluate cancel-preview-snapshot with owner, capture.ticket end when
+    when capture.stage does not equal 0 then evaluate nil.std.io::close-rooted-file-stage with capture.stage, no end when
+    set capture.stage to 0
+    when capture.removal does not equal 0 then
+        value removed is nil.std.io::unlink-rooted-file with capture.removal
+        when removed.is-error with nothing then evaluate nil.std.io::close-rooted-file-stage with capture.removal, no end when
+        set capture.removal to 0
+    end when
+    evaluate publish-observation-reply with lease.exchange.path, lease.action, lease.receipt, failure
+end paragraph
+
+number-field receives document as `Value`, field-name as text returns number begin paragraph
+    give (as-i64 with (member-of with document, field-name)).unwrap-or with 0
+end paragraph
+
+reserve-transfer receives capture as Native-preview-capture, state as `Value` returns boolean begin paragraph
+    value lease is capture.lease
+    value proof is capture.proof
+    set proof.width to number-field with state, "width"
+    set proof.height to number-field with state, "height"
+    set proof.bytes to number-field with state, "bytes"
+    when not (valid-preview-capture-size with capture.lease, proof.width, proof.height, proof.bytes) then give no end when
+    value stage is nil.std.io::open-rooted-stream-stage with lease.exchange.path, lease.exchange.identity, (preview-capture-filename with lease), proof.bytes
+    when stage.is-error with nothing then give no end when
+    set capture.stage to stage.unwrap with nothing
+    give yes
+end paragraph
+
+remove-exact-transfer receives capture as Native-preview-capture returns boolean begin paragraph
+    value lease is capture.lease
+    value removal is nil.std.io::open-rooted-file-removal with lease.exchange.path, lease.exchange.identity,
+        (preview-capture-filename with lease), maximum-preview-capture
+    when removal.is-error with nothing then give no end when
+    set capture.removal to removal.unwrap with nothing
+    give yes
+end paragraph
+
+seal-transfer receives capture as Native-preview-capture returns boolean begin paragraph
+    value proof is capture.proof
+    value sealed is nil.std.io::seal-rooted-stream-stage with capture.stage
+    when sealed.is-error with nothing or (sealed.unwrap with nothing).size-bytes does not equal proof.bytes then give no end when
+    set proof.sha to (sealed.unwrap with nothing).sha256
+    value published is nil.std.io::publish-rooted-file-stage with capture.stage
+    when published.is-error with nothing then
+        when (published.unwrap-error with nothing) equals "file.rooted_stage_publish: publication durability uncertain" then
+            set capture.stage to 0
+            evaluate remove-exact-transfer with capture
+        end when
+        give no
+    end when
+    set capture.stage to 0
+    when not (remove-exact-transfer with capture) then give no end when
+    set proof.phase to "ready"
+    give publish-preview-capture-proof with capture.lease, proof
+end paragraph
+
+copy-snapshot-slices receives capture as Native-preview-capture, owner as Window returns boolean begin paragraph
+    value proof is capture.proof
+    repeat for step from 0 to 4
+        value offset is capture.offset
+        when offset equals proof.bytes then give seal-transfer with capture end when
+        value wire is when capture.lease.target equals "named" give (read-named-window-screenshot-chunk with owner, capture.ticket, offset)
+            otherwise when capture.lease.action equals "screenshot" give (nilwebview::read-window-screenshot-chunk with owner, capture.ticket, offset)
+            otherwise give (read-preview-snapshot-chunk with owner, capture.ticket, offset) end when
+        when wire.is-error with nothing then give no end when
+        value decoded is nil.std.security::decode-base64-bytes with (wire.unwrap with nothing)
+        when decoded.is-error with nothing then give no end when
+        value chunk is decoded.unwrap with nothing
+        value amount is the length of chunk
+        value remaining is proof.bytes minus offset
+        value expected is when remaining is at least preview-capture-chunk give preview-capture-chunk otherwise give remaining end when
+        when amount does not equal expected then give no end when
+        value accepted is nil.std.io::append-rooted-file-stage with capture.stage, offset, chunk
+        when (accepted.unwrap-or with -1) does not equal offset plus amount then give no end when
+        set capture.offset to offset plus amount
+    end repeat
+    give yes
+end paragraph
+
+!!! False means the native ticket and any staged file were released.
+public advance-native-preview-capture receives capture as Native-preview-capture, owner as Window, stamp as number
+    returns boolean begin paragraph
+    value lease is capture.lease
+    value action is preview-observation-signal with lease
+    value screenshot is lease.action equals "screenshot"
+    value transfer-error is when screenshot give "Could not transfer the selected desktop PNG." otherwise give "Could not transfer the owned Preview PNG." end when
+    when action equals "release" then
+        evaluate finish-native-preview-capture with capture, owner, ""
+        give no
+    end when
+    when not (preview-lease-current with lease, stamp) then
+        evaluate finish-native-preview-capture with capture, owner, (capture-lease-loss with lease)
+        give no
+    end when
+    value sampled is when lease.target equals "named" give (poll-named-window-screenshot with owner, capture.ticket)
+        otherwise when screenshot give (nilwebview::poll-window-screenshot with owner, capture.ticket)
+        otherwise give (poll-preview-snapshot with owner, capture.ticket) end when
+    when sampled.is-error with nothing then
+        evaluate finish-native-preview-capture with capture, owner, (capture-lease-loss with lease)
+        give no
+    end when
+    value parsed is from-json-bounded with (sampled.unwrap with nothing), 256
+    when parsed.is-error with nothing then
+        evaluate finish-native-preview-capture with capture, owner, transfer-error
+        give no
+    end when
+    value state is parsed.unwrap with nothing
+    value status is (text-value with (member-of with state, "status")).unwrap-or with ""
+    when status equals "pending" then give yes end when
+    when status does not equal "ready" then
+        value failure is when screenshot and status equals "cancelled" give (when lease.target equals "screen"
+            give "Screen capture was cancelled." otherwise give "Window selection was cancelled." end when)
+            otherwise give transfer-error end when
+        evaluate finish-native-preview-capture with capture, owner, failure
+        give no
+    end when
+    value proof is capture.proof
+    when proof.phase equals "ready" and action equals "confirm" then
+        set proof.phase to "permitted"
+        when (publish-preview-capture-proof with lease, proof) then give yes end when
+        evaluate finish-native-preview-capture with capture, owner, transfer-error
+        give no
+    end when
+    when proof.phase does not equal "" then give yes end when
+    when (capture.stage does not equal 0 or (reserve-transfer with capture, state)) and (copy-snapshot-slices with capture, owner) then give yes end when
+    evaluate finish-native-preview-capture with capture, owner, transfer-error
+    give no
+end paragraph

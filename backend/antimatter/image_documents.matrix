@@ -1,0 +1,787 @@
+book antimatter.image_documents
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read nil.std.io
+read RootedDirectory from nil.std.io
+read nil.std.math
+read nil.std.security
+read nil.std.image.raster
+read nil.std.io.path
+read nil.std.text
+read valid-image-id, valid-image-asset, validate-image-manifest, image-text, image-integer, image-manifest-limit from antimatter.image_document_schema
+read apply-image-model-edits from antimatter.image_model_edits
+read new-uuid from antimatter.identifiers
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read read-bounded-state, store-state, state-bytes from antimatter.state
+read merge-workbench-panels from antimatter.workbench_layout
+
+constant history-limit as number is 50
+constant history-byte-limit as number is 4194304
+constant store-limit as number is 720896
+constant digest-pattern is (nil.std.text::compile-pattern with "[a-f0-9]{64}").unwrap with nothing
+constant directory-name as text is "image-documents"
+constant asset-byte-limit as number is 16777216
+constant assets-total-limit as number is 100663296
+constant portable-limit as number is 100663296
+
+Image-location begin record
+    field path as text
+    field identity as text
+end record
+
+public Owned-image-file begin record
+    field mime as text
+    field bytes as text
+end record
+
+Image-history-reference begin record
+    field digest as text
+    field bytes as number
+end record
+
+Image-file begin record
+    field revision as number
+    field fingerprint as text
+    field document as `Value`
+    field undo as array of Image-history-reference
+    field redo as array of Image-history-reference
+end record
+
+image-location-for receives state-root as text, create as boolean returns Result of Image-location, text begin paragraph
+    value inspected is nil.std.io::inspect_rooted_directory with state-root
+    when inspected.is-error with nothing then give nil.std.core::Result.Error holding "The Antimatter profile directory is unavailable." end when
+    value root is inspected.unwrap with nothing
+    give image-child with (build Image-location with path being root.path, identity being root.identity), directory-name, create
+end paragraph
+
+image-child receives root as Image-location, name as text, create as boolean returns Result of Image-location, text begin paragraph
+    value child is nil.std.io::probe_verified_rooted_path with root.path, root.identity, name
+    when child.is-error with nothing then give nil.std.core::Result.Error holding "The Image document directory is unavailable." end when
+    value path is root.path plus "/" plus name
+    when (child.unwrap with nothing) equals "missing" then
+        when not create then give nil.std.core::Result.Ok holding (build Image-location with path being path, identity being "") end when
+        value made is nil.std.io::create_private_directory with path
+        when made.is-error with nothing then give nil.std.core::Result.Error holding "Could not create the private Image document directory." end when
+        value synced is nil.std.io::sync_directory with root.path
+        when synced.is-error with nothing then give nil.std.core::Result.Error holding (synced.unwrap-error with nothing) end when
+    end when
+    when not ((nil.std.io::is_private_directory with path).unwrap-or with no) then
+        give nil.std.core::Result.Error holding "The Image document directory must be private."
+    end when
+    value opened is nil.std.io::inspect_rooted_directory with path
+    when opened.is-error with nothing then give nil.std.core::Result.Error holding "The Image document directory is unavailable." end when
+    give nil.std.core::Result.Ok holding (build Image-location with path being path, identity being (opened.unwrap with nothing).identity)
+end paragraph
+
+image-stamp returns text begin paragraph
+    give (nil.std.datetime::format_utc_iso8601 with (now in milliseconds)).unwrap-or with "1970-01-01T00:00:00.000Z"
+end paragraph
+
+update-metadata receives document as `Value`, revision as number, created as text, updated as text returns `Value` begin paragraph
+    value value-of-revision is (integer-value with (revision becomes text)).unwrap with nothing
+    value value-of-created is (string-value with created).unwrap with nothing
+    value value-of-updated is (string-value with updated).unwrap with nothing
+    value at-revision is (object-set with document, "revision", value-of-revision).unwrap with nothing
+    value at-creation is (object-set with at-revision, "createdAt", value-of-created).unwrap with nothing
+    give (object-set with at-creation, "updatedAt", value-of-updated).unwrap with nothing
+end paragraph
+
+valid-history-digest receives digest as text returns boolean begin paragraph
+    when (the length of digest) does not equal 64 then give no end when
+    give ((nil.std.text::full-match with digest-pattern, digest).unwrap-or with Option.None).is-some with nothing
+end paragraph
+
+open-image-history receives state as `Value`, key as text returns Result of array of Image-history-reference, text begin paragraph
+    value found is array-items with (member-of with state, key), history-limit
+    when found.is-error with nothing then give nil.std.core::Result.Error holding "The stored image history cannot be read." end when
+    value rows is found.unwrap with nothing
+    when rows.total-length is greater than history-limit then give nil.std.core::Result.Error holding "The stored image history is too large." end when
+    variable snapshots as array of Image-history-reference is []
+    repeat for index from 0 to (rows.length with nothing)
+        value previous is (rows.get with index).unwrap with nothing
+        value digest is image-text with previous, "sha256"
+        value content-bytes is image-integer with previous, "bytes"
+        when not (valid-history-digest with digest) or content-bytes is less than 1 or content-bytes is greater than image-manifest-limit then
+            give nil.std.core::Result.Error holding "The stored image history has an invalid reference."
+        end when
+        append (build Image-history-reference with digest being digest, bytes being content-bytes) to snapshots
+    end repeat
+    give nil.std.core::Result.Ok holding snapshots
+end paragraph
+
+read-image-state receives directory as Image-location, id as text returns Result of Image-file, text begin paragraph
+    when directory.identity equals "" or not (valid-image-id with id) then give nil.std.core::Result.Error holding "Choose an existing image document." end when
+    value filename is id plus ".json"
+    value loaded is nil.std.io::read_verified_rooted_snapshot_with_permissions with directory.path, directory.identity, filename, store-limit
+    when loaded.is-error with nothing then give nil.std.core::Result.Error holding "This image document is unavailable." end when
+    value snapshot is loaded.unwrap with nothing
+    when snapshot.permissions does not equal 384 and snapshot.permissions does not equal 256 then
+        give nil.std.core::Result.Error holding "An image document must be a private file."
+    end when
+    value parsed is from-json with (nil.std.text::from_bytes with snapshot.content)
+    when parsed.is-error with nothing then give nil.std.core::Result.Error holding "The stored image cannot be read." end when
+    value state is parsed.unwrap with nothing
+    when (image-integer with state, "version") does not equal 2 then give nil.std.core::Result.Error holding "The stored image version is unsupported." end when
+    value document is member-of with state, "document"
+    value revision is image-integer with document, "revision"
+    when (image-text with document, "id") does not equal id or revision is less than 0 or revision is greater than 9007199254740991 then
+        give nil.std.core::Result.Error holding "The stored image identity is inconsistent."
+    end when
+    value before is open-image-history with state, "undo"
+    value after is open-image-history with state, "redo"
+    when before.is-error with nothing or after.is-error with nothing then give nil.std.core::Result.Error holding "The stored image history cannot be read." end when
+    give nil.std.core::Result.Ok holding (build Image-file with revision being revision, fingerprint being snapshot.sha256, document being document,
+        undo being (before.unwrap with nothing), redo being (after.unwrap with nothing))
+end paragraph
+
+image-view receives state as Image-file returns text begin paragraph
+    value undoable is when (the length of state.undo) is greater than 0 give "true" otherwise give "false" end when
+    value redoable is when (the length of state.redo) is greater than 0 give "true" otherwise give "false" end when
+    give "{" plus (json-field with "document", state.document.encoded)
+        plus "," plus (json-field with "canUndo", undoable) plus "," plus (json-field with "canRedo", redoable) plus "}"
+end paragraph
+
+snapshots-range receives snapshots as array of Image-history-reference, beginning as number, end-at as number returns array of Image-history-reference begin paragraph
+    variable included as array of Image-history-reference is []
+    repeat for index from beginning to end-at
+        append (snapshots at index) to included
+    end repeat
+    give included
+end paragraph
+
+snapshots-bytes receives snapshots as array of Image-history-reference returns number begin paragraph
+    variable total as number is 0
+    repeat for each row in snapshots
+        set total to total plus row.bytes
+    end repeat
+    give total
+end paragraph
+
+trim-history receives snapshots as array of Image-history-reference, capacity as number returns array of Image-history-reference begin paragraph
+    value count is the length of snapshots
+    variable start as number is when count is greater than history-limit give (count minus history-limit) otherwise give 0 end when
+    variable bytes as number is snapshots-bytes with (snapshots-range with snapshots, start, count)
+    repeat while start is less than count and bytes is greater than capacity
+        set bytes to bytes minus (snapshots at start).bytes
+        set start to start plus 1
+    end repeat
+    give snapshots-range with snapshots, start, count
+end paragraph
+
+encode-snapshots receives snapshots as array of text returns text begin paragraph
+    give "[" plus (nil.std.text::join with (nil.std.collections::vec_from with snapshots), ",") plus "]"
+end paragraph
+
+encode-history receives snapshots as array of Image-history-reference returns text begin paragraph
+    variable rows as array of text is []
+    repeat for each saved-item in snapshots
+        append ("{" plus (json-field with "sha256", (json-text with saved-item.digest))
+            plus "," plus (json-field with "bytes", (saved-item.bytes becomes text)) plus "}") to rows
+    end repeat
+    give encode-snapshots with rows
+end paragraph
+
+history-has receives snapshots as array of Image-history-reference, digest as text returns boolean begin paragraph
+    repeat for each item in snapshots
+        when item.digest equals digest then give yes end when
+    end repeat
+    give no
+end paragraph
+
+reap-history receives history as Image-location, state as Image-file returns nothing begin paragraph
+    when history.identity equals "" then give nothing end when
+    value found is nil.std.io::list_verified_rooted_directory with history.path, history.identity, "", 128
+    when found.is-error with nothing then give nothing end when
+    repeat for each entry in (found.unwrap with nothing)
+        when entry.kind does not equal "file" or not (nil.std.text::ends_with with entry.name, ".json") then continue repeating end when
+        value digest is nil.std.text::remove_suffix with entry.name, ".json"
+        when (valid-history-digest with digest) and not (history-has with state.undo, digest) and not (history-has with state.redo, digest) then
+            evaluate nil.std.io::remove_verified_rooted_entry with history.path, history.identity, entry.name
+        end when
+    end repeat
+end paragraph
+
+remember-image receives history as Image-location, document as `Value` returns Result of Image-history-reference, text begin paragraph
+    value bytes is state-bytes with document.encoded
+    value hashed is nil.std.io::sha256_hex with bytes
+    when hashed.is-error with nothing then give nil.std.core::Result.Error holding (hashed.unwrap-error with nothing) end when
+    value digest is hashed.unwrap with nothing
+    value filename is digest plus ".json"
+    value stored is nil.std.io::probe_verified_rooted_path with history.path, history.identity, filename
+    when stored.is-error with nothing then give nil.std.core::Result.Error holding "Image history is unavailable." end when
+    when (stored.unwrap with nothing) equals "missing" then
+        value created is nil.std.io::create_verified_rooted_file with history.path, history.identity, filename, bytes, no
+        when created.is-error with nothing then give nil.std.core::Result.Error holding "Could not save the previous image revision." end when
+    otherwise
+        value observed is nil.std.io::read_verified_rooted_snapshot_with_permissions with history.path, history.identity, filename, image-manifest-limit
+        when observed.is-error with nothing or (observed.unwrap with nothing).sha256 does not equal digest
+            or (observed.unwrap with nothing).permissions does not equal 384 then
+            give nil.std.core::Result.Error holding "The previous image revision is invalid."
+        end when
+    end when
+    give nil.std.core::Result.Ok holding (build Image-history-reference with digest being digest, bytes being (the length of bytes))
+end paragraph
+
+load-image-snapshot receives history as Image-location, saved-item as Image-history-reference returns Result of `Value`, text begin paragraph
+    value loaded is nil.std.io::read_verified_rooted_snapshot_with_permissions with history.path, history.identity, (saved-item.digest plus ".json"), image-manifest-limit
+    when loaded.is-error with nothing then give nil.std.core::Result.Error holding "The previous image revision is unavailable." end when
+    value content is loaded.unwrap with nothing
+    when content.sha256 does not equal saved-item.digest or content.permissions does not equal 384 or
+        (the length of content.content) does not equal saved-item.bytes then
+        give nil.std.core::Result.Error holding "The previous image revision is invalid."
+    end when
+    give from-json with (nil.std.text::from_bytes with content.content)
+end paragraph
+
+encode-image-state receives state as Image-file returns text begin paragraph
+    give "{" plus (json-field with "version", "2") plus "," plus (json-field with "document", state.document.encoded)
+        plus "," plus (json-field with "undo", (encode-history with state.undo))
+        plus "," plus (json-field with "redo", (encode-history with state.redo)) plus "}"
+end paragraph
+
+owns-raster receives layers as `Value`, asset as text, width as number, height as number returns boolean begin paragraph
+    value listed is array-items with layers, 128
+    when listed.is-error with nothing then give no end when
+    value items is listed.unwrap with nothing
+    repeat for index from 0 to (items.length with nothing)
+        value layer is (items.get with index).unwrap with nothing
+        when (image-text with layer, "kind") equals "raster" and (image-text with layer, "assetId") equals asset and
+            (width equals 0 or ((image-integer with layer, "sourceWidth") equals width and (image-integer with layer, "sourceHeight") equals height)) then
+            give yes
+        end when
+    end repeat
+    give no
+end paragraph
+
+known-raster-layers receives existing as `Value`, proposed as `Value` returns boolean begin paragraph
+    value listed is array-items with (member-of with proposed, "layers"), 128
+    when listed.is-error with nothing then give no end when
+    value items is listed.unwrap with nothing
+    value old-layers is member-of with existing, "layers"
+    repeat for index from 0 to (items.length with nothing)
+        value layer is (items.get with index).unwrap with nothing
+        when (image-text with layer, "kind") equals "raster" and not (owns-raster with old-layers, (image-text with layer, "assetId"),
+            (image-integer with layer, "sourceWidth"), (image-integer with layer, "sourceHeight")) then give no end when
+    end repeat
+    give yes
+end paragraph
+
+create-image receives directory as Image-location, id as text, input as `Value` returns Result of text, text begin paragraph
+    value valid is validate-image-manifest with input, id, 0
+    when valid.is-error with nothing then give nil.std.core::Result.Error holding (valid.unwrap-error with nothing) end when
+    value empty is (from-json with ("{" plus (json-field with "layers", "[]") plus "}")).unwrap with nothing
+    when not (known-raster-layers with empty, input) then give nil.std.core::Result.Error holding "Import raster layers after creating the canvas." end when
+    value existing is nil.std.io::list_verified_rooted_directory with directory.path, directory.identity, "", 512
+    when existing.is-error with nothing or (the length of (existing.unwrap with nothing)) is at least 512 then
+        give nil.std.core::Result.Error holding "The private Image document directory is full."
+    end when
+    value stamp is image-stamp with nothing
+    value document is update-metadata with input, 0, stamp, stamp
+    value state is build Image-file with revision being 0, fingerprint being "", document being document, undo being [], redo being []
+    value made is nil.std.io::create_verified_rooted_file with directory.path, directory.identity, (id plus ".json"),
+        (state-bytes with (encode-image-state with state)), no
+    when made.is-error with nothing then give nil.std.core::Result.Error holding "Could not create this image document." end when
+    give nil.std.core::Result.Ok holding (image-view with state)
+end paragraph
+
+persist-image receives directory as Image-location, history as Image-location, id as text, state as Image-file returns Result of text, text begin paragraph
+    value encoded is encode-image-state with state
+    when (the length of encoded) is greater than store-limit then give nil.std.core::Result.Error holding "This image and its history exceed the private store limit." end when
+    value saved is nil.std.io::replace_verified_rooted_snapshot with directory.path, directory.identity, (id plus ".json"), state.fingerprint,
+        (state-bytes with encoded), store-limit
+    when saved.is-error with nothing then give nil.std.core::Result.Error holding "The image changed or could not be saved. Reopen it and try again." end when
+    evaluate reap-history with history, state
+    give nil.std.core::Result.Ok holding (image-view with state)
+end paragraph
+
+advance-image receives directory as Image-location, id as text, current as Image-file, next as `Value` returns Result of text, text begin paragraph
+    value revision is current.revision plus 1
+    value valid is validate-image-manifest with next, id, revision
+    when valid.is-error with nothing then give nil.std.core::Result.Error holding (valid.unwrap-error with nothing) end when
+    value chosen is image-child with directory, ("history-" plus id), yes
+    when chosen.is-error with nothing then give nil.std.core::Result.Error holding (chosen.unwrap-error with nothing) end when
+    value history is chosen.unwrap with nothing
+    value previous is remember-image with history, current.document
+    when previous.is-error with nothing then give nil.std.core::Result.Error holding (previous.unwrap-error with nothing) end when
+    variable before as array of Image-history-reference is current.undo
+    append (previous.unwrap with nothing) to before
+    set current.undo to trim-history with before, history-byte-limit
+    set current.redo to []
+    set current.document to update-metadata with next, revision, (image-text with current.document, "createdAt"), (image-stamp with nothing)
+    give persist-image with directory, history, id, current
+end paragraph
+
+travel-image receives directory as Image-location, id as text, current as Image-file, undoing as boolean returns Result of text, text begin paragraph
+    value snapshots is when undoing give current.undo otherwise give current.redo end when
+    value count is the length of snapshots
+    when count equals 0 then give nil.std.core::Result.Ok holding (image-view with current) end when
+    value revision is current.revision plus 1
+    when revision is greater than 9007199254740991 then give nil.std.core::Result.Error holding "The image revision limit is reached." end when
+    value chosen is image-child with directory, ("history-" plus id), no
+    when chosen.is-error with nothing then give nil.std.core::Result.Error holding (chosen.unwrap-error with nothing) end when
+    value history is chosen.unwrap with nothing
+    when history.identity equals "" then give nil.std.core::Result.Error holding "Image history is unavailable." end when
+    value parsed is load-image-snapshot with history, (snapshots at (count minus 1))
+    when parsed.is-error with nothing then give nil.std.core::Result.Error holding "This image history is invalid." end when
+    value past is parsed.unwrap with nothing
+    value valid is validate-image-manifest with past, id, (image-integer with past, "revision")
+    when valid.is-error with nothing then give nil.std.core::Result.Error holding (valid.unwrap-error with nothing) end when
+    value previous is remember-image with history, current.document
+    when previous.is-error with nothing then give nil.std.core::Result.Error holding (previous.unwrap-error with nothing) end when
+    variable destination as array of Image-history-reference is when undoing give current.redo otherwise give current.undo end when
+    append (previous.unwrap with nothing) to destination
+    value remaining is snapshots-range with snapshots, 0, (count minus 1)
+    value moved is trim-history with destination, (history-byte-limit minus (snapshots-bytes with remaining))
+    when undoing then
+        set current.undo to remaining
+        set current.redo to moved
+    otherwise
+        set current.undo to moved
+        set current.redo to remaining
+    end when
+    set current.document to update-metadata with past, revision, (image-text with current.document, "createdAt"), (image-stamp with nothing)
+    give persist-image with directory, history, id, current
+end paragraph
+
+image-summary receives document as `Value` returns text begin paragraph
+    value layers is (nil.std.nildata::size with (member-of with document, "layers")).unwrap-or with 0
+    give "{" plus (json-field with "id", (json-text with (image-text with document, "id")))
+        plus "," plus (json-field with "title", (json-text with (image-text with document, "title")))
+        plus "," plus (json-field with "width", ((image-integer with document, "width") becomes text))
+        plus "," plus (json-field with "height", ((image-integer with document, "height") becomes text))
+        plus "," plus (json-field with "updatedAt", (json-text with (image-text with document, "updatedAt")))
+        plus "," plus (json-field with "layerCount", (layers becomes text)) plus "}"
+end paragraph
+
+list-images receives directory as Image-location returns Result of text, text begin paragraph
+    when directory.identity equals "" then give nil.std.core::Result.Ok holding "[]" end when
+    value entries is nil.std.io::list_verified_rooted_directory with directory.path, directory.identity, "", 512
+    when entries.is-error with nothing then give nil.std.core::Result.Error holding "Could not list the private image documents." end when
+    variable rows as array of text is []
+    repeat for each entry in (entries.unwrap with nothing)
+        when entry.kind does not equal "file" or not (nil.std.text::ends_with with entry.name, ".json") then continue repeating end when
+        value id is nil.std.text::remove_suffix with entry.name, ".json"
+        value loaded is read-image-state with directory, id
+        when loaded.is-ok with nothing then append (image-summary with (loaded.unwrap with nothing).document) to rows end when
+    end repeat
+    give nil.std.core::Result.Ok holding (encode-snapshots with rows)
+end paragraph
+
+public image-layout receives state-root as text, writing as boolean, patch as `Value` returns Result of text, text begin paragraph
+    value filename is "image-layout.json"
+    value loaded is read-bounded-state with state-root, filename, "{}", 4096
+    when loaded.is-error with nothing then give loaded end when
+    value existing is from-json with (loaded.unwrap with nothing)
+    when existing.is-error with nothing then give nil.std.core::Result.Error holding "Could not read the Image workbench layout." end when
+    variable layout is existing.unwrap with nothing
+    when (shape-of with layout) does not equal "object" then give nil.std.core::Result.Error holding "The Image workbench layout is invalid." end when
+    when not writing then give nil.std.core::Result.Ok holding layout.encoded end when
+    when (shape-of with patch) does not equal "object" or (the length of patch.encoded) is greater than 4096 then
+        give nil.std.core::Result.Error holding "Expected an Image workbench layout change."
+    end when
+    value panels is merge-workbench-panels with layout, patch, "Image"
+    when panels.is-error with nothing then give nil.std.core::Result.Error holding (panels.unwrap-error with nothing) end when
+    set layout to panels.unwrap with nothing
+    when (object-has with patch, "documentId").unwrap-or with no then
+        value next is member-of with patch, "documentId"
+        when (shape-of with next) does not equal "null" then
+            value id is (text-value with next).unwrap-or with ""
+            value located is image-location-for with state-root, no
+            when located.is-error with nothing then give nil.std.core::Result.Error holding (located.unwrap-error with nothing) end when
+            value opened is read-image-state with (located.unwrap with nothing), id
+            when opened.is-error with nothing then give nil.std.core::Result.Error holding (opened.unwrap-error with nothing) end when
+        end when
+        set layout to (object-set with layout, "documentId", next).unwrap with nothing
+    end when
+    when (the length of layout.encoded) is greater than 4096 then give nil.std.core::Result.Error holding "The Image workbench layout is too large." end when
+    when layout.encoded equals (existing.unwrap with nothing).encoded then give nil.std.core::Result.Ok holding layout.encoded end when
+    value saved is store-state with state-root, filename, layout.encoded
+    when saved.is-error with nothing then give nil.std.core::Result.Error holding (saved.unwrap-error with nothing) end when
+    give nil.std.core::Result.Ok holding layout.encoded
+end paragraph
+
+public image-document-action receives state-root as text, action as text, id as text, revision as number, input as `Value` returns Result of text, text begin paragraph
+    value located is image-location-for with state-root, (action equals "create")
+    when located.is-error with nothing then give nil.std.core::Result.Error holding (located.unwrap-error with nothing) end when
+    value directory is located.unwrap with nothing
+    when action equals "list" then give list-images with directory end when
+    when action equals "create" then give create-image with directory, id, input end when
+    value opened is read-image-state with directory, id
+    when opened.is-error with nothing then give nil.std.core::Result.Error holding (opened.unwrap-error with nothing) end when
+    give apply-image-action with directory, id, (opened.unwrap with nothing), action, revision, input
+end paragraph
+
+public image-model-action receives state-root as text, admitted as RootedDirectory, id as text, action as text, revision as number,
+    input as `Value` returns Result of text, text begin paragraph
+    value located is image-location-for with state-root, no
+    when located.is-error with nothing then give nil.std.core::Result.Error holding (located.unwrap-error with nothing) end when
+    value directory is located.unwrap with nothing
+    when directory.identity does not equal admitted.identity or directory.path does not equal admitted.path then
+        give nil.std.core::Result.Error holding "The selected Image directory changed."
+    end when
+    value opened is read-image-state with directory, id
+    when opened.is-error with nothing then give nil.std.core::Result.Error holding (opened.unwrap-error with nothing) end when
+    give apply-image-action with directory, id, (opened.unwrap with nothing), action, revision, input
+end paragraph
+
+apply-image-action receives directory as Image-location, id as text, state as Image-file, action as text, revision as number,
+    input as `Value` returns Result of text, text begin paragraph
+    when action equals "read" then
+        value valid is validate-image-manifest with state.document, id, state.revision
+        when valid.is-error with nothing then give nil.std.core::Result.Error holding (valid.unwrap-error with nothing) end when
+        give nil.std.core::Result.Ok holding (image-view with state)
+    end when
+    when action equals "remove" then
+        value removed is nil.std.io::remove_verified_rooted_entry with directory.path, directory.identity, (id plus ".json")
+        when removed.is-error with nothing then give nil.std.core::Result.Error holding "Could not remove this private image document." end when
+        repeat for each prefix in ["assets-", "history-"]
+            value name is prefix plus id
+            value remaining is nil.std.io::probe_verified_rooted_path with directory.path, directory.identity, name
+            when remaining.is-ok with nothing and (remaining.unwrap with nothing) equals "directory" then
+                evaluate nil.std.io::remove_verified_rooted_entry with directory.path, directory.identity, name
+            end when
+        end repeat
+        give list-images with directory
+    end when
+    when revision does not equal state.revision then give nil.std.core::Result.Error holding "The image changed. Reopen it before editing." end when
+    when action equals "commit" or action equals "model-edit" then
+        value changed as Result of `Value`, text is when action equals "model-edit"
+            give (apply-image-model-edits with state.document, input) otherwise give (nil.std.core::Result.Ok holding input) end when
+        when changed.is-error with nothing then give nil.std.core::Result.Error holding (changed.unwrap-error with nothing) end when
+        value draft is changed.unwrap with nothing
+        value document is when action equals "model-edit"
+            give ((object-set with draft, "revision", ((integer-value with ((revision plus 1) becomes text)).unwrap with nothing)).unwrap with nothing)
+            otherwise give draft end when
+        when not (known-raster-layers with state.document, document) then give nil.std.core::Result.Error holding "Import this raster layer through the Image file chooser." end when
+        give advance-image with directory, id, state, document
+    end when
+    when action equals "undo" or action equals "redo" then give travel-image with directory, id, state, (action equals "undo") end when
+    give nil.std.core::Result.Error holding "This image editor operation is unavailable."
+end paragraph
+
+raster-layer-json receives id as text, name as text, asset as text, width as number, height as number, canvas as `Value` returns text begin paragraph
+    value scale-x is ((image-integer with canvas, "width") becomes floating) over (width becomes floating)
+    value scale-y is ((image-integer with canvas, "height") becomes floating) over (height becomes floating)
+    value scale is nil.std.math::min with 1.0, (nil.std.math::min with scale-x, scale-y)
+    value shown-width is (width becomes floating) times scale
+    value shown-height is (height becomes floating) times scale
+    give "{" plus (json-field with "kind", (json-text with "raster")) plus "," plus (json-field with "id", (json-text with id))
+        plus "," plus (json-field with "name", (json-text with name)) plus "," plus (json-field with "assetId", (json-text with asset))
+        plus "," plus (json-field with "width", (shown-width becomes text)) plus "," plus (json-field with "height", (shown-height becomes text))
+        plus "," plus (json-field with "sourceWidth", (width becomes text)) plus "," plus (json-field with "sourceHeight", (height becomes text))
+        plus "," plus (json-field with "x", "0") plus "," plus (json-field with "y", "0") plus "," plus (json-field with "rotation", "0")
+        plus "," plus (json-field with "visible", "true") plus "," plus (json-field with "locked", "false")
+        plus "," plus (json-field with "opacity", "1") plus "," plus (json-field with "blendMode", (json-text with "normal")) plus "}"
+end paragraph
+
+new-asset-room receives directory as Image-location, bytes as number returns boolean begin paragraph
+    value entries is nil.std.io::list_verified_rooted_directory with directory.path, directory.identity, "", 128
+    when entries.is-error with nothing then give no end when
+    value files is entries.unwrap with nothing
+    when (the length of files) is at least 128 then give no end when
+    variable total as number is bytes
+    repeat for each entry in files
+        when entry.kind equals "file" then set total to total plus entry.size end when
+    end repeat
+    give total is at most assets-total-limit
+end paragraph
+
+Image-raster-attachment begin record
+    field layer-id as text
+    field document-view as text
+end record
+
+attach-raster receives directory as Image-location, id as text, current as Image-file, label as text,
+    bytes as array of override byte, digest as text, png-only as boolean returns Result of Image-raster-attachment, text begin paragraph
+    value checked is nil.std.image::inspect_png_jpeg with bytes, 8192, 16777216
+    when checked.is-error with nothing then give Result.Error holding "Choose a supported PNG or JPEG image." end when
+    value measured is checked.unwrap with nothing
+    when png-only and measured.media-type does not equal "image/png" then
+        give Result.Error holding "The image server must return a PNG image."
+    end when
+    value asset-suffix is when measured.media-type equals "image/png" give ".png" otherwise give ".jpg" end when
+    value asset is "asset-" plus digest plus asset-suffix
+    value minted is new-uuid with nothing
+    when minted.is-error with nothing then give Result.Error holding (minted.unwrap-error with nothing) end when
+    value layer-id is minted.unwrap with nothing
+    value layer is (from-json with (raster-layer-json with layer-id, label, asset, measured.width, measured.height, current.document)).unwrap with nothing
+    value layers is array-append with (member-of with current.document, "layers"), layer
+    when layers.is-error with nothing then give nil.std.core::Result.Error holding "The selected image has an invalid layer list." end when
+    value changed is (object-set with current.document, "layers", (layers.unwrap with nothing)).unwrap with nothing
+    value revision is current.revision plus 1
+    value next is update-metadata with changed, revision, (image-text with current.document, "createdAt"), (image-stamp with nothing)
+    value valid is validate-image-manifest with next, id, revision
+    when valid.is-error with nothing then give nil.std.core::Result.Error holding (valid.unwrap-error with nothing) end when
+
+    value inspected is image-child with directory, ("assets-" plus id), yes
+    when inspected.is-error with nothing then give nil.std.core::Result.Error holding (inspected.unwrap-error with nothing) end when
+    value assets is inspected.unwrap with nothing
+    value existing is nil.std.io::probe_verified_rooted_path with assets.path, assets.identity, asset
+    when existing.is-error with nothing then give nil.std.core::Result.Error holding "The private raster asset path is unavailable." end when
+    value adding is (existing.unwrap with nothing) equals "missing"
+    when adding then
+        when not (new-asset-room with assets, (the length of bytes)) then give nil.std.core::Result.Error holding "This image has reached its imported asset limit." end when
+        value written is nil.std.io::create_verified_rooted_file with assets.path, assets.identity, asset, bytes, no
+        when written.is-error with nothing then give nil.std.core::Result.Error holding "Could not copy the selected image into the private profile." end when
+    otherwise
+        value verified is nil.std.io::read_verified_rooted_snapshot_with_permissions with assets.path, assets.identity, asset, asset-byte-limit
+        when verified.is-error with nothing or (verified.unwrap with nothing).sha256 does not equal digest
+            or (verified.unwrap with nothing).permissions does not equal 384 then give nil.std.core::Result.Error holding "A stored image asset is invalid." end when
+    end when
+    value applied is advance-image with directory, id, current, next
+    when applied.is-error with nothing and adding then
+        !!! An ambiguous publication error can still have replaced the document.
+        value after is read-image-state with directory, id
+        when after.is-ok with nothing and not (owns-raster with (member-of with (after.unwrap with nothing).document, "layers"), asset, 0, 0) then
+            evaluate nil.std.io::remove_verified_rooted_entry with assets.path, assets.identity, asset
+        end when
+    end when
+    when applied.is-error with nothing then give Result.Error holding (applied.unwrap-error with nothing) end when
+    give Result.Ok holding (build Image-raster-attachment with layer-id being layer-id, document-view being (applied.unwrap with nothing))
+end paragraph
+
+public attach-picked-raster receives state-root as text, id as text, revision as number, chosen as text returns Result of text, text begin paragraph
+    value located is image-location-for with state-root, no
+    when located.is-error with nothing then give nil.std.core::Result.Error holding (located.unwrap-error with nothing) end when
+    value directory is located.unwrap with nothing
+    value opened is read-image-state with directory, id
+    when opened.is-error with nothing then give nil.std.core::Result.Error holding (opened.unwrap-error with nothing) end when
+    value current is opened.unwrap with nothing
+    when revision does not equal current.revision then give nil.std.core::Result.Error holding "The image changed while choosing its import." end when
+    value parent is nil.std.io::inspect_rooted_directory with (nil.std.io::dirname with chosen)
+    when parent.is-error with nothing then give nil.std.core::Result.Error holding "The selected image folder could not be opened." end when
+    value selected is parent.unwrap with nothing
+    value filename is nil.std.io::basename with chosen
+    value loaded is nil.std.io::read_verified_rooted_snapshot with selected.path, selected.identity, filename, asset-byte-limit
+    when loaded.is-error with nothing then give nil.std.core::Result.Error holding "Choose a regular PNG or JPEG file no larger than 16 MiB." end when
+    value source is loaded.unwrap with nothing
+    value label is when (the length of filename) is at most 160 give filename otherwise give "Imported image" end when
+    value attached is attach-raster with directory, id, current, label, source.content, source.sha256, no
+    when attached.is-error with nothing then give Result.Error holding (attached.unwrap-error with nothing) end when
+    give Result.Ok holding (attached.unwrap with nothing).document-view
+end paragraph
+
+public attach-generated-raster receives state-root as text, id as text, created as text, label as text,
+    bytes as array of override byte returns Result of text, text begin paragraph
+    when (the length of bytes) is greater than asset-byte-limit then give Result.Error holding "The generated image exceeds 16 MiB." end when
+    value located is image-location-for with state-root, no
+    when located.is-error with nothing then give Result.Error holding (located.unwrap-error with nothing) end when
+    value directory is located.unwrap with nothing
+    value opened is read-image-state with directory, id
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    value current is opened.unwrap with nothing
+    when (image-text with current.document, "createdAt") does not equal created then
+        give Result.Error holding "The Image document was replaced while generating."
+    end when
+    value hash is nil.std.io::sha256_hex with bytes
+    when hash.is-error with nothing then give Result.Error holding "Could not verify the generated image." end when
+    value attached is attach-raster with directory, id, current, label, bytes, (hash.unwrap with nothing), yes
+    when attached.is-error with nothing then give Result.Error holding (attached.unwrap-error with nothing) end when
+    give Result.Ok holding (attached.unwrap with nothing).layer-id
+end paragraph
+
+public raster-for-image receives state-root as text, id as text, asset as text returns Result of Owned-image-file, text begin paragraph
+    when not (valid-image-id with id) or not (valid-image-asset with asset) then give nil.std.core::Result.Error holding "Choose an imported image layer." end when
+    value located is image-location-for with state-root, no
+    when located.is-error with nothing then give nil.std.core::Result.Error holding (located.unwrap-error with nothing) end when
+    value directory is located.unwrap with nothing
+    value opened is read-image-state with directory, id
+    when opened.is-error with nothing then give nil.std.core::Result.Error holding (opened.unwrap-error with nothing) end when
+    when not (owns-raster with (member-of with (opened.unwrap with nothing).document, "layers"), asset, 0, 0) then
+        give nil.std.core::Result.Error holding "That asset does not belong to the selected image."
+    end when
+    value inspected is image-child with directory, ("assets-" plus id), no
+    when inspected.is-error with nothing then give nil.std.core::Result.Error holding (inspected.unwrap-error with nothing) end when
+    value assets is inspected.unwrap with nothing
+    when assets.identity equals "" then give nil.std.core::Result.Error holding "This image asset is unavailable." end when
+    value verified is nil.std.io::read_verified_rooted_snapshot_with_permissions with assets.path, assets.identity, asset, asset-byte-limit
+    when verified.is-error with nothing then give nil.std.core::Result.Error holding "This image asset is unavailable." end when
+    value source is verified.unwrap with nothing
+    when source.permissions does not equal 384 or (nil.std.text::substring with asset, 6, 64) does not equal source.sha256 then
+        give nil.std.core::Result.Error holding "This image asset is no longer a valid private file."
+    end when
+    value mime is when nil.std.text::ends_with with asset, ".png" give "image/png" otherwise give "image/jpeg" end when
+    give nil.std.core::Result.Ok holding (build Owned-image-file with mime being mime, bytes being (nil.std.text::from_bytes with source.content))
+end paragraph
+
+portable-field receives fields as `JsonObjectFields`, wanted as text, field-kind as text returns Option of text begin paragraph
+    repeat for index from 0 to (fields.length with nothing)
+        value entry is (fields.get with index).unwrap with nothing
+        when entry.name equals wanted and entry.kind equals field-kind then give Option.Some holding entry.contents end when
+    end repeat
+    give Option.None
+end paragraph
+
+portable-asset-list receives document as `Value` returns array of text begin paragraph
+    value listed is array-items with (member-of with document, "layers"), 128
+    when listed.is-error with nothing then give [] end when
+    value layers is listed.unwrap with nothing
+    variable assets as array of text is []
+    variable seen is (new-object with nothing).unwrap with nothing
+    repeat for index from 0 to (layers.length with nothing)
+        value item is (layers.get with index).unwrap with nothing
+        when (image-text with item, "kind") does not equal "raster" then continue repeating end when
+        value asset is image-text with item, "assetId"
+        when ((object-has with seen, asset).unwrap-or with yes) then continue repeating end when
+        set seen to (object-set with seen, asset, ((null-value with nothing).unwrap with nothing)).unwrap with nothing
+        append asset to assets
+    end repeat
+    give assets
+end paragraph
+
+public image-project-text receives state-root as text, id as text, revision as number returns Result of text, text begin paragraph
+    value located is image-location-for with state-root, no
+    when located.is-error with nothing then give nil.std.core::Result.Error holding (located.unwrap-error with nothing) end when
+    value opened is read-image-state with (located.unwrap with nothing), id
+    when opened.is-error with nothing then give nil.std.core::Result.Error holding (opened.unwrap-error with nothing) end when
+    value selected is opened.unwrap with nothing
+    when selected.revision does not equal revision then give nil.std.core::Result.Error holding "The image changed before its project could be saved." end when
+    value document is selected.document
+    value checked is validate-image-manifest with document, id, revision
+    when checked.is-error with nothing then give nil.std.core::Result.Error holding (checked.unwrap-error with nothing) end when
+    variable parts as array of text is []
+    variable total as number is (the length of document.encoded) plus 4096
+    repeat for each asset in (portable-asset-list with document)
+        value loaded is raster-for-image with state-root, id, asset
+        when loaded.is-error with nothing then give nil.std.core::Result.Error holding (loaded.unwrap-error with nothing) end when
+        value file is loaded.unwrap with nothing
+        value estimate is (((the length of file.bytes) plus 2) over 3) times 4
+        when (total plus estimate plus 120) is greater than portable-limit then
+            give nil.std.core::Result.Error holding "This image exceeds the 96 MiB portable project limit."
+        end when
+        value encoded is nil.std.security::encode_base64_bytes with (state-bytes with file.bytes)
+        when encoded.is-error with nothing then give encoded end when
+        value data-url is quote plus "data:" plus file.mime plus ";base64," plus (encoded.unwrap with nothing) plus quote
+        value member is json-field with asset, data-url
+        set total to total plus (the length of member) plus 1
+        append member to parts
+    end repeat
+    give nil.std.core::Result.Ok holding ("{" plus (json-field with "format", (json-text with "antimatter-image"))
+        plus "," plus (json-field with "version", "1") plus "," plus (json-field with "document", document.encoded)
+        plus "," plus (json-field with "assets", ("{" plus (nil.std.text::join with (nil.std.collections::vec_from with parts), ",") plus "}")) plus "}")
+end paragraph
+
+Asset-import begin record
+    field id as text
+    field bytes as array of override byte
+end record
+
+data-url-raster receives data-url as text, asset as text, document as `Value` returns Result of Asset-import, text begin paragraph
+    value png-prefix is "data:image/png;base64,"
+    value jpeg-prefix is "data:image/jpeg;base64,"
+    value expected-mime is when nil.std.text::ends_with with asset, ".png" give "image/png" otherwise give "image/jpeg" end when
+    value prefix is when expected-mime equals "image/png" give png-prefix otherwise give jpeg-prefix end when
+    when not (nil.std.text::starts_with with data-url, prefix) or
+        (the length of data-url) is greater than 22369650 then
+        give nil.std.core::Result.Error holding "An embedded image has an invalid type or exceeds 16 MiB."
+    end when
+    value decoded is nil.std.security::decode_base64_bytes with (nil.std.text::remove_prefix with data-url, prefix)
+    when decoded.is-error with nothing then give nil.std.core::Result.Error holding "An embedded image has invalid base64 data." end when
+    value bytes is decoded.unwrap with nothing
+    when (the length of bytes) is greater than asset-byte-limit then give nil.std.core::Result.Error holding "An embedded image exceeds 16 MiB." end when
+    value inspected is nil.std.image::inspect_png_jpeg with bytes, 8192, 16777216
+    when inspected.is-error with nothing then give nil.std.core::Result.Error holding "An embedded image has invalid dimensions." end when
+    value bitmap is inspected.unwrap with nothing
+    value hash is nil.std.io::sha256_hex with bytes
+    when hash.is-error with nothing or bitmap.media-type does not equal expected-mime or
+        (hash.unwrap with nothing) does not equal (nil.std.text::substring with asset, 6, 64) then
+        give nil.std.core::Result.Error holding "An embedded image failed its integrity check."
+    end when
+    value layers is (array-items with (member-of with document, "layers"), 128).unwrap with nothing
+    variable found as boolean is no
+    repeat for index from 0 to (layers.length with nothing)
+        value layer is (layers.get with index).unwrap with nothing
+        when (image-text with layer, "kind") equals "raster" and (image-text with layer, "assetId") equals asset then
+            when (image-integer with layer, "sourceWidth") does not equal bitmap.width or
+                (image-integer with layer, "sourceHeight") does not equal bitmap.height then
+                give nil.std.core::Result.Error holding "A raster layer does not match its embedded image dimensions."
+            end when
+            set found to yes
+        end when
+    end repeat
+    when not found then give nil.std.core::Result.Error holding "The project contains an unused embedded image." end when
+    give nil.std.core::Result.Ok holding (build Asset-import with id being asset, bytes being bytes)
+end paragraph
+
+open-portable-assets receives source as text, document as `Value` returns Result of array of Asset-import, text begin paragraph
+    value fields is json-object-fields with source, portable-limit, 128
+    when fields.is-error with nothing then give nil.std.core::Result.Error holding "The portable project's assets are invalid." end when
+    value entries is fields.unwrap with nothing
+    value expected is portable-asset-list with document
+    when (entries.length with nothing) does not equal (the length of expected) then
+        give nil.std.core::Result.Error holding "The portable project must include exactly the images used by its layers."
+    end when
+    variable assets as array of Asset-import is []
+    repeat for index from 0 to (entries.length with nothing)
+        value entry is (entries.get with index).unwrap with nothing
+        when entry.kind does not equal "string" or not (valid-image-asset with entry.name) then
+            give nil.std.core::Result.Error holding "The project contains an invalid embedded image."
+        end when
+        value decoded is data-url-raster with entry.contents, entry.name, document
+        when decoded.is-error with nothing then give nil.std.core::Result.Error holding (decoded.unwrap-error with nothing) end when
+        append (decoded.unwrap with nothing) to assets
+    end repeat
+    give nil.std.core::Result.Ok holding assets
+end paragraph
+
+commit-imported-image receives directory as Image-location, id as text, document as `Value`, assets as array of Asset-import returns Result of text, text begin paragraph
+    value asset-name is "assets-" plus id
+    when (the length of assets) is greater than 0 then
+        value located is image-child with directory, asset-name, yes
+        when located.is-error with nothing then give nil.std.core::Result.Error holding (located.unwrap-error with nothing) end when
+        value destination is located.unwrap with nothing
+        repeat for each asset in assets
+            value stored is nil.std.io::create_verified_rooted_file with destination.path, destination.identity, asset.id, asset.bytes, no
+            when stored.is-error with nothing then
+                evaluate nil.std.io::remove_verified_rooted_entry with directory.path, directory.identity, asset-name
+                give nil.std.core::Result.Error holding "Could not copy this project's embedded images."
+            end when
+        end repeat
+    end when
+    value state is build Image-file with revision being 0, fingerprint being "", document being document, undo being [], redo being []
+    value saved is nil.std.io::create_verified_rooted_file with directory.path, directory.identity, (id plus ".json"),
+        (state-bytes with (encode-image-state with state)), no
+    when saved.is-error with nothing then
+        value visible is nil.std.io::probe_verified_rooted_path with directory.path, directory.identity, (id plus ".json")
+        when visible.is-ok with nothing and (visible.unwrap with nothing) equals "missing" and (the length of assets) is greater than 0 then
+            evaluate nil.std.io::remove_verified_rooted_entry with directory.path, directory.identity, asset-name
+        end when
+        give nil.std.core::Result.Error holding "Could not save the imported image project."
+    end when
+    give nil.std.core::Result.Ok holding (image-view with state)
+end paragraph
+
+public import-image-project receives state-root as text, chosen as text returns Result of text, text begin paragraph
+    value opened is nil.std.io::inspect_rooted_directory with (nil.std.io::dirname with chosen)
+    when opened.is-error with nothing then give nil.std.core::Result.Error holding "Could not open the selected project folder." end when
+    value source is opened.unwrap with nothing
+    value file is nil.std.io::read_verified_rooted_snapshot with source.path, source.identity, (nil.std.io::basename with chosen), portable-limit
+    when file.is-error with nothing then give nil.std.core::Result.Error holding "Choose a readable image project of up to 96 MiB." end when
+    value parsed is json-object-fields with (nil.std.text::from_bytes with (file.unwrap with nothing).content), portable-limit, 8
+    when parsed.is-error with nothing then give nil.std.core::Result.Error holding "The selected Antimatter image project is invalid." end when
+    value fields is parsed.unwrap with nothing
+    value portable-format is (portable-field with fields, "format", "string").unwrap-or with ""
+    value version is (portable-field with fields, "version", "number").unwrap-or with ""
+    when portable-format does not equal "antimatter-image" or version does not equal "1" then
+        give nil.std.core::Result.Error holding "This file is not a supported Antimatter image project."
+    end when
+    value original is from-json with ((portable-field with fields, "document", "object").unwrap-or with "")
+    when original.is-error with nothing then give nil.std.core::Result.Error holding "Could not read the portable image's editable layers." end when
+    value manifest is original.unwrap with nothing
+    value validated is validate-image-manifest with manifest, (image-text with manifest, "id"), (image-integer with manifest, "revision")
+    when validated.is-error with nothing then give nil.std.core::Result.Error holding (validated.unwrap-error with nothing) end when
+    value assets is open-portable-assets with ((portable-field with fields, "assets", "object").unwrap-or with ""), manifest
+    when assets.is-error with nothing then give nil.std.core::Result.Error holding (assets.unwrap-error with nothing) end when
+    value minted is new-uuid with nothing
+    when minted.is-error with nothing then give minted end when
+    value id is minted.unwrap with nothing
+    value relocated is (object-set with manifest, "id", ((string-value with id).unwrap with nothing)).unwrap with nothing
+    value stamp is image-stamp with nothing
+    value clean is update-metadata with relocated, 0, stamp, stamp
+    value location is image-location-for with state-root, yes
+    when location.is-error with nothing then give nil.std.core::Result.Error holding (location.unwrap-error with nothing) end when
+    give commit-imported-image with (location.unwrap with nothing), id, clean, (assets.unwrap with nothing)
+end paragraph

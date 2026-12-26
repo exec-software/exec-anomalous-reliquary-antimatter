@@ -1,0 +1,114 @@
+book antimatter.remote_metadata_effects
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read member-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read Remote-receipt-history, receipt-array from antimatter.remote_command_receipts
+read raw-remote-archive, uncorrelated-applied from antimatter.remote_metadata_receipts
+
+constant effect-limit as number is 4096
+constant effect-bytes as number is 2097152
+constant invalid-history as text is "The Remote metadata history could not be verified."
+constant fingerprint-pattern is (nil.std.text::compile-pattern with "[0-9a-f]{64}").unwrap with nothing
+
+public Remote-metadata-effect begin record
+    field fingerprint as text
+    field accepted as number
+    field device as text
+    field command as text
+end record
+
+field-text receives row as `Value`, name as text returns text begin paragraph
+    give (text-value with (member-of with row, name)).unwrap-or with ""
+end paragraph
+
+with-metadata-effects receives history as Remote-receipt-history, effects as `Value` returns Remote-receipt-history begin paragraph
+    value creations is when history.version is at least 2 give history.creation-effects otherwise give ((new-object with nothing).unwrap with nothing) end when
+    give build Remote-receipt-history with version being 3, hot being history.hot, slot being history.slot, digest being history.digest,
+        creation-effects being creations, metadata-effects being effects, effect-index being history.effect-index
+end paragraph
+
+public metadata-effect receives history as Remote-receipt-history, device-id as text, command-id as text
+    returns Result of Option of Remote-metadata-effect, text begin paragraph
+    when history.version is less than 3 then give Result.Ok holding Option.None end when
+    value selectors is (from-json with ("{" plus (json-field with "deviceId", (json-text with device-id))
+        plus "," plus (json-field with "commandId", (json-text with command-id)) plus "}")).unwrap with nothing
+    value located is array-find-object-by-text-fields-bounded with history.metadata-effects, selectors, effect-limit, effect-bytes
+    when located.is-error with nothing then give Result.Error holding invalid-history end when
+    value witness is located.unwrap with nothing
+    when witness.is-none with nothing then give Result.Ok holding Option.None end when
+    value decoded is decode-metadata-effect with (witness.unwrap with nothing)
+    when decoded.is-error with nothing then give Result.Error holding invalid-history end when
+    give Result.Ok holding (Option.Some holding (decoded.unwrap with nothing))
+end paragraph
+
+public decode-metadata-effect receives row as `Value` returns Result of Remote-metadata-effect, text begin paragraph
+    value opened is json-object-fields with row.encoded, 1048576, 32
+    when opened.is-error with nothing then give Result.Error holding invalid-history end when
+    value fields is opened.unwrap with nothing
+    variable fingerprint as text is ""
+    variable device as text is ""
+    variable command as text is ""
+    variable accepted as number is -1
+    repeat for position from 0 to (fields.length with nothing)
+        value entry is (fields.get with position).unwrap with nothing
+        when entry.kind equals "string" then
+            when entry.name equals "fingerprint" then set fingerprint to entry.contents
+            otherwise when entry.name equals "deviceId" then set device to entry.contents
+            otherwise when entry.name equals "commandId" then set command to entry.contents end when
+        otherwise when entry.name equals "acceptedAt" and entry.kind equals "number" then
+            set accepted to (Convert.try_to_i64 with entry.contents).unwrap-or with -1
+        end when
+    end repeat
+    when accepted is less than 0 or not (((nil.std.text::full-match with fingerprint-pattern, fingerprint).unwrap-or with Option.None).is-some with nothing) then
+        give Result.Error holding invalid-history
+    end when
+    give Result.Ok holding (build Remote-metadata-effect with fingerprint being fingerprint, accepted being accepted, device being device, command being command)
+end paragraph
+
+effect-row receives device-id as text, command-id as text, fingerprint as text, accepted as number returns `Value` begin paragraph
+    value encoded is "{" plus (json-field with "deviceId", (json-text with device-id)) plus ","
+        plus (json-field with "commandId", (json-text with command-id)) plus ","
+        plus (json-field with "fingerprint", (json-text with fingerprint)) plus ","
+        plus (json-field with "acceptedAt", (accepted becomes text)) plus "}"
+    give (from-json with encoded).unwrap with nothing
+end paragraph
+
+public encode-metadata-effect receives fingerprint as text, accepted as number returns `Value` begin paragraph
+    give (from-json with ("{" plus (json-field with "fingerprint", (json-text with fingerprint))
+        plus "," plus (json-field with "acceptedAt", (accepted becomes text)) plus "}")).unwrap with nothing
+end paragraph
+
+legacy-effects receives rows as ArrayItems returns Result of array of `Value`, text begin paragraph
+    variable effects as array of `Value` is []
+    repeat for offset from 0 to (rows.length with nothing)
+        value row is (rows.get with offset).unwrap with nothing
+        when not (uncorrelated-applied with row) then continue repeating end when
+        value receipt is member-of with (member-of with row, "outcome"), "receipt"
+        value accepted is (as-i64 with (member-of with receipt, "acceptedAt")).unwrap-or with -1
+        when accepted is less than 0 then give Result.Error holding invalid-history end when
+        append (effect-row with (field-text with row, "deviceId"), (field-text with row, "commandId"), (field-text with row, "fingerprint"), accepted) to effects
+    end repeat
+    give Result.Ok holding effects
+end paragraph
+
+!!! Older histories can contain two generations of one command after receipt
+!!! expiry. Cold placement predates the corresponding hot reuse. Keep the
+!!! first proof visible to the native first-match lookup in the new index.
+public carry-metadata-effects receives state-root as text, history as Remote-receipt-history returns Result of Remote-receipt-history, text begin paragraph
+    when history.version is at least 3 then give Result.Ok holding history end when
+    value archived is raw-remote-archive with state-root, history
+    when archived.is-error with nothing then give Result.Error holding invalid-history end when
+    value cold is legacy-effects with (archived.unwrap with nothing)
+    value hot is legacy-effects with history.hot
+    when cold.is-error with nothing or hot.is-error with nothing then give Result.Error holding invalid-history end when
+    variable effects is cold.unwrap with nothing
+    repeat for each row in (hot.unwrap with nothing)
+        append row to effects
+    end repeat
+    when (the length of effects) equals 0 then give Result.Ok holding history end when
+    value indexed is from-json-bounded with (receipt-array with effects, Option.None), effect-bytes
+    when indexed.is-error with nothing then give Result.Error holding invalid-history end when
+    give Result.Ok holding (with-metadata-effects with history, (indexed.unwrap with nothing))
+end paragraph

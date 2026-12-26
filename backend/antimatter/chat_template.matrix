@@ -1,0 +1,84 @@
+book antimatter.chat_template
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read everything from antimatter.chat_json
+read nil.std.collections
+read nil.std.text
+read chat-wire-text, string-member from antimatter.chat_protocol
+read Provider-session from antimatter.local_provider
+
+constant strict-tools as text is "After the optional system message, conversation roles must alternate user and assistant roles except for tool calls and results."
+constant strict-turns as text is "After the optional system message, conversation roles must alternate user/assistant/user/assistant/..."
+constant continuing as text is "[Antimatter conversation boundary: the following assistant text continues the same turn. No new user instruction.]"
+constant correcting as text is "[Antimatter conversation boundary: a newer user message follows the preceding work.]"
+
+public alternation-refusal receives body as text returns boolean begin paragraph
+    value envelope is from-json with body
+    when envelope.is-error with nothing then give no end when
+    value detail is chat-member with (envelope.unwrap with nothing), "error"
+    value message is (chat-json-text with detail).unwrap-or with (string-member with detail, "message")
+    value cleaned is nil.std.text::trim with message
+    when cleaned equals strict-tools or cleaned equals strict-turns then give yes end when
+    value lines is nil.std.text::split-lines with message
+    repeat for index from 0 to (lines.length with nothing)
+        value line is (lines.get with index).unwrap with nothing
+        when line equals ("Error: Jinja Exception: " plus strict-tools) or line equals ("Error: Jinja Exception: " plus strict-turns) then give yes end when
+    end repeat
+    give no
+end paragraph
+
+!!! Some local templates count only users and assistants without tool calls.
+!!! Insert a labelled boundary in the wire copy, preserving every tool pair.
+public alternating-request receives body as text returns Result of text, text begin paragraph
+    value failure is "Could not prepare the conversation for the local model template."
+    value parsed is chat-json-parse with body
+    when parsed.is-error with nothing then give Result.Error holding failure end when
+    value request is parsed.unwrap with nothing
+    value items is chat-json-items with (chat-member with request, "messages"), 16384
+    when items.is-error with nothing then give Result.Error holding failure end when
+    value messages is items.unwrap with nothing
+    when messages.total-length is greater than 16384 then give Result.Error holding failure end when
+    variable expected is "user"
+    variable rows as array of text is []
+    repeat for index from 0 to messages.total-length
+        value row is (messages.get with index).unwrap with nothing
+        value role is string-member with row, "role"
+        when role equals "user" or (role equals "assistant" and ((chat-json-size with (chat-member with row, "tool_calls")).unwrap-or with 0) equals 0) then
+            when role does not equal expected then
+                value label is when expected equals "user" give continuing otherwise give correcting end when
+                append (chat-wire-text with "openai-chat", expected, label) to rows
+            end when
+            set expected to when role equals "user" give "assistant" otherwise give "user" end when
+        end when
+        append row.encoded to rows
+    end repeat
+    when (the length of rows) equals messages.total-length then give Result.Ok holding body end when
+    value list is "[" plus (nil.std.text::join with (nil.std.collections::vec-from with rows), ",") plus "]"
+    value encoded is chat-json-parse with list
+    when encoded.is-error with nothing then give Result.Error holding failure end when
+    value updated is chat-json-set with request, "messages", (encoded.unwrap with nothing)
+    when updated.is-error with nothing or (the length of (updated.unwrap with nothing).encoded) is greater than chat-model-json-limit then
+        give Result.Error holding failure
+    end when
+    give Result.Ok holding (updated.unwrap with nothing).encoded
+end paragraph
+
+public learned-alternation receives session as Provider-session, key as text returns boolean begin paragraph
+    repeat for each entry in session.alternating-templates
+        when key equals entry then give yes end when
+    end repeat
+    give no
+end paragraph
+
+public remember-alternation receives session as Provider-session, key as text returns nothing begin paragraph
+    when key equals "" or (learned-alternation with session, key) then give nothing end when
+    when (the length of session.alternating-templates) is at least 64 then
+        variable kept as array of text is []
+        repeat for index from 1 to (the length of session.alternating-templates)
+            append (session.alternating-templates at index) to kept
+        end repeat
+        set session.alternating-templates to kept
+    end when
+    append key to session.alternating-templates
+end paragraph

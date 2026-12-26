@@ -1,0 +1,129 @@
+book antimatter.impulse_saved_journal
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.collections
+read nil.std.io
+read nil.std.text
+read ui-trim from antimatter.desktop_preferences
+read member-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+
+constant maximum-journal-bytes as number is 4194304
+constant maximum-decisions as number is 500
+constant journal-window as number is 1048576
+constant maximum-date as number is 8640000000000000
+constant decision-id is (nil.std.text::compile-pattern with "[a-zA-Z0-9_-]{1,64}").unwrap with nothing
+constant ascii-controls-source as text is begin text
+    [\x01-\x1f\x7f]+
+end text
+constant ascii-controls is (nil.std.text::compile-pattern with (nil.std.text::trim with ascii-controls-source)).unwrap with nothing
+
+decision-field receives row as `Value`, key as text returns text begin paragraph
+    give (text-value with (member-of with row, key)).unwrap-or with ""
+end paragraph
+
+valid-action receives action as text returns boolean begin paragraph
+    give action equals "sleep" or action equals "note" or action equals "act" or action equals "speak"
+end paragraph
+
+public plain-impulse-review-text receives reason as text returns text begin paragraph
+    value preview is nil.std.text::prefix-utf16 with reason, 500
+    variable plain is (nil.std.text::replace-matches with ascii-controls, preview, " ").unwrap-or with ""
+    repeat for byte-code from 128 to 160
+        value control is (nil.std.text::from-byte with 194) plus (nil.std.text::from-byte with byte-code)
+        set plain to nil.std.text::replace with plain, control, " "
+    end repeat
+    !!! Remove bidirectional formatting marks and isolates while preserving the text they surround.
+    value two is nil.std.text::from-byte with 226
+    value left-mark is two plus (nil.std.text::from-byte with 128)
+    value isolate is two plus (nil.std.text::from-byte with 129)
+    set plain to nil.std.text::replace with plain, ((nil.std.text::from-byte with 216) plus (nil.std.text::from-byte with 156)), " "
+    repeat for each byte-code in [142, 143, 170, 171, 172, 173, 174]
+        set plain to nil.std.text::replace with plain, (left-mark plus (nil.std.text::from-byte with byte-code)), " "
+    end repeat
+    repeat for byte-code from 166 to 170
+        set plain to nil.std.text::replace with plain, (isolate plus (nil.std.text::from-byte with byte-code)), " "
+    end repeat
+    give ui-trim with plain
+end paragraph
+
+journal-text receives token as number, size as number returns text begin paragraph
+    variable offset as number is 0
+    variable parts as array of text is []
+    repeat while offset is less than size
+        value window is nil.std.io::read-rooted-file-text with token, offset, journal-window
+        when window.is-error with nothing then give "" end when
+        value part is window.unwrap with nothing
+        value bytes is the length of part
+        when bytes equals 0 or offset plus bytes is greater than size then give "" end when
+        append part to parts
+        set offset to offset plus bytes
+    end repeat
+    give nil.std.text::join with (nil.std.collections::vec-from with parts), ""
+end paragraph
+
+project-decisions receives raw as text, limit as number, selected as text returns text begin paragraph
+    when not (nil.std.text::is-valid-utf8 with (nil.std.text::to-bytes with raw), no) then give "[]" end when
+    value parsed is from-json-bounded with raw, maximum-journal-bytes
+    when parsed.is-error with nothing then give "[]" end when
+    value stored is parsed.unwrap with nothing
+    value version is (object-get-bounded with stored, "version", maximum-journal-bytes).unwrap-or with Option.None
+    when version.is-none with nothing or ((as-i64 with (version.unwrap with nothing)).unwrap-or with 0) does not equal 1 then give "[]" end when
+    value entries is (object-get-bounded with stored, "journal", maximum-journal-bytes).unwrap-or with Option.None
+    when entries.is-none with nothing then give "[]" end when
+    value rows is array-items-bounded with (entries.unwrap with nothing), maximum-decisions, maximum-journal-bytes
+    when rows.is-error with nothing or (rows.unwrap with nothing).total-length is greater than maximum-decisions then give "[]" end when
+    value journal is rows.unwrap with nothing
+    variable decisions as array of text is []
+    variable seen as array of text is []
+    repeat for index from 0 to (journal.length with nothing)
+        when (the length of decisions) is at least limit then stop repeating end when
+        value row is (journal.get with index).unwrap with nothing
+        value id is decision-field with row, "id"
+        when selected does not equal "" and id does not equal selected then continue repeating end when
+        value stamp is (as-i64 with (member-of with row, "at")).unwrap-or with 0
+        value action is decision-field with row, "action"
+        value reason is text-value with (member-of with row, "reason")
+        when stamp is less than 1 or stamp is greater than maximum-date or not (valid-action with action) or reason.is-error with nothing then continue repeating end when
+        when (the length of id) is greater than 64 or ((nil.std.text::full-match with decision-id, id).unwrap-or with Option.None).is-none with nothing
+            or (nil.std.collections::vec-from with seen).contains with id then continue repeating end when
+        value intent is decision-field with row, "intended"
+        value intended is when valid-action with intent give ("," plus (json-field with "intended", (json-text with intent))) otherwise give "" end when
+        append ("{" plus (json-field with "id", (json-text with id)) plus "," plus (json-field with "at", (stamp becomes text)) plus ","
+            plus (json-field with "action", (json-text with action)) plus "," plus (json-field with "reason", (json-text with (plain-impulse-review-text with (reason.unwrap with nothing))))
+            plus intended plus "}") to decisions
+        append id to seen
+    end repeat
+    give "[" plus (nil.std.text::join with (nil.std.collections::vec-from with decisions), ",") plus "]"
+end paragraph
+
+read-impulse-journal receives state-root as text, requested as number, selected as text returns text begin paragraph
+    when requested is at most 0 then give "[]" end when
+    value limit is when requested is greater than maximum-decisions give maximum-decisions otherwise give requested end when
+    value checked is nil.std.io::inspect-rooted-directory with state-root
+    when checked.is-error with nothing then give "[]" end when
+    value root is checked.unwrap with nothing
+    value opened is nil.std.io::open-rooted-file-reader with root.path, root.identity, "impulse.json", maximum-journal-bytes
+    when opened.is-error with nothing then give "[]" end when
+    value token is opened.unwrap with nothing
+    value size is (nil.std.io::rooted-file-stage-size with token).unwrap-or with 0
+    value raw is journal-text with token, size
+    value decisions is when raw equals "" give "[]" otherwise give (project-decisions with raw, limit, selected) end when
+    value stable is nil.std.io::read-rooted-file-text with token, size, 1
+    evaluate nil.std.io::close-rooted-file-stage with token, no
+    give when stable.is-ok with nothing give decisions otherwise give "[]" end when
+end paragraph
+
+public read-saved-impulse-decisions receives state-root as text, requested as number returns text begin paragraph
+    give read-impulse-journal with state-root, requested, ""
+end paragraph
+
+public read-saved-impulse-decision receives state-root as text, selected as text returns text begin paragraph
+    when (the length of selected) is greater than 64 or ((nil.std.text::full-match with decision-id, selected).unwrap-or with Option.None).is-none with nothing then
+        give "null"
+    end when
+    value rows is read-impulse-journal with state-root, 1, selected
+    when rows equals "[]" then give "null" end when
+    give nil.std.text::substring with rows, 1, ((the length of rows) minus 2)
+end paragraph

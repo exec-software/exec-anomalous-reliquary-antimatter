@@ -1,0 +1,162 @@
+book antimatter.remote_clipboard_host
+
+read everything from nil.std.core
+read nil.std.io
+read nil.std.net
+read nil.std.text
+read random-hex from nil.std.security
+read read-bounded-state, store-state from antimatter.state
+read nilwebview
+read nilwebview.clipboard
+read pairing-window-file from antimatter.window_exchange
+read clipboard-offer-file, node-clipboard-offer-file, clipboard-endpoint, clipboard-maximum, clipboard-timeout,
+    pairing-code-text, node-pairing-code-text from antimatter.remote_clipboard_exchange
+
+public Remote-clipboard-host begin record
+    field exchange as text
+    field pairing-owner as text
+    field copied-id as text
+    field copied-text as text
+    field copied-offer-file as text
+    field verify-after as number
+    field listener as number
+    field client as number
+    field received as text
+    field reply as text
+    field deadline as number
+    field next-check as number
+end record
+
+public make-remote-clipboard-host receives exchange as text returns Remote-clipboard-host begin paragraph
+    give build Remote-clipboard-host with exchange being exchange, pairing-owner being "", copied-id being "", copied-text being "", copied-offer-file being "",
+        verify-after being 0, listener being 0, client being 0,
+        received being "", reply being "", deadline being 0, next-check being 0
+end paragraph
+
+close-client receives host as Remote-clipboard-host returns nothing begin paragraph
+    when host.client does not equal 0 then evaluate nil.std.net::close with host.client end when
+    set host.client to 0
+    set host.received to ""
+    set host.reply to ""
+end paragraph
+
+forget-clipboard-copy receives host as Remote-clipboard-host, surface as Window returns nothing begin paragraph
+    when host.copied-id equals "" then give nothing end when
+    evaluate clear-clipboard-text-if-owned with surface, host.copied-text
+    set host.copied-id to ""
+    set host.copied-text to ""
+    set host.copied-offer-file to ""
+end paragraph
+
+published-clipboard-offer receives host as Remote-clipboard-host, marker as text returns text begin paragraph
+    give (read-bounded-state with host.exchange, marker, "", 22).unwrap-or with ""
+end paragraph
+
+public close-remote-clipboard-host receives host as Remote-clipboard-host, surface as Window returns nothing begin paragraph
+    evaluate forget-clipboard-copy with host, surface
+    when host.pairing-owner does not equal "" then
+        value erased is store-state with host.exchange, pairing-window-file, ""
+        when erased.is-ok with nothing then set host.pairing-owner to "" end when
+    end when
+    evaluate close-client with host
+    when host.listener does not equal 0 then evaluate nil.std.net::close with host.listener end when
+    set host.listener to 0
+end paragraph
+
+begin-listening receives host as Remote-clipboard-host, surface as Window, present as number returns nothing begin paragraph
+    set host.next-check to present plus 1000
+    when not ((clipboard-supported with surface).unwrap-or with no) then give nothing end when
+    value inspected is nil.std.io::inspect_rooted_directory with host.exchange
+    when inspected.is-error with nothing then give nothing end when
+    value directory is inspected.unwrap with nothing
+    value opened is nil.std.net::listen_private_unix with directory.path, directory.identity, clipboard-endpoint, 1
+    when opened.is-ok with nothing then set host.listener to opened.unwrap with nothing end when
+end paragraph
+
+apply-clipboard-copy receives host as Remote-clipboard-host, surface as Window, owner as text returns boolean begin paragraph
+    value separator is nil.std.text::index_of with host.received, newline
+    when separator does not equal 48 then give no end when
+    when (nil.std.text::substring with host.received, 0, separator) does not equal owner then give no end when
+    value boundary is nil.std.text::index_of_from with host.received, newline, (separator plus 1)
+    when boundary does not equal (separator plus 23) then give no end when
+    value id is nil.std.text::substring with host.received, (separator plus 1), 22
+    value end-of-code is nil.std.text::index_of_from with host.received, newline, (boundary plus 1)
+    when end-of-code does not equal ((the length of host.received) minus 1) then give no end when
+    value code is nil.std.text::substring with host.received, (boundary plus 1), (end-of-code minus boundary minus 1)
+    value marker is when pairing-code-text with code give clipboard-offer-file
+        otherwise when node-pairing-code-text with code give node-clipboard-offer-file otherwise give "" end when
+    when marker equals "" or id does not equal (published-clipboard-offer with host, marker) then give no end when
+    when not ((set-clipboard-text with surface, code).unwrap-or with no) then give no end when
+    set host.copied-id to id
+    set host.copied-text to code
+    set host.copied-offer-file to marker
+    give yes
+end paragraph
+
+public advance-remote-clipboard-host receives host as Remote-clipboard-host, surface as Window, owner as text,
+    active as boolean, present as number returns nothing begin paragraph
+    when host.exchange equals "" or (the length of owner) does not equal 48 then give nothing end when
+    when not active then
+        evaluate close-remote-clipboard-host with host, surface
+        give nothing
+    end when
+    when host.copied-id does not equal "" and present is at least host.verify-after then
+        set host.verify-after to present plus 125
+        when host.copied-id does not equal (published-clipboard-offer with host, host.copied-offer-file) then
+            evaluate forget-clipboard-copy with host, surface
+        end when
+    end when
+    when host.pairing-owner equals "" and present is at least host.next-check then
+        value lease is (random-hex with 24).unwrap-or with ""
+        when lease does not equal "" and (store-state with host.exchange, pairing-window-file, lease).is-ok with nothing then
+            set host.pairing-owner to lease
+        end when
+    end when
+    when host.listener equals 0 then
+        when present is at least host.next-check then evaluate begin-listening with host, surface, present end when
+        give nothing
+    end when
+    when host.client equals 0 then
+        value accepted is nil.std.net::accept with host.listener
+        when accepted.is-error with nothing then
+            evaluate close-remote-clipboard-host with host, surface
+            give nothing
+        end when
+        value client is accepted.unwrap with nothing
+        when client equals 0 then give nothing end when
+        set host.client to client
+        set host.deadline to present plus clipboard-timeout
+        when (nil.std.net::set_blocking with client, no).is-error with nothing then evaluate close-client with host end when
+        give nothing
+    end when
+    when present is at least host.deadline then
+        evaluate close-client with host
+        give nothing
+    end when
+    when host.reply does not equal "" then
+        value written is nil.std.net::send_some with host.client, host.reply, 0
+        when written.is-error with nothing or (written.unwrap-or with 0) is greater than 0 then evaluate close-client with host end when
+        give nothing
+    end when
+    value input is nil.std.net::receive with host.client, clipboard-maximum
+    when input.is-error with nothing then
+        evaluate close-client with host
+        give nothing
+    end when
+    value count is input.unwrap with nothing
+    when count is less than 0 then give nothing end when
+    when count equals 0 or count plus (the length of host.received) is greater than clipboard-maximum then
+        evaluate close-client with host
+        give nothing
+    end when
+    set host.received to host.received plus ((nil.std.net::received with nothing).unwrap-or with "")
+    value separator is nil.std.text::index_of with host.received, newline
+    when separator is less than 0 then give nothing end when
+    value boundary is nil.std.text::index_of_from with host.received, newline, (separator plus 1)
+    when boundary is less than 0 or (nil.std.text::index_of_from with host.received, newline, (boundary plus 1)) is less than 0 then
+        give nothing
+    end when
+    value copied is apply-clipboard-copy with host, surface, owner
+    set host.reply to when copied give "1" otherwise give "0" end when
+    set host.received to ""
+end paragraph

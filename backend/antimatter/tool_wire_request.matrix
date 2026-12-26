@@ -1,0 +1,113 @@
+book antimatter.tool_wire_request
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read everything from antimatter.chat_json
+read nil.std.text
+read chat-wire-text, json-string, string-member, wire-text-block from antimatter.chat_protocol
+read join-wire-items from antimatter.openai_chat_tools
+read json-field from antimatter.projects
+
+public Steered-model-history begin record
+    field initial as text
+    field history as text
+end record
+
+public add-model-steer receives protocol as text, initial as text, history as text, instruction as text
+    returns Result of Steered-model-history, text begin paragraph
+    value message is chat-wire-text with protocol, "user", instruction
+    value added is build Steered-model-history with initial being initial, history being (join-wire-items with history, message)
+    when protocol does not equal "anthropic-messages" then give Result.Ok holding added end when
+
+    !!! Messages combines consecutive users. In particular, a steer after a
+    !!! tool belongs after all tool_result blocks of that same user message.
+    value initial-messages is history equals ""
+    value document is chat-json-parse with (when initial-messages give initial otherwise give ("[" plus history plus "]") end when)
+    when document.is-error with nothing then give Result.Error holding "Could not encode the steering note." end when
+    value root is document.unwrap with nothing
+    value messages is when initial-messages give (chat-member with root, "messages") otherwise give root end when
+    value count is (chat-json-size with messages).unwrap-or with 0
+    when count equals 0 then give Result.Error holding "Could not encode the steering note." end when
+    value offset is count minus 1
+    value previous is ((array-get-bounded with messages, offset, chat-value-byte-limit).unwrap with nothing).unwrap with nothing
+    when (string-member with previous, "role") does not equal "user" then give Result.Ok holding added end when
+    value blocks is chat-member with previous, "content"
+    value note-block is (chat-json-parse with (wire-text-block with instruction)).unwrap with nothing
+    value next-blocks is chat-json-append with blocks, note-block
+    when next-blocks.is-error with nothing then give Result.Error holding "Could not encode the steering note." end when
+    value updated is chat-json-set with previous, "content", (next-blocks.unwrap with nothing)
+    when updated.is-error with nothing then give Result.Error holding "Could not encode the steering note." end when
+    value replaced is chat-json-replace with messages, offset, (updated.unwrap with nothing)
+    when replaced.is-error with nothing then give Result.Error holding "Could not encode the steering note." end when
+    value next-messages is replaced.unwrap with nothing
+    when initial-messages then
+        value request is chat-json-set with root, "messages", next-messages
+        when request.is-error with nothing then give Result.Error holding "Could not encode the steering note." end when
+        give Result.Ok holding (build Steered-model-history with initial being (request.unwrap with nothing).encoded, history being "")
+    end when
+    value encoded is next-messages.encoded
+    give Result.Ok holding (build Steered-model-history with initial being initial,
+        history being (nil.std.text::substring with encoded, 1, ((the length of encoded) minus 2)))
+end paragraph
+
+project-tool-definitions receives protocol as text, definitions as `Value` returns `Value` begin paragraph
+    when protocol equals "openai-chat" then give definitions end when
+    value items is (chat-json-items with definitions, 128).unwrap with nothing
+    variable projected is (new-array with nothing).unwrap with nothing
+    repeat for index from 0 to (items.length with nothing)
+        value operation is chat-member with ((items.get with index).unwrap with nothing), "function"
+        value schema is when protocol equals "anthropic-messages"
+            give ((chat-json-set with ((object-remove with operation, "parameters").unwrap with nothing), "input_schema",
+                (chat-member with operation, "parameters")).unwrap with nothing)
+            otherwise give ((chat-json-set with operation, "type", ((chat-json-string with "function").unwrap with nothing)).unwrap with nothing) end when
+        set projected to (chat-json-append with projected, schema).unwrap with nothing
+    end repeat
+    give projected
+end paragraph
+
+public model-tool-request receives protocol as text, initial as text, history as text, tools as text, guidance as text returns Result of text, text begin paragraph
+    when history equals "" and tools equals "" then give nil.std.core::Result.Ok holding initial end when
+    when (the length of initial) plus (the length of history) plus (the length of tools) plus (the length of guidance) is greater than chat-model-json-limit then
+        give nil.std.core::Result.Error holding "The conversation and its tool results are too large to continue."
+    end when
+    variable document is (chat-json-parse with initial).unwrap with nothing
+    value messages-key is when protocol equals "openai-responses" give "input" otherwise give "messages" end when
+    variable messages is chat-member with document, messages-key
+    when guidance does not equal "" and protocol equals "anthropic-messages" then
+        value previous is string-member with document, "system"
+        value system-text is when previous equals "" give guidance otherwise give (previous plus newline plus newline plus guidance) end when
+        set document to (chat-json-set with document, "system", ((chat-json-string with system-text).unwrap with nothing)).unwrap with nothing
+    otherwise when guidance does not equal "" then
+        value first is ((array-get-bounded with messages, 0, chat-value-byte-limit).unwrap with nothing).unwrap with nothing
+        when (string-member with first, "role") equals "system" then
+            value content is (string-member with first, "content") plus newline plus newline plus guidance
+            value updated is (chat-json-set with first, "content", ((chat-json-string with content).unwrap with nothing)).unwrap with nothing
+            set messages to (chat-json-replace with messages, 0, updated).unwrap with nothing
+        otherwise
+            value prompt is "{" plus (json-field with "role", (json-string with "system")) plus "," plus (json-field with "content", (json-string with guidance)) plus "},"
+            value content is messages.encoded
+            set messages to (chat-json-parse with ("[" plus prompt plus (nil.std.text::substring with content, 1, ((the length of content) minus 1)))).unwrap with nothing
+        end when
+    end when
+    when history does not equal "" then
+        value content is messages.encoded
+        value prefix is nil.std.text::substring with content, 0, ((the length of content) minus 1)
+        value extended is chat-json-parse with (prefix plus "," plus history plus "]")
+        when extended.is-error with nothing then give nil.std.core::Result.Error holding "Could not encode the model’s tool messages." end when
+        set messages to extended.unwrap with nothing
+    end when
+    set document to (chat-json-set with document, messages-key, messages).unwrap with nothing
+    when tools does not equal "" then
+        value definitions is chat-json-parse with tools
+        when definitions.is-error with nothing then give nil.std.core::Result.Error holding "Could not encode the model’s tool definitions." end when
+        value projected is project-tool-definitions with protocol, (definitions.unwrap with nothing)
+        set document to (chat-json-set with document, "tools", projected).unwrap with nothing
+        when protocol equals "openai-responses" then
+            value reasoning is (chat-json-append with ((new-array with nothing).unwrap with nothing),
+                ((chat-json-string with "reasoning.encrypted_content").unwrap with nothing)).unwrap with nothing
+            set document to (chat-json-set with document, "include", reasoning).unwrap with nothing
+        end when
+    end when
+    give chat-json-write with document
+end paragraph
+

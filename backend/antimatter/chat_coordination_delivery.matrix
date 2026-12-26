@@ -1,0 +1,134 @@
+book antimatter.chat_coordination_delivery
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.collections
+read nil.std.datetime
+read clean-bot-text, id-valid, number-field, string-field from antimatter.bot_chat
+read Coordination-store, Coordination-thread, coordination-notes, coordination-document, coordination-bytes,
+    coordination-status, coordination-link, save-coordination-store, invalid-coordination, save-coordination-error from antimatter.chat_coordination
+read connected-untrusted from antimatter.chat_coordination_tools
+read Journal-process, current-journal-process, owns-journal-lease, journal-lease-is-live, attach-journal-lease, remove-journal-lease from antimatter.journal_process_lease
+read json-field, json-text from antimatter.projects
+
+public constant connected-intake-count as number is 16
+public constant connected-intake-bytes as number is 65536
+constant disconnected-note as text is "That note no longer belongs to this connected chat."
+
+public Connected-note begin record
+    field id as text
+    field sender as text
+    field content as text
+end record
+
+note-envelope receives row as `Value` returns text begin paragraph
+    value opened is "{" plus (json-field with "kind", (json-text with "peer_chat_note")) plus ","
+    variable fields is opened plus (json-field with "messageId", (json-text with (string-field with row, "id"))) plus ","
+    repeat for each name in ["sourceThreadId", "sourceTitle", "sourceRunId", "body"]
+        set fields to fields plus (json-field with name, (json-text with (clean-bot-text with (string-field with row, name)))) plus ","
+    end repeat
+    give connected-untrusted plus newline plus fields plus (json-field with "createdAt", ((number-field with row, "createdAt") becomes text)) plus "}"
+end paragraph
+
+note-still-connected receives store as Coordination-store, recipient as text, row as `Value` returns boolean begin paragraph
+    value link is coordination-link with store, recipient, (string-field with row, "sourceThreadId")
+    give link.is-some with nothing and (string-field with (link.unwrap with nothing), "id") equals (string-field with row, "linkId")
+end paragraph
+
+save-delivery-state receives store as Coordination-store, rows as array of text returns boolean begin paragraph
+    value next is coordination-document with rows
+    give next.is-ok with nothing and (save-coordination-store with store, store.links, (next.unwrap with nothing))
+end paragraph
+
+public claim-connected-notes receives store as Coordination-store, recipient as Coordination-thread, run-id as text,
+    limit as number, maximum as number, excluding as array of text returns Result of array of Connected-note, text begin paragraph
+    when limit is less than 1 or maximum is less than 1 then give Result.Ok holding [] end when
+    when not (id-valid with run-id) then give Result.Error holding disconnected-note end when
+    value held is current-journal-process with nothing
+    value opened is coordination-notes with store
+    when opened.is-error with nothing or held.is-error with nothing then give Result.Error holding invalid-coordination end when
+    value process is held.unwrap with nothing
+    value rows is opened.unwrap with nothing
+    value skip is nil.std.collections::vec-from with excluding
+    variable remaining is maximum
+    variable changed as boolean is no
+    variable updated as array of text is []
+    variable claimed as array of Connected-note is []
+    repeat for index from 0 to (rows.length with nothing)
+        value prior is (rows.get with index).unwrap with nothing
+        variable row is prior
+        value id is string-field with row, "id"
+        when (the length of claimed) is less than limit and not (skip.contains with id) and (id-valid with id)
+            and (string-field with row, "targetThreadId") equals recipient.id and (string-field with row, "status") equals "queued"
+            and (note-still-connected with store, recipient.id, row) then
+            value previous is string-field with row, "leaseRunId"
+            value available is previous equals "" or not (journal-lease-is-live with process, row) or (previous equals run-id and (owns-journal-lease with process, row))
+            value content is note-envelope with row
+            when available and (the length of content) is at most remaining then
+                value reserved is attach-journal-lease with process, run-id, row, coordination-bytes
+                when reserved.is-error with nothing then give Result.Error holding save-coordination-error end when
+                set row to reserved.unwrap with nothing
+                append (build Connected-note with id being id, sender being (string-field with row, "sourceThreadId"), content being content) to claimed
+                set remaining to remaining minus (the length of content)
+                set changed to changed or row.encoded does not equal prior.encoded
+            end when
+        end when
+        append row.encoded to updated
+    end repeat
+    when changed and not (save-delivery-state with store, updated) then give Result.Error holding save-coordination-error end when
+    give Result.Ok holding claimed
+end paragraph
+
+public acknowledge-connected-notes receives store as Coordination-store, recipient as text, run-id as text, ids as array of text
+    returns Result of boolean, text begin paragraph
+    when (the length of ids) equals 0 then give Result.Ok holding yes end when
+    value held is current-journal-process with nothing
+    value opened is coordination-notes with store
+    when opened.is-error with nothing or held.is-error with nothing then give Result.Error holding invalid-coordination end when
+    value process is held.unwrap with nothing
+    value rows is opened.unwrap with nothing
+    value admitted is nil.std.collections::vec-from with ids
+    variable delivered as number is 0
+    variable updated as array of text is []
+    value stamp is now in milliseconds
+    repeat for index from 0 to (rows.length with nothing)
+        variable row is (rows.get with index).unwrap with nothing
+        when admitted.contains with (string-field with row, "id") then
+            when (string-field with row, "targetThreadId") does not equal recipient or (string-field with row, "status") does not equal "queued"
+                or (string-field with row, "leaseRunId") does not equal run-id or not (owns-journal-lease with process, row)
+                or not (note-still-connected with store, recipient, row) then give Result.Error holding disconnected-note end when
+            value updated-status is coordination-status with row, "delivered"
+            when updated-status.is-error with nothing then give Result.Error holding invalid-coordination end when
+            value stamped is object-set with (updated-status.unwrap with nothing), "deliveredAt", ((integer-value with (stamp becomes text)).unwrap with nothing)
+            when stamped.is-error with nothing then give Result.Error holding invalid-coordination end when
+            set row to stamped.unwrap with nothing
+            set delivered to delivered plus 1
+        end when
+        append row.encoded to updated
+    end repeat
+    when delivered does not equal (the length of ids) then give Result.Error holding disconnected-note end when
+    when not (save-delivery-state with store, updated) then give Result.Error holding save-coordination-error end when
+    give Result.Ok holding yes
+end paragraph
+
+public release-connected-notes receives store as Coordination-store, recipient as text, run-id as text returns nothing begin paragraph
+    value held is current-journal-process with nothing
+    value opened is coordination-notes with store
+    when opened.is-error with nothing or held.is-error with nothing then give nothing end when
+    value process is held.unwrap with nothing
+    value rows is opened.unwrap with nothing
+    variable updated as array of text is []
+    variable changed as boolean is no
+    repeat for index from 0 to (rows.length with nothing)
+        variable row is (rows.get with index).unwrap with nothing
+        when (string-field with row, "targetThreadId") equals recipient and (string-field with row, "leaseRunId") equals run-id
+            and (owns-journal-lease with process, row) then
+            value freed is remove-journal-lease with row, coordination-bytes
+            when freed.is-error with nothing then give nothing end when
+            set row to freed.unwrap with nothing
+            set changed to yes
+        end when
+        append row.encoded to updated
+    end repeat
+    when changed then evaluate save-delivery-state with store, updated end when
+end paragraph

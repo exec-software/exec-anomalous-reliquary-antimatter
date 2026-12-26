@@ -1,0 +1,353 @@
+book antimatter.impulse_beat
+
+read everything from nil.std.core
+read ui-length from antimatter.desktop_preferences
+read everything from antimatter.impulse_bus
+read everything from antimatter.impulse_deliberation
+read everything from antimatter.impulse_drives
+read Impulse-gate-signal, Impulse-gate-concern, Impulse-gate-verdict, evaluate-impulse-gate from antimatter.impulse_gate
+read everything from antimatter.impulse_journal
+
+public constant impulse-beat-timeout-ms as number is 90000
+constant maximum-producer-signals as number is 4097
+constant maximum-beat-serial as number is 9007199254740991
+constant recent-window as number is 8
+
+public Impulse-beat-policy begin record
+    field revision as text
+    field enabled as boolean
+    field deliberations-per-hour as number
+    field may-act as boolean
+    field acts-per-hour as number
+    field may-speak as boolean
+    field speech-per-hour as number
+    field nominated-agent as text
+end record
+
+public Impulse-beat-signal begin record
+    field id as text
+    field reading as Impulse-input
+end record
+
+public Impulse-beat-request begin record
+    field serial as number
+    field prompt as Impulse-deliberation-prompt
+end record
+
+public Impulse-beat-preparation begin record
+    field reason as text
+    field rejected-signals as number
+    field request as Option of Impulse-beat-request
+end record
+
+public Impulse-acknowledged-task begin record
+    field task-id as text
+    field agent-id as text
+end record
+
+public Impulse-delivery begin choice
+    when Offline
+    when Acted holding Impulse-acknowledged-task
+    when Spoke
+    when Refused holding text
+    when DispatchFailed holding text
+    when SpeechFailed holding text
+end choice
+
+public Impulse-beat-reply begin record
+    field body as text
+    field failure as text
+    field tokens as Option of number
+    field delivery as Impulse-delivery
+end record
+
+Impulse-pending-beat begin record
+    field serial as number
+    field started as number
+    field elapsed-start as number
+    field deadline as number
+    field decision-id as text
+    field policy-revision as text
+    field nominated-agent as text
+    field shown as array of Impulse
+    field permitted as array of text
+end record
+
+public Impulse-beat begin record
+    field owner as text
+    field serial as number
+    field journal as Impulse-journal
+    field bus as Impulse-bus
+    field pending as Option of Impulse-pending-beat
+    field last-beat-at as Option of number
+    field last-gate as text
+    field failure as text
+    field quiet-beats as number
+end record
+
+Impulse-settlement begin record
+    field action as text
+    field reason as text
+    field task-id as Option of text
+end record
+
+public make-impulse-beat receives owner as text, journal as Impulse-journal returns Impulse-beat begin paragraph
+    give build Impulse-beat with owner being owner, serial being 0, journal being journal,
+        bus being (make-impulse-bus with impulse-queue-limit), pending being Option.None, last-beat-at being Option.None,
+        last-gate being "", failure being "", quiet-beats being 0
+end paragraph
+
+owned-beat receives beat as Impulse-beat, owner as text returns boolean begin paragraph
+    give owner does not equal "" and owner equals beat.owner
+end paragraph
+
+!!! Retire the in-flight request and bus when disabled or handed to a new
+!!! owner. Keep the rest charge and earlier journal from this session.
+public reset-impulse-beat receives beat as Impulse-beat, owner as text, successor as text returns boolean begin paragraph
+    when not (owned-beat with beat, owner) then give no end when
+    set beat.pending to Option.None
+    set beat.owner to successor
+    set beat.failure to ""
+    evaluate clear-impulse-bus with beat.bus
+    give yes
+end paragraph
+
+public note-impulse-beat-contact receives beat as Impulse-beat, owner as text, stamp as number returns boolean begin paragraph
+    when not (owned-beat with beat, owner) or not (valid-impulse-journal-date with stamp) then give no end when
+    evaluate note-impulse-contact with beat.journal, stamp
+    set beat.journal.drives to satiate-impulse-drives with beat.journal.drives, ["company"], stamp
+    give yes
+end paragraph
+
+public publish-impulse-beat-signal receives beat as Impulse-beat, owner as text, offered as Impulse-beat-signal, stamp as number
+    returns Result of boolean, text begin paragraph
+    when not (owned-beat with beat, owner) or not (valid-impulse-journal-date with stamp) then
+        give Result.Error holding "This Impulse reading belongs to another session."
+    end when
+    give publish-impulse with beat.bus, offered.reading, stamp, offered.id
+end paragraph
+
+read-gate receives beat as Impulse-beat, readings as array of Impulse-journal-drive, signals as array of Impulse,
+    stamp as number, budget as number, spend as Impulse-spend returns Impulse-gate-verdict begin paragraph
+    variable levels as array of floating is []
+    repeat for each reading in readings
+        append reading.level to levels
+    end repeat
+    variable offered as array of Impulse-gate-signal is []
+    repeat for each signal in signals
+        append (build Impulse-gate-signal with key being signal.key, summary being signal.summary, weight being signal.weight) to offered
+    end repeat
+    variable known as array of Impulse-gate-concern is []
+    repeat for each concern in beat.journal.concerns
+        append (build Impulse-gate-concern with summary being concern.summary, visits being concern.visits) to known
+    end repeat
+    value latest is (latest-impulse-deliberation with beat.journal).unwrap-or with 0
+    give evaluate-impulse-gate with levels, offered, known, stamp, latest, budget, spend.deliberations
+end paragraph
+
+make-prompt receives journal as Impulse-journal, readings as array of Impulse-journal-drive, pending as Impulse-pending-beat,
+    local-time as text returns Impulse-deliberation-prompt begin paragraph
+    variable drives as array of Impulse-drive-reading is []
+    repeat for each reading in readings
+        append (build Impulse-drive-reading with id being reading.id, level being reading.level) to drives
+    end repeat
+    variable concerns as array of Impulse-standing-concern is []
+    repeat for each concern in journal.concerns
+        append (build Impulse-standing-concern with id being concern.id, summary being concern.summary,
+            weight being concern.weight, visits being concern.visits) to concerns
+    end repeat
+    variable history as array of Impulse-recent-decision is []
+    repeat for each decision in journal.decisions
+        append (build Impulse-recent-decision with timestamp being decision.timestamp, action being decision.action, reason being decision.reason) to history
+        when (the length of history) equals recent-window then stop repeating end when
+    end repeat
+    value request is build Impulse-deliberation-request with timestamp being pending.started, local-time being local-time, drives being drives,
+        impulses being pending.shown, working-set being concerns, recent being history, permitted being pending.permitted
+    give compose-impulse-deliberation with request
+end paragraph
+
+public prepare-impulse-beat receives beat as Impulse-beat, owner as text, policy as Impulse-beat-policy, inputs as array of Impulse-beat-signal,
+    stamp as number, elapsed-now as number, local-time as text, decision-id as text returns Result of Impulse-beat-preparation, text begin paragraph
+    when not (owned-beat with beat, owner) then give Result.Error holding "This Impulse beat belongs to another session." end when
+    when not policy.enabled then
+        evaluate reset-impulse-beat with beat, owner, owner
+        give Result.Ok holding (build Impulse-beat-preparation with reason being "Impulse is disabled.", rejected-signals being 0, request being Option.None)
+    end when
+    when beat.pending.is-some with nothing then give Result.Error holding "An Impulse deliberation is already pending." end when
+    when not (valid-impulse-journal-date with stamp) or elapsed-now is less than 0 or elapsed-now is greater than (maximum-beat-serial minus impulse-beat-timeout-ms)
+        or beat.serial is at least maximum-beat-serial or (the length of inputs) is greater than maximum-producer-signals
+        or decision-id equals "" or (ui-length with decision-id) is greater than 48 or policy.revision equals "" then
+        give Result.Error holding "This Impulse beat is missing a usable time or request identity."
+    end when
+    repeat for each prior in beat.journal.decisions
+        when prior.id equals decision-id then give Result.Error holding "This Impulse decision is already recorded." end when
+    end repeat
+    set beat.last-beat-at to Option.Some holding stamp
+    evaluate weather-impulse-concerns with beat.journal, stamp
+    evaluate sweep-impulse-bus with beat.bus, stamp
+    variable rejected as number is 0
+    repeat for each offered in inputs
+        value accepted is publish-impulse with beat.bus, offered.reading, stamp, offered.id
+        when accepted.is-error with nothing then set rejected to rejected plus 1 end when
+    end repeat
+    value signals is pending-impulses with beat.bus
+    value readings is feed-impulse-drives with (decay-impulse-drives with beat.journal.drives, stamp), signals, stamp
+    value spend is impulse-spend-since with beat.journal, stamp
+    value gate is read-gate with beat, readings, signals, stamp, policy.deliberations-per-hour, spend
+    set beat.last-gate to gate.reason
+    when not gate.deliberate then
+        set beat.journal.drives to readings
+        set beat.quiet-beats to beat.quiet-beats plus 1
+        give Result.Ok holding (build Impulse-beat-preparation with reason being gate.reason, rejected-signals being rejected, request being Option.None)
+    end when
+    set beat.serial to beat.serial plus 1
+    value permitted is permitted-impulse-actions with policy.may-act, spend.acts, policy.acts-per-hour, policy.may-speak, spend.speech, policy.speech-per-hour
+    value pending is build Impulse-pending-beat with serial being beat.serial, started being stamp, elapsed-start being elapsed-now,
+        deadline being (elapsed-now plus impulse-beat-timeout-ms), decision-id being decision-id, policy-revision being policy.revision,
+        nominated-agent being policy.nominated-agent, shown being signals, permitted being permitted
+    value prepared is build Impulse-beat-request with serial being pending.serial,
+        prompt being (make-prompt with beat.journal, readings, pending, local-time)
+    set beat.journal.drives to tire-impulse-drives with readings, impulse-deliberation-rest, stamp
+    set beat.pending to Option.Some holding pending
+    give Result.Ok holding (build Impulse-beat-preparation with reason being gate.reason, rejected-signals being rejected, request being (Option.Some holding prepared))
+end paragraph
+
+overdue-or-failed receives pending as Impulse-pending-beat, elapsed-now as number, response as Impulse-beat-reply returns text begin paragraph
+    when elapsed-now is at least pending.deadline then give "the gate model timed out" end when
+    give impulse-journal-text with response.failure, 400
+end paragraph
+
+settle-act receives decision as Impulse-verdict, pending as Impulse-pending-beat, delivery as Impulse-delivery returns Impulse-settlement begin paragraph
+    variable refusal as text is "not dispatched: the queue refused it"
+    when decision.prompt.is-none with nothing then
+        set refusal to "no task given; kept as a note"
+    otherwise when decision.proposed-agent.is-some with nothing and (decision.proposed-agent.unwrap with nothing) does not equal pending.nominated-agent then
+        set refusal to "not dispatched: a verdict may not choose its own agent (asked for " plus quote plus (decision.proposed-agent.unwrap with nothing) plus quote plus ")"
+    otherwise
+        consider delivery
+            when Impulse-delivery.Acted holding task then begin block
+                when pending.nominated-agent does not equal "" and task.agent-id equals pending.nominated-agent and task.task-id does not equal "" then
+                    give build Impulse-settlement with action being "act", reason being decision.reason, task-id being (Option.Some holding task.task-id)
+                end when
+                set refusal to "not dispatched: the reply had no receipt for the nominated agent"
+            end block
+            when Impulse-delivery.Refused holding cause then set refusal to "not dispatched: " plus (impulse-journal-text with cause, 300)
+            when Impulse-delivery.DispatchFailed holding cause then set refusal to "dispatch failed: " plus (impulse-journal-text with cause, 300)
+            when _ then set refusal to "not dispatched: no delivery receipt"
+        end consider
+    end when
+    give build Impulse-settlement with action being "note", reason being (decision.reason plus " (" plus refusal plus ")"), task-id being Option.None
+end paragraph
+
+settle-speech receives decision as Impulse-verdict, delivery as Impulse-delivery returns Impulse-settlement begin paragraph
+    variable refusal as text is "could not be delivered: no delivery receipt"
+    when decision.message.is-none with nothing then
+        set refusal to "nothing to say; kept as a note"
+    otherwise
+        consider delivery
+            when Impulse-delivery.Spoke then give build Impulse-settlement with action being "speak", reason being decision.reason, task-id being Option.None
+            when Impulse-delivery.SpeechFailed holding cause then set refusal to "could not be delivered: " plus (impulse-journal-text with cause, 300)
+            when _ then set refusal to "could not be delivered: no delivery receipt"
+        end consider
+    end when
+    give build Impulse-settlement with action being "note", reason being (decision.reason plus " (" plus refusal plus ")"), task-id being Option.None
+end paragraph
+
+remember-decision-concerns receives journal as Impulse-journal, pending as Impulse-pending-beat,
+    decision as Impulse-verdict returns nothing begin paragraph
+    variable concerns as array of Impulse-journal-concern-input is []
+    repeat for index from 0 to (the length of decision.concerns)
+        value concern is decision.concerns at index
+        value id is pending.decision-id plus "-c" plus ((index plus 1) becomes text)
+        append (build Impulse-journal-concern-input with id being id, summary being concern.summary,
+            weight being (Option.Some holding concern.weight), origin being "self") to concerns
+    end repeat
+    evaluate remember-impulse-concerns with journal, concerns, pending.started
+    evaluate resolve-impulse-concerns with journal, decision.resolved
+end paragraph
+
+has-consumed receives consumed as array of text, key as text returns boolean begin paragraph
+    repeat for each named in consumed
+        when named equals key then give yes end when
+    end repeat
+    give no
+end paragraph
+
+commit-beat receives beat as Impulse-beat, pending as Impulse-pending-beat, settlement as Impulse-settlement,
+    intended as text, consumed as array of text, tokens as Option of number returns Result of Impulse-journal-decision, text begin paragraph
+    variable answered as array of text is []
+    variable unsettled as array of text is []
+    variable signals as array of Impulse-logged-signal is []
+    repeat for each signal in pending.shown
+        when has-consumed with consumed, signal.key then
+            append (impulse-fed-drive with signal.kind) to answered
+        otherwise append signal.key to unsettled
+        end when
+        append (build Impulse-logged-signal with key being signal.key, summary being signal.summary, weight being signal.weight) to signals
+    end repeat
+    when settlement.action equals "speak" then append "company" to answered end when
+    evaluate consume-impulses with beat.bus, consumed, pending.started
+    evaluate consider-impulses with beat.bus, unsettled, pending.started
+    variable updates is satiate-impulse-drives with beat.journal.drives, answered, pending.started
+    when settlement.action equals "act" then set updates to tire-impulse-drives with updates, impulse-act-rest, pending.started
+    otherwise when settlement.action equals "speak" then set updates to tire-impulse-drives with updates, impulse-speech-rest, pending.started
+    end when
+    set beat.journal.drives to updates
+    value wanted is when intended does not equal "" and intended does not equal settlement.action give (Option.Some holding intended) otherwise give Option.None end when
+    value row is build Impulse-journal-decision with id being pending.decision-id, timestamp being pending.started, signals being signals,
+        drives being updates, deliberated being yes, action being settlement.action, intended being wanted, reason being settlement.reason,
+        task-id being settlement.task-id, tokens being tokens, memory being Option.None
+    give record-impulse-decision with beat.journal, row, pending.decision-id
+end paragraph
+
+public Impulse-speech-plan begin record
+    field message as text
+    field entry as Impulse-journal-decision
+end record
+
+!!! Write the model's decision before attempting the OS effect. The caller
+!!! can still settle the original pending beat after receiving delivery status.
+public plan-impulse-speech receives beat as Impulse-beat, owner as text, serial as number, policy-revision as text, elapsed-now as number,
+    response as Impulse-beat-reply returns Option of Impulse-speech-plan begin paragraph
+    when not (owned-beat with beat, owner) or beat.pending.is-none with nothing then give Option.None end when
+    value pending is beat.pending.unwrap with nothing
+    when serial does not equal pending.serial or policy-revision does not equal pending.policy-revision or elapsed-now is less than pending.elapsed-start
+        or (overdue-or-failed with pending, elapsed-now, response) does not equal "" then give Option.None end when
+    value decision is parse-impulse-verdict with response.body, pending.permitted
+    when decision.action does not equal "speak" or decision.message.is-none with nothing then give Option.None end when
+    variable signals as array of Impulse-logged-signal is []
+    repeat for each signal in pending.shown
+        append (build Impulse-logged-signal with key being signal.key, summary being signal.summary, weight being signal.weight) to signals
+    end repeat
+    value row is build Impulse-journal-decision with id being pending.decision-id, timestamp being pending.started, signals being signals,
+        drives being beat.journal.drives, deliberated being yes, action being "note", intended being (Option.Some holding "speak"),
+        reason being (decision.reason plus " (notification delivery was not confirmed)"), task-id being Option.None,
+        tokens being response.tokens, memory being Option.None
+    give Option.Some holding (build Impulse-speech-plan with message being (decision.message.unwrap with nothing), entry being row)
+end paragraph
+
+!!! A reply can only settle the same still-owned, still-permitted beat once.
+!!! Delivery results describe completed work supplied by a caller, with no
+!!! side effects performed by the beat itself.
+public settle-impulse-beat receives beat as Impulse-beat, owner as text, serial as number, policy-revision as text, elapsed-now as number,
+    response as Impulse-beat-reply returns Result of Impulse-journal-decision, text begin paragraph
+    when not (owned-beat with beat, owner) or beat.pending.is-none with nothing then give Result.Error holding "No current Impulse deliberation." end when
+    value pending is beat.pending.unwrap with nothing
+    when serial does not equal pending.serial or policy-revision does not equal pending.policy-revision or elapsed-now is less than pending.elapsed-start then
+        give Result.Error holding "This Impulse reply no longer owns the pending deliberation."
+    end when
+    set beat.pending to Option.None
+    value failure is overdue-or-failed with pending, elapsed-now, response
+    set beat.failure to failure
+    when failure does not equal "" then
+        value slept is build Impulse-settlement with action being "sleep", reason being ("Deliberation failed: " plus failure), task-id being Option.None
+        give commit-beat with beat, pending, slept, "", [], Option.None
+    end when
+    value decision is parse-impulse-verdict with response.body, pending.permitted
+    variable approved is build Impulse-settlement with action being decision.action, reason being decision.reason, task-id being Option.None
+    when decision.action equals "act" then set approved to settle-act with decision, pending, response.delivery
+    otherwise when decision.action equals "speak" then set approved to settle-speech with decision, response.delivery
+    end when
+    evaluate remember-decision-concerns with beat.journal, pending, decision
+    give commit-beat with beat, pending, approved, decision.intended, decision.consumed, response.tokens
+end paragraph

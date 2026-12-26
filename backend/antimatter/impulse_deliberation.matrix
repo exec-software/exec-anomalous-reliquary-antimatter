@@ -1,0 +1,350 @@
+book antimatter.impulse_deliberation
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.collections
+read nil.std.math
+read nil.std.text
+read Impulse from antimatter.impulse_bus
+read ui-space-width, ui-trim from antimatter.desktop_preferences
+read member-of from antimatter.preferences
+
+constant maximum-reply-bytes as number is 65536
+constant maximum-brace-candidates as number is 128
+constant maximum-brace-work as number is 131072
+constant action-order as array of text is ["sleep", "note", "act", "speak"]
+
+constant deliberation-brief as text is begin text
+    You are the impulse loop of a local assistant called Antimatter, running on the user's own machine.
+
+    Nobody has asked you anything. You woke because something changed. Your job is to decide what, if anything, is worth doing about it — then stop.
+
+    How to decide:
+    - Doing nothing is the normal, correct answer. Most of the time nothing here needs you. Choosing "sleep" is a real decision and is never a failure.
+    - Only "act" when there is concrete, bounded work a background agent could finish without asking anyone a question. Nobody is watching; nothing can be confirmed with the user mid-run.
+    - Only "speak" when a person would genuinely want to be interrupted right now by this. A notification they did not need costs more than one they never got. If it can wait until they next say something, it can wait.
+    - Use "note" to write a line in your own journal and carry a concern forward without bothering anyone. This is the right choice for something you want to keep track of but cannot usefully act on yet.
+    - Look at the recent journal. If you have already considered this and decided to let it be, let it be. Repeating yourself is the failure mode to avoid.
+
+    Reply with one JSON object and nothing else:
+    {
+      "action": "sleep" | "note" | "act" | "speak",
+      "reason": "one short line, always — including for sleep",
+      "consumed": ["impulse.key", ...],
+      "concerns": [{ "text": "one line worth carrying forward", "weight": 0.0-1.0 }],
+      "resolved": ["concern-id", ...],
+      "title": "short task title, only for act",
+      "prompt": "what the agent should do, only for act",
+      "message": "what to say, only for speak"
+    }
+
+    "consumed" lists the impulse keys your decision settles. A consumed key goes quiet for a while, so consume what you have dealt with — including what you have deliberately decided to ignore — and leave the rest.
+end text
+
+public Impulse-drive-reading begin record
+    field id as text
+    field level as floating
+end record
+
+public Impulse-standing-concern begin record
+    field id as text
+    field summary as text
+    field weight as floating
+    field visits as number
+end record
+
+public Impulse-recent-decision begin record
+    field timestamp as number
+    field action as text
+    field reason as text
+end record
+
+public Impulse-deliberation-request begin record
+    field timestamp as number
+    field local-time as text
+    field drives as array of Impulse-drive-reading
+    field impulses as array of Impulse
+    field working-set as array of Impulse-standing-concern
+    field recent as array of Impulse-recent-decision
+    field permitted as array of text
+end record
+
+public Impulse-deliberation-prompt begin record
+    field system as text
+    field user as text
+end record
+
+public Impulse-decision-concern begin record
+    field summary as text
+    field weight as floating
+end record
+
+public Impulse-verdict begin record
+    field action as text
+    field intended as text
+    field reason as text
+    field consumed as array of text
+    field concerns as array of Impulse-decision-concern
+    field resolved as array of text
+    field title as Option of text
+    field prompt as Option of text
+    field proposed-agent as Option of text
+    field message as Option of text
+end record
+
+public permitted-impulse-actions receives may-act as boolean, acts as number, act-limit as number,
+    may-speak as boolean, speech as number, speech-limit as number returns array of text begin paragraph
+    variable allowed as array of text is ["sleep", "note"]
+    when may-act and acts is less than act-limit then append "act" to allowed end when
+    when may-speak and speech is less than speech-limit then append "speak" to allowed end when
+    give allowed
+end paragraph
+
+join-block receives lines as array of text, separator as text returns text begin paragraph
+    give nil.std.text::join with (nil.std.collections::vec-from with lines), separator
+end paragraph
+
+!!! In the normalized range, exact half-cent readings are the odd eighths.
+!!! JavaScript rounds those upward while the NIL formatter can round to even.
+weight-text receives level as floating returns text begin paragraph
+    value eighths is level times 8.0
+    when eighths is greater than 0.0 and eighths is less than 8.0 and eighths equals (nil.std.math::floor with eighths) then
+        value exact is eighths becomes number
+        when (exact remainder 2) equals 1 then give "0." plus (((exact times 25 plus 1) over 2) becomes text) end when
+    end when
+    give Convert.f64-to-text-precision with level, 2
+end paragraph
+
+drive-block receives readings as array of Impulse-drive-reading returns text begin paragraph
+    variable lines as array of text is []
+    repeat for each reading in readings
+        append (reading.id plus ": " plus (weight-text with reading.level)) to lines
+    end repeat
+    give join-block with lines, "  "
+end paragraph
+
+detail-block receives held as Option of `Value` returns text begin paragraph
+    when held.is-none with nothing then give "" end when
+    value parsed is json-object-fields with (held.unwrap with nothing).encoded, maximum-reply-bytes, 12
+    when parsed.is-error with nothing then give "" end when
+    value fields is parsed.unwrap with nothing
+    variable lines as array of text is []
+    repeat for index from 0 to (fields.length with nothing)
+        value entry is (fields.get with index).unwrap with nothing
+        append (entry.name plus "=" plus entry.contents) to lines
+    end repeat
+    give " (" plus (join-block with lines, ", ") plus ")"
+end paragraph
+
+impulses-block receives impulses as array of Impulse returns text begin paragraph
+    variable lines as array of text is []
+    repeat for each signal in impulses
+        append ("- [" plus signal.key plus "] " plus signal.summary plus (detail-block with signal.detail)
+            plus " — weight " plus (weight-text with signal.weight)) to lines
+    end repeat
+    give join-block with lines, newline
+end paragraph
+
+concerns-block receives concerns as array of Impulse-standing-concern returns text begin paragraph
+    when (the length of concerns) equals 0 then give "- nothing carried forward" end when
+    variable lines as array of text is []
+    repeat for each concern in concerns
+        append ("- " plus concern.summary plus " (id " plus concern.id plus ", weight "
+            plus (weight-text with concern.weight) plus ", seen " plus (concern.visits becomes text) plus "×)") to lines
+    end repeat
+    give join-block with lines, newline
+end paragraph
+
+journal-block receives entries as array of Impulse-recent-decision, timestamp as number returns text begin paragraph
+    when (the length of entries) equals 0 then give "- nothing yet" end when
+    variable lines as array of text is []
+    repeat for each entry in entries
+        value minutes is when timestamp is greater than entry.timestamp give ((timestamp minus entry.timestamp plus 30000) over 60000)
+            otherwise give 0 end when
+        append ("- " plus (minutes becomes text) plus "m ago: " plus entry.action plus " — " plus entry.reason) to lines
+    end repeat
+    give join-block with lines, newline
+end paragraph
+
+!!! Accept the desktop's already formatted local time. The prompt needs no
+!!! wall-clock read or provider state and remains deterministic for a request.
+public compose-impulse-deliberation receives request as Impulse-deliberation-request returns Impulse-deliberation-prompt begin paragraph
+    value lines as array of text is [
+        ("Local time: " plus request.local-time), "", ("Drives: " plus (drive-block with request.drives)),
+        ("Permitted actions: " plus (join-block with request.permitted, ", ")), "", "What woke you:",
+        (impulses-block with request.impulses), "", "What you are carrying:", (concerns-block with request.working-set),
+        "", "Your recent decisions:", (journal-block with request.recent, request.timestamp), "", "Decide. One JSON object."
+    ]
+    give build Impulse-deliberation-prompt with system being (nil.std.text::trim-end with deliberation-brief),
+        user being (join-block with lines, newline)
+end paragraph
+
+object-end receives input as array of override byte, start as number, end-offset as number returns number begin paragraph
+    variable depth as number is 0
+    variable quoted as boolean is no
+    variable escaped as boolean is no
+    repeat for offset from start to end-offset
+        value octet is (input at offset) becomes number
+        when escaped then
+            set escaped to no
+            continue repeating
+        end when
+        when octet equals 92 then
+            set escaped to yes
+            continue repeating
+        end when
+        when octet equals 34 then set quoted to not quoted end when
+        when quoted then continue repeating end when
+        when octet equals 123 then set depth to depth plus 1 end when
+        when octet equals 125 then
+            set depth to depth minus 1
+            when depth equals 0 then give offset end when
+        end when
+    end repeat
+    give minus 1
+end paragraph
+
+!!! Prefer the last balanced JSON object containing an action, including when
+!!! preceded by prose or reasoning. Limit repeated scans across malformed text.
+extract-verdict receives input as text returns Option of `Value` begin paragraph
+    when (the length of input) is greater than maximum-reply-bytes then give Option.None end when
+    value reply is nil.std.text::replace with (nil.std.text::replace with input, "<think>", " "), "</think>", " "
+    value bytes is nil.std.text::to-bytes with reply
+    value length is the length of bytes
+    variable start as number is nil.std.text::last-index-of with reply, "{"
+    variable remaining as number is maximum-brace-work
+    repeat for candidate from 0 to maximum-brace-candidates
+        when start is less than 0 or remaining is at most 0 then stop repeating end when
+        value end-offset is when (start plus remaining) is less than length give (start plus remaining) otherwise give length end when
+        value finish is object-end with bytes, start, end-offset
+        when finish is at least 0 then
+            value span is finish minus start plus 1
+            set remaining to remaining minus span
+            value parsed is from-json-bounded with (nil.std.text::substring with reply, start, span), maximum-reply-bytes
+            when parsed.is-ok with nothing and ((object-has with (parsed.unwrap with nothing), "action").unwrap-or with no) then
+                give Option.Some holding (parsed.unwrap with nothing)
+            end when
+        otherwise
+            set remaining to remaining minus (end-offset minus start)
+        end when
+        when start equals 0 then stop repeating end when
+        set start to nil.std.text::last-index-of-from with reply, "{", (start minus 1)
+    end repeat
+    give Option.None
+end paragraph
+
+normalize-line receives input as `Value`, maximum as number returns text begin paragraph
+    value trimmed is ui-trim with ((text-value with input).unwrap-or with "")
+    value end-offset is the length of trimmed
+    variable start as number is 0
+    variable cursor as number is 0
+    variable pieces as array of text is []
+    variable retained as number is 0
+    repeat while cursor is less than end-offset
+        value width is ui-space-width with trimmed, cursor
+        when width equals 0 then
+            set cursor to cursor plus 1
+            continue repeating
+        end when
+        when cursor is greater than start then
+            append (nil.std.text::substring with trimmed, start, (cursor minus start)) to pieces
+            set retained to retained plus (cursor minus start)
+            when retained is at least (maximum times 3) then
+                give nil.std.text::prefix-utf16 with (join-block with pieces, " "), maximum
+            end when
+        end when
+        set cursor to cursor plus width
+        set start to cursor
+    end repeat
+    when cursor is greater than start then append (nil.std.text::substring with trimmed, start, (cursor minus start)) to pieces end when
+    give nil.std.text::prefix-utf16 with (join-block with pieces, " "), maximum
+end paragraph
+
+as-optional-line receives input as `Value`, maximum as number returns Option of text begin paragraph
+    value line is normalize-line with input, maximum
+    give when line equals "" give Option.None otherwise give (Option.Some holding line) end when
+end paragraph
+
+key-list receives input as `Value` returns array of text begin paragraph
+    value parsed is array-items-bounded with input, maximum-reply-bytes, maximum-reply-bytes
+    when parsed.is-error with nothing then give [] end when
+    value items is parsed.unwrap with nothing
+    variable keys as array of text is []
+    repeat for index from 0 to (items.length with nothing)
+        value key is ui-trim with ((text-value with ((items.get with index).unwrap with nothing)).unwrap-or with "")
+        when key does not equal "" then append key to keys end when
+        when (the length of keys) equals 16 then stop repeating end when
+    end repeat
+    give keys
+end paragraph
+
+concern-weight receives input as `Value` returns floating begin paragraph
+    when (bool-value with input).unwrap-or with no then give 1.0 end when
+    value token is (numeric-text with input).unwrap-or with (ui-trim with ((text-value with input).unwrap-or with ""))
+    when token equals "Infinity" or token equals "+Infinity" then give 1.0 end when
+    when token equals "-Infinity" then give 0.0 end when
+    value measure is (Convert.try-to-f64 with token).unwrap-or with 0.0
+    when measure equals 0.0 or not (nil.std.math::is-finite with measure) then give 0.6 end when
+    give nil.std.math::min with 1.0, (nil.std.math::max with 0.0, measure)
+end paragraph
+
+concern-list receives input as `Value` returns array of Impulse-decision-concern begin paragraph
+    value parsed is array-items-bounded with input, maximum-reply-bytes, maximum-reply-bytes
+    when parsed.is-error with nothing then give [] end when
+    value items is parsed.unwrap with nothing
+    variable concerns as array of Impulse-decision-concern is []
+    repeat for index from 0 to (items.length with nothing)
+        value entry is (items.get with index).unwrap with nothing
+        value summary is normalize-line with (member-of with entry, "text"), 300
+        when summary does not equal "" then
+            append (build Impulse-decision-concern with summary being summary, weight being (concern-weight with (member-of with entry, "weight"))) to concerns
+        end when
+        when (the length of concerns) equals 6 then stop repeating end when
+    end repeat
+    give concerns
+end paragraph
+
+action-index receives candidate as text returns number begin paragraph
+    repeat for index from 0 to (the length of action-order)
+        when (action-order at index) equals candidate then give index end when
+    end repeat
+    give 0
+end paragraph
+
+!!! The parser returns advice only. The runtime has to validate the selected
+!!! agent and the approved effect before recording or dispatching any action.
+public parse-impulse-verdict receives reply as text, permitted as array of text returns Impulse-verdict begin paragraph
+    value observed is extract-verdict with reply
+    value document is observed.unwrap-or with ((new-object with nothing).unwrap with nothing)
+    value requested is (text-value with (member-of with document, "action")).unwrap-or with ""
+    value highest is action-index with requested
+    value intended is action-order at highest
+    variable chosen as number is 0
+    repeat for each allowed in permitted
+        value index is action-index with allowed
+        when index is at most highest and index is greater than chosen then set chosen to index end when
+    end repeat
+    value action is action-order at chosen
+    value supplied is normalize-line with (member-of with document, "reason"), 400
+    value fallback is when observed.is-some with nothing give "No reason given." otherwise give "The reply contained no decision." end when
+    value reason is when supplied equals "" give fallback otherwise give supplied end when
+    value recorded is when intended equals action give reason otherwise give (reason plus " (asked to " plus intended plus "; not permitted)") end when
+    variable title as Option of text is Option.None
+    variable prompt as Option of text is Option.None
+    variable proposed-agent as Option of text is Option.None
+    variable message as Option of text is Option.None
+    when action equals "act" then
+        value provided-title is as-optional-line with (member-of with document, "title"), 120
+        set title to Option.Some holding (provided-title.unwrap-or with "Impulse work")
+        set prompt to as-optional-line with (member-of with document, "prompt"), 4000
+        set proposed-agent to as-optional-line with (member-of with document, "agentId"), 120
+    end when
+    when action equals "speak" then
+        set message to as-optional-line with (member-of with document, "message"), 2000
+    end when
+    give build Impulse-verdict with action being action, intended being intended, reason being recorded,
+        consumed being (key-list with (member-of with document, "consumed")),
+        concerns being (concern-list with (member-of with document, "concerns")),
+        resolved being (key-list with (member-of with document, "resolved")), title being title,
+        prompt being prompt, proposed-agent being proposed-agent, message being message
+end paragraph

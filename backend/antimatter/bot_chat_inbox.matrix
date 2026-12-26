@@ -1,0 +1,175 @@
+book antimatter.bot_chat_inbox
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.io
+read nil.std.text
+read nil.std.datetime
+read RootedDirectory, RootedDirectoryEntry from nil.std.io
+read Bot-store, Bot-active-run, load-bot-store, clean-bot-text, string-field, number-field from antimatter.bot_chat
+read shape-of from antimatter.preferences
+read post-bot-peer-row from antimatter.bot_chat_messages
+read new-uuid from antimatter.identifiers
+read ui-trim from antimatter.desktop_preferences
+read json-field, json-text from antimatter.projects
+
+constant inbox-name as text is "bot-chat-inbox"
+constant rejected-name as text is "rejected"
+constant inbox-tick as number is 5000
+constant snapshot-limit as number is 65536
+constant rejected-unlink-limit as number is 16777216
+constant process-limit as number is 32
+constant rejected-limit as number is 64
+constant file-pattern is (nil.std.text::compile-pattern with "[A-Za-z0-9][A-Za-z0-9._-]{0,127}[.]json").unwrap with nothing
+
+public Bot-chat-inbox begin record
+    field next-sweep as number
+    field revision as number
+end record
+
+public make-bot-chat-inbox returns Bot-chat-inbox begin paragraph
+    give build Bot-chat-inbox with next-sweep being 0, revision being 0
+end paragraph
+
+ensure-inbox-child receives root as RootedDirectory, name as text returns Result of RootedDirectory, text begin paragraph
+    value inspected is nil.std.io::inspect-verified-rooted-directory with root.path, root.identity, name
+    when inspected.is-ok with nothing then
+        value child is inspected.unwrap with nothing
+        when (nil.std.io::is-private-directory with child.path).unwrap-or with no then give inspected end when
+        give Result.Error holding "Public Bot chat requires a private Inbox directory."
+    end when
+    give nil.std.io::create-verified-rooted-private-directory with root.path, root.identity, name
+end paragraph
+
+matching-channel receives store as Bot-store, name as text returns text begin paragraph
+    value opened is (array-items with store.channels, 100).unwrap with nothing
+    repeat for index from 0 to (opened.length with nothing)
+        value candidate is (opened.get with index).unwrap with nothing
+        when (string-field with candidate, "name") equals name then give string-field with candidate, "id" end when
+    end repeat
+    give ""
+end paragraph
+
+drop-field receives document as `Value`, name as text, maximum as number, optional as boolean returns Result of text, text begin paragraph
+    value entry is (object-get with document, name).unwrap-or with Option.None
+    when entry.is-none with nothing or (shape-of with (entry.unwrap with nothing)) equals "null" then
+        when optional then give Result.Ok holding "" end when
+        give Result.Error holding "A required Inbox field is missing."
+    end when
+    value checked is text-value with (entry.unwrap with nothing)
+    when checked.is-error with nothing or (nil.std.text::utf16-length with (checked.unwrap with nothing)) is greater than maximum then
+        give Result.Error holding "An Inbox field has an invalid value."
+    end when
+    give checked
+end paragraph
+
+drop-message receives store as Bot-store, opened as `Value`, filename as text, modified as number returns Result of text, text begin paragraph
+    when (shape-of with opened) does not equal "object" then give Result.Error holding "An Inbox file must contain one message object." end when
+    value channel-name is drop-field with opened, "channel", 64, no
+    value sender-name is drop-field with opened, "author", 64, no
+    value body is drop-field with opened, "body", snapshot-limit, no
+    value reply is drop-field with opened, "replyTo", 64, yes
+    value client is drop-field with opened, "clientMessageId", 64, yes
+    when channel-name.is-error with nothing or sender-name.is-error with nothing or body.is-error with nothing or reply.is-error with nothing or client.is-error with nothing then
+        give Result.Error holding "An Inbox file has invalid message fields."
+    end when
+    value target is matching-channel with store, (channel-name.unwrap with nothing)
+    when target equals "" then give Result.Error holding "The Inbox channel does not exist." end when
+    value title is ui-trim with (clean-bot-text with (sender-name.unwrap with nothing))
+    when title equals "" then give Result.Error holding "The Inbox message needs an author." end when
+    value sender is (from-json with ("{" plus (json-field with "kind", (json-text with "external")) plus ","
+        plus (json-field with "name", (json-text with title)) plus "}")).unwrap with nothing
+    value reply-field is when (reply.unwrap with nothing) equals "" give "" otherwise
+        give ("," plus (json-field with "replyTo", (json-text with (reply.unwrap with nothing)))) end when
+    value request is (from-json with ("{" plus (json-field with "body", (json-text with (body.unwrap with nothing))) plus reply-field plus "}")).unwrap with nothing
+    value client-id is client.unwrap with nothing
+    value occurrence is when client-id equals "" give ("inbox-" plus filename plus "-" plus (modified becomes text))
+        otherwise give client-id end when
+    give post-bot-peer-row with store, target, request, occurrence, sender, "", store.participants
+end paragraph
+
+prune-inbox-rejections receives folder as RootedDirectory returns nothing begin paragraph
+    value opened is nil.std.io::list-verified-rooted-directory with folder.path, folder.identity, "", 4096
+    when opened.is-error with nothing then give nothing end when
+    variable files as array of RootedDirectoryEntry is []
+    repeat for each entry in (opened.unwrap with nothing)
+        when entry.kind equals "file" and (nil.std.text::ends-with with entry.name, ".json") then append entry to files end when
+    end repeat
+    repeat for index from 0 to ((the length of files) minus rejected-limit)
+        value entry is files at index
+        when entry.size is greater than rejected-unlink-limit then continue repeating end when
+        value opened is nil.std.io::read-versioned-rooted-snapshot with folder.path, folder.identity, entry.name, rejected-unlink-limit
+        when opened.is-error with nothing then continue repeating end when
+        value snapshot is opened.unwrap with nothing
+        evaluate nil.std.io::unlink-versioned-owned-rooted-file with folder.path, folder.identity, entry.name, snapshot.sha256, snapshot.revision, rejected-unlink-limit
+    end repeat
+end paragraph
+
+reject-drop receives directory as RootedDirectory, rejected as RootedDirectory, entry as RootedDirectoryEntry returns nothing begin paragraph
+    value identifier is new-uuid with nothing
+    when identifier.is-error with nothing then give nothing end when
+    value now-ms is now in milliseconds
+    value destination is rejected-name plus "/" plus (now-ms becomes text) plus "-" plus (identifier.unwrap with nothing) plus "-" plus entry.name
+    value moved is nil.std.io::rename-verified-rooted-entry with directory.path, directory.identity, entry.name, destination, no
+    when moved.is-ok with nothing then evaluate prune-inbox-rejections with rejected end when
+end paragraph
+
+ingest-drop receives store as Bot-store, directory as RootedDirectory, rejected as RootedDirectory, entry as RootedDirectoryEntry
+    returns boolean begin paragraph
+    when entry.size is less than 1 or entry.size is greater than snapshot-limit then
+        evaluate reject-drop with directory, rejected, entry
+        give no
+    end when
+    value opened is nil.std.io::read-versioned-rooted-snapshot with directory.path, directory.identity, entry.name, snapshot-limit
+    when opened.is-error with nothing then give no end when
+    value snapshot is opened.unwrap with nothing
+    value parsed is from-json with (nil.std.text::from-bytes with snapshot.content)
+    when parsed.is-error with nothing then
+        evaluate reject-drop with directory, rejected, entry
+        give no
+    end when
+    value result is drop-message with store, (parsed.unwrap with nothing), entry.name, snapshot.modified_ms
+    when result.is-error with nothing then
+        !!! Preserve a message for retry if the journal write conflicted or its durability is uncertain.
+        when (result.unwrap-error with nothing) does not equal "Public Bot chat could not be saved. Reload and try again." then
+            evaluate reject-drop with directory, rejected, entry
+        end when
+        give no
+    end when
+    evaluate nil.std.io::unlink-versioned-owned-rooted-file with directory.path, directory.identity, entry.name, snapshot.sha256, snapshot.revision, snapshot-limit
+    value receipt is (from-json with (result.unwrap with nothing)).unwrap with nothing
+    give (number-field with receipt, "sequence") equals store.sequence
+end paragraph
+
+public advance-bot-chat-inbox receives inbox as Bot-chat-inbox, state-root as text, tick as number, active-runs as array of Bot-active-run
+    returns nothing begin paragraph
+    set inbox.next-sweep to tick plus inbox-tick
+    value root is nil.std.io::inspect-rooted-directory with state-root
+    when root.is-error with nothing or (root.unwrap with nothing).path does not equal state-root
+        or not ((nil.std.io::is-private-directory with state-root).unwrap-or with no) then give nothing end when
+    value inbox-root is ensure-inbox-child with (root.unwrap with nothing), inbox-name
+    when inbox-root.is-error with nothing then give nothing end when
+    value directory is inbox-root.unwrap with nothing
+    value opened is ensure-inbox-child with directory, rejected-name
+    when opened.is-error with nothing then give nothing end when
+    value rejected is opened.unwrap with nothing
+    value entries is nil.std.io::list-verified-rooted-directory with directory.path, directory.identity, "", 4096
+    when entries.is-error with nothing then give nothing end when
+    variable pending as array of RootedDirectoryEntry is []
+    repeat for each entry in (entries.unwrap with nothing)
+        when entry.kind equals "file" and ((nil.std.text::full-match with file-pattern, entry.name).unwrap-or with Option.None).is-some with nothing then
+            append entry to pending
+        end when
+        when (the length of pending) is at least process-limit then stop repeating end when
+    end repeat
+    when (the length of pending) equals 0 then give nothing end when
+    variable changed as boolean is no
+    repeat for each entry in pending
+        value loaded is load-bot-store with state-root
+        when loaded.is-error with nothing or not (loaded.unwrap with nothing).enabled then stop repeating end when
+        value store is loaded.unwrap with nothing
+        set store.active-runs to active-runs
+        when ingest-drop with store, directory, rejected, entry then set changed to yes end when
+    end repeat
+    when changed then set inbox.revision to inbox.revision plus 1 end when
+end paragraph

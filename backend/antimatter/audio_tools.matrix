@@ -1,0 +1,175 @@
+book antimatter.audio_tools
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.io
+read RootedDirectory from nil.std.io
+read nil.std.math
+read audio-layout, audio-model-action from antimatter.audio_documents
+read audio-member, audio-document-bytes, audio-session-bytes from antimatter.audio_json
+read audio-text, audio-number, audio-integer, valid-audio-id from antimatter.audio_document_schema
+read member-of, tool-fields-allowed from antimatter.preferences
+
+constant read-definition as text is begin text
+    {"type":"function","function":{"name":"audio_editor_read","description":"Read the selected Audio session's tempo, tracks, clips, owned sources, and revision. Timing and fades are in seconds, gains are linear, and pan is -1 to 1. Follow nextOffset for more clips.","parameters":{"type":"object","properties":{"offset":{"type":"integer","minimum":0,"maximum":1024},"limit":{"type":"integer","minimum":1,"maximum":32}},"additionalProperties":false}}}
+end text
+constant write-definitions as text is begin text
+    {"type":"function","function":{"name":"audio_editor_edit","description":"Apply an atomic batch to the selected Audio session. Read it first. Supply its expectedDocumentId and revision. Operations: set-document {title?,tempo?,timeSignature?,masterGain?}; add-track {track,beforeId?}; update-track {trackId,patch}; remove-track {trackId}; reorder-track {trackId,beforeId} (null for last); add-clip {clip}; update-clip {clipId,patch}; remove-clip {clipId}; split-clip {clipId,at,newClipId}; duplicate-clip {clipId,newClipId,start?,trackId?}; remove-asset {assetId} once unreferenced. Track fields: id,name,color,gain,pan,mute,solo. Clip fields: id,name,trackId,assetId,start,offset,duration,gain,fadeIn,fadeOut. New clips must use existing source IDs. Split at timeline seconds outside active fades. Removing a track removes its clips. Edits are in the shared undo history and do not rewrite WAV bytes.","parameters":{"type":"object","properties":{"expectedDocumentId":{"type":"string"},"revision":{"type":"integer","minimum":0},"edits":{"type":"array","minItems":1,"maxItems":100,"items":{"type":"object","properties":{"op":{"type":"string"}},"required":["op"]}}},"required":["expectedDocumentId","revision","edits"],"additionalProperties":false}}},
+    {"type":"function","function":{"name":"audio_editor_history","description":"Undo or redo one transaction in the selected Audio session. Read first and supply its current expectedDocumentId and revision. The undo history includes edits made by the person.","parameters":{"type":"object","properties":{"expectedDocumentId":{"type":"string"},"revision":{"type":"integer","minimum":0},"direction":{"type":"string","enum":["undo","redo"]}},"required":["expectedDocumentId","revision","direction"],"additionalProperties":false}}}
+end text
+
+public Audio-tool-target begin record
+    field id as text
+    field directory as RootedDirectory
+end record
+
+selected-session receives state-root as text returns text begin paragraph
+    value loaded is audio-layout with state-root, no, ((null-value with nothing).unwrap with nothing)
+    when loaded.is-error with nothing then give "" end when
+    value layout is (from-json with (loaded.unwrap with nothing)).unwrap with nothing
+    give audio-text with layout, "documentId"
+end paragraph
+
+public admit-audio-tools receives state-root as text returns Option of Audio-tool-target begin paragraph
+    value id is selected-session with state-root
+    when not (valid-audio-id with id) then give Option.None end when
+    value inspected is nil.std.io::inspect_rooted_directory with (state-root plus "/audio-documents")
+    when inspected.is-error with nothing then give Option.None end when
+    value directory is inspected.unwrap with nothing
+    value probed is nil.std.io::probe_verified_rooted_path with directory.path, directory.identity, (id plus ".json")
+    when (probed.unwrap-or with "") does not equal "file" then give Option.None end when
+    give Option.Some holding (build Audio-tool-target with id being id, directory being directory)
+end paragraph
+
+public audio-tool-target-selected receives state-root as text, target as Audio-tool-target returns boolean begin paragraph
+    when (selected-session with state-root) does not equal target.id then give no end when
+    value probed is nil.std.io::probe_verified_rooted_path with target.directory.path, target.directory.identity, (target.id plus ".json")
+    give (probed.unwrap-or with "") equals "file"
+end paragraph
+
+public audio-tool-mutates receives name as text returns boolean begin paragraph
+    give name equals "audio_editor_edit" or name equals "audio_editor_history"
+end paragraph
+
+public audio-tool receives name as text returns boolean begin paragraph
+    give name equals "audio_editor_read" or (audio-tool-mutates with name)
+end paragraph
+
+public audio-tool-definitions receives mode as text returns text begin paragraph
+    give when mode equals "read" give read-definition otherwise give (read-definition plus "," plus write-definitions) end when
+end paragraph
+
+page-integer receives inputs as `Value`, key as text, fallback as number returns number begin paragraph
+    when not ((object-has with inputs, key).unwrap with nothing) then give fallback end when
+    value amount is audio-number with (member-of with inputs, key)
+    when not (nil.std.math::is-finite with amount) or amount is less than 0.0 or amount is greater than 1024.0
+        or amount does not equal (nil.std.math::floor with amount) then give minus 1 end when
+    give amount becomes number
+end paragraph
+
+public audio-tool-arguments receives name as text, arguments as text returns Result of `Value`, text begin paragraph
+    value parsed is from-json with arguments
+    when parsed.is-error with nothing then give nil.std.core::Result.Error holding "The Audio call needs a complete JSON argument object." end when
+    value args is parsed.unwrap with nothing
+    value fields as array of text is consider name
+        when "audio_editor_edit" give ["expectedDocumentId", "revision", "edits"]
+        when "audio_editor_history" give ["expectedDocumentId", "revision", "direction"]
+        otherwise give ["offset", "limit"]
+    end consider
+    when not (tool-fields-allowed with args, fields) then give nil.std.core::Result.Error holding "Unexpected Audio tool arguments." end when
+    when name equals "audio_editor_read" then
+        value offset is page-integer with args, "offset", 0
+        value limit is page-integer with args, "limit", 16
+        when offset is less than 0 or limit is less than 1 or limit is greater than 32 then
+            give nil.std.core::Result.Error holding "Clip pagination requires an offset from 0 to 1024 and a limit from 1 to 32."
+        end when
+        give parsed
+    end when
+    when not (valid-audio-id with (audio-text with args, "expectedDocumentId")) then
+        give nil.std.core::Result.Error holding "Read the open session and provide its ID as expectedDocumentId."
+    end when
+    when (audio-integer with args, "revision") is less than 0 then give nil.std.core::Result.Error holding "Read the session and supply its current revision." end when
+    when name equals "audio_editor_history" then
+        value direction is audio-text with args, "direction"
+        when direction does not equal "undo" and direction does not equal "redo" then
+            give nil.std.core::Result.Error holding "Direction must be undo or redo."
+        end when
+    end when
+    give parsed
+end paragraph
+
+project-audio-fields receives entry as `Value`, fields as array of text returns `Value` begin paragraph
+    variable safe is (new-object with nothing).unwrap with nothing
+    repeat for each key in fields
+        set safe to (object-set with safe, key, (audio-member with entry, key)).unwrap with nothing
+    end repeat
+    give safe
+end paragraph
+
+describe-audio-session receives snapshot as `Value`, offset as number, limit as number returns Result of text, text begin paragraph
+    value document is audio-member with snapshot, "document"
+    value rows is (array-items-bounded with (audio-member with document, "clips"), 1024, audio-document-bytes).unwrap with nothing
+    value tracks is (array-items with (audio-member with document, "tracks"), 32).unwrap with nothing
+    value assets is (array-items with (audio-member with document, "assets"), 128).unwrap with nothing
+    value track-fields as array of text is ["id", "name", "color", "gain", "pan", "mute", "solo"]
+    value clip-fields as array of text is ["id", "name", "trackId", "assetId", "start", "offset", "duration", "gain", "fadeIn", "fadeOut"]
+    value asset-fields as array of text is ["id", "name", "sampleRate", "channels", "frames", "duration", "bytes", "format", "bitsPerSample"]
+    variable page is (new-array with nothing).unwrap with nothing
+    variable track-list is (new-array with nothing).unwrap with nothing
+    variable sources is (new-array with nothing).unwrap with nothing
+    variable referenced as array of text is []
+    value total is rows.total-length
+    variable ending is offset plus limit
+    when ending is greater than total then set ending to total end when
+    repeat for index from 0 to tracks.total-length
+        set track-list to (array-append with track-list, (project-audio-fields with ((tracks.get with index).unwrap with nothing), track-fields)).unwrap with nothing
+    end repeat
+    when offset is less than ending then
+        repeat for index from offset to ending
+            value clip is (rows.get with index).unwrap with nothing
+            append (audio-text with clip, "assetId") to referenced
+            set page to (array-append with page, (project-audio-fields with clip, clip-fields)).unwrap with nothing
+        end repeat
+    end when
+    repeat for index from 0 to assets.total-length
+        value asset is (assets.get with index).unwrap with nothing
+        value id is audio-text with asset, "id"
+        repeat for each clip-source in referenced
+            when clip-source equals id then
+                set sources to (array-append with sources, (project-audio-fields with asset, asset-fields)).unwrap with nothing
+                stop repeating
+            end when
+        end repeat
+    end repeat
+    value signature is project-audio-fields with (audio-member with document, "timeSignature"), ["numerator", "denominator"]
+    variable safe is project-audio-fields with document, ["version", "id", "revision", "title", "tempo", "masterGain", "createdAt", "updatedAt"]
+    set safe to (object-set with safe, "timeSignature", signature).unwrap with nothing
+    set safe to (object-set with safe, "tracks", track-list).unwrap with nothing
+    set safe to (object-set with safe, "clips", page).unwrap with nothing
+    set safe to (object-set with safe, "assets", sources).unwrap with nothing
+    variable report is project-audio-fields with snapshot, ["canUndo", "canRedo"]
+    set report to (object-set with report, "document", safe).unwrap with nothing
+    set report to (object-set with report, "totalClipCount", ((integer-value with (total becomes text)).unwrap with nothing)).unwrap with nothing
+    set report to (object-set with report, "offset", ((integer-value with (offset becomes text)).unwrap with nothing)).unwrap with nothing
+    value next-page is when ending is less than total give ((integer-value with (ending becomes text)).unwrap with nothing)
+        otherwise give ((null-value with nothing).unwrap with nothing) end when
+    set report to (object-set with report, "nextOffset", next-page).unwrap with nothing
+    give nil.std.core::Result.Ok holding report.encoded
+end paragraph
+
+public run-audio-tool receives state-root as text, target as Audio-tool-target, name as text, inputs as `Value` returns Result of text, text begin paragraph
+    when not (audio-tool-target-selected with state-root, target) or
+        ((audio-tool-mutates with name) and (audio-text with inputs, "expectedDocumentId") does not equal target.id) then
+        give nil.std.core::Result.Error holding "The selected Audio session changed. Read the selected session in a new turn."
+    end when
+    value operation is consider name
+        when "audio_editor_read" give "read"
+        when "audio_editor_edit" give "model-edit"
+        otherwise give (audio-text with inputs, "direction")
+    end consider
+    value saved is audio-model-action with state-root, target.directory, target.id, operation, (audio-integer with inputs, "revision"),
+        (member-of with inputs, "edits")
+    when saved.is-error with nothing then give saved end when
+    value current-view is (from-json-bounded with (saved.unwrap with nothing), audio-session-bytes).unwrap with nothing
+    give describe-audio-session with current-view, (page-integer with inputs, "offset", 0), (page-integer with inputs, "limit", 16)
+end paragraph

@@ -1,0 +1,626 @@
+book antimatter.node_reports
+
+read everything from nil.std.core
+read RootedDirectory from nil.std.io
+read nil.std.io
+read nil.std.security.keyring
+read nil.std.text
+read add-field from nilweb.http.headers
+read Local-exchange, close-exchange, open-pinned-exchange, poll-exchange from antimatter.local_exchange
+read everything from antimatter.node_controller_store
+read valid-node-bearer, node-scopes-json, has-node-scope from antimatter.node_pair_protocol
+read Node-inventory, node-inventory-limit, safe-capacity-value, read-node-inventory from antimatter.node_inventory
+read node-vitals-limit, read-node-vitals, sample-cluster-vitals from antimatter.node_vitals
+read Vitals-sampler from antimatter.vitals
+read Cluster-local-action, engine-management-scope from antimatter.cluster_engines
+read Node-engine-job, Node-engine-outcome, Node-engine-answer, start-node-engine-job, close-node-engine-job,
+    advance-node-engine-job, engine-outcome, engines-scope-error, engines-trust-error from antimatter.node_engine_exchange
+read json-field, json-text from antimatter.projects
+
+constant maximum-polls as number is 4
+constant keyring-timeout as number is 4000
+constant report-timeout as number is 4000
+constant retry-after as number is 6000
+constant freshness as number is 2500
+constant catalog-check-period as number is 200
+constant keep-timestamp-period as number is 60000
+constant missing-key as text is "Unlock the system keyring or pair this box again to read its capacity."
+constant missing-scope as text is "Pair this box again with inventory access to read its capacity."
+constant report-refused as text is "That box no longer trusts this one. Pair it again from the other side."
+constant unavailable as text is "That box did not answer. Check that it is answering as an inference node."
+constant vitals-refused as text is "Pair again with vitals access on this node."
+constant engines-stale as number is 6500
+constant engines-offline as text is "The system keyring is unavailable for engine management."
+
+Node-report-job begin record
+    field vitals as boolean
+    field lookup as number
+    field deadline as number
+    field bearer as text
+    field exchange as Option of Local-exchange
+    field body as text
+end record
+
+Node-report-row begin record
+    field root as RootedDirectory
+    field peer as Node-peer
+    field job as Option of Node-report-job
+    field inventory as Option of Node-inventory
+    field engine-job as Option of Node-engine-job
+    field engines as text
+    field engines-error as text
+    field engines-due as number
+    field engines-until as number
+    field vitals as text
+    field vitals-error as text
+    field vitals-due as number
+    field error as text
+    field revoked as boolean
+    field due as number
+    field attempted-at as number
+    field last-seen as number
+end record
+
+Due-node-report begin record
+    field row as Node-report-row
+    field vitals as boolean
+    field due as number
+end record
+
+public Node-reports begin record
+    field profile as text
+    field keyring as boolean
+    field rows as array of Node-report-row
+    field next-check as number
+    field engine-answers as array of Node-engine-answer
+end record
+
+public make-node-reports receives profile as text, keyring as boolean returns Node-reports begin paragraph
+    give build Node-reports with profile being profile, keyring being keyring, rows being [], next-check being 0, engine-answers being []
+end paragraph
+
+can-report receives peer as Node-peer returns boolean begin paragraph
+    give has-node-scope with peer.scopes, "inventory"
+end paragraph
+
+can-read-vitals receives peer as Node-peer returns boolean begin paragraph
+    give has-node-scope with peer.scopes, "vitals"
+end paragraph
+
+can-manage-engines receives peer as Node-peer returns boolean begin paragraph
+    give has-node-scope with peer.scopes, "manage-engines"
+end paragraph
+
+can-manage-vulkan receives peer as Node-peer returns boolean begin paragraph
+    give has-node-scope with peer.scopes, "manage-vulkan"
+end paragraph
+
+can-read-engines receives peer as Node-peer returns boolean begin paragraph
+    give (can-manage-engines with peer) or (can-manage-vulkan with peer)
+end paragraph
+
+can-interrupt-engines receives peer as Node-peer returns boolean begin paragraph
+    give has-node-scope with peer.scopes, "interrupt-engines"
+end paragraph
+
+same-node-generation receives left as Node-peer, right as Node-peer returns boolean begin paragraph
+    give left.endpoint.url equals right.endpoint.url and left.node-id equals right.node-id
+        and left.pin equals right.pin and left.key-ref equals right.key-ref and (can-report with left) equals (can-report with right)
+        and (can-read-vitals with left) equals (can-read-vitals with right)
+        and (can-manage-engines with left) equals (can-manage-engines with right)
+        and (can-interrupt-engines with left) equals (can-interrupt-engines with right)
+        and (can-manage-vulkan with left) equals (can-manage-vulkan with right)
+end paragraph
+
+stop-report receives row as Node-report-row returns nothing begin paragraph
+    when row.job.is-none with nothing then give nothing end when
+    value job is row.job.unwrap with nothing
+    when job.lookup does not equal 0 then evaluate nil.std.security::keyring_cancel with job.lookup end when
+    when job.exchange.is-some with nothing then evaluate close-exchange with (job.exchange.unwrap with nothing) end when
+    set job.bearer to ""
+    set job.body to ""
+    set row.job to Option.None
+end paragraph
+
+finish-engine-job receives reports as Node-reports, row as Node-report-row, outcome as Node-engine-outcome returns nothing begin paragraph
+    when row.engine-job.is-none with nothing then give nothing end when
+    value job is row.engine-job.unwrap with nothing
+    when job.action.is-some with nothing then
+        append (build Node-engine-answer with handle being job.handle, keep-alive being job.keep-alive,
+            key being row.peer.endpoint.key, action being (job.action.unwrap with nothing), outcome being outcome) to reports.engine-answers
+    end when
+    evaluate close-node-engine-job with job
+    set row.engine-job to Option.None
+end paragraph
+
+forget-engines receives reports as Node-reports, row as Node-report-row, complaint as text returns nothing begin paragraph
+    evaluate finish-engine-job with reports, row, (engine-outcome with 403, complaint)
+    set row.engines to ""
+    set row.engines-error to complaint
+end paragraph
+
+public close-node-reports receives reports as Node-reports returns nothing begin paragraph
+    repeat for each row in reports.rows
+        evaluate stop-report with row
+        evaluate forget-engines with reports, row, engines-trust-error
+    end repeat
+    set reports.rows to []
+end paragraph
+
+find-current-row receives rows as array of Node-report-row, root as RootedDirectory, peer as Node-peer returns Option of Node-report-row begin paragraph
+    repeat for each row in rows
+        when row.root.identity equals root.identity and row.root.path equals root.path and (same-node-generation with row.peer, peer) then
+            give Option.Some holding row
+        end when
+    end repeat
+    give Option.None
+end paragraph
+
+refresh-catalog receives reports as Node-reports returns Result of boolean, text begin paragraph
+    value rooted is node-profile with reports.profile
+    when rooted.is-error with nothing then
+        evaluate close-node-reports with reports
+        give Result.Error holding (rooted.unwrap-error with nothing)
+    end when
+    value root is rooted.unwrap with nothing
+    value loaded is read-node-catalog with root
+    when loaded.is-error with nothing then
+        evaluate close-node-reports with reports
+        give Result.Error holding (loaded.unwrap-error with nothing)
+    end when
+    variable current as array of Node-report-row is []
+    repeat for each peer in (loaded.unwrap with nothing).peers
+        value revoked is peer.revoked-at is greater than 0
+        value found is find-current-row with reports.rows, root, peer
+        when found.is-some with nothing then
+            value row is found.unwrap with nothing
+            set row.peer to peer
+            when peer.last-seen-at is greater than row.last-seen then set row.last-seen to peer.last-seen-at end when
+            when revoked then
+                evaluate stop-report with row
+                set row.revoked to yes
+                set row.error to report-refused
+                set row.vitals to ""
+                set row.vitals-error to report-refused
+                evaluate forget-engines with reports, row, engines-trust-error
+            end when
+            append row to current
+        otherwise
+            append (build Node-report-row with root being root, peer being peer, job being Option.None, inventory being Option.None,
+                error being (when revoked give report-refused otherwise give "" end when), revoked being revoked,
+                vitals being "", vitals-error being (when revoked give report-refused otherwise give "" end when), vitals-due being 0,
+                engine-job being Option.None, engines being "", engines-error being (when revoked give engines-trust-error otherwise give "" end when),
+                engines-due being 0, engines-until being 0,
+                due being 0, attempted-at being peer.revoked-at, last-seen being peer.last-seen-at) to current
+        end when
+    end repeat
+    repeat for each row in reports.rows
+        when (find-current-row with current, row.root, row.peer).is-none with nothing then
+            evaluate stop-report with row
+            evaluate forget-engines with reports, row, engines-trust-error
+        end when
+    end repeat
+    set reports.rows to current
+    give Result.Ok holding yes
+end paragraph
+
+schedule-engine-reports receives reports as Node-reports, present as number returns nothing begin paragraph
+    variable active as number is 0
+    repeat for each row in reports.rows
+        when row.engine-job.is-some with nothing then set active to active plus 1 end when
+    end repeat
+    repeat for each row in reports.rows
+        when active is at least maximum-polls then stop repeating end when
+        when row.revoked or not (can-read-engines with row.peer) or row.engine-job.is-some with nothing or row.engines-due is greater than present then
+            continue repeating
+        end when
+        set row.engines-due to present plus retry-after
+        when not reports.keyring then set row.engines-error to engines-offline continue repeating end when
+        value started is start-node-engine-job with row.root, row.peer, Option.None, 0, no, present
+        when started.is-error with nothing then set row.engines-error to started.unwrap-error with nothing
+        otherwise
+            set row.engine-job to Option.Some holding (started.unwrap with nothing)
+            set active to active plus 1
+        end when
+    end repeat
+end paragraph
+
+public begin-paired-engine-action receives reports as Node-reports, key as text, action as Cluster-local-action,
+    handle as number, keep-alive as boolean, present as number returns Node-engine-outcome begin paragraph
+    when not reports.keyring then give engine-outcome with 501, engines-offline end when
+    value current is refresh-catalog with reports
+    when current.is-error with nothing then give engine-outcome with 409, (current.unwrap-error with nothing) end when
+    variable active-actions as number is 0
+    variable matched as Option of Node-report-row is Option.None
+    repeat for each row in reports.rows
+        when row.engine-job.is-some with nothing and (row.engine-job.unwrap with nothing).action.is-some with nothing then
+            set active-actions to active-actions plus 1
+        end when
+        when row.peer.endpoint.key equals key then set matched to Option.Some holding row end when
+    end repeat
+    when matched.is-none with nothing then give engine-outcome with 404, "That inference node is no longer paired." end when
+    value row is matched.unwrap with nothing
+    when row.revoked then give engine-outcome with 403, engines-trust-error end when
+    value required is engine-management-scope with action.server-id
+    when not (has-node-scope with row.peer.scopes, required) then give engine-outcome with 403, engines-scope-error end when
+    when action.force and required equals "manage-vulkan" then give engine-outcome with 403, "Paired Vulkan controls require an idle router." end when
+    when action.force and not (can-interrupt-engines with row.peer) then
+        give engine-outcome with 403, "Pair again with permission to interrupt active engine work."
+    end when
+    when active-actions is at least maximum-polls then give engine-outcome with 429, "Wait for the other engine actions to finish." end when
+    when row.engine-job.is-some with nothing then
+        when (row.engine-job.unwrap with nothing).action.is-some with nothing then
+            give engine-outcome with 409, "That box already has an engine action in progress."
+        end when
+        evaluate close-node-engine-job with (row.engine-job.unwrap with nothing)
+        set row.engine-job to Option.None
+    end when
+    set row.engines to ""
+    set row.engines-error to ""
+    set row.engines-due to present
+    value started is start-node-engine-job with row.root, row.peer, (Option.Some holding action), handle, keep-alive, present
+    when started.is-error with nothing then give engine-outcome with 503, (started.unwrap-error with nothing) end when
+    set row.engine-job to Option.Some holding (started.unwrap with nothing)
+    give engine-outcome with 0, ""
+end paragraph
+
+public take-paired-engine-answers receives reports as Node-reports returns array of Node-engine-answer begin paragraph
+    value ready is reports.engine-answers
+    set reports.engine-answers to []
+    give ready
+end paragraph
+
+public paired-nodes-with-status receives reports as Node-reports returns Result of text, text begin paragraph
+    value checked is refresh-catalog with reports
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    variable rows as array of text is []
+    repeat for each row in reports.rows
+        append (node-peer-view with row.peer, row.last-seen, row.error) to rows
+    end repeat
+    give Result.Ok holding ("[" plus (nil.std.text::join with (nil.std.collections::vec-from with rows), ",") plus "]")
+end paragraph
+
+report-failure receives row as Node-report-row, vitals as boolean, complaint as text, revoked as boolean, wall as number, present as number returns nothing begin paragraph
+    evaluate stop-report with row
+    set row.revoked to revoked
+    set row.attempted-at to wall
+    when revoked or not vitals then
+        set row.error to complaint
+        set row.due to present plus retry-after
+    end when
+    when revoked or vitals then
+        set row.vitals-error to complaint
+        set row.vitals-due to present plus retry-after
+        when revoked or complaint equals vitals-refused then set row.vitals to "" end when
+    end when
+    when revoked then
+        set row.engines to ""
+        set row.engines-error to engines-trust-error
+    end when
+end paragraph
+
+begin-report receives reports as Node-reports, wanted as Due-node-report, wall as number, present as number returns nothing begin paragraph
+    value row is wanted.row
+    when wanted.vitals then set row.vitals-due to present plus retry-after
+    otherwise set row.due to present plus retry-after end when
+    when not reports.keyring then
+        evaluate report-failure with row, wanted.vitals, missing-key, no, wall, present
+        give nothing
+    end when
+    value account is node-keyring-account with row.root, row.peer.key-ref
+    value lookup is nil.std.security::keyring_lookup_begin with node-keyring-application, account
+    when lookup.is-error with nothing then
+        evaluate report-failure with row, wanted.vitals, missing-key, no, wall, present
+        give nothing
+    end when
+    set row.job to Option.Some holding (build Node-report-job with vitals being wanted.vitals, lookup being (lookup.unwrap with nothing),
+        deadline being (present plus keyring-timeout), bearer being "", exchange being Option.None, body being "")
+end paragraph
+
+next-due receives rows as array of Node-report-row, cluster as boolean, present as number returns Option of Due-node-report begin paragraph
+    variable candidate as Option of Due-node-report is Option.None
+    repeat for each row in rows
+        when row.job.is-some with nothing or row.revoked then continue repeating end when
+        when row.due is at most present and (can-report with row.peer)
+            and (candidate.is-none with nothing or row.due is less than (candidate.unwrap with nothing).due) then
+            set candidate to Option.Some holding (build Due-node-report with row being row, vitals being no, due being row.due)
+        end when
+        when cluster and row.vitals-due is at most present and (can-read-vitals with row.peer)
+            and (candidate.is-none with nothing or row.vitals-due is less than (candidate.unwrap with nothing).due) then
+            set candidate to Option.Some holding (build Due-node-report with row being row, vitals being yes, due being row.vitals-due)
+        end when
+    end repeat
+    give candidate
+end paragraph
+
+schedule-on-read receives reports as Node-reports, cluster as boolean, wall as number, present as number returns nothing begin paragraph
+    variable active as number is 0
+    repeat for each row in reports.rows
+        when row.job.is-some with nothing then set active to active plus 1 end when
+    end repeat
+    repeat while active is less than maximum-polls
+        value next is next-due with reports.rows, cluster, present
+        when next.is-none with nothing then stop repeating end when
+        evaluate begin-report with reports, (next.unwrap with nothing), wall, present
+        set active to active plus 1
+    end repeat
+end paragraph
+
+still-paired receives row as Node-report-row returns boolean begin paragraph
+    value current is read-node-catalog with row.root
+    when current.is-error with nothing then give no end when
+    repeat for each peer in (current.unwrap with nothing).peers
+        when (same-node-generation with row.peer, peer) and peer.revoked-at equals 0 then give yes end when
+    end repeat
+    give no
+end paragraph
+
+keep-report-state receives row as Node-report-row, wall as number, revoked as boolean returns nothing begin paragraph
+    when row.peer.revoked-at is greater than 0 then give nothing end when
+    when not revoked and row.peer.last-seen-at is greater than 0 and wall minus row.peer.last-seen-at is less than keep-timestamp-period then
+        give nothing
+    end when
+    value locked is lock-node-catalog with row.root
+    when locked.is-error with nothing then give nothing end when
+    value loaded is read-node-catalog with row.root
+    when loaded.is-ok with nothing then
+        value catalog is loaded.unwrap with nothing
+        repeat for each peer in catalog.peers
+            when (same-node-generation with row.peer, peer) and peer.revoked-at equals 0 then
+                when revoked then set peer.revoked-at to wall
+                otherwise when wall is greater than peer.last-seen-at then set peer.last-seen-at to wall end when
+                when save-node-catalog with catalog then set row.peer to peer end when
+                stop repeating
+            end when
+        end repeat
+    end when
+    evaluate nil.std.io::release_file_lock with (locked.unwrap with nothing)
+end paragraph
+
+advance-lookup receives row as Node-report-row, job as Node-report-job, wall as number, present as number returns nothing begin paragraph
+    value checked is nil.std.security::keyring_poll with job.lookup
+    when checked.is-error with nothing then
+        evaluate report-failure with row, job.vitals, missing-key, no, wall, present
+        give nothing
+    end when
+    value reply is checked.unwrap with nothing
+    when reply.status equals "pending" then
+        when present is at least job.deadline then evaluate report-failure with row, job.vitals, missing-key, no, wall, present end when
+        give nothing
+    end when
+    set job.lookup to 0
+    when reply.status does not equal "ready" or not (valid-node-bearer with reply.secret) then
+        evaluate report-failure with row, job.vitals, missing-key, no, wall, present
+        give nothing
+    end when
+    when not (still-paired with row) then evaluate stop-report with row give nothing end when
+    value target is row.peer.endpoint
+    value headers is add-field with (add-field with [], "Accept", "application/json"), "Authorization", ("Bearer " plus reply.secret)
+    value route is when job.vitals give "/v1/vitals" otherwise give "/v1/report" end when
+    value limit is when job.vitals give node-vitals-limit otherwise give node-inventory-limit end when
+    value opened is open-pinned-exchange with target.host, target.port, "GET", route, headers, "", row.peer.pin, report-timeout, limit
+    when opened.is-error with nothing then
+        evaluate report-failure with row, job.vitals, unavailable, no, wall, present
+        give nothing
+    end when
+    set job.bearer to reply.secret
+    set job.exchange to Option.Some holding (opened.unwrap with nothing)
+end paragraph
+
+advance-exchange receives row as Node-report-row, job as Node-report-job, wall as number, present as number returns nothing begin paragraph
+    value observed is poll-exchange with (job.exchange.unwrap with nothing)
+    when observed.is-error with nothing then
+        value detail is observed.unwrap-error with nothing
+        value problem is when nil.std.text::contains with detail, "certificate does not match"
+            give "That box presented a different certificate. Pair it again only if you know why it changed."
+            otherwise give unavailable end when
+        evaluate report-failure with row, job.vitals, problem, no, wall, present
+        give nothing
+    end when
+    value packet is observed.unwrap with nothing
+    when packet.head-ready and packet.status does not equal 200 then
+        value revoked is packet.status equals 401 or (not job.vitals and packet.status equals 403)
+        value problem is when revoked give report-refused
+            otherwise when job.vitals and packet.status equals 403 give vitals-refused
+            otherwise when job.vitals give "That box refused the vitals report."
+            otherwise give "That box refused the capacity report." end when
+        evaluate report-failure with row, job.vitals, problem, revoked, wall, present
+        when revoked then evaluate keep-report-state with row, wall, yes end when
+        give nothing
+    end when
+    set job.body to job.body plus packet.body
+    when not packet.complete then give nothing end when
+    when not (still-paired with row) then evaluate stop-report with row give nothing end when
+    when job.vitals then
+        value parsed is read-node-vitals with job.body, job.bearer
+        when parsed.is-error with nothing then
+            evaluate report-failure with row, yes, (parsed.unwrap-error with nothing), no, wall, present
+            give nothing
+        end when
+        set row.vitals to parsed.unwrap with nothing
+        set row.vitals-error to ""
+        set row.vitals-due to present plus freshness
+    otherwise
+        value parsed is read-node-inventory with job.body, row.peer.node-id, row.peer.name, job.bearer
+        when parsed.is-error with nothing then
+            evaluate report-failure with row, no, (parsed.unwrap-error with nothing), no, wall, present
+            give nothing
+        end when
+        set row.inventory to Option.Some holding (parsed.unwrap with nothing)
+        set row.error to ""
+        set row.due to present plus freshness
+    end when
+    evaluate stop-report with row
+    set row.attempted-at to wall
+    set row.last-seen to wall
+    evaluate keep-report-state with row, wall, no
+end paragraph
+
+advance-engine-report receives reports as Node-reports, row as Node-report-row, wall as number, present as number returns nothing begin paragraph
+    when row.engine-job.is-none with nothing then give nothing end when
+    when row.revoked then evaluate forget-engines with reports, row, engines-trust-error give nothing end when
+    value job is row.engine-job.unwrap with nothing
+    when job.exchange.is-none with nothing and not (still-paired with row) then
+        evaluate forget-engines with reports, row, engines-trust-error
+        give nothing
+    end when
+    value completion is advance-node-engine-job with job, row.peer, present
+    when completion.is-none with nothing then give nothing end when
+    when not (still-paired with row) then evaluate forget-engines with reports, row, engines-trust-error give nothing end when
+    value outcome is completion.unwrap with nothing
+    when outcome.status equals 200 then
+        set row.engines to outcome.body
+        set row.engines-error to ""
+        set row.engines-until to present plus engines-stale
+        set row.engines-due to present plus freshness
+        set row.last-seen to wall
+        evaluate keep-report-state with row, wall, no
+    otherwise
+        set row.engines to ""
+        set row.engines-error to outcome.body
+        set row.engines-due to present plus retry-after
+        when outcome.status equals 401 then
+            evaluate report-failure with row, no, report-refused, yes, wall, present
+            evaluate keep-report-state with row, wall, yes
+        end when
+    end when
+    set row.attempted-at to wall
+    evaluate finish-engine-job with reports, row, outcome
+end paragraph
+
+public advance-node-reports receives reports as Node-reports, wall as number, present as number returns nothing begin paragraph
+    variable active as boolean is no
+    repeat for each row in reports.rows
+        when row.job.is-some with nothing or row.engine-job.is-some with nothing or (row.revoked and row.peer.revoked-at equals 0) then
+            set active to yes
+            stop repeating
+        end when
+    end repeat
+    when not active then give nothing end when
+    when present is at least reports.next-check then
+        set reports.next-check to present plus catalog-check-period
+        when (refresh-catalog with reports).is-error with nothing then give nothing end when
+        repeat for each row in reports.rows
+            when row.revoked and row.peer.revoked-at equals 0 then evaluate keep-report-state with row, row.attempted-at, yes end when
+        end repeat
+    end when
+    repeat for each row in reports.rows
+        evaluate advance-engine-report with reports, row, wall, present
+        when row.job.is-none with nothing then continue repeating end when
+        value job is row.job.unwrap with nothing
+        when job.exchange.is-some with nothing then evaluate advance-exchange with row, job, wall, present
+        otherwise evaluate advance-lookup with row, job, wall, present end when
+    end repeat
+end paragraph
+
+constant local-roster as text is begin text
+    {"key":"local","name":"This computer","host":"127.0.0.1","port":0,"reachable":true,"probedAt":null,"startable":false,
+     "recipes":[],"models":[],"local":true,"memoryFree":null,"memoryTotal":null,"capacityFrom":null,"paired":false,"checkpoints":[],"agentError":null}
+end text
+
+local-cluster-row receives sampler as Vitals-sampler, engines as text, wall as number returns text begin paragraph
+    value data is sample-cluster-vitals with sampler
+    value errors is when data.is-error with nothing
+        give ("{" plus (json-field with "vitals", (json-text with "Vitals could not be read.")) plus "}") otherwise give "{}" end when
+    value fields is begin text
+        {"key":"local","name":"This computer","local":true,"report":null,
+    end text
+    value scopes is when engines equals "null" give ["inventory", "vitals"] otherwise give ["inventory", "vitals", "manage-engines"] end when
+    give fields plus (json-field with "scopes", (node-scopes-json with scopes)) plus ","
+        plus (json-field with "engines", engines) plus "," plus (json-field with "vitals", (data.unwrap-or with "null")) plus ","
+        plus (json-field with "errors", errors) plus "," plus (json-field with "updatedAt", (wall becomes text)) plus "}"
+end paragraph
+
+visible-problem receives row as Node-report-row returns text begin paragraph
+    give when not (can-report with row.peer) give missing-scope otherwise give row.error end when
+end paragraph
+
+node-roster-row receives row as Node-report-row returns text begin paragraph
+    value peer is row.peer
+    value ready is row.inventory.is-some with nothing
+    value name is when ready give (row.inventory.unwrap with nothing).name otherwise give peer.name end when
+    value free is when ready give (row.inventory.unwrap with nothing).memory-free otherwise give minus 1 end when
+    value total is when ready give (row.inventory.unwrap with nothing).memory-total otherwise give minus 1 end when
+    value checkpoints is when ready give (row.inventory.unwrap with nothing).checkpoints otherwise give "[]" end when
+    value probed is when row.attempted-at is greater than 0 give (row.attempted-at becomes text) otherwise give "null" end when
+    value error is visible-problem with row
+    value reachable is ready and error equals ""
+    value source is when free is at least 0 or total is at least 0 give (json-text with "agent") otherwise give "null" end when
+    give "{" plus (json-field with "key", (json-text with peer.endpoint.key)) plus ","
+        plus (json-field with "name", (json-text with name)) plus ","
+        plus (json-field with "host", (json-text with peer.endpoint.host)) plus ","
+        plus (json-field with "port", (peer.endpoint.port becomes text)) plus ","
+        plus (json-field with "reachable", (when reachable give "true" otherwise give "false" end when)) plus ","
+        plus (json-field with "probedAt", probed) plus ","
+        plus (json-field with "memoryFree", (safe-capacity-value with free)) plus ","
+        plus (json-field with "memoryTotal", (safe-capacity-value with total)) plus ","
+        plus (json-field with "capacityFrom", source) plus ","
+        plus (json-field with "checkpoints", checkpoints) plus ","
+        plus (json-field with "agentError", (when error equals "" give "null" otherwise give (json-text with error) end when)) plus ","
+        plus begin text
+            "local":false,"paired":true,"startable":false,"recipes":[],"models":[]
+        end text
+        plus "}"
+end paragraph
+
+node-cluster-row receives row as Node-report-row, present as number returns text begin paragraph
+    value peer is row.peer
+    value ready is row.inventory.is-some with nothing
+    value name is when ready give (row.inventory.unwrap with nothing).name otherwise give peer.name end when
+    value report is when ready give (row.inventory.unwrap with nothing).report otherwise give "null" end when
+    value capacity-error is when can-report with peer give row.error otherwise give "" end when
+    value vitals-error is when can-read-vitals with peer give row.vitals-error otherwise give "" end when
+    variable diagnostics as array of text is []
+    when capacity-error does not equal "" then append (json-field with "inventory", (json-text with capacity-error)) to diagnostics end when
+    when vitals-error does not equal "" then append (json-field with "vitals", (json-text with vitals-error)) to diagnostics end when
+    value engine-granted is can-read-engines with peer
+    when engine-granted and row.engines-error does not equal "" then
+        append (json-field with "engines", (json-text with row.engines-error)) to diagnostics
+    end when
+    value engines is when engine-granted and not row.revoked and present is less than row.engines-until and row.engines does not equal ""
+        give row.engines otherwise give "null" end when
+    value errors is "{" plus (nil.std.text::join with (nil.std.collections::vec-from with diagnostics), ",") plus "}"
+    value vitals is when row.vitals equals "" give "null" otherwise give row.vitals end when
+    give "{" plus (json-field with "key", (json-text with peer.endpoint.key)) plus ","
+        plus (json-field with "name", (json-text with name)) plus ","
+        plus (json-field with "scopes", (node-scopes-json with peer.scopes)) plus ","
+        plus (json-field with "peer", (node-peer-view with peer, row.last-seen, row.error)) plus ","
+        plus (json-field with "report", report) plus ","
+        plus (json-field with "vitals", vitals) plus ","
+        plus (json-field with "engines", engines) plus ","
+        plus (json-field with "errors", errors) plus ","
+        plus (json-field with "updatedAt", (row.attempted-at becomes text)) plus ","
+        plus (json-field with "local", "false")
+        plus "}"
+end paragraph
+
+read-cluster-state receives reports as Node-reports, local as Option of Vitals-sampler, engines as text, actions as text,
+    wall as number, present as number returns Result of text, text begin paragraph
+    value checked is refresh-catalog with reports
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    value cluster is local.is-some with nothing
+    evaluate schedule-on-read with reports, cluster, wall, present
+    when cluster then evaluate schedule-engine-reports with reports, present end when
+    variable rows as array of text is [when cluster give (local-cluster-row with (local.unwrap with nothing), engines, wall) otherwise give local-roster end when]
+    repeat for each row in reports.rows
+        append (when cluster give (node-cluster-row with row, present) otherwise give (node-roster-row with row) end when) to rows
+    end repeat
+    value list is "[" plus (nil.std.text::join with (nil.std.collections::vec-from with rows), ",") plus "]"
+    when not cluster then give Result.Ok holding list end when
+    value local-controls is when engines equals "null" give "false" otherwise give "true" end when
+    value paired-controls is when reports.keyring give "true" otherwise give "false" end when
+    give Result.Ok holding ("{" plus (json-field with "nodes", list) plus "," plus (json-field with "observedAt", (wall becomes text))
+        plus "," plus (json-field with "actions", actions) plus "," plus (json-field with "localEngineControlsAvailable", local-controls)
+        plus "," plus (json-field with "engineControlsAvailable", paired-controls)
+        plus "," plus (json-field with "inventoryOnly", "false") plus "," plus (json-field with "vitalsAvailable", "true")
+        plus "}")
+end paragraph
+
+public read-node-reports receives reports as Node-reports, local as Option of Vitals-sampler, wall as number, present as number returns Result of text, text begin paragraph
+    give read-cluster-state with reports, local, "null", "[]", wall, present
+end paragraph
+
+public read-cluster-engine-reports receives reports as Node-reports, local as Vitals-sampler, engines as text, actions as text,
+    wall as number, present as number returns Result of text, text begin paragraph
+    give read-cluster-state with reports, (Option.Some holding local), engines, actions, wall, present
+end paragraph

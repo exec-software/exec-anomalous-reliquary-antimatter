@@ -1,0 +1,105 @@
+book antimatter.orchestrator_hooks
+
+read everything from nil.std.core
+read nil.std.io
+read nil.std.process
+read nil.std.text
+read Confirmed-root from antimatter.workspace
+
+public constant workflow-hook-script-limit as number is 65536
+public constant workflow-hook-timeout-limit as number is 3600000
+constant capture-bytes as number is 64000
+constant workspace-changed as text is "The workflow hook workspace changed or is unavailable."
+
+public Workflow-hook begin record
+    field stage as text
+    field root as text
+    field identity as text
+    field handle as number
+    field stop-reason as text
+end record
+
+public Workflow-hook-result begin record
+    field stage as text
+    field status as text
+    field exit-code as number
+    field signal as number
+end record
+
+public Workflow-hook-start begin record
+    field job as Option of Workflow-hook
+end record
+
+current-workspace receives root as text, identity as text returns boolean begin paragraph
+    when root equals "/" then give no end when
+    value inspected is nil.std.io::inspect_rooted_directory with root
+    when inspected.is-error with nothing then give no end when
+    value current is inspected.unwrap with nothing
+    give current.path equals root and current.identity equals identity
+end paragraph
+
+!!! Only the scheduler that holds the verified WORKFLOW.md revision supplies
+!!! the script. The child is an ordinary local process in the issue workspace.
+public start-workflow-hook receives workspace as Confirmed-root, stage as text, script as text, timeout-ms as number
+    returns Result of Workflow-hook-start, text begin paragraph
+    when stage does not equal "after_create" and stage does not equal "before_run" and
+        stage does not equal "after_run" and stage does not equal "before_remove" then
+        give Result.Error holding "Unknown workflow hook stage."
+    end when
+    when (the length of script) is greater than workflow-hook-script-limit then
+        give Result.Error holding "A WORKFLOW.md hook can contain at most 64 KiB."
+    end when
+    when (nil.std.text::trim with script) equals "" then give Result.Ok holding (build Workflow-hook-start with job being Option.None) end when
+    when timeout-ms is less than 1 or timeout-ms is greater than workflow-hook-timeout-limit then
+        give Result.Error holding "Choose a workflow hook timeout from 1 to 3600000 milliseconds."
+    end when
+    value root is workspace.root
+    value identity is workspace.identity
+    when not (current-workspace with root, identity) then give Result.Error holding workspace-changed end when
+    value environment as array of text is ["PATH=/usr/bin:/bin", "HOME=" plus root, "LANG=C.UTF-8"]
+    value written is nil.std.process::start_duplex_environment_verified with root, identity, "/bin/bash",
+        ["--noprofile", "--norc", "-c", script], environment, timeout-ms, capture-bytes
+    when written.is-error with nothing then give Result.Error holding "Could not start the workflow hook." end when
+    value handle is written.unwrap with nothing
+    value closed is nil.std.process::close_input with handle
+    variable reason is ""
+    when closed.is-error with nothing then
+        set reason to "failed"
+        evaluate nil.std.process::cancel with handle
+    end when
+    value job is build Workflow-hook with stage being stage, root being root, identity being identity, handle being handle, stop-reason being reason
+    give Result.Ok holding (build Workflow-hook-start with job being (Option.Some holding job))
+end paragraph
+
+public cancel-workflow-hook receives job as Workflow-hook returns nothing begin paragraph
+    when job.handle is at most 0 or job.stop-reason does not equal "" then give nothing end when
+    value cancelled is nil.std.process::cancel with job.handle
+    when (cancelled.unwrap-or with 0) equals 1 then set job.stop-reason to "cancelled" end when
+end paragraph
+
+!!! Poll consumes each terminal result once and discards the child's output.
+public poll-workflow-hook receives job as Workflow-hook returns Option of Workflow-hook-result begin paragraph
+    when job.handle is at most 0 then give Option.None end when
+    when job.stop-reason does not equal "workspace-changed" and not (current-workspace with job.root, job.identity) then
+        set job.stop-reason to "workspace-changed"
+        evaluate nil.std.process::cancel with job.handle
+    end when
+    value pending is nil.std.process::poll with job.handle
+    when pending.is-error with nothing then
+        set job.handle to 0
+        value status is when job.stop-reason equals "" give "failed" otherwise give job.stop-reason end when
+        give Option.Some holding (build Workflow-hook-result with stage being job.stage, status being status, exit-code being -1, signal being 0)
+    end when
+    value completed is pending.unwrap with nothing
+    when completed.is-none with nothing then give Option.None end when
+    value result is completed.unwrap with nothing
+    set job.handle to 0
+    value status is when job.stop-reason does not equal "" give job.stop-reason
+        otherwise when result.cancelled give "cancelled"
+        otherwise when result.timed_out give "timeout"
+        otherwise when result.output_limited give "output-limit"
+        otherwise when result.exit_code equals 0 and result.signal equals 0 give "complete"
+        otherwise give "failed" end when
+    give Option.Some holding (build Workflow-hook-result with stage being job.stage, status being status,
+        exit-code being (result.exit_code becomes number), signal being (result.signal becomes number))
+end paragraph

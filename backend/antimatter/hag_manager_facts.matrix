@@ -1,0 +1,119 @@
+book antimatter.hag_manager_facts
+
+read everything from nil.std.core
+read nil.std.net.dbus
+read Hag-manager-call, advance-hag-manager-call, continue-hag-manager-call from antimatter.hag_manager_call
+read hag-unit-object-path from antimatter.hag_unit_query
+read hag-job-id from antimatter.hag_unit_start
+read HagUnitProperty, decode-hag-unit-property, encode-hag-get-property from antimatter.hag_worker_properties
+
+constant manager-path as text is "/org/freedesktop/systemd1"
+constant manager-interface as text is "org.freedesktop.systemd1.Manager"
+constant unobserved as text is "The verified HAG user manager did not return consistent unit facts."
+constant empty-invocation as text is "00000000000000000000000000000000"
+constant names as array of text is ["Id", "Description", "LoadState", "Transient", "ActiveState", "Job", "InvocationID",
+    "MainPID", "ControlPID", "ControlGroup", "ExecStartEx", "InvocationID"]
+constant signatures as array of text is ["s", "s", "s", "b", "s", "(uo)", "ay", "u", "u", "s", "a(sasasttttuii)", "ay"]
+
+public Hag-manager-facts begin record
+    field active as text
+    field invocation as text
+    field group as text
+    field job as number
+    field pid as number
+    field control-pid as number
+end record
+
+public Hag-facts-survey begin record
+    field observation as Option of Hag-manager-facts
+end record
+
+public Hag-facts-query begin record
+    field call as Hag-manager-call
+    field unit as text
+    field path as text
+    field command as array of text
+    field index as number
+    field deadline as number
+    field collected as array of HagUnitProperty
+    field outcome as Option of Result of Hag-facts-survey, text
+end record
+
+public begin-hag-manager-facts receives call as Hag-manager-call, unit as text, command as array of text, present as number
+    returns Result of Hag-facts-query, text begin paragraph
+    value method is dbus-string-method-call with manager-path, manager-interface, "GetUnit", (call.serial plus 1), unit
+    when method.is-error with nothing or not (continue-hag-manager-call with call, (method.unwrap with nothing), present, 3000) then
+        give Result.Error holding unobserved
+    end when
+    give Result.Ok holding (build Hag-facts-query with call being call, unit being unit,
+        path being (hag-unit-object-path with unit), command being command, index being -1,
+        deadline being (present plus 3000), collected being [], outcome being Option.None)
+end paragraph
+
+queue-property receives query as Hag-facts-query, present as number returns boolean begin paragraph
+    value name is names at query.index
+    value owner is when query.index is at least 7 and query.index is at most 10 give "Service" otherwise give "Unit" end when
+    value method is encode-hag-get-property with query.path, owner, name, (query.call.serial plus 1)
+    give method.is-ok with nothing and (continue-hag-manager-call with query.call, (method.unwrap with nothing), present, 3000)
+end paragraph
+
+finish-hag-facts receives query as Hag-facts-query returns Result of Hag-facts-survey, text begin paragraph
+    value data is query.collected
+    value initial is (data at 6).value
+    value invocation is when initial equals empty-invocation give "" otherwise give initial end when
+    value job is data at 5
+    value pid is (data at 7).number
+    value control is (data at 8).number
+    value active is (data at 4).value
+    when (data at 0).value does not equal query.unit or (data at 1).value does not equal ("Antimatter HAG " plus query.unit)
+        or (data at 2).value does not equal "loaded" or (data at 3).number does not equal 1 or (data at 11).value does not equal initial
+        or pid equals 1 or control equals 1 or pid is greater than 2147483647 or control is greater than 2147483647
+        or (job.number equals 0 and job.value does not equal "/")
+        or (job.number is greater than 0 and (hag-job-id with job.value) does not equal job.number)
+        or (active does not equal "active" and active does not equal "activating" and active does not equal "inactive"
+            and active does not equal "failed" and active does not equal "deactivating") then
+        give Result.Error holding unobserved
+    end when
+    value facts is build Hag-manager-facts with active being active, invocation being invocation,
+        group being (data at 9).value, job being job.number, pid being pid, control-pid being control
+    give Result.Ok holding (build Hag-facts-survey with observation being (Option.Some holding facts))
+end paragraph
+
+public advance-hag-manager-facts receives query as Hag-facts-query, present as number returns nothing begin paragraph
+    when query.outcome.is-some with nothing then give nothing end when
+    when present is at least query.deadline then set query.outcome to Option.Some holding (Result.Error holding unobserved) give nothing end when
+    evaluate advance-hag-manager-call with query.call, present
+    when query.call.outcome.is-none with nothing then give nothing end when
+    value wire is query.call.outcome.unwrap with nothing
+    when wire.is-error with nothing then
+        set query.outcome to Option.Some holding (Result.Error holding (wire.unwrap-error with nothing))
+        give nothing
+    end when
+    value reply is wire.unwrap with nothing
+    when query.index equals -1 then
+        value decoded is dbus-path-from-reply with reply
+        when decoded.is-error with nothing then set query.outcome to Option.Some holding (Result.Error holding unobserved) give nothing end when
+        value path is decoded.unwrap with nothing
+        when path.error-name equals "org.freedesktop.systemd1.NoSuchUnit" then
+            set query.outcome to Option.Some holding (Result.Ok holding (build Hag-facts-survey with observation being Option.None))
+            give nothing
+        end when
+        when path.error-name does not equal "" or path.path does not equal query.path then
+            set query.outcome to Option.Some holding (Result.Error holding unobserved)
+            give nothing
+        end when
+    otherwise
+        value readout is decode-hag-unit-property with reply, (signatures at query.index), query.command
+        when readout.is-error with nothing then
+            set query.outcome to Option.Some holding (Result.Error holding (readout.unwrap-error with nothing))
+            give nothing
+        end when
+        append (readout.unwrap with nothing) to query.collected
+    end when
+    set query.index to query.index plus 1
+    when query.index equals (the length of names) then
+        set query.outcome to Option.Some holding (finish-hag-facts with query)
+    otherwise when not (queue-property with query, present) then
+        set query.outcome to Option.Some holding (Result.Error holding unobserved)
+    end when
+end paragraph

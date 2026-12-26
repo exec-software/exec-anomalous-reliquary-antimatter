@@ -1,0 +1,98 @@
+book antimatter.agent_run_reports
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read nil.std.io
+read RootedDirectory from nil.std.io
+read nil.std.text
+read task-field from antimatter.agent_task_store
+read member-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+
+constant reports-folder as text is "agent-run-reports"
+constant report-limit as number is 49152
+constant run-pattern is (nil.std.text::compile-pattern with "[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}--agent-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}").unwrap with nothing
+
+report-path receives task-id as text, id as text returns text begin paragraph
+    when not (nil.std.text::starts-with with id, (task-id plus "--"))
+        or not (((nil.std.text::full-match with run-pattern, id).unwrap-or with Option.None).is-some with nothing) then give "" end when
+    give reports-folder plus "/" plus id plus ".md"
+end paragraph
+
+public render-agent-report receives task as `Value`, answer as text, delivered as text returns text begin paragraph
+    value start is (as-i64 with (member-of with task, "startedAt")).unwrap-or with 0
+    value stamp is (nil.std.datetime::format-utc-iso8601 with start).unwrap-or with ""
+    value guidance is when delivered equals "" give ""
+        otherwise give ("## Guidance" plus newline plus newline plus delivered plus newline plus newline) end when
+    give "# Agent run" plus newline plus newline plus (task-field with task, "agentName") plus " · " plus stamp plus newline plus newline
+        plus "## Request" plus newline plus newline plus (task-field with task, "prompt") plus newline plus newline
+        plus guidance plus "## Reply" plus newline plus newline plus answer plus newline
+end paragraph
+
+public archive-agent-report receives root as RootedDirectory, task as `Value`, turn-id as text, answer as text returns text begin paragraph
+    when answer equals "" or (task-field with task, "state") does not equal "running" then give "" end when
+    value task-id is task-field with task, "id"
+    value id is task-id plus "--" plus turn-id
+    value relative is report-path with task-id, id
+    when relative equals "" then give "" end when
+    value existing is nil.std.io::probe_verified_rooted_path with root.path, root.identity, reports-folder
+    when existing.is-error with nothing then give "" end when
+    when (existing.unwrap with nothing) equals "missing" then
+        value created is nil.std.io::create-verified-rooted-private-directory with root.path, root.identity, reports-folder
+        when created.is-error with nothing then give "" end when
+    end when
+    when not ((nil.std.io::is-private-directory with (root.path plus "/" plus reports-folder)).unwrap-or with no) then give "" end when
+    value body is render-agent-report with task, answer, ""
+    value bytes is nil.std.text::to-bytes with body
+    when (the length of bytes) is greater than report-limit then give "" end when
+    value saved is nil.std.io::create_verified_rooted_file with root.path, root.identity, relative, bytes, no
+    give when saved.is-ok with nothing give id otherwise give "" end when
+end paragraph
+
+forget-agent-report receives root as RootedDirectory, task-id as text, id as text returns nothing begin paragraph
+    value relative is report-path with task-id, id
+    when relative equals "" then give nothing end when
+    value opened is nil.std.io::open-rooted-file-removal with root.path, root.identity, relative, report-limit
+    when opened.is-ok with nothing then
+        value handle is opened.unwrap with nothing
+        when (nil.std.io::unlink-rooted-file with handle).is-error with nothing then
+            evaluate nil.std.io::close-rooted-file-stage with handle, no
+        end when
+    end when
+end paragraph
+
+public trim-agent-reports receives root as RootedDirectory, task as `Value`, kept as number returns nothing begin paragraph
+    value history is array-items with (member-of with task, "runs"), 50
+    when history.is-error with nothing then give nothing end when
+    value rows is history.unwrap with nothing
+    when (rows.length with nothing) is at most kept then give nothing end when
+    value task-id is task-field with task, "id"
+    repeat for index from kept to (rows.length with nothing)
+        evaluate forget-agent-report with root, task-id, (task-field with ((rows.get with index).unwrap with nothing), "carbonId")
+    end repeat
+end paragraph
+
+public read-agent-report receives root as RootedDirectory, rows as array of `Value`, id as text returns Result of text, text begin paragraph
+    repeat for each task in rows
+        value path is report-path with (task-field with task, "id"), id
+        when path equals "" then continue repeating end when
+        value history is array-items with (member-of with task, "runs"), 50
+        when history.is-error with nothing then stop repeating end when
+        value runs is history.unwrap with nothing
+        repeat for index from 0 to (runs.length with nothing)
+            value row is (runs.get with index).unwrap with nothing
+            when (task-field with row, "carbonId") does not equal id then continue repeating end when
+            value saved is nil.std.io::read_verified_rooted_snapshot_with_permissions with root.path, root.identity, path, report-limit
+            when saved.is-error with nothing then give Result.Ok holding "null" end when
+            value snapshot is saved.unwrap with nothing
+            when snapshot.permissions does not equal 384 or not (nil.std.text::is_valid_utf8 with snapshot.content, no) then
+                give Result.Ok holding "null"
+            end when
+            value markdown is nil.std.text::from-bytes with snapshot.content
+            give Result.Ok holding ("{" plus (json-field with "carbonId", (json-text with id))
+                plus "," plus (json-field with "path", "null") plus "," plus (json-field with "markdown", (json-text with markdown)) plus "}")
+        end repeat
+    end repeat
+    give Result.Ok holding "null"
+end paragraph

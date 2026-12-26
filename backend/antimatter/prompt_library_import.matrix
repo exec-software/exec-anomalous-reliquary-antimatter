@@ -1,0 +1,177 @@
+book antimatter.prompt_library_import
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read nil.std.io
+read nil.std.text
+read Editor-session, start-native-open-pick, poll-native-open-pick from antimatter.editor_bridge
+read Local-chat from antimatter.local_chat
+read member-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read new-uuid from antimatter.identifiers
+read Confirmed-root from antimatter.workspace
+read Imported-prompt, Prompt-import-candidates, maximum-v55-prompt-library-bytes, parse-v55-prompt-library, read-prompt-import-library,
+    append-v55-prompts, prompt-id-in from antimatter.prompt_library
+
+constant native-purpose as text is "prompt-library-import"
+constant chooser-lifetime as number is 300000
+constant preview-lifetime as number is 900000
+constant invalid-receipt as text is "This prompt import has expired or belongs to another window."
+constant filters as text is begin text
+    [{"name":"Antimatter prompt library JSON","extensions":["json"]}]
+end text
+
+Pending-library-import begin record
+    field owner as text
+    field receipt as text
+    field expires as number
+    field candidates as Option of Prompt-import-candidates
+end record
+
+public Prompt-library-import begin record
+    field pending as Option of Pending-library-import
+end record
+
+public make-prompt-library-import returns Prompt-library-import begin paragraph
+    give build Prompt-library-import with pending being Option.None
+end paragraph
+
+public reap-prompt-library-import receives actor as Prompt-library-import returns nothing begin paragraph
+    when actor.pending.is-some with nothing and (actor.pending.unwrap with nothing).expires is at most (nil.std.datetime::monotonic-milliseconds with nothing) then
+        set actor.pending to Option.None
+    end when
+end paragraph
+
+current-import receives actor as Prompt-library-import, owner as text, receipt as text returns Option of Pending-library-import begin paragraph
+    evaluate reap-prompt-library-import with actor
+    when actor.pending.is-none with nothing then give Option.None end when
+    value pending is actor.pending.unwrap with nothing
+    when pending.owner does not equal owner or pending.receipt does not equal receipt then give Option.None end when
+    give actor.pending
+end paragraph
+
+public begin-prompt-library-import receives actor as Prompt-library-import, editor as Editor-session, owner as text
+    returns Result of text, text begin paragraph
+    value started is start-native-open-pick with editor, "Choose an Antimatter v55 prompt library", filters, native-purpose
+    when started.is-error with nothing then give started end when
+    value pending is build Pending-library-import with owner being owner, receipt being (started.unwrap with nothing),
+        expires being ((nil.std.datetime::monotonic-milliseconds with nothing) plus chooser-lifetime), candidates being Option.None
+    set actor.pending to Option.Some holding pending
+    give Result.Ok holding (json-text with pending.receipt)
+end paragraph
+
+read-source-library receives path as text returns Result of Prompt-import-candidates, text begin paragraph
+    value opened is nil.std.io::inspect-rooted-directory with (nil.std.io::dirname with path)
+    when opened.is-error with nothing then give Result.Error holding "Could not open the selected prompt library folder." end when
+    value root is opened.unwrap with nothing
+    give read-library-artifact with root.path, root.identity, (nil.std.io::basename with path)
+end paragraph
+
+read-library-artifact receives root as text, identity as text, name as text returns Result of Prompt-import-candidates, text begin paragraph
+    value source is nil.std.io::read-verified-rooted-snapshot with root, identity, name, maximum-v55-prompt-library-bytes
+    when source.is-error with nothing then give Result.Error holding "Choose a readable, regular v55 prompt library JSON file no larger than 8 MiB." end when
+    give parse-v55-prompt-library with (nil.std.text::from-bytes with (source.unwrap with nothing).content)
+end paragraph
+
+preview-response receives pending as Pending-library-import, state-root as text returns Result of text, text begin paragraph
+    value opened is read-prompt-import-library with state-root
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    value existing is opened.unwrap with nothing
+    value reviewed is pending.candidates.unwrap with nothing
+    variable items as array of text is []
+    repeat for each prompt in reviewed.prompts
+        value duplicate is when prompt-id-in with existing.identifiers, prompt.id give "true" otherwise give "false" end when
+        append ("{" plus (json-field with "id", (json-text with prompt.id)) plus "," plus (json-field with "title", (json-text with prompt.title))
+            plus "," plus (json-field with "alreadyPresent", duplicate) plus "}") to items
+    end repeat
+    value rows is "[" plus (nil.std.text::join with (nil.std.collections::vec-from with items), ",") plus "]"
+    give Result.Ok holding ("{" plus (json-field with "done", "true") plus "," plus (json-field with "preview", ("{" plus
+        (json-field with "receipt", (json-text with pending.receipt)) plus "," plus (json-field with "rows", rows)
+        plus "," plus (json-field with "invalid", (reviewed.invalid becomes text)) plus ","
+        plus (json-field with "availableSlots", (existing.available becomes text)) plus "}")) plus "}")
+end paragraph
+
+public poll-prompt-library-import receives actor as Prompt-library-import, editor as Editor-session, chat as Local-chat, state-root as text,
+    owner as text, receipt as text returns Result of text, text begin paragraph
+    value current is current-import with actor, owner, receipt
+    when current.is-none with nothing then give Result.Error holding invalid-receipt end when
+    value pending is current.unwrap with nothing
+    when pending.candidates.is-some with nothing then give preview-response with pending, state-root end when
+    value polled is poll-native-open-pick with editor, state-root, chat, receipt, native-purpose
+    when polled.is-error with nothing then
+        set actor.pending to Option.None
+        give polled
+    end when
+    value reply is (from-json with (polled.unwrap with nothing)).unwrap with nothing
+    when not ((bool-value with (member-of with reply, "done")).unwrap-or with no) then
+        give Result.Ok holding ("{" plus (json-field with "done", "false") plus "}")
+    end when
+    set actor.pending to Option.None
+    value path is (text-value with (member-of with reply, "path")).unwrap-or with ""
+    when path equals "" then
+        give Result.Ok holding ("{" plus (json-field with "done", "true") plus "," plus (json-field with "preview", "null") plus "}")
+    end when
+    value parsed is read-source-library with path
+    when parsed.is-error with nothing then give Result.Error holding (parsed.unwrap-error with nothing) end when
+    give publish-prompt-review with actor, state-root, pending, (parsed.unwrap with nothing)
+end paragraph
+
+public review-v55-prompt-folder receives actor as Prompt-library-import, state-root as text, owner as text,
+    folder as Confirmed-root returns Result of text, text begin paragraph
+    value parsed is read-library-artifact with folder.root, folder.identity, "prompt-library.json"
+    when parsed.is-error with nothing then give Result.Error holding (parsed.unwrap-error with nothing) end when
+    value minted is new-uuid with nothing
+    when minted.is-error with nothing then give minted end when
+    value pending is build Pending-library-import with owner being owner, receipt being (minted.unwrap with nothing),
+        expires being 0, candidates being Option.None
+    give publish-prompt-review with actor, state-root, pending, (parsed.unwrap with nothing)
+end paragraph
+
+publish-prompt-review receives actor as Prompt-library-import, state-root as text, pending as Pending-library-import,
+    parsed as Prompt-import-candidates returns Result of text, text begin paragraph
+    set pending.candidates to Option.Some holding parsed
+    set pending.expires to (nil.std.datetime::monotonic-milliseconds with nothing) plus preview-lifetime
+    value response is preview-response with pending, state-root
+    when response.is-ok with nothing then set actor.pending to Option.Some holding pending end when
+    give response
+end paragraph
+
+public commit-prompt-library-import receives actor as Prompt-library-import, state-root as text, owner as text, receipt as text, asked as `Value`
+    returns Result of text, text begin paragraph
+    value current is current-import with actor, owner, receipt
+    when current.is-none with nothing or (current.unwrap with nothing).candidates.is-none with nothing then give Result.Error holding invalid-receipt end when
+    value pending is current.unwrap with nothing
+    value reviewed is pending.candidates.unwrap with nothing
+    value checked is array-items-bounded with asked, 200, 16384
+    when checked.is-error with nothing then give Result.Error holding "Select the reviewed prompts to import." end when
+    value identifiers is checked.unwrap with nothing
+    when identifiers.total-length is less than 1 or identifiers.total-length is greater than 200 then give Result.Error holding "Select the reviewed prompts to import." end when
+    variable selected as array of Imported-prompt is []
+    variable seen as array of text is []
+    repeat for index from 0 to identifiers.total-length
+        value id is (text-value with ((identifiers.get with index).unwrap with nothing)).unwrap-or with ""
+        when id equals "" or (prompt-id-in with seen, id) then give Result.Error holding "Select each reviewed prompt once." end when
+        append id to seen
+        repeat for each candidate in reviewed.prompts
+            when candidate.id equals id then
+                append candidate to selected
+                stop repeating
+            end when
+        end repeat
+    end repeat
+    when (the length of selected) does not equal identifiers.total-length then give Result.Error holding "Select only prompts from this review." end when
+    value added is append-v55-prompts with state-root, selected
+    when added.is-error with nothing then give Result.Error holding (added.unwrap-error with nothing) end when
+    value result is added.unwrap with nothing
+    set actor.pending to Option.None
+    give Result.Ok holding ("{" plus (json-field with "library", result.library-json)
+        plus "," plus (json-field with "imported", (result.imported becomes text))
+        plus "," plus (json-field with "alreadyPresent", (result.already-present becomes text)) plus "}")
+end paragraph
+
+public discard-prompt-library-import receives actor as Prompt-library-import, owner as text, receipt as text returns Result of text, text begin paragraph
+    when (current-import with actor, owner, receipt).is-none with nothing then give Result.Error holding invalid-receipt end when
+    set actor.pending to Option.None
+    give Result.Ok holding "true"
+end paragraph

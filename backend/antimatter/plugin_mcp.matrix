@@ -1,0 +1,203 @@
+book antimatter.plugin_mcp
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.io
+read RootedDirectory from nil.std.io
+read nil.std.text
+read Confirmed-root from antimatter.workspace
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+
+constant maximum-servers as number is 16
+constant maximum-config-bytes as number is 262144
+constant invalid-config as text is "The plugin MCP configuration must declare bounded local stdio servers."
+constant server-name is (nil.std.text::compile-pattern with "[A-Za-z0-9_.-]{1,80}").unwrap with nothing
+constant environment-name is (nil.std.text::compile-pattern with "[A-Za-z_][A-Za-z0-9_]{0,127}").unwrap with nothing
+
+public Plugin-mcp-server begin record
+    field id as text
+    field name as text
+    field command as text
+    field arguments as text
+    field environment as text
+    field environment-names as text
+end record
+
+public Plugin-mcp-config begin record
+    field relative as text
+    field contents as text
+    field servers as array of Plugin-mcp-server
+end record
+
+bounded-fields receives object as `Value`, maximum as number returns Result of array of text, text begin paragraph
+    when (shape-of with object) does not equal "object" then give Result.Error holding invalid-config end when
+    variable fields as array of text is []
+    repeat for index from 0 to maximum plus 1
+        value found is object-key with object, index
+        when found.is-error with nothing then give Result.Error holding invalid-config end when
+        value key is found.unwrap with nothing
+        when key.is-none with nothing then give Result.Ok holding fields end when
+        when index equals maximum then give Result.Error holding invalid-config end when
+        append (key.unwrap with nothing) to fields
+    end repeat
+    give Result.Ok holding fields
+end paragraph
+
+member-exists receives object as `Value`, name as text returns boolean begin paragraph
+    give ((object-get with object, name).unwrap-or with Option.None).is-some with nothing
+end paragraph
+
+json-array receives values as array of text returns text begin paragraph
+    give "[" plus (nil.std.text::join with (nil.std.collections::vec-from with values), ",") plus "]"
+end paragraph
+
+expanded-text receives input as `Value`, root as text, limit as number returns Result of text, text begin paragraph
+    value parsed is text-value with input
+    when parsed.is-error with nothing then give Result.Error holding invalid-config end when
+    value original is parsed.unwrap with nothing
+    when (the length of original) is greater than limit or
+        (nil.std.text::contains with original, (nil.std.text::from_byte with 0)) then give Result.Error holding invalid-config end when
+    value common is nil.std.text::replace_literal with original, "${CLAUDE_PLUGIN_ROOT}", root, yes, limit
+    when common.is-error with nothing then give Result.Error holding invalid-config end when
+    value expanded is nil.std.text::replace_literal with (common.unwrap with nothing).content, "${PLUGIN_ROOT}", root, yes, limit
+    when expanded.is-error with nothing then give Result.Error holding invalid-config end when
+    give Result.Ok holding (expanded.unwrap with nothing).content
+end paragraph
+
+relative-resource receives path as text returns boolean begin paragraph
+    value wrapped is "/" plus path plus "/"
+    give path does not equal "" and (the length of path) is at most 2048 and
+        not (nil.std.text::contains with wrapped, "//") and not (nil.std.text::contains with wrapped, "/../") and
+        not (nil.std.text::contains with wrapped, "/./") and not (nil.std.text::contains with path, (nil.std.text::from_byte with 92))
+end paragraph
+
+rooted-command receives path as text, root as text, identity as text returns boolean begin paragraph
+    value prefix is root plus "/"
+    when not (nil.std.text::starts_with with path, prefix) then give yes end when
+    value relative is nil.std.text::remove_prefix with path, prefix
+    give (relative-resource with relative) and
+        ((nil.std.io::probe_verified_rooted_path with root, identity, relative).unwrap-or with "") equals "file"
+end paragraph
+
+public plugin-launch-current receives root as RootedDirectory, executable as text returns boolean begin paragraph
+    value checked is nil.std.io::inspect_rooted_directory with root.path
+    when checked.is-error with nothing then give no end when
+    value current is checked.unwrap with nothing
+    give current.path equals root.path and current.identity equals root.identity and
+        (rooted-command with executable, root.path, root.identity)
+end paragraph
+
+launch-command receives specification as `Value`, anchor as Confirmed-root returns Result of text, text begin paragraph
+    value decoded is expanded-text with specification, anchor.root, 2048
+    when decoded.is-error with nothing then give decoded end when
+    value command is decoded.unwrap with nothing
+    when (nil.std.text::trim with command) equals "" then give Result.Error holding invalid-config end when
+    variable path is command
+    when nil.std.text::starts_with with command, "./" then
+        set path to anchor.root plus "/" plus (nil.std.text::remove_prefix with command, "./")
+    end when
+    when (nil.std.text::contains with path, "/") and not (nil.std.text::starts_with with path, "/") then
+        give Result.Error holding "A plugin MCP command must be a name, an absolute path, or a path starting with ./."
+    end when
+    when not (rooted-command with path, anchor.root, anchor.identity) then
+        give Result.Error holding "A plugin MCP program inside the plugin must be a regular file without symbolic links."
+    end when
+    give Result.Ok holding path
+end paragraph
+
+parse-server receives id as text, name as text, declaration as `Value`, anchor as Confirmed-root returns Result of Plugin-mcp-server, text begin paragraph
+    when (shape-of with declaration) does not equal "object" or
+        not ((nil.std.text::full_match with server-name, name).unwrap-or with Option.None).is-some with nothing or
+        (member-exists with declaration, "url") then give Result.Error holding invalid-config end when
+    when (member-exists with declaration, "type") and
+        ((text-value with (member-of with declaration, "type")).unwrap-or with "") does not equal "stdio" then
+        give Result.Error holding invalid-config
+    end when
+    value command is launch-command with (member-of with declaration, "command"), anchor
+    when command.is-error with nothing then give Result.Error holding (command.unwrap-error with nothing) end when
+    variable arguments as array of text is []
+    variable charge as number is the length of (command.unwrap with nothing)
+    when member-exists with declaration, "args" then
+        value listed is array-items with (member-of with declaration, "args"), 128
+        when listed.is-error with nothing or (listed.unwrap with nothing).total-length is greater than 128 then
+            give Result.Error holding invalid-config
+        end when
+        value entries is listed.unwrap with nothing
+        repeat for index from 0 to entries.total-length
+            value argument is expanded-text with ((entries.get with index).unwrap with nothing), anchor.root, 4096
+            when argument.is-error with nothing then give Result.Error holding invalid-config end when
+            value item is argument.unwrap with nothing
+            set charge to charge plus (the length of item)
+            when charge is greater than maximum-config-bytes then give Result.Error holding invalid-config end when
+            append (json-text with item) to arguments
+        end repeat
+    end when
+    variable environment as array of text is []
+    variable names as array of text is []
+    when member-exists with declaration, "env" then
+        value defined is member-of with declaration, "env"
+        value fields is bounded-fields with defined, 128
+        when fields.is-error with nothing then give Result.Error holding invalid-config end when
+        repeat for each key in (fields.unwrap with nothing)
+            value field-value is expanded-text with (member-of with defined, key), anchor.root, 16384
+            when not ((nil.std.text::full_match with environment-name, key).unwrap-or with Option.None).is-some with nothing or
+                field-value.is-error with nothing then give Result.Error holding invalid-config end when
+            value contents is field-value.unwrap with nothing
+            set charge to charge plus (the length of key) plus (the length of contents)
+            when charge is greater than maximum-config-bytes then give Result.Error holding invalid-config end when
+            append (json-text with key) to names
+            append (json-field with key, (json-text with contents)) to environment
+        end repeat
+    end when
+    give Result.Ok holding (build Plugin-mcp-server with id being ("plugin." plus id plus "." plus name),
+        name being name, command being (command.unwrap with nothing), arguments being (json-array with arguments),
+        environment being ("{" plus (nil.std.text::join with (nil.std.collections::vec-from with environment), ",") plus "}"),
+        environment-names being (json-array with names))
+end paragraph
+
+public read-plugin-mcp receives manifest as `Value`, anchor as Confirmed-root, id as text returns Result of Plugin-mcp-config, text begin paragraph
+    value specified is member-exists with manifest, "mcpServers"
+    value declaration is (text-value with (member-of with manifest, "mcpServers")).unwrap-or with ""
+    value path is when specified give (nil.std.text::remove_prefix with declaration, "./") otherwise give ".mcp.json" end when
+    when not (relative-resource with path) then give Result.Error holding "The plugin MCP configuration must be relative to its folder." end when
+    value kind is (nil.std.io::probe_verified_rooted_path with anchor.root, anchor.identity, path).unwrap-or with ""
+    when not specified and kind equals "missing" then
+        give Result.Ok holding (build Plugin-mcp-config with relative being path, contents being "<absent>", servers being [])
+    end when
+    value failed is "The plugin MCP configuration could not be read inside the selected folder."
+    when kind does not equal "file" then give Result.Error holding failed end when
+    value loaded is nil.std.io::read_verified_rooted_snapshot with anchor.root, anchor.identity, path, maximum-config-bytes
+    when loaded.is-error with nothing then give Result.Error holding failed end when
+    value decoded is nil.std.text::decode-utf8 with (loaded.unwrap with nothing).content, no
+    when decoded.is-error with nothing then give Result.Error holding invalid-config end when
+    value contents is nil.std.text::remove_prefix with (decoded.unwrap with nothing), "﻿"
+    value parsed is from-json-bounded with contents, maximum-config-bytes
+    when parsed.is-error with nothing then give Result.Error holding invalid-config end when
+    value declarations is member-of with (parsed.unwrap with nothing), "mcpServers"
+    value members is bounded-fields with declarations, maximum-servers
+    when members.is-error with nothing then give Result.Error holding invalid-config end when
+    variable servers as array of Plugin-mcp-server is []
+    variable expanded-size is 0
+    repeat for each name in (members.unwrap with nothing)
+        value server is parse-server with id, name, (member-of with declarations, name), anchor
+        when server.is-error with nothing then give Result.Error holding (server.unwrap-error with nothing) end when
+        value admitted is server.unwrap with nothing
+        set expanded-size to expanded-size plus (the length of admitted.command) plus
+            (the length of admitted.arguments) plus (the length of admitted.environment)
+        when expanded-size is greater than maximum-config-bytes then give Result.Error holding invalid-config end when
+        append admitted to servers
+    end repeat
+    give Result.Ok holding (build Plugin-mcp-config with relative being path, contents being contents, servers being servers)
+end paragraph
+
+public plugin-server-summaries receives servers as array of Plugin-mcp-server, include-command as boolean returns text begin paragraph
+    variable rows as array of text is []
+    repeat for each server in servers
+        append ("{" plus (json-field with "id", (json-text with server.id)) plus "," plus (json-field with "name", (json-text with server.name))
+            plus "," plus (json-field with "command", (json-text with (when include-command give server.command otherwise give "" end when)))
+            plus "," plus (json-field with "args", (when include-command give server.arguments otherwise give "[]" end when))
+            plus "," plus (json-field with "envNames", server.environment-names) plus "}") to rows
+    end repeat
+    give json-array with rows
+end paragraph

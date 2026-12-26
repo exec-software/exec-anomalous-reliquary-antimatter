@@ -1,0 +1,193 @@
+book antimatter.native_projects
+
+read everything from nil.std.core
+read everything from nil.std.text
+read RootedDirectoryEntry from nil.std.io
+read nil.std.io.checksum
+read nil.std.io.file
+read nil.std.io.path
+read nil.std.system.environment
+read Confirmed-root, relative-to-root from antimatter.workspace
+read json-field, json-text from antimatter.projects
+read state-bytes from antimatter.state
+
+constant maximum-directory-entries as number is 2048
+constant maximum-path-bytes as number is 4096
+
+public Native-tools begin record
+    field cargo as text
+    field rustc as text
+    field cmake as text
+    field ctest as text
+    field cpp as text
+    field rust-analyzer as text
+    field clangd as text
+    field debugger as text
+end record
+
+public Native-project begin record
+    field root as text
+    field kind as text
+    field name as text
+    field source as text
+    field build-directory as text
+    field tools as Native-tools
+end record
+
+public Native-project-selection means nil.std.core.Option of Native-project
+
+join-path receives parent as text, child as text returns text begin paragraph
+    give when ends-with with parent, "/" give (parent plus child) otherwise give (parent plus "/" plus child) end when
+end paragraph
+
+public path-tool receives directories as text, command as text returns text begin paragraph
+    when command equals "" then give "" end when
+    when starts-with with command, "/" then
+        give when nil.std.io::is_executable with command give command otherwise give "" end when
+    end when
+    when contains with command, "/" then give "" end when
+    variable offset as number is 0
+    value limit is the length of directories
+    repeat while offset is less than limit
+        value delimiter is index-of-from with directories, ":", offset
+        value end-position is when delimiter is less than 0 give limit otherwise give delimiter end when
+        value directory is substring with directories, offset, (end-position minus offset)
+        when starts-with with directory, "/" then
+            value candidate is join-path with directory, command
+            when nil.std.io::is_executable with candidate then give candidate end when
+        end when
+        set offset to end-position plus 1
+    end repeat
+    give ""
+end paragraph
+
+cpp-tool receives directories as text returns text begin paragraph
+    value configured is (nil.std.system::get_environment_variable with "CXX").unwrap-or with ""
+    variable plain as boolean is yes
+    repeat for each whitespace in [" ", (from-byte with 9), (from-byte with 10), (from-byte with 11), (from-byte with 12), (from-byte with 13)]
+        when contains with configured, whitespace then set plain to no end when
+    end repeat
+    when plain then
+        value tool is path-tool with directories, configured
+        when tool does not equal "" then give tool end when
+    end when
+    value clang is path-tool with directories, "clang++"
+    give when clang does not equal "" give clang otherwise give (path-tool with directories, "g++") end when
+end paragraph
+
+discover-native-tools returns Native-tools begin paragraph
+    value directories is (nil.std.system::get_environment_variable with "PATH").unwrap-or with
+        ((nil.std.system::get_environment_variable with "Path").unwrap-or with "")
+    value dap is path-tool with directories, "lldb-dap"
+    value debugger is when dap does not equal "" give dap otherwise give (path-tool with directories, "lldb-vscode") end when
+    give build Native-tools with cargo being (path-tool with directories, "cargo"),
+        rustc being (path-tool with directories, "rustc"), cmake being (path-tool with directories, "cmake"),
+        ctest being (path-tool with directories, "ctest"), cpp being (cpp-tool with directories),
+        rust-analyzer being (path-tool with directories, "rust-analyzer"),
+        clangd being (path-tool with directories, "clangd"), debugger being debugger
+end paragraph
+
+regular-entry receives entries as array of RootedDirectoryEntry, name as text returns boolean begin paragraph
+    repeat for each candidate in entries
+        when candidate.name equals name then give candidate.kind equals "file" end when
+    end repeat
+    give no
+end paragraph
+
+checked-source receives workspace as Confirmed-root, entries as array of RootedDirectoryEntry, source as text returns Result of text, text begin paragraph
+    when source equals "" then give Result.Ok holding "" end when
+    value path is relative-to-root with workspace.root, source, no
+    when path.is-error with nothing then give path end when
+    value local is path.unwrap with nothing
+    value boundary is last-index-of with local, "/"
+    when boundary is less than 0 then
+        give when regular-entry with entries, local give (Result.Ok holding local)
+            otherwise give (Result.Error holding "Choose a regular source file inside the Code workspace.") end when
+    end when
+    value parent is substring with local, 0, boundary
+    value filename is substring with local, (boundary plus 1), ((the length of local) minus boundary minus 1)
+    value children is nil.std.io::list_verified_rooted_directory with workspace.root, workspace.identity, parent, maximum-directory-entries
+    when children.is-error with nothing or not (regular-entry with (children.unwrap with nothing), filename) then
+        give Result.Error holding "Choose a regular source file inside the Code workspace."
+    end when
+    give Result.Ok holding local
+end paragraph
+
+project-kind receives entries as array of RootedDirectoryEntry, source as text, headers as boolean returns text begin paragraph
+    when regular-entry with entries, "Cargo.toml" then give "cargo" end when
+    when regular-entry with entries, "CMakeLists.txt" then give "cmake" end when
+    value candidate is to-lower with source
+    when ends-with with candidate, ".rs" then give "rust-file" end when
+    when (ends-with with candidate, ".c") or (ends-with with candidate, ".cc")
+        or (ends-with with candidate, ".cpp") or (ends-with with candidate, ".cxx") then give "cpp-file" end when
+    when headers and ((ends-with with candidate, ".h") or (ends-with with candidate, ".hh")
+        or (ends-with with candidate, ".hpp") or (ends-with with candidate, ".hxx")) then give "cpp-file" end when
+    give ""
+end paragraph
+
+native-build-directory receives root as text, cache as text returns Result of text, text begin paragraph
+    value leaf is nil.std.io::basename with cache
+    when not (starts-with with cache, "/") or leaf equals "" or leaf equals "." or leaf equals ".." then
+        give Result.Error holding "Choose an absolute native build cache directory."
+    end when
+    value checked is nil.std.io::inspect_rooted_directory with (nil.std.io::dirname with cache)
+    when checked.is-error with nothing then give Result.Error holding "The native build cache parent is unavailable." end when
+    value physical-cache is join-path with (checked.unwrap with nothing).path, leaf
+    when root equals "/" or physical-cache equals root or (starts-with with physical-cache, (root plus "/")) then
+        give Result.Error holding "Native build storage must be outside the source folder."
+    end when
+    value digest is nil.std.io::sha256_hex with (state-bytes with root)
+    when digest.is-error with nothing then give Result.Error holding "Cannot identify the native build workspace." end when
+    value directory is join-path with physical-cache, (substring with (digest.unwrap with nothing), 0, 24)
+    when (the length of directory) is at least maximum-path-bytes then give Result.Error holding "The native build cache path is too long." end when
+    give Result.Ok holding directory
+end paragraph
+
+inspect-native-workspace receives workspace as Confirmed-root, cache as text, source as text, headers as boolean returns Result of Native-project-selection, text begin paragraph
+    value listed is nil.std.io::list_verified_rooted_directory with workspace.root, workspace.identity, "", maximum-directory-entries
+    when listed.is-error with nothing then give Result.Error holding (listed.unwrap-error with nothing) end when
+    value entries is listed.unwrap with nothing
+    value local is checked-source with workspace, entries, source
+    when local.is-error with nothing then give Result.Error holding (local.unwrap-error with nothing) end when
+    value path is local.unwrap with nothing
+    value kind is project-kind with entries, path, headers
+    when kind equals "" then give Result.Ok holding Option.None end when
+    value directory is native-build-directory with workspace.root, cache
+    when directory.is-error with nothing then give Result.Error holding (directory.unwrap-error with nothing) end when
+    value name is nil.std.io::basename with workspace.root
+    value project is build Native-project with root being workspace.root, kind being kind, name being name, source being path,
+        build-directory being (directory.unwrap with nothing), tools being (discover-native-tools with nothing)
+    give Result.Ok holding (Option.Some holding project)
+end paragraph
+
+public inspect-native-project receives workspace as Confirmed-root, cache as text, source as text returns Result of Native-project-selection, text begin paragraph
+    give inspect-native-workspace with workspace, cache, source, no
+end paragraph
+
+public inspect-native-language-project receives workspace as Confirmed-root, cache as text, source as text returns Result of Native-project-selection, text begin paragraph
+    value empty as array of RootedDirectoryEntry is []
+    when (project-kind with empty, source, yes) equals "" then give Result.Ok holding Option.None end when
+    give inspect-native-workspace with workspace, cache, source, yes
+end paragraph
+
+nullable-text receives token as text returns text begin paragraph
+    give when token equals "" give "null" otherwise give (json-text with token) end when
+end paragraph
+
+public native-project-json receives project as Native-project returns text begin paragraph
+    value tools is project.tools
+    value tool-json is "{" plus (json-field with "cargo", (nullable-text with tools.cargo)) plus ","
+        plus (json-field with "rustc", (nullable-text with tools.rustc)) plus ","
+        plus (json-field with "cmake", (nullable-text with tools.cmake)) plus ","
+        plus (json-field with "ctest", (nullable-text with tools.ctest)) plus ","
+        plus (json-field with "cpp", (nullable-text with tools.cpp)) plus ","
+        plus (json-field with "rustAnalyzer", (nullable-text with tools.rust-analyzer)) plus ","
+        plus (json-field with "clangd", (nullable-text with tools.clangd)) plus ","
+        plus (json-field with "debugger", (nullable-text with tools.debugger)) plus "}"
+    give "{" plus (json-field with "root", (json-text with project.root)) plus ","
+        plus (json-field with "kind", (json-text with project.kind)) plus ","
+        plus (json-field with "name", (json-text with project.name)) plus ","
+        plus (json-field with "source", (nullable-text with project.source)) plus ","
+        plus (json-field with "buildDirectory", (json-text with project.build-directory)) plus ","
+        plus (json-field with "tools", tool-json) plus "}"
+end paragraph

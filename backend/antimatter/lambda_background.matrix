@@ -1,0 +1,300 @@
+book antimatter.lambda_background
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read nil.std.io
+read RootedDirectory from nil.std.io
+read nil.std.security
+read nil.std.text
+read audio-text, audio-integer, audio-number from antimatter.audio_document_schema
+read member-of, shape-of, tool-fields-allowed from antimatter.preferences
+read json-field, json-text from antimatter.projects
+
+constant settings as text is "lambda-background.json"
+constant maximum-bytes as number is 536870912
+constant maximum-settings as number is 16384
+constant expired as text is "The background transfer expired or belongs to a different window."
+constant unreadable as text is "The private Lambda background could not be read."
+constant changed as text is "The Lambda background changed. Open Settings again."
+constant default-settings as text is begin text
+    {"choice":{"source":"none","url":"","name":"","dim":0.45,"fit":"cover","treatment":"none"},"media":"","mime":"","bytes":0,"sha256":""}
+end text
+constant media-id is (nil.std.text::compile-pattern with "[0-9a-f]{48}").unwrap with nothing
+constant digest-id is (nil.std.text::compile-pattern with "[0-9a-f]{64}").unwrap with nothing
+constant https-page-source as text is begin text
+    https://([a-zA-Z0-9.-]+|\[[0-9a-fA-F:]+\])(:[0-9]{1,5})?([/?#][^\x01-\x20\x7f\\]*)?
+end text
+constant https-page is (nil.std.text::compile-pattern with (nil.std.text::trim with https-page-source)).unwrap with nothing
+
+Background-file begin record
+    field root as RootedDirectory
+    field document as `Value`
+    field revision as text
+end record
+
+Background-stream begin record
+    field owner as text
+    field receipt as text
+    field uploading as boolean
+    field token as number
+    field previous as Background-file
+    field selection as `Value`
+    field mime as text
+    field size as number
+    field offset as number
+    field expires as number
+end record
+
+public Lambda-background begin record
+    field active as Option of Background-stream
+end record
+
+public make-lambda-background returns Lambda-background begin paragraph
+    give build Lambda-background with active being Option.None
+end paragraph
+
+discard-stream receives service as Lambda-background returns nothing begin paragraph
+    when service.active.is-some with nothing then
+        value transfer is service.active.unwrap with nothing
+        evaluate nil.std.io::close-rooted-file-stage with transfer.token, transfer.uploading
+        set service.active to Option.None
+    end when
+end paragraph
+
+public expire-lambda-background receives service as Lambda-background returns nothing begin paragraph
+    when service.active.is-some with nothing and (nil.std.datetime::monotonic_milliseconds with nothing) is at least (service.active.unwrap with nothing).expires then
+        evaluate discard-stream with service
+    end when
+end paragraph
+
+allowed-media receives kind as text, mime as text returns boolean begin paragraph
+    when kind equals "image" then
+        give mime equals "image/png" or mime equals "image/jpeg" or mime equals "image/gif" or mime equals "image/webp" or mime equals "image/avif"
+    end when
+    give kind equals "video" and (mime equals "video/mp4" or mime equals "video/ogg" or mime equals "video/webm")
+end paragraph
+
+!!! Only a generated opaque id can become a filename. File chooser names and
+!!! page URLs are display data, never paths or instructions to fetch anything.
+media-name receives id as text returns text begin paragraph
+    give "lambda-media/" plus id plus ".bin"
+end paragraph
+
+valid-choice receives selection as `Value` returns boolean begin paragraph
+    when not (tool-fields-allowed with selection, ["source", "url", "name", "dim", "fit", "treatment"]) then give no end when
+    value kind is audio-text with selection, "source"
+    value url is audio-text with selection, "url"
+    value fit is audio-text with selection, "fit"
+    value treatment is audio-text with selection, "treatment"
+    value dim is audio-number with (member-of with selection, "dim")
+    when (fit does not equal "cover" and fit does not equal "contain") or (treatment does not equal "none" and treatment does not equal "crt")
+        or not (dim is at least 0.0 and dim is at most 1.0)
+        or (text-value with (member-of with selection, "name")).is-error with nothing or (text-value with (member-of with selection, "url")).is-error with nothing
+        or (nil.std.text::utf16-length with (audio-text with selection, "name")) is greater than 120 then give no end when
+    when kind equals "none" then give url equals "" end when
+    when kind equals "web" then give (the length of url) is at most 8192 and ((nil.std.text::full-match with https-page, url).unwrap-or with Option.None).is-some with nothing end when
+    give (kind equals "image" or kind equals "video") and url equals "local"
+end paragraph
+
+valid-settings receives doc as `Value` returns boolean begin paragraph
+    when not (tool-fields-allowed with doc, ["choice", "media", "mime", "bytes", "sha256"]) then give no end when
+    value selection is member-of with doc, "choice"
+    when not (valid-choice with selection) then give no end when
+    value kind is audio-text with selection, "source"
+    value media is audio-text with doc, "media"
+    value mime is audio-text with doc, "mime"
+    value size is audio-integer with doc, "bytes"
+    value hash is audio-text with doc, "sha256"
+    when kind equals "none" or kind equals "web" then give size equals 0 and media equals "" and mime equals "" and hash equals "" end when
+    give (allowed-media with kind, mime) and size is at least 12 and size is at most maximum-bytes
+        and ((nil.std.text::full-match with media-id, media).unwrap-or with Option.None).is-some with nothing
+        and ((nil.std.text::full-match with digest-id, hash).unwrap-or with Option.None).is-some with nothing
+end paragraph
+
+load-background receives state-root as text returns Result of Background-file, text begin paragraph
+    value opened is nil.std.io::inspect-rooted-directory with state-root
+    when opened.is-error with nothing or not ((nil.std.io::is-private-directory with state-root).unwrap-or with no) then give Result.Error holding unreadable end when
+    value root is opened.unwrap with nothing
+    when root.path does not equal state-root then give Result.Error holding unreadable end when
+    value existing is nil.std.io::probe-verified-rooted-path with root.path, root.identity, settings
+    when existing.is-error with nothing then give Result.Error holding unreadable end when
+    when (existing.unwrap with nothing) equals "missing" then
+        give Result.Ok holding (build Background-file with root being root, document being ((from-json with default-settings).unwrap with nothing), revision being "")
+    end when
+    value readout is nil.std.io::read-verified-rooted-snapshot-with-permissions with root.path, root.identity, settings, maximum-settings
+    when readout.is-error with nothing then give Result.Error holding unreadable end when
+    value snapshot is readout.unwrap with nothing
+    when snapshot.permissions does not equal 384 then give Result.Error holding unreadable end when
+    value parsed is from-json with (nil.std.text::from-bytes with snapshot.content)
+    when parsed.is-error with nothing or not (valid-settings with (parsed.unwrap with nothing)) then give Result.Error holding unreadable end when
+    give Result.Ok holding (build Background-file with root being root, document being (parsed.unwrap with nothing), revision being snapshot.sha256)
+end paragraph
+
+remove-media receives root as RootedDirectory, id as text returns nothing begin paragraph
+    when ((nil.std.text::full-match with media-id, id).unwrap-or with Option.None).is-none with nothing then give nothing end when
+    value opened is nil.std.io::open-rooted-file-removal with root.path, root.identity, (media-name with id), maximum-bytes
+    when opened.is-ok with nothing then evaluate nil.std.io::unlink-rooted-file with (opened.unwrap with nothing) end when
+end paragraph
+
+save-background receives previous as Background-file, selection as `Value`, media as text, mime as text, size as number, hash as text returns Result of text, text begin paragraph
+    value source is "{" plus (json-field with "choice", selection.encoded) plus "," plus (json-field with "media", (json-text with media))
+        plus "," plus (json-field with "mime", (json-text with mime)) plus "," plus (json-field with "bytes", (size becomes text))
+        plus "," plus (json-field with "sha256", (json-text with hash)) plus "}"
+    value encoded is nil.std.text::to-bytes with source
+    when (the length of encoded) is greater than maximum-settings then give Result.Error holding "The background settings are too large." end when
+    value root is previous.root
+    when previous.revision equals "" then
+        value created is nil.std.io::create-verified-rooted-file with root.path, root.identity, settings, encoded, no
+        when created.is-error with nothing then give Result.Error holding changed end when
+    otherwise
+        value saved is nil.std.io::replace-verified-rooted-snapshot with root.path, root.identity, settings, previous.revision, encoded, maximum-settings
+        when saved.is-error with nothing then give Result.Error holding changed end when
+    end when
+    value old is audio-text with previous.document, "media"
+    when old does not equal "" and old does not equal media then evaluate remove-media with root, old end when
+    give Result.Ok holding source
+end paragraph
+
+set-background receives previous as Background-file, args as `Value` returns Result of text, text begin paragraph
+    value selection is member-of with args, "choice"
+    when not (valid-choice with selection) then give Result.Error holding "Choose a valid background or HTTPS page." end when
+    value kind is audio-text with selection, "source"
+    when kind equals "none" or kind equals "web" then give save-background with previous, selection, "", "", 0, "" end when
+    value doc is previous.document
+    value media is audio-text with doc, "media"
+    when media equals "" or media does not equal (audio-text with args, "media") or kind does not equal (audio-text with (member-of with doc, "choice"), "source") then
+        give Result.Error holding "Choose the background through the file chooser."
+    end when
+    give save-background with previous, selection, media, (audio-text with doc, "mime"), (audio-integer with doc, "bytes"), (audio-text with doc, "sha256")
+end paragraph
+
+matches-media receives mime as text, bytes as array of override byte returns boolean begin paragraph
+    when (the length of bytes) is less than 12 then give no end when
+    value header is nil.std.text::from-bytes with bytes
+    value first is nil.std.text::substring with header, 0, 4
+    value format is nil.std.text::substring with header, 4, 4
+    value brand is nil.std.text::substring with header, 8, 4
+    when mime equals "image/png" then give ((bytes at 0) becomes number) equals 137 and (nil.std.text::substring with header, 1, 3) equals "PNG" end when
+    when mime equals "image/jpeg" then give ((bytes at 0) becomes number) equals 255 and ((bytes at 1) becomes number) equals 216 and ((bytes at 2) becomes number) equals 255 end when
+    when mime equals "image/gif" then give (nil.std.text::starts-with with header, "GIF87a") or (nil.std.text::starts-with with header, "GIF89a") end when
+    when mime equals "image/webp" then give first equals "RIFF" and brand equals "WEBP" end when
+    when mime equals "image/avif" then give format equals "ftyp" and (brand equals "avif" or brand equals "avis" or brand equals "mif1") end when
+    when mime equals "video/mp4" then give format equals "ftyp" and brand does not equal "avif" and brand does not equal "avis" end when
+    when mime equals "video/ogg" then give first equals "OggS" end when
+    give mime equals "video/webm" and ((bytes at 0) becomes number) equals 26 and ((bytes at 1) becomes number) equals 69
+        and ((bytes at 2) becomes number) equals 223 and ((bytes at 3) becomes number) equals 163
+end paragraph
+
+begin-stream receives service as Lambda-background, previous as Background-file, owner as text, uploading as boolean, args as `Value` returns Result of text, text begin paragraph
+    when service.active.is-some with nothing then give Result.Error holding "Finish the current background transfer first." end when
+    value minted is nil.std.security::random-hex with 24
+    when minted.is-error with nothing then give minted end when
+    value receipt is minted.unwrap with nothing
+    value root is previous.root
+    value info is when uploading give args otherwise give previous.document end when
+    value selection is member-of with info, "choice"
+    value size is audio-integer with info, "bytes"
+    value mime is audio-text with info, "mime"
+    when not (valid-choice with selection) or not (allowed-media with (audio-text with selection, "source"), mime) or size is less than 12 or size is greater than maximum-bytes then
+        give Result.Error holding "Choose a supported image or video up to 512 MiB."
+    end when
+    value media is audio-text with previous.document, "media"
+    when not uploading and media does not equal (audio-text with args, "media") then give Result.Error holding changed end when
+    value opened is when uploading
+        give (nil.std.io::open-rooted-stream-stage with root.path, root.identity, (media-name with receipt), size)
+        otherwise give (nil.std.io::open-rooted-file-check with root.path, root.identity, (media-name with media), size, (audio-text with info, "sha256")) end when
+    when opened.is-error with nothing then give Result.Error holding "The private background file could not be opened." end when
+    set service.active to Option.Some holding (build Background-stream with owner being owner, receipt being receipt, uploading being uploading,
+        token being (opened.unwrap with nothing), previous being previous, selection being selection, mime being mime, size being size, offset being 0,
+        expires being ((nil.std.datetime::monotonic-milliseconds with nothing) plus 60000))
+    give Result.Ok holding (json-text with receipt)
+end paragraph
+
+write-chunk receives stream as Background-stream, args as `Value` returns Result of text, text begin paragraph
+    value data is audio-text with args, "data"
+    when data equals "" or (the length of data) is greater than 262144 then give Result.Error holding "Invalid background chunk." end when
+    value decoded is nil.std.security::decode-base64-bytes with data
+    when decoded.is-error with nothing then give Result.Error holding "Invalid background encoding." end when
+    value bytes is decoded.unwrap with nothing
+    value next is stream.offset plus (the length of bytes)
+    when next is greater than stream.size or next equals stream.offset or (next is less than stream.size and (the length of bytes) does not equal 196608) then
+        give Result.Error holding "Incorrect background upload size."
+    end when
+    when stream.offset equals 0 and not (matches-media with stream.mime, bytes) then give Result.Error holding "The background file does not match its media type." end when
+    value written is nil.std.io::append-rooted-file-stage with stream.token, stream.offset, bytes
+    when (written.unwrap-or with -1) does not equal next then give Result.Error holding "The background could not be copied." end when
+    set stream.offset to next
+    give Result.Ok holding (next becomes text)
+end paragraph
+
+read-chunk receives service as Lambda-background, stream as Background-stream returns Result of text, text begin paragraph
+    value remaining is stream.size minus stream.offset
+    value count is when remaining is greater than 589824 give 589824 otherwise give remaining end when
+    value source is nil.std.io::read-rooted-file-check with stream.token, stream.offset, count
+    when source.is-error with nothing or (the length of (source.unwrap with nothing)) does not equal count then give Result.Error holding unreadable end when
+    value progress is nil.std.io::verify-rooted-file-stage with stream.token, count
+    when (progress.unwrap-or with -1) does not equal (stream.offset plus count) then give Result.Error holding unreadable end when
+    value encoded is nil.std.security::encode-base64-bytes with (source.unwrap with nothing)
+    when encoded.is-error with nothing then give encoded end when
+    set stream.offset to stream.offset plus count
+    when stream.offset equals stream.size then
+        value finished is nil.std.io::finish-rooted-file-check with stream.token
+        when finished.is-error with nothing then give Result.Error holding unreadable end when
+        set service.active to Option.None
+    end when
+    give Result.Ok holding (json-text with (encoded.unwrap with nothing))
+end paragraph
+
+finish-stream receives service as Lambda-background, stream as Background-stream returns Result of text, text begin paragraph
+    when not stream.uploading or stream.offset does not equal stream.size then give Result.Error holding "Finish copying the background first." end when
+    value sealed is nil.std.io::seal-rooted-stream-stage with stream.token
+    when sealed.is-error with nothing or (sealed.unwrap with nothing).size-bytes does not equal stream.size then
+        evaluate discard-stream with service
+        give Result.Error holding "The background could not be verified."
+    end when
+    value published is nil.std.io::publish-rooted-file-stage with stream.token
+    when published.is-error with nothing then
+        evaluate discard-stream with service
+        give Result.Error holding "The background could not be saved."
+    end when
+    set service.active to Option.None
+    value saved is save-background with stream.previous, stream.selection, stream.receipt, stream.mime, stream.size, (sealed.unwrap with nothing).sha256
+    when saved.is-error with nothing then
+        !!! A late durability error can leave the new metadata visible. Never
+        !!! delete the new media if the file could already reference it.
+        value current is load-background with stream.previous.root.path
+        when current.is-ok with nothing and (audio-text with (current.unwrap with nothing).document, "media") does not equal stream.receipt then
+            evaluate remove-media with stream.previous.root, stream.receipt
+        end when
+    end when
+    give saved
+end paragraph
+
+public lambda-background-action receives service as Lambda-background, state-root as text, owner as text, args as `Value` returns Result of text, text begin paragraph
+    evaluate expire-lambda-background with service
+    when owner equals "" then give Result.Error holding expired end when
+    value action is audio-text with args, "action"
+    when action equals "chunk" or action equals "finish" or action equals "discard" then
+        when service.active.is-none with nothing then give Result.Error holding expired end when
+        value stream is service.active.unwrap with nothing
+        when stream.owner does not equal owner or stream.receipt does not equal (audio-text with args, "receipt") or stream.previous.root.path does not equal state-root then give Result.Error holding expired end when
+        when action equals "discard" then
+            evaluate discard-stream with service
+            give Result.Ok holding "true"
+        end when
+        when action equals "finish" then give finish-stream with service, stream end when
+        when (audio-integer with args, "offset") does not equal stream.offset then give Result.Error holding "Background chunks arrived out of order." end when
+        set stream.expires to (nil.std.datetime::monotonic-milliseconds with nothing) plus 60000
+        value result is when stream.uploading give (write-chunk with stream, args) otherwise give (read-chunk with service, stream) end when
+        when result.is-error with nothing then evaluate discard-stream with service end when
+        give result
+    end when
+    value loaded is load-background with state-root
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    value previous is loaded.unwrap with nothing
+    when action equals "get" then give Result.Ok holding previous.document.encoded end when
+    when action equals "set" then give set-background with previous, args end when
+    when action equals "upload" or action equals "download" then give begin-stream with service, previous, owner, (action equals "upload"), args end when
+    give Result.Error holding "Unknown Lambda background action."
+end paragraph

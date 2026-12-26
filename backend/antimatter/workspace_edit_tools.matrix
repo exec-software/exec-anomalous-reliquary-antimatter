@@ -1,0 +1,385 @@
+book antimatter.workspace_edit_tools
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.collections
+read nil.std.io
+read nil.std.text
+read member-of, shape-of from antimatter.preferences
+read require-editor-root from antimatter.thread_workspace
+read Confirmed-root, relative-to-root from antimatter.workspace
+read Workspace-history-session, Workspace-history-capture, prepare-workspace-history, commit-workspace-history, discard-workspace-history from antimatter.workspace_history
+
+public constant workspace-edit-definition as text is begin text
+    {"type":"function","function":{"name":"edit_file","description":"Replace exact literal text inside a file in the confirmed workspace. The old text must occur once unless replace_all is true.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Path relative to the confirmed workspace."},"old_string":{"type":"string","description":"Exact nonempty text to replace, including indentation."},"new_string":{"type":"string","description":"Literal replacement text. Empty text removes the match."},"replace_all":{"type":"boolean","description":"Replace every nonoverlapping occurrence."}},"required":["path","old_string","new_string"],"additionalProperties":false}}}
+end text
+constant write-definition as text is begin text
+    {"type":"function","function":{"name":"write_file","description":"Create or overwrite a UTF-8 text file in the confirmed workspace. Missing parent directories are created. For large files, create the first part, then send each next part as a complete call with append set to true.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Path relative to the confirmed workspace."},"append":{"type":"boolean","description":"Add content to the end. If the file is absent it is created."},"content":{"type":"string","description":"Complete file contents, or the next part when appending."}},"required":["path","content"],"additionalProperties":false}}}
+end text
+constant maximum-file as number is 4194304
+constant marker-window as number is 32768
+constant marker-overlap as number is 128
+constant left-boundary as text is "(?:^|[^a-z0-9_])("
+constant right-boundary as text is ")(?![a-z0-9_])"
+constant test-path-pattern is (nil.std.text::compile-pattern with "/(?:test|tests|__tests__)/|[.](?:test|spec)[.][^.]+$").unwrap with nothing
+constant source-extensions as array of text is [".c", ".cc", ".cpp", ".cs", ".go", ".h", ".hpp", ".java", ".js", ".jsx", ".kt",
+    ".mjs", ".py", ".rb", ".rs", ".svelte", ".swift", ".ts", ".tsx", ".vue"]
+
+public Workspace-file-mutation begin record
+    field relative as text
+    field expected-sha as text
+    field expected-revision as text
+    field content as text
+    field message as text
+end record
+
+public Workspace-file-review begin record
+    field before as text
+    field mutation as Workspace-file-mutation
+end record
+
+public Workspace-mutation-publication begin record
+    field message as text
+    field replacement-sha256 as text
+end record
+
+Workspace-text-snapshot begin record
+    field content as text
+    field sha as text
+    field revision as text
+end record
+
+public workspace-mutation-tool receives name as text returns boolean begin paragraph
+    give name equals "edit_file" or name equals "write_file"
+end paragraph
+
+public workspace-mutation-definitions returns text begin paragraph
+    give workspace-edit-definition plus "," plus write-definition
+end paragraph
+
+edit-text receives args as `Value`, key as text returns text begin paragraph
+    give (text-value with (member-of with args, key)).unwrap-or with ""
+end paragraph
+
+public workspace-mutation-arguments receives name as text, input as text returns Result of `Value`, text begin paragraph
+    value decoded is from-json-bounded with input, 65536
+    when decoded.is-error with nothing or (shape-of with (decoded.unwrap with nothing)) does not equal "object" then
+        give Result.Error holding "The file change needs a complete JSON object. Send smaller complete calls if the response was cut off."
+    end when
+    value args is decoded.unwrap with nothing
+    value writing is name equals "write_file"
+    value entries is (nil.std.nildata::size with args).unwrap with nothing
+    value required is when writing give 2 otherwise give 3 end when
+    when entries is less than required or entries is greater than (required plus 1) then
+        give Result.Error holding (when writing give "Supply path and content." otherwise give "Supply path, old_string, and new_string." end when)
+    end when
+    value option-name is when writing give "append" otherwise give "replace_all" end when
+    repeat for index from 0 to entries
+        value key is ((object-key with args, index).unwrap with nothing).unwrap with nothing
+        value item is member-of with args, key
+        when key equals option-name then
+            when (bool-value with item).is-error with nothing then give Result.Error holding (option-name plus " must be a boolean.") end when
+            continue repeating
+        end when
+        value known is key equals "path" or (writing and key equals "content") or (not writing and (key equals "old_string" or key equals "new_string"))
+        when not known or (text-value with item).is-error with nothing then give Result.Error holding "Unexpected workspace write arguments." end when
+    end repeat
+    value path is edit-text with args, "path"
+    when path equals "" or (the length of path) is greater than 4096 then give Result.Error holding "Choose a workspace file path of up to 4096 bytes." end when
+    when writing then
+        value content is text-value with (member-of with args, "content")
+        when content.is-error with nothing then give Result.Error holding "Supply text in content, which may be empty." end when
+        when nil.std.text::contains with (content.unwrap with nothing), (nil.std.text::from-byte with 0) then
+            give Result.Error holding "Workspace writes require UTF-8 text without NUL bytes."
+        end when
+        give decoded
+    end when
+    when (edit-text with args, "old_string") equals "" then give Result.Error holding "old_string must be nonempty exact text." end when
+    when (text-value with (member-of with args, "new_string")).is-error with nothing then give Result.Error holding "Supply replacement text in new_string." end when
+    give decoded
+end paragraph
+
+guarded-source receives relative as text returns boolean begin paragraph
+    value path is "/" plus (nil.std.text::to_lower with relative)
+    when ((nil.std.text::first-match with test-path-pattern, path).unwrap-or with Option.None).is-some with nothing then give no end when
+    repeat for each source-suffix in source-extensions
+        when nil.std.text::ends-with with path, source-suffix then give yes end when
+    end repeat
+    give no
+end paragraph
+
+omission-pattern receives phrase as text returns nil.std.text.Pattern begin paragraph
+    give (nil.std.text::compile-pattern with (left-boundary plus phrase plus right-boundary)).unwrap with nothing
+end paragraph
+
+omission-markers receives input as text returns Result of array of text, text begin paragraph
+    value folded is nil.std.text::fold_whitespace with input, yes
+    value total is the length of folded
+    value patterns is [
+        (omission-pattern with "(?:rest|remainder) of (?:the )?(?:file|code|component|implementation) (?:(?:is|remains) )?(?:unchanged|omitted)"),
+        (omission-pattern with "(?:code|implementation) (?:is )?omitted for brevity"),
+        (omission-pattern with "(?:insert|paste) (?:the )?(?:rest|remaining|existing) (?:of the )?(?:code|implementation|file) here"),
+        (omission-pattern with "(?:same|existing) (?:code|implementation) as (?:before|above)")]
+    variable markers as array of text is []
+    variable boundary as number is 0
+    repeat while boundary is less than total
+        !!! Preserve the previous byte for word boundaries and enough trailing
+        !!! text for a complete folded phrase. Count each phrase by its start.
+        value start is when boundary equals 0 give 0 otherwise give (boundary minus 1) end when
+        value end-limit is boundary plus marker-window
+        value tail is when end-limit plus marker-overlap is less than total give (end-limit plus marker-overlap) otherwise give total end when
+        value segment is nil.std.text::substring with folded, start, (tail minus start)
+        repeat for each expression in patterns
+            variable cursor as number is 0
+            repeat while cursor is less than (the length of segment)
+                value next is nil.std.text::search_pattern with expression, segment, cursor
+                when next.is-error with nothing then give Result.Error holding "Could not verify the source replacement." end when
+                value found is next.unwrap with nothing
+                when found.is-none with nothing then stop repeating end when
+                value matched is found.unwrap with nothing
+                value position is start plus (nil.std.text::capture-start with matched, 1).unwrap with nothing
+                when position is at least end-limit then stop repeating end when
+                when position is at least boundary then append ((nil.std.text::capture-index with matched, 1).unwrap with nothing) to markers end when
+                set cursor to (nil.std.text::capture-start with matched, 0).unwrap with nothing
+                    plus (nil.std.text::capture-length with matched, 0).unwrap with nothing
+            end repeat
+        end repeat
+        set boundary to end-limit
+    end repeat
+    give Result.Ok holding markers
+end paragraph
+
+check-source-rewrite receives relative as text, original as text, updated as text returns Result of boolean, text begin paragraph
+    when not (guarded-source with relative) then give Result.Ok holding yes end when
+    value before-size is nil.std.text::utf16_length with original
+    value after-size is nil.std.text::utf16_length with updated
+    value before-lines is nil.std.text::line_count with original
+    value after-lines is nil.std.text::line_count with updated
+    when not (before-size is at least 4096 and before-size minus after-size is at least 2048 and after-size times 2 is less than before-size)
+        and not (before-lines is at least 200 and before-lines minus after-lines is at least 100 and after-lines times 2 is less than before-lines) then
+        give Result.Ok holding yes
+    end when
+    value after is omission-markers with updated
+    when after.is-error with nothing then give Result.Error holding (after.unwrap-error with nothing) end when
+    value introduced is after.unwrap with nothing
+    when (the length of introduced) equals 0 then give Result.Ok holding yes end when
+    value before is omission-markers with original
+    when before.is-error with nothing then give Result.Error holding (before.unwrap-error with nothing) end when
+    variable counts as map of text, number is map.new with nothing
+    repeat for each marker in (before.unwrap with nothing)
+        evaluate counts.insert with marker, ((counts.get with marker).unwrap-or with 0) plus 1
+    end repeat
+    repeat for each marker in introduced
+        value previous is (counts.get with marker).unwrap-or with 0
+        when previous equals 0 then
+            give Result.Error holding "Refused a destructive source rewrite that removed most of the file and introduced an omission placeholder. Send a complete replacement or smaller exact edits."
+        end when
+        evaluate counts.insert with marker, (previous minus 1)
+    end repeat
+    give Result.Ok holding yes
+end paragraph
+
+read-workspace-text receives root as Confirmed-root, relative as text, maximum as number returns Result of Workspace-text-snapshot, text begin paragraph
+    value loaded is nil.std.io::read_versioned_rooted_snapshot with root.root, root.identity, relative, maximum
+    when loaded.is-error with nothing then
+        give Result.Error holding (when maximum equals maximum-file give "Could not open an existing workspace text file within the 4 MiB limit."
+            otherwise give "Could not open an existing workspace text file within the review limit." end when)
+    end when
+    value snapshot is loaded.unwrap with nothing
+    value decoded is nil.std.text::decode-utf8 with snapshot.content, no
+    when decoded.is-error with nothing then give Result.Error holding "Workspace edits require UTF-8 text." end when
+    give Result.Ok holding (build Workspace-text-snapshot with content being (decoded.unwrap with nothing), sha being snapshot.sha256, revision being snapshot.revision)
+end paragraph
+
+prepare-workspace-edit receives root as Confirmed-root, relative as text, args as `Value` returns Result of Workspace-file-mutation, text begin paragraph
+    value loaded is read-workspace-text with root, relative, maximum-file
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    value snapshot is loaded.unwrap with nothing
+    value original is snapshot.content
+    value all is (bool-value with (member-of with args, "replace_all")).unwrap-or with no
+    value edit is nil.std.text::replace_literal with original, (edit-text with args, "old_string"), (edit-text with args, "new_string"), all, maximum-file
+    when edit.is-error with nothing then give Result.Error holding "The replacement does not fit the 4 MiB workspace text limit." end when
+    value changed is edit.unwrap with nothing
+    when changed.matches equals 0 then give Result.Error holding "The old_string was not found in the file." end when
+    when changed.matches is greater than 1 and not all then
+        give Result.Error holding ("The old_string appears " plus (changed.matches becomes text) plus " times. Add more context, or set replace_all.")
+    end when
+    value checked is check-source-rewrite with relative, original, changed.content
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    value message is "Replaced " plus (changed.matches becomes text) plus " occurrence(s) in " plus relative plus "."
+    give Result.Ok holding (build Workspace-file-mutation with relative being relative, expected-sha being snapshot.sha,
+        expected-revision being snapshot.revision, content being changed.content, message being message)
+end paragraph
+
+append-workspace-text receives snapshot as Workspace-text-snapshot, relative as text, content as text returns Workspace-file-mutation begin paragraph
+    value updated is snapshot.content plus content
+    value length-added is (nil.std.text::utf16_length with content) becomes text
+    value message is "Appended " plus length-added plus " characters to " plus relative plus ", which now holds "
+        plus ((nil.std.text::utf16_length with updated) becomes text) plus "."
+    give build Workspace-file-mutation with relative being relative, expected-sha being snapshot.sha,
+        expected-revision being snapshot.revision, content being updated, message being message
+end paragraph
+
+workspace-write-message receives relative as text, content as text returns text begin paragraph
+    give "Wrote " plus ((nil.std.text::utf16_length with content) becomes text) plus " characters to " plus relative plus "."
+end paragraph
+
+replace-workspace-text receives snapshot as Workspace-text-snapshot, relative as text, content as text returns Result of Workspace-file-mutation, text begin paragraph
+    value checked is check-source-rewrite with relative, snapshot.content, content
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    give Result.Ok holding (build Workspace-file-mutation with relative being relative, expected-sha being snapshot.sha,
+        expected-revision being snapshot.revision, content being content, message being (workspace-write-message with relative, content))
+end paragraph
+
+prepare-missing-workspace-write receives root as Confirmed-root, relative as text, content as text, message as text
+    returns Result of Workspace-file-mutation, text begin paragraph
+    value pending is nil.std.io::capture_rooted_missing_revision with root.root, root.identity, relative
+    when pending.is-error with nothing then give Result.Error holding "The destination is occupied or no longer a verified missing path." end when
+    give Result.Ok holding (build Workspace-file-mutation with relative being relative, expected-sha being "",
+        expected-revision being (pending.unwrap with nothing), content being content, message being message)
+end paragraph
+
+!!! Use admitted write_file arguments. The preview and mutation share one snapshot.
+public prepare-rooted-workspace-write-review receives root as Confirmed-root, relative as text, args as `Value`, review-limit as number
+    returns Result of Workspace-file-review, text begin paragraph
+    when nil.std.text::ends-with with (nil.std.text::to_lower with relative), ".nil" then
+        give Result.Error holding "NIL artifacts are read-only in the text editor."
+    end when
+    value content is edit-text with args, "content"
+    value too-large is "The complete before and after text exceeds the " plus (review-limit becomes text) plus "-byte review limit."
+    when (the length of content) is greater than review-limit then give Result.Error holding too-large end when
+    value adding is (bool-value with (member-of with args, "append")).unwrap-or with no
+    value destination is nil.std.io::probe-verified-rooted-path with root.root, root.identity, relative
+    value kind is destination.unwrap-or with ""
+    when kind equals "missing" and not adding then
+        value prepared is prepare-missing-workspace-write with root, relative, content, (workspace-write-message with relative, content)
+        when prepared.is-error with nothing then give Result.Error holding (prepared.unwrap-error with nothing) end when
+        give Result.Ok holding (build Workspace-file-review with before being "", mutation being (prepared.unwrap with nothing))
+    end when
+    when kind does not equal "file" then
+        give Result.Error holding (when adding give "Could not open an existing workspace text file within the review limit."
+            otherwise give "The destination is not a verified missing path or an ordinary workspace file." end when)
+    end when
+    value loaded is read-workspace-text with root, relative, review-limit
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    value snapshot is loaded.unwrap with nothing
+    value original-bytes is the length of snapshot.content
+    value after-bytes is (the length of content) plus (when adding give original-bytes otherwise give 0 end when)
+    when original-bytes plus after-bytes is greater than review-limit then
+        give Result.Error holding too-large
+    end when
+    value prepared as Result of Workspace-file-mutation, text is when adding give (Result.Ok holding (append-workspace-text with snapshot, relative, content))
+        otherwise give (replace-workspace-text with snapshot, relative, content) end when
+    when prepared.is-error with nothing then give Result.Error holding (prepared.unwrap-error with nothing) end when
+    give Result.Ok holding (build Workspace-file-review with before being snapshot.content, mutation being (prepared.unwrap with nothing))
+end paragraph
+
+prepare-workspace-write receives root as Confirmed-root, relative as text, args as `Value`
+    returns Result of Workspace-file-mutation, text begin paragraph
+    value probed is nil.std.io::probe_verified_rooted_path with root.root, root.identity, relative
+    when probed.is-error with nothing then give Result.Error holding "Could not inspect an ordinary workspace file path." end when
+    value kind is probed.unwrap with nothing
+    value content is edit-text with args, "content"
+    when kind equals "missing" then
+        give prepare-missing-workspace-write with root, relative, content, (workspace-write-message with relative, content)
+    end when
+    when kind does not equal "file" then give Result.Error holding "Choose an ordinary workspace text file." end when
+    value loaded is read-workspace-text with root, relative, maximum-file
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    value snapshot is loaded.unwrap with nothing
+    value adding is (bool-value with (member-of with args, "append")).unwrap-or with no
+    when adding then
+        when (the length of snapshot.content) plus (the length of content) is greater than maximum-file then
+            give Result.Error holding "The append would exceed the 4 MiB workspace text limit."
+        end when
+        give Result.Ok holding (append-workspace-text with snapshot, relative, content)
+    end when
+    give replace-workspace-text with snapshot, relative, content
+end paragraph
+
+public prepare-workspace-mutation receives state-root as text, thread as text, remembered as Confirmed-root, name as text, args as `Value`
+    returns Result of Workspace-file-mutation, text begin paragraph
+    value current is require-editor-root with state-root, remembered.root, thread, remembered.identity
+    when current.is-error with nothing then give Result.Error holding "This conversation's confirmed workspace changed." end when
+    value root is current.unwrap with nothing
+    value local-path is relative-to-root with root.root, (edit-text with args, "path"), no
+    when local-path.is-error with nothing then give Result.Error holding (local-path.unwrap-error with nothing) end when
+    value relative is local-path.unwrap with nothing
+    value profile is nil.std.io::inspect_rooted_directory with state-root
+    when profile.is-error with nothing then give Result.Error holding "The Antimatter profile directory is unavailable." end when
+    value target is (when root.root equals "/" give "/" otherwise give (root.root plus "/") end when) plus relative
+    value private-path is (profile.unwrap with nothing).path
+    when target equals private-path or (nil.std.text::starts-with with target, (private-path plus "/")) then
+        give Result.Error holding "Antimatter’s private profile is unavailable to workspace write tools."
+    end when
+    give prepare-rooted-workspace-mutation with root, relative, name, args
+end paragraph
+
+!!! Use only after the caller has admitted the workspace and relative path.
+public prepare-rooted-workspace-mutation receives root as Confirmed-root, relative as text, name as text, args as `Value`
+    returns Result of Workspace-file-mutation, text begin paragraph
+    when not (workspace-mutation-tool with name) then give Result.Error holding "Unsupported workspace file change." end when
+    when nil.std.text::ends-with with (nil.std.text::to_lower with relative), ".nil" then
+        give Result.Error holding "NIL artifacts are read-only in the text editor."
+    end when
+    when name equals "write_file" then give prepare-workspace-write with root, relative, args end when
+    give prepare-workspace-edit with root, relative, args
+end paragraph
+
+workspace-publication-complaint receives failure as text returns text begin paragraph
+    when nil.std.text::ends-with with failure, ": publication durability uncertain" then
+        give "The write may have been published, but its durability could not be confirmed. Read the file before retrying."
+    end when
+    give "The reviewed file or its path changed, or the destination is no longer writable. Read it before retrying."
+end paragraph
+
+publish-file-change receives root as Confirmed-root, change as Workspace-file-mutation returns Result of text, text begin paragraph
+    value payload is nil.std.text::to-bytes with change.content
+    when change.expected-sha equals "" then
+        value created is nil.std.io::create_versioned_rooted_file with root.root, root.identity, change.relative,
+            change.expected-revision, payload, maximum-file
+        when created.is-error with nothing then give Result.Error holding (created.unwrap-error with nothing) end when
+        give Result.Ok holding ""
+    end when
+    give nil.std.io::replace_versioned_rooted_snapshot with root.root, root.identity, change.relative,
+        change.expected-sha, change.expected-revision, payload, maximum-file
+end paragraph
+
+!!! Publish against the caller's admitted root and inspected file revision.
+public publish-rooted-workspace-mutation receives root as Confirmed-root, change as Workspace-file-mutation returns Result of text, text begin paragraph
+    value published is publish-file-change with root, change
+    when published.is-error with nothing then give Result.Error holding (workspace-publication-complaint with (published.unwrap-error with nothing)) end when
+    give Result.Ok holding change.message
+end paragraph
+
+!!! The existing-file CAS supplies its own digest after confirmed publication.
+!!! A newly created file has no replacement digest.
+public publish-workspace-mutation-with-receipt receives state-root as text, thread as text, remembered as Confirmed-root, change as Workspace-file-mutation,
+    turn-id as text, tool as text, history as Workspace-history-session returns Result of Workspace-mutation-publication, text begin paragraph
+    value current is require-editor-root with state-root, remembered.root, thread, remembered.identity
+    when current.is-error with nothing then give Result.Error holding "This conversation's confirmed workspace changed." end when
+    value root is current.unwrap with nothing
+    value prepared is prepare-workspace-history with state-root, root, change.relative, change.expected-sha, change.expected-revision, thread, turn-id, tool
+    when prepared.is-error with nothing then give Result.Error holding (prepared.unwrap-error with nothing) end when
+    value capture is prepared.unwrap with nothing
+    value changed is publish-file-change with root, change
+    when changed.is-error with nothing then
+        value failure is changed.unwrap-error with nothing
+        when capture.is-some with nothing and not (nil.std.text::ends-with with failure, ": publication durability uncertain") then
+            evaluate discard-workspace-history with (capture.unwrap with nothing)
+        end when
+        give Result.Error holding (workspace-publication-complaint with failure)
+    end when
+    variable message is change.message
+    when capture.is-some with nothing and not (commit-workspace-history with history, (capture.unwrap with nothing)) then
+        set message to message plus " The previous contents are saved in a pending Workspace History entry."
+    end when
+    give Result.Ok holding (build Workspace-mutation-publication with message being message, replacement-sha256 being (changed.unwrap with nothing))
+end paragraph
+
+public publish-workspace-mutation receives state-root as text, thread as text, remembered as Confirmed-root, change as Workspace-file-mutation,
+    turn-id as text, tool as text, history as Workspace-history-session returns Result of text, text begin paragraph
+    value saved is publish-workspace-mutation-with-receipt with state-root, thread, remembered, change, turn-id, tool, history
+    when saved.is-error with nothing then give Result.Error holding (saved.unwrap-error with nothing) end when
+    give Result.Ok holding (saved.unwrap with nothing).message
+end paragraph

@@ -1,0 +1,163 @@
+book antimatter.code_review_snapshot
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.io.file
+read everything from nil.std.text
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read Confirmed-root from antimatter.workspace
+
+constant file-limit as number is 524288
+public constant review-file-count as number is 80
+public constant review-payload-limit as number is 1048576
+constant lf as text is from-byte with 10
+
+public Review-source begin record
+    field content as text
+    field fingerprint as text
+    field mode as text
+end record
+
+public Review-source-choice means nil.std.core.Option of Review-source
+
+public review-text receives document as `Value`, key as text returns text begin paragraph
+    give (text-value with (member-of with document, key)).unwrap-or with ""
+end paragraph
+
+public review-number receives document as `Value`, key as text returns number begin paragraph
+    give (as-i64 with (member-of with document, key)).unwrap-or with 0
+end paragraph
+
+public valid-review-path receives path as text returns boolean begin paragraph
+    when path equals "" or (the length of path) is greater than 4096 or (starts-with with path, "/") or
+        (contains with path, ":") or (contains with path, (from-byte with 92)) then give no end when
+    value wrapped is "/" plus path plus "/"
+    repeat for each rejected in ["//", "/./", "/../", "/.git/"]
+        when contains with wrapped, rejected then give no end when
+    end repeat
+    repeat for offset from 0 to (the length of path)
+        value octet is byte-at with path, offset
+        when octet is less than 32 or octet equals 127 then give no end when
+    end repeat
+    give yes
+end paragraph
+
+public review-line-count receives source as text returns number begin paragraph
+    value lines is nil.std.text::count with source, lf
+    give when source equals "" or (ends-with with source, lf) give lines otherwise give (lines plus 1) end when
+end paragraph
+
+line-start receives source as text, line as number returns number begin paragraph
+    variable offset as number is 0
+    repeat for skipped from 1 to line
+        value ending is index-of-from with source, lf, offset
+        when ending is less than 0 then give the length of source end when
+        set offset to ending plus 1
+    end repeat
+    give offset
+end paragraph
+
+public review-scope receives input as `Value` returns Result of `Value`, text begin paragraph
+    value selected is review-text with input, "kind"
+    when selected equals "changes" then give from-json with ("{" plus (json-field with "kind", (json-text with "changes")) plus "}") end when
+    when selected does not equal "file" then give Result.Error holding "Choose working changes or a file to review." end when
+    value path is review-text with input, "path"
+    when not (valid-review-path with path) then give Result.Error holding "Review paths must be relative files inside the workspace." end when
+    variable encoded as text is "{" plus (json-field with "kind", (json-text with "file")) plus "," plus (json-field with "path", (json-text with path))
+    repeat for each key in ["startLine", "endLine"]
+        value candidate is object-get with input, key
+        when candidate.is-error with nothing then give Result.Error holding "The review scope is invalid." end when
+        when (candidate.unwrap with nothing).is-some with nothing then
+            value line is review-number with input, key
+            when line is less than 1 or line is greater than 9007199254740991 then give Result.Error holding "Review line numbers must be positive integers." end when
+            set encoded to encoded plus "," plus (json-field with key, (line becomes text))
+        end when
+    end repeat
+    value first is review-number with input, "startLine"
+    value last is review-number with input, "endLine"
+    when last is greater than 0 and last is less than first then give Result.Error holding "The review range ends before it starts." end when
+    give from-json with (encoded plus "}")
+end paragraph
+
+public decode-review-source receives source as text, path as text returns Result of text, text begin paragraph
+    when (the length of source) is greater than file-limit then
+        give Result.Error holding (path plus ": exceeds the 512 KiB review file limit.")
+    end when
+    when contains with source, (from-byte with 0) then give Result.Error holding (path plus ": binary files cannot be reviewed.") end when
+    when (string-value with source).is-error with nothing then give Result.Error holding (path plus ": the file is not supported UTF-8 review text.") end when
+    give Result.Ok holding (remove-prefix with source, "﻿")
+end paragraph
+
+public read-review-source receives workspace as Confirmed-root, path as text returns Result of Review-source-choice, text begin paragraph
+    when not (valid-review-path with path) then give Result.Error holding "Review paths must be relative files inside the workspace." end when
+    value observed is nil.std.io::probe_verified_rooted_path with workspace.root, workspace.identity, path
+    when observed.is-error with nothing then give Result.Error holding (path plus ": the file could not be opened inside this workspace.") end when
+    value category is observed.unwrap with nothing
+    when category equals "missing" then give Result.Ok holding Option.None end when
+    when category does not equal "file" then give Result.Error holding (path plus ": review snapshots require regular files.") end when
+    value loaded is nil.std.io::read_verified_rooted_snapshot_with_permissions with workspace.root, workspace.identity, path, file-limit
+    when loaded.is-error with nothing then give Result.Error holding (path plus ": " plus (loaded.unwrap-error with nothing)) end when
+    value captured is loaded.unwrap with nothing
+    value decoded is decode-review-source with (from-bytes with captured.content), path
+    when decoded.is-error with nothing then give Result.Error holding (decoded.unwrap-error with nothing) end when
+    value owner-can-execute is (captured.permissions remainder 128) is at least 64
+    value mode is when owner-can-execute give "100755" otherwise give "100644" end when
+    give Result.Ok holding (Option.Some holding (build Review-source with
+        content being (decoded.unwrap with nothing), fingerprint being captured.sha256, mode being mode))
+end paragraph
+
+public snapshot-file receives path as text, status as text, before as Option of text, baseline-mode as text,
+    current as Option of Review-source, first-line as number returns text begin paragraph
+    variable encoded as text is "{" plus (json-field with "path", (json-text with path)) plus ","
+        plus (json-field with "status", (json-text with status)) plus "," plus (json-field with "beforeStartLine", "1") plus ","
+        plus (json-field with "startLine", (first-line becomes text))
+    when before.is-some with nothing then
+        set encoded to encoded plus "," plus (json-field with "before", (json-text with (before.unwrap with nothing)))
+            plus "," plus (json-field with "beforeMode", (json-text with baseline-mode))
+    otherwise
+        set encoded to encoded plus "," plus (json-field with "before", "null")
+    end when
+    when current.is-some with nothing then
+        value source is current.unwrap with nothing
+        set encoded to encoded plus "," plus (json-field with "after", (json-text with source.content))
+            plus "," plus (json-field with "afterMode", (json-text with source.mode))
+            plus "," plus (json-field with "fingerprint", (json-text with source.fingerprint))
+    otherwise
+        set encoded to encoded plus "," plus (json-field with "after", "null") plus "," plus (json-field with "fingerprint", "null")
+    end when
+    give encoded plus "}"
+end paragraph
+
+public selected-snapshot receives workspace as Confirmed-root, scope as `Value` returns Result of text, text begin paragraph
+    value path is review-text with scope, "path"
+    value loaded is read-review-source with workspace, path
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    value found is loaded.unwrap with nothing
+    when found.is-none with nothing then give Result.Error holding (path plus ": the selected file is missing.") end when
+    value source is found.unwrap with nothing
+    value selected-first is review-number with scope, "startLine"
+    value selected-last is review-number with scope, "endLine"
+    value first is when selected-first is greater than 0 give selected-first otherwise give 1 end when
+    when selected-first is greater than 0 or selected-last is greater than 0 then
+        value count is review-line-count with source.content
+        value last is when selected-last is greater than 0 give selected-last otherwise give count end when
+        when first is greater than count or last is greater than count then give Result.Error holding "The selected review range is outside the file." end when
+        value beginning is line-start with source.content, first
+        value ending is line-start with source.content, (last plus 1)
+        set source.content to substring with source.content, beginning, (ending minus beginning)
+    end when
+    value serialized is snapshot-file with path, "selected", Option.None, "", (Option.Some holding source), first
+    give Result.Ok holding ("[" plus serialized plus "]")
+end paragraph
+
+public snapshot-freshness receives workspace as Confirmed-root, file as `Value` returns text begin paragraph
+    value snapshot is read-review-source with workspace, (review-text with file, "path")
+    when snapshot.is-error with nothing then give "unavailable" end when
+    value current is snapshot.unwrap with nothing
+    value fingerprint is review-text with file, "fingerprint"
+    when current.is-none with nothing then give when fingerprint equals "" give "unchanged" otherwise give "missing" end when end when
+    value source is current.unwrap with nothing
+    value mode is review-text with file, "afterMode"
+    give when source.fingerprint equals fingerprint and (mode equals "" or source.mode equals mode) give "unchanged" otherwise give "changed" end when
+end paragraph

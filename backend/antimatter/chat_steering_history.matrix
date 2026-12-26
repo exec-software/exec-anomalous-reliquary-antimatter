@@ -1,0 +1,294 @@
+book antimatter.chat_steering_history
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read RootedDirectory from nil.std.io
+read nil.std.io
+read nil.std.text
+read nil.std.collections
+read json-string, string-member, valid-turn-id from antimatter.chat_protocol
+read member-of, shape-of from antimatter.preferences
+read chat-json-items, chat-json-set, chat-member, chat-model-json-limit from antimatter.chat_json
+read json-field from antimatter.projects
+
+constant history-directory as text is "chat-steering"
+constant maximum-record as number is 25165824
+constant maximum-notes as number is 256
+constant maximum-note as number is 98304
+constant maximum-visible as number is 524288
+constant maximum-messages as number is 256
+constant maximum-characters as number is 64000
+
+History-budget begin record
+    field notes as number
+    field characters as number
+end record
+constant storage-error as text is "The private Chat steering history is unavailable."
+
+public Chat-steer-boundary begin record
+    field before-bytes as number
+    field before-sha as text
+    field gap as number
+    field instruction as text
+end record
+
+public chat-steering-sha receives visible as text returns text begin paragraph
+    give (nil.std.io::sha256_hex with (nil.std.text::to-bytes with visible)).unwrap-or with ""
+end paragraph
+
+public make-steer-boundary receives visible as text, gap as number, instruction as text returns Chat-steer-boundary begin paragraph
+    give build Chat-steer-boundary with before-bytes being (the length of visible), before-sha being (chat-steering-sha with visible),
+        gap being gap, instruction being instruction
+end paragraph
+
+private-history-child receives parent as RootedDirectory, child as text, create as boolean
+    returns Result of Option of RootedDirectory, text begin paragraph
+    value checked is nil.std.io::probe_verified_rooted_path with parent.path, parent.identity, child
+    when checked.is-error with nothing then give Result.Error holding storage-error end when
+    value kind is checked.unwrap with nothing
+    when kind equals "missing" then
+        when not create then give Result.Ok holding Option.None end when
+        value made is nil.std.io::create_verified_rooted_private_directory with parent.path, parent.identity, child
+        when made.is-error with nothing then give Result.Error holding storage-error end when
+        give Result.Ok holding (Option.Some holding (made.unwrap with nothing))
+    end when
+    value path is parent.path plus "/" plus child
+    when kind does not equal "directory" or not ((nil.std.io::is-private-directory with path).unwrap-or with no) then
+        give Result.Error holding storage-error
+    end when
+    value opened is nil.std.io::inspect_rooted_directory with path
+    when opened.is-error with nothing or (opened.unwrap with nothing).path does not equal path then give Result.Error holding storage-error end when
+    give Result.Ok holding (Option.Some holding (opened.unwrap with nothing))
+end paragraph
+
+history-root receives state-root as text, create as boolean returns Result of Option of RootedDirectory, text begin paragraph
+    value profile is nil.std.io::inspect_rooted_directory with state-root
+    when profile.is-error with nothing then give Result.Error holding storage-error end when
+    give private-history-child with (profile.unwrap with nothing), history-directory, create
+end paragraph
+
+thread-history receives state-root as text, thread as text, create as boolean returns Result of Option of RootedDirectory, text begin paragraph
+    value history is history-root with state-root, create
+    when history.is-error with nothing or (history.unwrap with nothing).is-none with nothing then give history end when
+    value key is chat-steering-sha with thread
+    when key equals "" then give Result.Error holding storage-error end when
+    give private-history-child with ((history.unwrap with nothing).unwrap with nothing), key, create
+end paragraph
+
+public remove-chat-steering-history receives state-root as text, thread as text returns nothing begin paragraph
+    value history is history-root with state-root, no
+    when history.is-error with nothing or (history.unwrap with nothing).is-none with nothing then give nothing end when
+    value key is chat-steering-sha with thread
+    when key equals "" then give nothing end when
+    value root is (history.unwrap with nothing).unwrap with nothing
+    evaluate nil.std.io::remove_verified_rooted_entry with root.path, root.identity, key
+end paragraph
+
+encode-boundary receives boundary as Chat-steer-boundary returns text begin paragraph
+    give "{" plus (json-field with "offset", (boundary.before-bytes becomes text)) plus ","
+        plus (json-field with "prefixSha", (json-string with boundary.before-sha)) plus ","
+        plus (json-field with "gap", (boundary.gap becomes text)) plus ","
+        plus (json-field with "text", (json-string with boundary.instruction)) plus "}"
+end paragraph
+
+public save-chat-steering-history receives state-root as text, thread as text, user-id as text, response-id as text,
+    prompt-sha as text, boundaries as array of Chat-steer-boundary, final-prose as Option of text, previous as text returns Result of text, text begin paragraph
+    when not (valid-turn-id with response-id) or not (valid-turn-id with user-id) or prompt-sha equals ""
+        or (the length of boundaries) equals 0 or (the length of boundaries) is greater than maximum-notes then
+        give Result.Error holding storage-error
+    end when
+    variable rows as array of text is []
+    repeat for each boundary in boundaries
+        append (encode-boundary with boundary) to rows
+    end repeat
+    variable observed is ""
+    when final-prose.is-some with nothing then
+        value prose is final-prose.unwrap with nothing
+        set observed to "," plus (json-field with "finalBytes", ((the length of prose) becomes text))
+            plus "," plus (json-field with "finalSha", (json-string with (chat-steering-sha with prose)))
+    end when
+    value record-text is "{" plus (json-field with "version", "1") plus "," plus (json-field with "threadId", (json-string with thread))
+        plus "," plus (json-field with "userId", (json-string with user-id)) plus "," plus (json-field with "responseId", (json-string with response-id))
+        plus "," plus (json-field with "promptSha", (json-string with prompt-sha)) plus ","
+        plus (json-field with "notes", ("[" plus (nil.std.text::join with (nil.std.collections::vec_from with rows), ",") plus "]"))
+        plus observed plus "}"
+    when (the length of record-text) is greater than maximum-record then give Result.Error holding storage-error end when
+    value opened is thread-history with state-root, thread, yes
+    when opened.is-error with nothing then give Result.Error holding storage-error end when
+    value bucket is (opened.unwrap with nothing).unwrap with nothing
+    value filename is response-id plus ".json"
+    value bytes is nil.std.text::to-bytes with record-text
+    when previous equals "" then
+        value created is nil.std.io::create_verified_rooted_file with bucket.path, bucket.identity, filename, bytes, no
+        when created.is-error with nothing then give Result.Error holding storage-error end when
+        give Result.Ok holding record-text
+    end when
+    when not ((nil.std.io::is-private-regular-file with (bucket.path plus "/" plus filename)).unwrap-or with no) then
+        give Result.Error holding storage-error
+    end when
+    value current is nil.std.io::read_versioned_rooted_snapshot with bucket.path, bucket.identity, filename, maximum-record
+    when current.is-error with nothing then give Result.Error holding storage-error end when
+    value snapshot is current.unwrap with nothing
+    when snapshot.sha256 does not equal (chat-steering-sha with previous) then give Result.Error holding storage-error end when
+    value changed is nil.std.io::replace_versioned_rooted_snapshot with bucket.path, bucket.identity, filename, snapshot.sha256,
+        snapshot.revision, bytes, maximum-record
+    when changed.is-error with nothing then give Result.Error holding storage-error end when
+    give Result.Ok holding record-text
+end paragraph
+
+payload-message receives role as text, body as text returns text begin paragraph
+    value origin is when role equals "user" give ((json-field with "userOrigin", (json-string with "human")) plus ",") otherwise give "" end when
+    give "{" plus origin plus (json-field with "role", (json-string with role)) plus "," plus (json-field with "content", (json-string with body)) plus "}"
+end paragraph
+
+assistant-span receives visible as text, first as number, last as number, gap as number returns Option of text begin paragraph
+    !!! Offsets refer to the visible UTF-8 bytes. Remove only the blank line
+    !!! inserted by the app after the prior note, keeping the provider's text.
+    when first equals last then give Option.Some holding "" end when
+    when last minus first is less than gap then give Option.None end when
+    value expected is when gap equals 0 give "" otherwise when gap equals 1 give newline otherwise give (newline plus newline) end when
+    when (nil.std.text::substring with visible, first, gap) does not equal expected then give Option.None end when
+    value span is nil.std.text::substring with visible, (first plus gap), (last minus first minus gap)
+    when not (nil.std.text::is_valid_utf8 with (nil.std.text::to-bytes with span), yes) then give Option.None end when
+    give Option.Some holding (when span equals "" give "" otherwise give (payload-message with "assistant", span) end when)
+end paragraph
+
+replay-turn-steers receives bucket as RootedDirectory, thread as text, user-row as `Value`, answer as `Value`, budget as History-budget returns array of text begin paragraph
+    value user-id is string-member with user-row, "id"
+    value response-id is string-member with answer, "id"
+    when not (valid-turn-id with response-id) or not (valid-turn-id with user-id) then give [] end when
+    value filename is response-id plus ".json"
+    when not ((nil.std.io::is-private-regular-file with (bucket.path plus "/" plus filename)).unwrap-or with no) then give [] end when
+    value stored is nil.std.io::read_verified_rooted_snapshot_with_permissions with bucket.path, bucket.identity, filename, maximum-record
+    when stored.is-error with nothing or (stored.unwrap with nothing).permissions does not equal 384 then give [] end when
+    value raw is nil.std.text::decode-utf8 with (stored.unwrap with nothing).content, no
+    when raw.is-error with nothing then give [] end when
+    value parsed is from-json-bounded with (raw.unwrap with nothing), maximum-record
+    when parsed.is-error with nothing then give [] end when
+    value record-node is parsed.unwrap with nothing
+    when ((as-i64 with (member-of with record-node, "version")).unwrap-or with 0) does not equal 1
+        or (string-member with record-node, "threadId") does not equal thread or (string-member with record-node, "userId") does not equal user-id
+        or (string-member with record-node, "responseId") does not equal response-id
+        or (string-member with record-node, "promptSha") does not equal (chat-steering-sha with (string-member with user-row, "content")) then give [] end when
+    value visible is string-member with answer, "content"
+    value visible-length is the length of visible
+    when visible-length is greater than maximum-visible then give [] end when
+    value final-sha is string-member with record-node, "finalSha"
+    when final-sha does not equal "" then
+        value final-size is (as-i64 with (member-of with record-node, "finalBytes")).unwrap-or with -1
+        when final-size is less than 0 or final-size is greater than visible-length or
+            final-sha does not equal (chat-steering-sha with (nil.std.text::substring with visible, 0, final-size)) then give [] end when
+    end when
+    value data is chat-json-items with (chat-member with record-node, "notes"), maximum-notes
+    when data.is-error with nothing then give [] end when
+    value notes is data.unwrap with nothing
+    when notes.total-length equals 0 or notes.total-length is greater than maximum-notes then give [] end when
+    !!! Make a provisional selection backwards. A corrupt anchor anywhere
+    !!! in this turn invalidates the selection without charging the next turn.
+    variable remaining is budget.characters
+    variable available is budget.notes
+    variable keep as array of boolean is []
+    variable cursor is notes.total-length
+    repeat while cursor is greater than 0
+        set cursor to cursor minus 1
+        value boundary is (notes.get with cursor).unwrap with nothing
+        value instruction is string-member with boundary, "text"
+        when instruction equals "" or (the length of instruction) is greater than maximum-note then give [] end when
+        value units is nil.std.text::utf16-length with instruction
+        value selected is available is greater than 0 and units is at most remaining
+        append selected to keep
+        when selected then
+            set available to available minus 1
+            set remaining to remaining minus units
+        end when
+    end repeat
+    when available equals budget.notes then give [] end when
+    variable offset as number is 0
+    variable gap as number is 0
+    variable prior as number is 0
+    variable reconstructed as array of text is []
+    repeat for index from 0 to notes.total-length
+        value boundary is (notes.get with index).unwrap with nothing
+        value ending is (as-i64 with (member-of with boundary, "offset")).unwrap-or with -1
+        value skip is (as-i64 with (member-of with boundary, "gap")).unwrap-or with -1
+        when ending is less than prior or ending is greater than visible-length or skip is less than 0 or skip is greater than 2
+            or (string-member with boundary, "prefixSha") does not equal (chat-steering-sha with (nil.std.text::substring with visible, 0, ending)) then give [] end when
+        set prior to ending
+        when not (keep at (notes.total-length minus index minus 1)) then continue repeating end when
+        value span is assistant-span with visible, offset, ending, gap
+        when span.is-none with nothing then give [] end when
+        value segment is span.unwrap with nothing
+        when segment does not equal "" then append segment to reconstructed end when
+        append (payload-message with "user", (string-member with boundary, "text")) to reconstructed
+        set offset to ending
+        set gap to skip
+    end repeat
+    value suffix is assistant-span with visible, offset, visible-length, gap
+    when suffix.is-none with nothing then give [] end when
+    value segment is suffix.unwrap with nothing
+    when segment does not equal "" then append segment to reconstructed end when
+    set budget.notes to available
+    set budget.characters to remaining
+    give reconstructed
+end paragraph
+
+public resume-chat-steering-history receives state-root as text, thread as text, saved-thread as `Value`, request as `Value` returns `Value` begin paragraph
+    value opened is thread-history with state-root, thread, no
+    when opened.is-error with nothing or (opened.unwrap with nothing).is-none with nothing then give request end when
+    value bucket is (opened.unwrap with nothing).unwrap with nothing
+    value wire is chat-json-items with (chat-member with request, "messages"), maximum-messages
+    value saved is chat-json-items with (chat-member with saved-thread, "messages"), 16384
+    when wire.is-error with nothing or saved.is-error with nothing then give request end when
+    value incoming is wire.unwrap with nothing
+    value stored is saved.unwrap with nothing
+    when incoming.total-length is greater than maximum-messages or stored.total-length is greater than 16384 then give request end when
+    variable answers as map of text, `Value` is map.new with nothing
+    repeat for index from 1 to stored.total-length
+        value prior is (stored.get with (index minus 1)).unwrap with nothing
+        value answer is (stored.get with index).unwrap with nothing
+        when (string-member with prior, "role") equals "user" and (string-member with answer, "role") equals "assistant" then
+            value id is string-member with prior, "id"
+            when (answers.get with id).is-some with nothing then give request end when
+            evaluate answers.insert with id, answer
+        end when
+    end repeat
+    variable rows as array of text is []
+    repeat for index from 0 to incoming.total-length
+        append ((incoming.get with index).unwrap with nothing).encoded to rows
+    end repeat
+    value budget is build History-budget with notes being maximum-notes, characters being maximum-characters
+    variable seen as map of text, boolean is map.new with nothing
+    variable cursor is incoming.total-length minus 1
+    repeat while cursor is greater than 0 and budget.notes is greater than 0 and budget.characters is greater than 0
+        set cursor to cursor minus 1
+        value row is (incoming.get with cursor).unwrap with nothing
+        when (string-member with row, "role") does not equal "user" then continue repeating end when
+        !!! Restore just this saved pair. Incoming rows outside the pair stay
+        !!! in their original order and keep the renderer's current content.
+        value match is answers.get with (string-member with row, "id")
+        when match.is-none with nothing then continue repeating end when
+        value answer is match.unwrap with nothing
+        value following is (incoming.get with (cursor plus 1)).unwrap with nothing
+        value matched is (string-member with following, "role") equals "assistant" and
+            (string-member with following, "id") equals (string-member with answer, "id")
+        value same-saved-prose is (string-member with following, "content") equals (string-member with answer, "content")
+        value empty-failure is (string-member with answer, "content") equals "" and
+            (bool-value with (member-of with (member-of with answer, "meta"), "failed")).unwrap-or with no
+        when (matched and not same-saved-prose) or (not matched and not empty-failure) then continue repeating end when
+        value identifier is string-member with answer, "id"
+        when (seen.get with identifier).is-some with nothing then continue repeating end when
+        value replayed is replay-turn-steers with bucket, thread, row, answer, budget
+        when (the length of replayed) equals 0 then continue repeating end when
+        evaluate seen.insert with identifier, yes
+        set rows at cursor to row.encoded plus "," plus (nil.std.text::join with (nil.std.collections::vec_from with replayed), ",")
+        when matched then set rows at (cursor plus 1) to "" end when
+    end repeat
+    when budget.notes equals maximum-notes then give request end when
+    variable selected as array of text is []
+    repeat for each row in rows
+        when row does not equal "" then append row to selected end when
+    end repeat
+    value rebuilt is from-json-bounded with ("[" plus (nil.std.text::join with (nil.std.collections::vec_from with selected), ",") plus "]"), chat-model-json-limit
+    when rebuilt.is-error with nothing then give request end when
+    give (chat-json-set with request, "messages", (rebuilt.unwrap with nothing)).unwrap-or with request
+end paragraph

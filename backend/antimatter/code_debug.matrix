@@ -1,0 +1,349 @@
+book antimatter.code_debug
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.io.file
+read nil.std.io.path
+read nil.std.process.process
+read ProcessResult from nil.std.process
+read nil.std.text
+read random-hex from nil.std.security
+read everything from antimatter.debug_session
+read Native-project from antimatter.native_projects
+read Native-jobs, start-native-job, native-debug-program, cancel-native-job from antimatter.native_jobs
+read Project-tools, project-manifest, project-entry-language, project-artifact, json-field, json-text, bounded-text from antimatter.projects
+read Confirmed-root, inspect-workspace-folder, relative-to-root from antimatter.workspace
+read editor-root from antimatter.editor_bridge
+read member-of from antimatter.preferences
+
+constant starting-state as text is begin text
+    {"phase":"starting","reason":null,"frames":[],"variables":[],"resolved":[],"error":null}
+end text
+
+Source-build begin record
+    field handle as number
+    field stop-requested as boolean
+    field workspace as Confirmed-root
+    field thread as text
+    field directory as text
+    field debugger-path as text
+    field breakpoints as `Value`
+end record
+
+Native-debug-build begin record
+    field receipt as text
+    field stop-requested as boolean
+    field workspace as Confirmed-root
+    field thread as text
+    field debugger-path as text
+    field arguments as array of text
+    field breakpoints as `Value`
+end record
+
+public Code-debug begin record
+    field session as Debug-session
+    field scratch as Option of Confirmed-root
+    field directory as text
+    field receipt as text
+    field preparing as Option of Source-build
+    field native-build as Option of Native-debug-build
+    field failure-poll as text
+end record
+
+public make-code-debug receives scratch-path as text returns Code-debug begin paragraph
+    value inspected is inspect-workspace-folder with scratch-path
+    value scratch is when inspected.is-ok with nothing give (Option.Some holding (inspected.unwrap with nothing)) otherwise give Option.None end when
+    give build Code-debug with session being (make-debug-session with nothing), scratch being scratch,
+        directory being "", receipt being "", preparing being Option.None, native-build being Option.None, failure-poll being ""
+end paragraph
+
+public code-debug-active receives service as Code-debug returns boolean begin paragraph
+    give (service.preparing.is-some with nothing) or (service.native-build.is-some with nothing) or (debug-active with service.session)
+end paragraph
+
+starting-debug-receipt receives receipt as text returns text begin paragraph
+    give "{" plus (json-field with "receipt", (json-text with receipt)) plus "," plus (json-field with "state", starting-state) plus "}"
+end paragraph
+
+clear-debug-directory receives service as Code-debug returns nothing begin paragraph
+    when service.directory equals "" then give nothing end when
+    value scratch is service.scratch.unwrap with nothing
+    evaluate nil.std.io::remove_verified_rooted_entry with scratch.root, scratch.identity, service.directory
+    set service.directory to ""
+end paragraph
+
+public prepare-code-debug receives service as Code-debug, tools as Project-tools, file-driver as text, workspace as Confirmed-root,
+    thread as text, source as text, breakpoints as `Value` returns Result of text, text begin paragraph
+    when code-debug-active with service then give Result.Error holding "A Code debugging session is already running." end when
+    when tools.debugger-path equals "" then give Result.Error holding "Set NIL_SDK_PATH to a trusted NIL SDK with nildebugger." end when
+    value artifact is nil.std.text::ends_with with (nil.std.text::to_lower with source), ".nil"
+    when not artifact and (tools.compiler equals "" or tools.standard-path equals "") then
+        give Result.Error holding "Source debugging also needs nilcompiler and nilstd in the configured SDK."
+    end when
+    when service.scratch.is-none with nothing then give Result.Error holding "Debugging needs the launcher's private session directory." end when
+    value count is size with breakpoints
+    when ((kind with breakpoints).unwrap-or with "") does not equal "array" or count.is-error with nothing
+        or (count.unwrap with nothing) is greater than 512 then give Result.Error holding "Choose at most 512 source breakpoints." end when
+    variable driver is file-driver
+    variable target-flag as text is "--source"
+    variable target-path as text is ""
+    variable working-directory as text is workspace.root
+    when artifact then
+        value selected is project-artifact with workspace, source
+        when selected.is-error with nothing then give Result.Error holding "Choose a regular .nil file inside the Code workspace." end when
+        set target-path to selected.unwrap with nothing
+    otherwise
+        value selected is project-manifest with workspace, source
+        when selected.is-error with nothing then give selected end when
+        value manifest is selected.unwrap with nothing
+        when manifest equals "" then
+            value resolved is relative-to-root with workspace.root, source, no
+            when resolved.is-error with nothing then give resolved end when
+            set target-path to resolved.unwrap with nothing
+            when (project-entry-language with target-path) equals "" then
+                give Result.Error holding "Open a Ny or Matrix source file to debug."
+            end when
+        otherwise
+            set driver to tools.builder
+            set target-flag to "--project"
+            set target-path to manifest
+            set working-directory to nil.std.io::dirname with manifest
+        end when
+    end when
+    when driver equals "" then give Result.Error holding "Debugging requires a compatible nilbuild driver." end when
+
+    evaluate clear-debug-directory with service
+    value generated is random-hex with 24
+    when generated.is-error with nothing then give generated end when
+    value receipt is generated.unwrap with nothing
+    value scratch is service.scratch.unwrap with nothing
+    value name is "debug-" plus receipt
+    value directory is scratch.root plus "/" plus name
+    value created is nil.std.io::create_private_directory with directory
+    when created.is-error with nothing then give Result.Error holding (created.unwrap-error with nothing) end when
+    set service.directory to name
+    variable arguments as array of text is ["debug-build", "--workspace-root", workspace.root, "--workspace-root-identity", workspace.identity,
+        target-flag, target-path, "--debug-directory", directory, "--jobs", "1"]
+    when not artifact then
+        append "--compiler" to arguments
+        append tools.compiler to arguments
+        append "--sdk" to arguments
+        append tools.standard-path to arguments
+    end when
+    value process is nil.std.process::start_verified with workspace.root, workspace.identity, driver,
+        arguments, "", 300000, 524288
+    when process.is-error with nothing then
+        evaluate clear-debug-directory with service
+        give Result.Error holding (process.unwrap-error with nothing)
+    end when
+    set service.receipt to receipt
+    set service.failure-poll to ""
+    set service.preparing to Option.Some holding (build Source-build with handle being (process.unwrap with nothing), stop-requested being no,
+        workspace being workspace, thread being thread, directory being working-directory,
+        debugger-path being tools.debugger-path, breakpoints being breakpoints)
+    give Result.Ok holding (starting-debug-receipt with receipt)
+end paragraph
+
+public prepare-node-code-debug receives service as Code-debug, workspace as Confirmed-root, source as text, breakpoints as `Value`
+    returns Result of text, text begin paragraph
+    when code-debug-active with service then give Result.Error holding "A Code debugging session is already running." end when
+    value generated is random-hex with 24
+    when generated.is-error with nothing then give generated end when
+    value receipt is generated.unwrap with nothing
+    value started is start-node-debug with service.session, workspace, source, breakpoints, receipt
+    when started.is-ok with nothing then
+        evaluate clear-debug-directory with service
+        set service.receipt to receipt
+        set service.failure-poll to ""
+    end when
+    give started
+end paragraph
+
+public prepare-native-code-debug receives service as Code-debug, jobs as Native-jobs, workspace as Confirmed-root,
+    thread as text, project as Native-project, target as text, program-arguments as array of text, breakpoints as `Value`
+    returns Result of text, text begin paragraph
+    when code-debug-active with service then give nil.std.core::Result.Error holding "A Code debugging session is already running." end when
+    value debugger-path is project.tools.debugger
+    when debugger-path equals "" then give nil.std.core::Result.Error holding "Install lldb-dap and add it to PATH to debug Rust or C++." end when
+    value checked is validate-debug-breakpoints with workspace, breakpoints, yes
+    when checked.is-error with nothing then give nil.std.core::Result.Error holding (checked.unwrap-error with nothing) end when
+    value generated is random-hex with 24
+    when generated.is-error with nothing then give generated end when
+    value build-job is start-native-job with jobs, workspace, thread, project, "build", "debug", target, [], no, Option.None
+    when build-job.is-error with nothing then give build-job end when
+    value payload is (from-json with (build-job.unwrap with nothing)).unwrap with nothing
+    value build-receipt is (text-value with (member-of with payload, "receipt")).unwrap with nothing
+    evaluate clear-debug-directory with service
+    set service.receipt to generated.unwrap with nothing
+    set service.failure-poll to ""
+    set service.native-build to Option.Some holding (build Native-debug-build with receipt being build-receipt, stop-requested being no,
+        workspace being workspace, thread being thread, debugger-path being debugger-path, arguments being program-arguments, breakpoints being breakpoints)
+    give nil.std.core::Result.Ok holding (starting-debug-receipt with service.receipt)
+end paragraph
+
+finished-code-debug receives service as Code-debug, failure as text, code as number, signal as number returns nothing begin paragraph
+    value error-json is when failure equals "" give "null" otherwise give (json-text with failure) end when
+    value state is begin text
+        {"phase":"stopped","reason":null,"frames":[],"variables":[],"resolved":[],
+    end text
+    value snapshot is state plus (json-field with "error", error-json) plus "}"
+    value signal-json is when signal equals 0 give "" otherwise give ("," plus (json-field with "signal", (signal becomes text))) end when
+    value exit is "{" plus (json-field with "code", (code becomes text)) plus signal-json plus "}"
+    set service.failure-poll to "{" plus (json-field with "state", snapshot) plus ","
+        plus (json-field with "events", "[]") plus "," plus (json-field with "next", "0") plus ","
+        plus (json-field with "done", "true") plus "," plus (json-field with "exit", exit) plus "}"
+    evaluate clear-debug-directory with service
+end paragraph
+
+launch-built-debug receives service as Code-debug, build-job as Source-build, state-root as text, payload as text returns Result of text, text begin paragraph
+    value workspace is editor-root with state-root, build-job.workspace.root, build-job.thread, build-job.workspace.identity
+    when workspace.is-error with nothing then give Result.Error holding (workspace.unwrap-error with nothing) end when
+    value parsed is from-json with payload
+    when parsed.is-error with nothing then give Result.Error holding "nilbuild returned an invalid debug artifact." end when
+    value node is parsed.unwrap with nothing
+    value schema is (text-value with (member-of with node, "schema")).unwrap-or with ""
+    value program is (text-value with (member-of with node, "program")).unwrap-or with ""
+    value cwd is (text-value with (member-of with node, "cwd")).unwrap-or with ""
+    value strict is bool-value with (member-of with node, "strictBounds")
+    value scratch is service.scratch.unwrap with nothing
+    value expected is scratch.root plus "/" plus service.directory plus "/program.nil"
+    when schema does not equal "nil.project.debug.v1" or program does not equal expected
+        or cwd does not equal build-job.directory or strict.is-error with nothing then
+        give Result.Error holding "nilbuild returned an invalid debug artifact."
+    end when
+    value inspected-directory is inspect-workspace-folder with cwd
+    when inspected-directory.is-error with nothing or (inspected-directory.unwrap with nothing).root does not equal cwd then
+        give Result.Error holding "The working directory changed during debug compilation."
+    end when
+    value entries is nil.std.io::list_verified_rooted_directory with scratch.root, scratch.identity, service.directory, 8
+    when entries.is-error with nothing then give Result.Error holding "The private debug output is unavailable." end when
+    variable artifact-ready as boolean is no
+    repeat for each entry in (entries.unwrap with nothing)
+        when entry.name equals "program.nil" and entry.kind equals "file" then set artifact-ready to yes end when
+    end repeat
+    when not artifact-ready then give Result.Error holding "The compiler did not publish a regular debug artifact." end when
+    give start-debug with service.session, (workspace.unwrap with nothing), build-job.debugger-path, program, cwd,
+        build-job.breakpoints, (strict.unwrap with nothing), service.receipt, no, []
+end paragraph
+
+finish-debug-build receives service as Code-debug, build-job as Source-build, state-root as text, status as ProcessResult returns nothing begin paragraph
+    set service.preparing to Option.None
+    when build-job.stop-requested or status.cancelled then
+        evaluate finished-code-debug with service, "", 143, 15
+        give nothing
+    end when
+    when status.timed-out or status.output-limited or status.exit-code does not equal 0 or status.signal does not equal 0 then
+        value details is bounded-text with (nil.std.text::trim with status.stderr), 16000
+        value failure is when details equals "" give "NIL could not prepare the selected program for debugging." otherwise give details end when
+        evaluate finished-code-debug with service, failure, 1, status.signal
+        give nothing
+    end when
+    value started is launch-built-debug with service, build-job, state-root, status.stdout
+    when started.is-error with nothing then evaluate finished-code-debug with service, (started.unwrap-error with nothing), 1, 0 end when
+end paragraph
+
+advance-native-code-debug receives service as Code-debug, jobs as Native-jobs, state-root as text, build-job as Native-debug-build
+    returns nothing begin paragraph
+    value artifact is native-debug-program with jobs, build-job.receipt
+    when artifact.is-ok with nothing and (artifact.unwrap with nothing) equals "" then give nothing end when
+    set service.native-build to Option.None
+    when build-job.stop-requested then
+        evaluate finished-code-debug with service, "", 143, 15
+        give nothing
+    end when
+    when artifact.is-error with nothing then
+        evaluate finished-code-debug with service, (artifact.unwrap-error with nothing), 1, 0
+        give nothing
+    end when
+    value workspace is editor-root with state-root, build-job.workspace.root, build-job.thread, build-job.workspace.identity
+    when workspace.is-error with nothing then
+        evaluate finished-code-debug with service, (workspace.unwrap-error with nothing), 1, 0
+        give nothing
+    end when
+    value started is start-debug with service.session, (workspace.unwrap with nothing), build-job.debugger-path,
+        (artifact.unwrap with nothing), build-job.workspace.root, build-job.breakpoints, no, service.receipt, yes, build-job.arguments
+    when started.is-error with nothing then evaluate finished-code-debug with service, (started.unwrap-error with nothing), 1, 0 end when
+end paragraph
+
+public advance-code-debug receives service as Code-debug, state-root as text, jobs as Native-jobs returns nothing begin paragraph
+    when service.native-build.is-some with nothing then
+        evaluate advance-native-code-debug with service, jobs, state-root, (service.native-build.unwrap with nothing)
+        give nothing
+    end when
+    consider service.preparing
+        when Option.Some holding build-job then begin block
+            consider nil.std.process::poll with build-job.handle
+                when Result.Error holding failure then begin block
+                    set service.preparing to Option.None
+                    when build-job.stop-requested then
+                        evaluate finished-code-debug with service, "", 143, 15
+                    otherwise
+                        evaluate finished-code-debug with service, failure, 1, 0
+                    end when
+                end block
+                when Result.Ok holding completion then consider completion
+                    when Option.Some holding status then evaluate finish-debug-build with service, build-job, state-root, status
+                    otherwise begin block end block
+                end consider
+            end consider
+        end block
+        otherwise begin block
+            evaluate advance-debug with service.session
+            when not (debug-active with service.session) then evaluate clear-debug-directory with service end when
+        end block
+    end consider
+end paragraph
+
+public read-code-debug receives service as Code-debug, receipt as text, cursor as number returns Result of text, text begin paragraph
+    when receipt equals "" or receipt does not equal service.receipt then
+        give Result.Error holding "This Code debug request has expired."
+    end when
+    when service.failure-poll does not equal "" then give Result.Ok holding service.failure-poll end when
+    when (service.preparing.is-some with nothing) or (service.native-build.is-some with nothing) then
+        value suffix is begin text
+            "events":[],"next":0,"done":false,"exit":null}
+        end text
+        give Result.Ok holding ("{" plus (json-field with "state", starting-state) plus "," plus suffix)
+    end when
+    give read-debug with service.session, receipt, cursor
+end paragraph
+
+public command-code-debug receives service as Code-debug, receipt as text, action as text, input as `Value` returns Result of text, text begin paragraph
+    when receipt equals "" or receipt does not equal service.receipt or (service.preparing.is-some with nothing)
+        or (service.native-build.is-some with nothing) then
+        give Result.Error holding "There is no active debugger for this request."
+    end when
+    give command-debug with service.session, receipt, action, input
+end paragraph
+
+public stop-code-debug receives service as Code-debug, jobs as Native-jobs, receipt as text returns Result of text, text begin paragraph
+    when receipt equals "" or receipt does not equal service.receipt then give Result.Ok holding "null" end when
+    when service.native-build.is-some with nothing then
+        value build-job is service.native-build.unwrap with nothing
+        set build-job.stop-requested to yes
+        give cancel-native-job with jobs, build-job.receipt
+    end when
+    consider service.preparing
+        when Option.Some holding build-job then begin block
+            set build-job.stop-requested to yes
+            value cancelled is nil.std.process::cancel with build-job.handle
+            when cancelled.is-error with nothing then give Result.Error holding (cancelled.unwrap-error with nothing) end when
+            give Result.Ok holding "null"
+        end block
+        otherwise begin block
+            when service.failure-poll does not equal "" then give Result.Ok holding "null" end when
+            give stop-debug with service.session, receipt
+        end block
+    end consider
+end paragraph
+
+public cancel-code-debug receives service as Code-debug, jobs as Native-jobs returns nothing begin paragraph
+    when service.native-build.is-some with nothing then
+        evaluate cancel-native-job with jobs, (service.native-build.unwrap with nothing).receipt
+        give nothing
+    end when
+    consider service.preparing
+        when Option.Some holding build-job then evaluate nil.std.process::cancel with build-job.handle
+        otherwise evaluate cancel-debug with service.session
+    end consider
+end paragraph

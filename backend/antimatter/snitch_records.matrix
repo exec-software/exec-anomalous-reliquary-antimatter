@@ -1,0 +1,145 @@
+book antimatter.snitch_records
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.io
+read nil.std.system.environment
+read nil.std.text
+read inspect-workspace-folder, Confirmed-root from antimatter.workspace
+read read-bounded-state from antimatter.state
+read member-of from antimatter.preferences
+
+public constant maximum-document-bytes as number is 262144
+public constant snitch-workflow-claim-field as text is "pipeline_next_workflow_claim"
+constant maximum-response-bytes as number is 4194304
+constant maximum-entries as number is 2048
+constant default-directory as text is ".antimatter/snitch"
+
+Snitch-root begin record
+    field path as text
+    field custom as boolean
+    field home as text
+end record
+
+encoded-text receives value-text as text returns text begin paragraph
+    give ((string-value with value-text).unwrap with nothing).encoded
+end paragraph
+
+field-json receives key as text, payload as text returns text begin paragraph
+    give quote plus key plus quote plus ":" plus payload
+end paragraph
+
+configured-root receives state-root as text returns Result of Snitch-root, text begin paragraph
+    value saved is read-bounded-state with state-root, "snitch.json", "{}", 16384
+    when saved.is-error with nothing then give nil.std.core::Result.Error holding (saved.unwrap-error with nothing) end when
+    value parsed is from-json with (saved.unwrap with nothing)
+    when parsed.is-error with nothing then give nil.std.core::Result.Error holding "The Snitch projects root is unreadable." end when
+    value path is (text-value with (member-of with (parsed.unwrap with nothing), "root")).unwrap-or with ""
+    when path does not equal "" then give nil.std.core::Result.Ok holding (build Snitch-root with path being path, custom being yes, home being "") end when
+    value home is (nil.std.system::get_environment_variable with "HOME").unwrap-or with ""
+    when not (nil.std.text::starts_with with home, "/") then give nil.std.core::Result.Error holding "Could not locate the Snitch projects root." end when
+    give nil.std.core::Result.Ok holding (build Snitch-root with path being (home plus "/" plus default-directory), custom being no, home being home)
+end paragraph
+
+public snitch-config receives state-root as text returns Result of text, text begin paragraph
+    value loaded is configured-root with state-root
+    when loaded.is-error with nothing then give nil.std.core::Result.Error holding (loaded.unwrap-error with nothing) end when
+    value root is loaded.unwrap with nothing
+    value custom is when root.custom give "true" otherwise give "false" end when
+    give nil.std.core::Result.Ok holding ("{" plus (field-json with "root", (encoded-text with root.path))
+        plus "," plus (field-json with "custom", custom) plus "," plus (field-json with "readOnly", "true") plus "}")
+end paragraph
+
+record-file receives name as text, kind as text, projects as boolean returns boolean begin paragraph
+    when kind does not equal "file" or (nil.std.text::starts_with with name, ".")
+        or (nil.std.text::contains with name, "/") then give no end when
+    when projects then give (nil.std.text::ends_with with name, ".yaml") or (nil.std.text::ends_with with name, ".yml") end when
+    give nil.std.text::ends_with with name, ".md"
+end paragraph
+
+public snitch-record-root receives state-root as text returns Result of Confirmed-root, text begin paragraph
+    value loaded is configured-root with state-root
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    value settings is loaded.unwrap with nothing
+    value confirmed is inspect-workspace-folder with settings.path
+    when confirmed.is-error with nothing then
+        when not settings.custom then
+            value inspected-home is inspect-workspace-folder with settings.home
+            when not (inspected-home.is-error with nothing) then
+                value home is inspected-home.unwrap with nothing
+                value located is nil.std.io::probe_verified_rooted_path with home.root, home.identity, default-directory
+                when (located.unwrap-or with "") equals "missing" then
+                    give Result.Ok holding (build Confirmed-root with root being "", identity being "")
+                end when
+            end when
+        end when
+        give Result.Error holding (confirmed.unwrap-error with nothing)
+    end when
+    give confirmed
+end paragraph
+
+public snitch-documents receives state-root as text, directory as text, projects as boolean returns Result of text, text begin paragraph
+    when not projects and directory equals "" then give Result.Error holding "Choose an issue or request directory in the Snitch root." end when
+    value loaded is snitch-record-root with state-root
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    value root is loaded.unwrap with nothing
+    when root.root equals "" then give Result.Ok holding "[]" end when
+    give snitch-document-list with root, directory, projects
+end paragraph
+
+public snitch-document-list receives root as Confirmed-root, directory as text, projects as boolean returns Result of text, text begin paragraph
+    give snitch-document-list-for-worker with root, directory, projects, ""
+end paragraph
+
+public snitch-document-list-for-worker receives root as Confirmed-root, directory as text, projects as boolean,
+    worker-generation as text returns Result of text, text begin paragraph
+    give list-snitch-documents with root, directory, projects, worker-generation, no
+end paragraph
+
+!!! Trusted workflow planning also needs the file identity, including
+!!! detection of a same-byte replacement. Existing bridge documents keep their shape.
+public snitch-workflow-documents receives root as Confirmed-root, directory as text, projects as boolean returns Result of text, text begin paragraph
+    give list-snitch-documents with root, directory, projects, "", yes
+end paragraph
+
+list-snitch-documents receives root as Confirmed-root, directory as text, projects as boolean,
+    worker-generation as text, include-revision as boolean returns Result of text, text begin paragraph
+    when not projects then
+        value located is nil.std.io::probe_verified_rooted_path with root.root, root.identity, directory
+        when located.is-error with nothing then give nil.std.core::Result.Error holding "The Snitch item directory must stay inside its configured root." end when
+        when (located.unwrap with nothing) equals "missing" then give nil.std.core::Result.Ok holding "[]" end when
+        when (located.unwrap with nothing) does not equal "directory" then give nil.std.core::Result.Error holding "The Snitch item path must name a directory." end when
+    end when
+    value listed is nil.std.io::list_verified_rooted_directory with root.root, root.identity, directory, maximum-entries
+    when listed.is-error with nothing then give nil.std.core::Result.Error holding (listed.unwrap-error with nothing) end when
+    value prefix is when projects give "" otherwise give (directory plus "/") end when
+    variable payload as text is "["
+    variable encoded-size as number is 1
+    repeat for each entry in (listed.unwrap with nothing)
+        when not (record-file with entry.name, entry.kind, projects) then continue repeating end when
+        when entry.size is greater than maximum-document-bytes then
+            give nil.std.core::Result.Error holding "A Snitch document exceeds the supported read size."
+        end when
+        value file is nil.std.io::read_versioned_rooted_snapshot with root.root, root.identity, (prefix plus entry.name), maximum-document-bytes
+        when file.is-error with nothing then continue repeating end when
+        value snapshot is file.unwrap with nothing
+        when not (nil.std.text::is_valid_utf8 with snapshot.content, no) then continue repeating end when
+        value contents is nil.std.text::from_bytes with snapshot.content
+        !!! This process generation is an identifier for display, not an authority.
+        value owner is when worker-generation equals "" give ""
+            otherwise give ("," plus (field-json with "workerGeneration", (encoded-text with worker-generation))) end when
+        value revision is when include-revision give ("," plus (field-json with "fileRevision", (encoded-text with snapshot.revision)))
+            otherwise give "" end when
+        value row is "{" plus (field-json with "name", (encoded-text with entry.name)) plus ","
+            plus (field-json with "source", (encoded-text with contents)) plus ","
+            plus (field-json with "modified", (snapshot.modified-ms becomes text)) plus ","
+            plus (field-json with "revision", (encoded-text with snapshot.sha256)) plus owner plus revision plus "}"
+        set encoded-size to encoded-size plus (nil.std.text::length with row) plus 1
+        when encoded-size is greater than maximum-response-bytes then
+            give nil.std.core::Result.Error holding "The Snitch directory is too large to load at once."
+        end when
+        when payload does not equal "[" then set payload to payload plus "," end when
+        set payload to payload plus row
+    end repeat
+    give nil.std.core::Result.Ok holding (payload plus "]")
+end paragraph

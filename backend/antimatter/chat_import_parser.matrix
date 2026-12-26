@@ -1,0 +1,1307 @@
+book antimatter.chat_import_parser
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.collections
+read nil.std.datetime.std_time
+read nil.std.io
+read nil.std.io.checksum
+read nil.std.text
+read encode-component from nilweb.http.uri
+read chat-json-string from antimatter.chat_json
+read bounded-text, json-field, json-text from antimatter.projects
+
+constant maximum-records as number is 4000
+constant maximum-jsonl-records as number is 8192
+constant maximum-history-units as number is 16777216
+constant oversized-history as text is "A message or tool field exceeds 16,777,216 UTF-16 code units. Its conversation was skipped."
+public constant import-file-byte-limit as number is 33554432
+constant maximum-conversations as number is 200
+constant maximum-legacy-draft-bytes as number is 65536
+constant maximum-legacy-profile-input as number is 67108864
+constant incomplete-legacy-tools as text is "Some v55 tool history could not be read or exceeded the import size limits."
+constant history-caution as text is "Imported historical tool record. Antimatter did not execute or independently verify it."
+
+Import-tool begin record
+    field id as text
+    field name as text
+    field args as text
+    field position as number
+    field legacy-status as text
+end record
+
+Import-output begin record
+    field id as text
+    field body as text
+    field failed as boolean
+end record
+
+Import-message begin record
+    field role as text
+    field stamped as number
+    field content as text
+    field tools as array of Import-tool
+end record
+
+Import-pin begin record
+    field source-id as text
+    field message-offset as number
+    field snippet as text
+    field source-name as text
+    field created as number
+end record
+
+public Import-conversation begin record
+    field source as text
+    field format as text
+    field external-id as text
+    field legacy-project as text
+    field title as text
+    field created as number
+    field updated as number
+    field pinned-at as number
+    field draft-text as text
+    field pins as array of Import-pin
+    field messages as array of Import-message
+    field outputs as array of Import-output
+    field call-ids as array of text
+    field problem as text
+end record
+
+public Import-report begin record
+    field conversations as array of Import-conversation
+    field warnings as array of text
+end record
+
+Import-row begin record
+    field raw as `Value`
+    field id as text
+    field parent as text
+    field linked as boolean
+end record
+
+Session-rows begin record
+    field id as text
+    field rows as array of `Value`
+end record
+
+public import-source-name receives source as text returns text begin paragraph
+    consider source
+        when "claude" then give "Claude"
+        when "codex" then give "Codex"
+        when "antimatter" then give "Antimatter v55"
+        otherwise give "OpenCode"
+    end consider
+end paragraph
+
+new-report returns Import-report begin paragraph
+    give build Import-report with conversations being [], warnings being []
+end paragraph
+
+warn receives report as Import-report, warning as text returns nothing begin paragraph
+    repeat for each existing in report.warnings
+        when existing equals warning then give nothing end when
+    end repeat
+    when (the length of report.warnings) is less than 30 then append warning to report.warnings end when
+end paragraph
+
+member-of receives node as `Value`, key as text returns `Value` begin paragraph
+    value item is object-get-bounded with node, key, import-file-byte-limit
+    when item.is-ok with nothing and (item.unwrap with nothing).is-some with nothing then
+        give (item.unwrap with nothing).unwrap with nothing
+    end when
+    give (null-value with nothing).unwrap with nothing
+end paragraph
+
+import-has receives node as `Value`, key as text returns boolean begin paragraph
+    give (object-has-bounded with node, key, import-file-byte-limit).unwrap-or with no
+end paragraph
+
+shape-of receives node as `Value` returns text begin paragraph
+    give (kind-bounded with node, import-file-byte-limit).unwrap-or with ""
+end paragraph
+
+decoded-text receives node as `Value` returns text begin paragraph
+    give (text-value-bounded with node, import-file-byte-limit).unwrap-or with ""
+end paragraph
+
+entry-text receives row as `Value`, key as text returns text begin paragraph
+    give decoded-text with (member-of with row, key)
+end paragraph
+
+entry-true receives row as `Value`, key as text returns boolean begin paragraph
+    give (bool-value with (member-of with row, key)).unwrap-or with no
+end paragraph
+
+has-key receives row as `Value`, key as text returns boolean begin paragraph
+    give (object-has with row, key).unwrap-or with no
+end paragraph
+
+first-text receives first as text, second as text returns text begin paragraph
+    give when first equals "" give second otherwise give first end when
+end paragraph
+
+public import-id-valid receives identifier as text returns boolean begin paragraph
+    value width is the length of identifier
+    when width equals 0 or width is greater than 256 then give no end when
+    repeat for offset from 0 to width
+        when (nil.std.text::byte_at with identifier, offset) is less than 32 then give no end when
+    end repeat
+    give yes
+end paragraph
+
+in-list receives values as array of text, wanted as text returns boolean begin paragraph
+    repeat for each candidate in values
+        when wanted equals candidate then give yes end when
+    end repeat
+    give no
+end paragraph
+
+is-message-role receives role as text returns boolean begin paragraph
+    give role equals "user" or role equals "assistant"
+end paragraph
+
+chat-role receives actual as text returns text begin paragraph
+    give when actual equals "human" give "user" otherwise give actual end when
+end paragraph
+
+seconds-or-milliseconds receives node as `Value`, otherwise-time as number, report as Import-report returns number begin paragraph
+    when (shape-of with node) equals "null" then give otherwise-time end when
+    value numeric is as-i64 with node
+    variable stamp as number is minus 1
+    when numeric.is-ok with nothing then
+        value number-value is numeric.unwrap with nothing
+        when number-value is at least 0 and number-value is at most 8640000000000000 then
+            set stamp to when number-value is less than 100000000000 give (number-value times 1000) otherwise give number-value end when
+        end when
+    otherwise
+        value parsed is nil.std.datetime::parse_iso8601_timestamp with (decoded-text with node)
+        when parsed.is-ok with nothing then set stamp to parsed.unwrap with nothing end when
+    end when
+    when stamp is at least 0 then give stamp end when
+    evaluate warn with report, "Some invalid timestamps were replaced with the conversation timestamp."
+    give otherwise-time
+end paragraph
+
+import-record-time receives row as `Value`, key as text, fallback-value as number, report as Import-report returns number begin paragraph
+    give seconds-or-milliseconds with (member-of with row, key), fallback-value, report
+end paragraph
+
+array-entries receives node as `Value`, limit as number returns Result of array of `Value`, text begin paragraph
+    value opened is array-items-bounded with node, limit, import-file-byte-limit
+    when opened.is-error with nothing then give nil.std.core::Result.Error holding "Expected an array of chat records." end when
+    value items is opened.unwrap with nothing
+    when items.total-length is greater than limit then give nil.std.core::Result.Error holding "The selected chat contains too many records." end when
+    variable entries as array of `Value` is []
+    repeat for offset from 0 to (items.length with nothing)
+        append ((items.get with offset).unwrap with nothing) to entries
+    end repeat
+    give nil.std.core::Result.Ok holding entries
+end paragraph
+
+visible-content receives node as `Value`, report as Import-report, depth as number returns text begin paragraph
+    when depth is greater than 15 then
+        evaluate warn with report, "Some content was nested too deeply to import."
+        give "[Nested imported content omitted.]"
+    end when
+    value shape is shape-of with node
+    when shape equals "text" then give decoded-text with node end when
+    when shape equals "null" then give "" end when
+    when shape equals "array" then
+        value opened is array-items-bounded with node, maximum-records, import-file-byte-limit
+        when opened.is-error with nothing then give "" end when
+        value items is opened.unwrap with nothing
+        variable output as text is ""
+        repeat for offset from 0 to (items.length with nothing)
+            value text-part is visible-content with ((items.get with offset).unwrap with nothing), report, (depth plus 1)
+            when text-part equals "" then continue repeating end when
+            when output does not equal "" then set output to output plus newline end when
+            set output to output plus text-part
+        end repeat
+        give output
+    end when
+    value block is entry-text with node, "type"
+    when in-list with ["text", "input_text", "output_text"], block then give entry-text with node, "text" end when
+    when in-list with ["thinking", "redacted_thinking", "reasoning", "encrypted_content"], block then
+        evaluate warn with report, "Hidden reasoning and encrypted content were omitted."
+        give ""
+    end when
+    when in-list with ["image", "input_image", "image_url", "audio", "input_audio", "output_audio",
+            "document", "file", "attachment", "input_file"], block then
+        evaluate warn with report, "Attachments were retained as placeholders. No attachment files or URLs were opened."
+        value label is when (nil.std.text::contains with block, "image") give "image"
+            otherwise when (nil.std.text::contains with block, "audio") give "audio"
+            otherwise give "document" end when
+        give "[Imported " plus label plus " omitted — attachment data is not loaded.]"
+    end when
+    evaluate warn with report, "Unsupported content blocks were retained as placeholders."
+    give "[Unsupported imported content block omitted.]"
+end paragraph
+
+paragraph-text receives input as text, width as number returns text begin paragraph
+    value trimmed is bounded-text with (nil.std.text::trim-ascii with input), width
+    variable output as text is ""
+    value size-in-bytes is the length of trimmed
+    variable start as number is 0
+    repeat for offset from 0 to size-in-bytes
+        value octet is nil.std.text::byte_at with trimmed, offset
+        when octet is less than 32 then
+            set output to output plus (nil.std.text::substring with trimmed, start, (offset minus start)) plus " "
+            set start to offset plus 1
+        end when
+    end repeat
+    set output to output plus (nil.std.text::substring with trimmed, start, (size-in-bytes minus start))
+    give output
+end paragraph
+
+make-transcript receives source as text, format as text, identifier as text, title as text, created as number, updated as number returns Import-conversation begin paragraph
+    value valid is import-id-valid with identifier
+    give build Import-conversation with source being source, format being format, external-id being identifier, legacy-project being "",
+        title being title, created being created, updated being updated, pinned-at being (minus 1), draft-text being "", pins being [],
+        messages being [], outputs being [],
+        call-ids being [], problem being (when valid give "" otherwise give "An imported conversation identifier is invalid." end when)
+end paragraph
+
+message-for receives transcript as Import-conversation, role as text, stamp as number, separate as boolean returns Import-message begin paragraph
+    value count is the length of transcript.messages
+    when role equals "assistant" and not separate and count is greater than 0 then
+        value prior is transcript.messages at (count minus 1)
+        when prior.role equals "assistant" then give prior end when
+    end when
+    value message is build Import-message with role being role, stamped being stamp, content being "", tools being []
+    append message to transcript.messages
+    give message
+end paragraph
+
+append-content receives message as Import-message, content as text, separate as boolean returns nothing begin paragraph
+    when content equals "" then give nothing end when
+    when separate and message.content does not equal "" then set message.content to message.content plus newline plus newline end when
+    set message.content to message.content plus content
+end paragraph
+
+add-visible receives transcript as Import-conversation, role as text, stamp as number, content as text, separate as boolean returns nothing begin paragraph
+    when content equals "" then give nothing end when
+    value message is message-for with transcript, role, stamp, separate
+    evaluate append-content with message, content, yes
+end paragraph
+
+record-call-at receives transcript as Import-conversation, message as Import-message, supplied-id as text,
+    tool-name as text, args as text, position as number, legacy-status as text returns text begin paragraph
+    value identifier is first-text with supplied-id, ("import-call-" plus ((the length of transcript.call-ids) becomes text))
+    when not (import-id-valid with identifier) or (in-list with transcript.call-ids, identifier) then
+        set transcript.problem to "Duplicate or invalid historical tool identifiers make this transcript ambiguous."
+        give ""
+    end when
+    append identifier to transcript.call-ids
+    value name is first-text with (paragraph-text with tool-name, 240), "Unknown imported tool"
+    append (build Import-tool with id being identifier, name being name, args being args, position being position,
+        legacy-status being legacy-status) to message.tools
+    give identifier
+end paragraph
+
+record-call receives transcript as Import-conversation, message as Import-message, supplied-id as text,
+    tool-name as text, args as text returns nothing begin paragraph
+    evaluate record-call-at with transcript, message, supplied-id, tool-name, args, (nil.std.text::utf16-length with message.content), ""
+end paragraph
+
+record-output receives transcript as Import-conversation, identifier as text, output as text, failed as boolean returns nothing begin paragraph
+    when not (import-id-valid with identifier) then
+        set transcript.problem to "An imported tool result is missing its call identifier."
+        give nothing
+    end when
+    repeat for each existing in transcript.outputs
+        when existing.id does not equal identifier then continue repeating end when
+        when existing.body does not equal output then set existing.body to existing.body plus newline plus newline plus output end when
+        set existing.failed to existing.failed or failed
+        give nothing
+    end repeat
+    append (build Import-output with id being identifier, body being output, failed being failed) to transcript.outputs
+end paragraph
+
+public imported-tool-count receives transcript as Import-conversation returns number begin paragraph
+    variable count as number is 0
+    repeat for each message in transcript.messages
+        set count to count plus (the length of message.tools)
+    end repeat
+    give count
+end paragraph
+
+public imported-payload-bytes receives transcript as Import-conversation returns number begin paragraph
+    variable count is (the length of transcript.title) plus (the length of transcript.external-id) plus
+        (the length of transcript.draft-text) plus 256
+    repeat for each message in transcript.messages
+        set count to count plus (the length of message.content) plus 128
+        repeat for each tool in message.tools
+            set count to count plus (the length of tool.id) plus (the length of tool.name) plus (the length of tool.args) plus 128
+        end repeat
+    end repeat
+    repeat for each output in transcript.outputs
+        set count to count plus (the length of output.id) plus (the length of output.body) plus 64
+    end repeat
+    give count
+end paragraph
+
+history-text-fits receives source as text returns boolean begin paragraph
+    give (the length of source) is at most maximum-history-units
+        or (nil.std.text::utf16-length with source) is at most maximum-history-units
+end paragraph
+
+transcript-text-fits receives transcript as Import-conversation returns boolean begin paragraph
+    repeat for each message in transcript.messages
+        when not (history-text-fits with message.content) then give no end when
+        repeat for each tool in message.tools
+            when not (history-text-fits with tool.args) then give no end when
+        end repeat
+    end repeat
+    repeat for each output in transcript.outputs
+        when not (history-text-fits with output.body) then give no end when
+    end repeat
+    give yes
+end paragraph
+
+finish-transcript receives transcript as Import-conversation, report as Import-report returns nothing begin paragraph
+    when transcript.problem does not equal "" then give nothing end when
+    repeat for each result in transcript.outputs
+        when in-list with transcript.call-ids, result.id then continue repeating end when
+        evaluate warn with report, "Some tool results lacked calls and were kept as failed historical records."
+        value message is message-for with transcript, "assistant", transcript.created, no
+        evaluate record-call with transcript, message, result.id, "Unmatched imported tool result", "{}"
+        set result.failed to yes
+    end repeat
+    when (the length of transcript.messages) equals 0 and transcript.draft-text equals "" then
+        evaluate warn with report, "Conversations without supported user or assistant history or a text draft were skipped."
+        give nothing
+    end when
+    when not (transcript-text-fits with transcript) then
+        evaluate warn with report, oversized-history
+        give nothing
+    end when
+    variable title is paragraph-text with transcript.title, 240
+    repeat for each message in transcript.messages
+        when message.stamped is greater than transcript.updated then set transcript.updated to message.stamped end when
+        when title equals "" and message.role equals "user" then
+            value end-of-line is nil.std.text::index-of-literal-from with message.content, newline, 0
+            value first-line is when end-of-line is less than 0 give message.content
+                otherwise give (nil.std.text::substring with message.content, 0, end-of-line)
+            end when
+            set title to paragraph-text with first-line, 240
+        end when
+    end repeat
+    set transcript.title to first-text with title, ("Imported " plus (import-source-name with transcript.source) plus " conversation")
+    when transcript.updated is less than transcript.created then set transcript.updated to transcript.created end when
+    append transcript to report.conversations
+end paragraph
+
+plain-arguments receives node as `Value` returns text begin paragraph
+    when (shape-of with node) equals "null" then give "{}" end when
+    give (to-json-bounded with node, import-file-byte-limit).unwrap-or with "{}"
+end paragraph
+
+message-contents receives transcript as Import-conversation, report as Import-report, row as `Value`, role as text,
+    stamp as number, separate as boolean, fallback-text as text, attachments as `Value` returns nothing begin paragraph
+    value shape is shape-of with row
+    value picked is array-items-bounded with row, maximum-records, import-file-byte-limit
+    variable message as Option of Import-message is Option.None
+    when picked.is-error with nothing then
+        value content is first-text with (visible-content with row, report, 0), fallback-text
+        when content does not equal "" then
+            value opened is message-for with transcript, role, stamp, separate
+            evaluate append-content with opened, content, yes
+            set message to Option.Some holding opened
+        end when
+    otherwise
+        value blocks is picked.unwrap with nothing
+        variable explicit-text as boolean is no
+        repeat for offset from 0 to (blocks.length with nothing)
+            value node is (blocks.get with offset).unwrap with nothing
+            when (entry-text with node, "type") equals "text" then set explicit-text to yes end when
+        end repeat
+        when not explicit-text and fallback-text does not equal "" then
+            value opened is message-for with transcript, role, stamp, separate
+            evaluate append-content with opened, fallback-text, yes
+            set message to Option.Some holding opened
+        end when
+        repeat for offset from 0 to (blocks.length with nothing)
+            value node is (blocks.get with offset).unwrap with nothing
+            value block is entry-text with node, "type"
+            when block equals "tool_result" then
+                value result is visible-content with (member-of with node, "content"), report, 0
+                evaluate record-output with transcript, (entry-text with node, "tool_use_id"), result, (entry-true with node, "is_error")
+                continue repeating
+            end when
+            when block equals "tool_use" and role equals "assistant" then
+                when message.is-none with nothing then
+                    set message to Option.Some holding (message-for with transcript, role, stamp, separate)
+                end when
+                evaluate record-call with transcript, (message.unwrap with nothing), (entry-text with node, "id"),
+                    (entry-text with node, "name"), (plain-arguments with (member-of with node, "input"))
+                continue repeating
+            end when
+            value content is when block equals "tool_use" give "[Imported tool call in user content omitted.]"
+                otherwise give (visible-content with node, report, 0)
+            end when
+            when content equals "" then continue repeating end when
+            when message.is-none with nothing then
+                value opened is message-for with transcript, role, stamp, separate
+                evaluate append-content with opened, content, yes
+                set message to Option.Some holding opened
+            otherwise
+                evaluate append-content with (message.unwrap with nothing), content, no
+            end when
+        end repeat
+    end when
+    value media is array-items-bounded with attachments, 1, import-file-byte-limit
+    when media.is-ok with nothing and (media.unwrap with nothing).total-length is greater than 0 then
+        evaluate warn with report, "Attachments were retained as placeholders. No attachment files or URLs were opened."
+        when message.is-none with nothing then set message to Option.Some holding (message-for with transcript, role, stamp, separate) end when
+        evaluate append-content with (message.unwrap with nothing), "[Imported attachment omitted — attachment data is not loaded.]", yes
+    end when
+end paragraph
+
+row-index receives rows as array of Import-row, identifier as text returns number begin paragraph
+    repeat for offset from 0 to (the length of rows)
+        when (rows at offset).id equals identifier then give offset end when
+    end repeat
+    give minus 1
+end paragraph
+
+branch-choice receives rows as array of Import-row, preferred as text, report as Import-report returns Result of array of Import-row, text begin paragraph
+    when (the length of rows) equals 0 then give nil.std.core::Result.Ok holding rows end when
+    when (the length of rows) is greater than maximum-records then
+        give Result.Error holding "The selected Claude chat contains too many message records."
+    end when
+    variable linked as boolean is no
+    repeat for each row in rows
+        when row.linked then set linked to yes end when
+    end repeat
+    when not linked then
+        when preferred does not equal "" then give nil.std.core::Result.Error holding "The selected Claude branch has no parent links." end when
+        give nil.std.core::Result.Ok holding rows
+    end when
+    variable ids as array of text is []
+    repeat for each row in rows
+        when not row.linked or not (import-id-valid with row.id) then
+            give nil.std.core::Result.Error holding "Claude branch records have incomplete parent links."
+        end when
+        when in-list with ids, row.id then give nil.std.core::Result.Error holding "Duplicate Claude message identifiers make the branch ambiguous." end when
+        append row.id to ids
+    end repeat
+    variable current is when preferred equals "" give ((the length of rows) minus 1) otherwise give (row-index with rows, preferred) end when
+    when current is less than 0 then give nil.std.core::Result.Error holding "The selected Claude conversation branch is missing." end when
+    variable reverse-path as array of Import-row is []
+    variable visited as array of text is []
+    repeat while current is at least 0
+        value row is rows at current
+        when in-list with visited, row.id then give nil.std.core::Result.Error holding "The selected Claude branch contains a cycle." end when
+        append row.id to visited
+        append row to reverse-path
+        when row.parent equals "" then stop repeating end when
+        set current to row-index with rows, row.parent
+        when current is less than 0 then evaluate warn with report, "A missing Claude parent link ended the available history." end when
+    end repeat
+    value count is the length of reverse-path
+    when count is less than (the length of rows) then evaluate warn with report, "Divergent Claude branches were omitted." end when
+    variable ordered as array of Import-row is []
+    repeat for offset from 0 to count
+        append (reverse-path at (count minus 1 minus offset)) to ordered
+    end repeat
+    give nil.std.core::Result.Ok holding ordered
+end paragraph
+
+read-claude-export receives rows as array of `Value`, file-key as text, report as Import-report returns Result of boolean, text begin paragraph
+    variable sequence as number is 0
+    repeat for each row in rows
+        set sequence to sequence plus 1
+        value records is array-entries with (member-of with row, "chat_messages"), maximum-records
+        when records.is-error with nothing then give nil.std.core::Result.Error holding "Claude export conversations must contain chat_messages arrays." end when
+        variable messages as array of Import-row is []
+        repeat for each message in (records.unwrap with nothing)
+            value role is chat-role with (entry-text with message, "sender")
+            when not (is-message-role with role) then
+                evaluate warn with report, "System and unsupported speaker records were omitted."
+                continue repeating
+            end when
+            append (build Import-row with raw being message, id being (entry-text with message, "uuid"),
+                parent being (entry-text with message, "parent_message_uuid"), linked being (import-has with message, "parent_message_uuid")) to messages
+        end repeat
+        value selected is branch-choice with messages,
+            (first-text with (entry-text with row, "leaf_message_uuid"), (entry-text with row, "current_node")), report
+        when selected.is-error with nothing then give nil.std.core::Result.Error holding (selected.unwrap-error with nothing) end when
+        value supplied-id is first-text with (entry-text with row, "uuid"), (entry-text with row, "id")
+        value identifier is first-text with supplied-id, ("claude-export-" plus file-key plus "-" plus (sequence becomes text))
+        value name is first-text with (entry-text with row, "name"), (entry-text with row, "title")
+        value created is import-record-time with row, "created_at", 0, report
+        value transcript is make-transcript with "claude", "claude-export", identifier, name, created, (import-record-time with row, "updated_at", created, report)
+        repeat for each entry in (selected.unwrap with nothing)
+            value message is entry.raw
+            evaluate message-contents with transcript, report, (member-of with message, "content"),
+                (chat-role with (entry-text with message, "sender")), (import-record-time with message, "created_at", created, report),
+                yes, (entry-text with message, "text"), (member-of with message, "attachments")
+        end repeat
+        when transcript.problem does not equal "" then give nil.std.core::Result.Error holding transcript.problem end when
+        evaluate finish-transcript with transcript, report
+    end repeat
+    give nil.std.core::Result.Ok holding yes
+end paragraph
+
+session-index receives groups as array of Session-rows, identifier as text returns number begin paragraph
+    repeat for offset from 0 to (the length of groups)
+        when (groups at offset).id equals identifier then give offset end when
+    end repeat
+    give minus 1
+end paragraph
+
+read-claude-code receives rows as array of `Value`, file-key as text, report as Import-report returns Result of boolean, text begin paragraph
+    variable groups as array of Session-rows is []
+    variable inherited as text is "claude-code-" plus file-key
+    repeat for each row in rows
+        value session is first-text with (entry-text with row, "sessionId"), (entry-text with row, "session_id")
+        when session does not equal "" then set inherited to session end when
+        variable identifier is inherited
+        when entry-true with row, "isSidechain" then
+            set identifier to inherited plus ":sidechain:" plus (first-text with (entry-text with row, "agentId"), "unknown")
+            evaluate warn with report, "Claude sidechain history was imported separately."
+        end when
+        value index is session-index with groups, identifier
+        when index is less than 0 then
+            when (the length of groups) is at least maximum-conversations then give nil.std.core::Result.Error holding "Too many Claude sessions in one file." end when
+            append (build Session-rows with id being identifier, rows being [row]) to groups
+        otherwise
+            value group is groups at index
+            append row to group.rows
+        end when
+    end repeat
+    repeat for each group in groups
+        variable messages as array of Import-row is []
+        variable name as text is ""
+        repeat for each row in group.rows
+            value kind is entry-text with row, "type"
+            when kind equals "custom-title" then set name to entry-text with row, "customTitle" end when
+            when kind equals "system" then evaluate warn with report, "System instructions and compaction records were omitted." end when
+            when not (is-message-role with kind) then continue repeating end when
+            value envelope is member-of with row, "message"
+            when (entry-text with envelope, "role") does not equal kind then
+                give nil.std.core::Result.Error holding "A Claude Code message has a mismatched role envelope."
+            end when
+            append (build Import-row with raw being row, id being (entry-text with row, "uuid"),
+                parent being (entry-text with row, "parentUuid"), linked being (import-has with row, "parentUuid")) to messages
+        end repeat
+        value selected is branch-choice with messages, "", report
+        when selected.is-error with nothing then give nil.std.core::Result.Error holding (selected.unwrap-error with nothing) end when
+        value branch is selected.unwrap with nothing
+        when (the length of branch) equals 0 then continue repeating end when
+        value first is branch at 0
+        value created is import-record-time with first.raw, "timestamp", 0, report
+        value transcript is make-transcript with "claude", "claude-code", group.id, name, created, created
+        repeat for each entry in branch
+            value envelope is member-of with entry.raw, "message"
+            evaluate message-contents with transcript, report, (member-of with envelope, "content"),
+                (entry-text with envelope, "role"), (import-record-time with entry.raw, "timestamp", created, report),
+                no, "", (member-of with envelope, "attachments")
+        end repeat
+        when transcript.problem does not equal "" then give nil.std.core::Result.Error holding transcript.problem end when
+        evaluate finish-transcript with transcript, report
+    end repeat
+    give nil.std.core::Result.Ok holding yes
+end paragraph
+
+Codex-line begin record
+    field role as text
+    field content as text
+    field used as boolean
+end record
+
+read-codex receives rows as array of `Value`, file-key as text, report as Import-report returns Result of boolean, text begin paragraph
+    variable groups as array of Session-rows is []
+    variable current as text is "codex-rollout-" plus file-key
+    repeat for each row in rows
+        value kind is entry-text with row, "type"
+        when not (in-list with ["session_meta", "response_item", "event_msg"], kind) then continue repeating end when
+        when kind equals "session_meta" then
+            set current to first-text with (entry-text with (member-of with row, "payload"), "id"), current
+        end when
+        value index is session-index with groups, current
+        when index is less than 0 then
+            when (the length of groups) is at least maximum-conversations then give nil.std.core::Result.Error holding "Too many Codex sessions in one file." end when
+            append (build Session-rows with id being current, rows being [row]) to groups
+        otherwise
+            value group is groups at index
+            when (the length of group.rows) is at least maximum-records then
+                give Result.Error holding "The selected Codex chat contains too many session records."
+            end when
+            append row to group.rows
+        end when
+    end repeat
+    repeat for each group in groups
+        variable name as text is ""
+        variable created as number is 0
+        variable canonical as array of Codex-line is []
+        repeat for each row in group.rows
+            value kind is entry-text with row, "type"
+            value payload is member-of with row, "payload"
+            value packet is entry-text with payload, "type"
+            when kind equals "session_meta" then
+                set name to entry-text with payload, "title"
+                set created to import-record-time with payload, "timestamp", (import-record-time with row, "timestamp", 0, report), report
+            otherwise when kind equals "response_item" and packet equals "message" then
+                value role is entry-text with payload, "role"
+                when is-message-role with role then
+                    value content is visible-content with (member-of with payload, "content"), report, 0
+                    append (build Codex-line with role being role, content being content, used being no) to canonical
+                end when
+            end when
+        end repeat
+        value transcript is make-transcript with "codex", "codex-rollout", group.id, name, created, created
+        variable canonical-index as number is 0
+        variable response-ids as array of text is []
+        variable response-values as array of text is []
+        repeat for each row in group.rows
+            value kind is entry-text with row, "type"
+            value payload is member-of with row, "payload"
+            value packet is entry-text with payload, "type"
+            value stamp is import-record-time with row, "timestamp", created, report
+            when kind equals "event_msg" then
+                when packet equals "thread_rolled_back" then give nil.std.core::Result.Error holding "Resolve the Codex rollback before importing this session." end when
+                when packet does not equal "user_message" and packet does not equal "agent_message" then continue repeating end when
+                value role is when packet equals "user_message" give "user" otherwise give "assistant" end when
+                value content is entry-text with payload, "message"
+                variable matched as boolean is no
+                repeat for each canonical-line in canonical
+                    when not canonical-line.used and canonical-line.role equals role and canonical-line.content equals content then
+                        set canonical-line.used to yes
+                        set matched to yes
+                        stop repeating
+                    end when
+                end repeat
+                when not matched then
+                    evaluate warn with report, "Some Codex text was recovered from event records."
+                    evaluate add-visible with transcript, role, stamp, content, no
+                end when
+                continue repeating
+            end when
+            when kind does not equal "response_item" then continue repeating end when
+            value identifier is entry-text with payload, "id"
+            value role is entry-text with payload, "role"
+            variable displayed as text is ""
+            when packet equals "message" and (is-message-role with role) then
+                set displayed to (canonical at canonical-index).content
+                set canonical-index to canonical-index plus 1
+            end when
+            variable duplicate as boolean is no
+            when identifier does not equal "" then
+                repeat for offset from 0 to (the length of response-ids)
+                    when (response-ids at offset) does not equal identifier then continue repeating end when
+                    when (response-values at offset) does not equal payload.encoded then
+                        give nil.std.core::Result.Error holding "Conflicting Codex response identifiers make this transcript ambiguous."
+                    end when
+                    set duplicate to yes
+                    stop repeating
+                end repeat
+                when not duplicate then
+                    append identifier to response-ids
+                    append payload.encoded to response-values
+                end when
+            end when
+            when duplicate then continue repeating end when
+            when packet equals "message" then
+                when is-message-role with role then evaluate add-visible with transcript, role, stamp, displayed, no
+                otherwise evaluate warn with report, "System and unsupported speaker records were omitted."
+                end when
+                continue repeating
+            end when
+            when in-list with ["function_call", "custom_tool_call", "local_shell_call", "tool_search_call", "web_search_call"], packet then
+                value message is message-for with transcript, "assistant", stamp, no
+                value call-id is first-text with (entry-text with payload, "call_id"), identifier
+                value tool is first-text with (entry-text with payload, "name"), packet
+                value argument-key is when packet equals "custom_tool_call" give "input"
+                    otherwise when packet equals "local_shell_call" or packet equals "web_search_call" give "action"
+                    otherwise give "arguments" end when
+                value args is member-of with payload, argument-key
+                value encoded is when (shape-of with args) equals "text" give (decoded-text with args) otherwise give (plain-arguments with args) end when
+                evaluate record-call with transcript, message, call-id, tool, encoded
+            otherwise when in-list with ["function_call_output", "custom_tool_call_output", "tool_search_output"], packet then
+                evaluate record-output with transcript, (entry-text with payload, "call_id"),
+                    (visible-content with (member-of with payload, "output"), report, 0),
+                    ((entry-text with payload, "status") equals "failed" or (entry-true with payload, "is_error"))
+            otherwise when packet equals "reasoning" then
+                evaluate warn with report, "Hidden reasoning and encrypted content were omitted."
+            end when
+        end repeat
+        when transcript.problem does not equal "" then give nil.std.core::Result.Error holding transcript.problem end when
+        evaluate finish-transcript with transcript, report
+    end repeat
+    give nil.std.core::Result.Ok holding yes
+end paragraph
+
+opencode-stamp receives node as `Value`, key as text returns number begin paragraph
+    value stamp is (as-i64 with (member-of with (member-of with node, "time"), key)).unwrap-or with -1
+    give when stamp is at least 0 and stamp is at most 8640000000000000 give stamp otherwise give minus 1 end when
+end paragraph
+
+read-opencode receives root as `Value`, report as Import-report returns Result of boolean, text begin paragraph
+    value info is member-of with root, "info"
+    value identifier is entry-text with info, "id"
+    value created is opencode-stamp with info, "created"
+    value updated is opencode-stamp with info, "updated"
+    when not (import-id-valid with identifier) or created is less than 0 or updated is less than created then
+        give nil.std.core::Result.Error holding "The OpenCode session identifier or timestamps are invalid."
+    end when
+    when (shape-of with (member-of with info, "revert")) does not equal "null" then
+        give nil.std.core::Result.Error holding "Resolve the OpenCode undo state before importing this session."
+    end when
+    value envelopes is array-entries with (member-of with root, "messages"), maximum-records
+    when envelopes.is-error with nothing then give nil.std.core::Result.Error holding "Expected an OpenCode export with a messages array." end when
+    value transcript is make-transcript with "opencode", "opencode-export", identifier, (entry-text with info, "title"), created, updated
+    variable ids as array of text is []
+    variable user-ids as array of text is []
+    variable part-ids as array of text is []
+    repeat for each envelope in (envelopes.unwrap with nothing)
+        value entry is member-of with envelope, "info"
+        value message-id is entry-text with entry, "id"
+        value role is entry-text with entry, "role"
+        value stamp is opencode-stamp with entry, "created"
+        when not (import-id-valid with message-id) or (in-list with ids, message-id) or (entry-text with entry, "sessionID") does not equal identifier
+            or not (is-message-role with role) or stamp is less than 0 then
+            give nil.std.core::Result.Error holding "OpenCode message ownership, role, or timestamp is invalid."
+        end when
+        append message-id to ids
+        when role equals "user" then
+            append message-id to user-ids
+        otherwise when not (in-list with user-ids, (entry-text with entry, "parentID")) then
+            give nil.std.core::Result.Error holding "An OpenCode assistant message lacks its parent user message."
+        end when
+        when (import-has with entry, "system") or (import-has with entry, "tools") or (import-has with entry, "format") then
+            evaluate warn with report, "OpenCode system and tool configuration were omitted."
+        end when
+        value parts is array-entries with (member-of with envelope, "parts"), maximum-records
+        when parts.is-error with nothing then give nil.std.core::Result.Error holding "An OpenCode message lacks its parts array." end when
+        value summary is entry-true with entry, "summary"
+        when summary then evaluate warn with report, "OpenCode compaction summaries were omitted." end when
+        variable message as Option of Import-message is Option.None
+        repeat for each part in (parts.unwrap with nothing)
+            value part-id is entry-text with part, "id"
+            value kind is entry-text with part, "type"
+            when not (import-id-valid with part-id) or (in-list with part-ids, part-id) or (entry-text with part, "sessionID") does not equal identifier
+                or (entry-text with part, "messageID") does not equal message-id or kind equals "" then
+                give nil.std.core::Result.Error holding "OpenCode part ownership is invalid or duplicated."
+            end when
+            append part-id to part-ids
+            when (the length of part-ids) is greater than maximum-records then give nil.std.core::Result.Error holding "This OpenCode export contains too many parts." end when
+            when summary then continue repeating end when
+            variable content as text is ""
+            consider kind
+                when "text" then begin block
+                    when not (entry-true with part, "ignored") and not (entry-true with part, "synthetic") then
+                        set content to entry-text with part, "text"
+                    end when
+                end block
+                when "tool" then begin block
+                    value tool-id is entry-text with part, "callID"
+                    value state is member-of with part, "state"
+                    value status is entry-text with state, "status"
+                    when role does not equal "assistant" or not (import-id-valid with tool-id)
+                        or not (in-list with ["pending", "running", "error", "completed"], status) then
+                        give nil.std.core::Result.Error holding "An OpenCode historical tool record has invalid ownership or state."
+                    end when
+                    when message.is-none with nothing then
+                        set message to Option.Some holding (message-for with transcript, role, stamp, yes)
+                    end when
+                    evaluate record-call with transcript, (message.unwrap with nothing), tool-id, (entry-text with part, "tool"),
+                        (plain-arguments with (member-of with state, "input"))
+                    value compacted is (shape-of with (member-of with (member-of with state, "time"), "compacted")) does not equal "null"
+                    value output is when status equals "completed" and not compacted give (entry-text with state, "output")
+                        otherwise when status equals "error" give (entry-text with state, "error")
+                        otherwise give "[Historical tool output was unfinished or unavailable when exported.]" end when
+                    evaluate record-output with transcript, tool-id, output, (status does not equal "completed" or compacted)
+                end block
+                when "file" then begin block
+                    evaluate warn with report, "Attachments were retained as placeholders. No attachment files or URLs were opened."
+                    set content to "[Imported attachment omitted — attachment data is not loaded.]"
+                end block
+                when "reasoning" then evaluate warn with report, "Hidden reasoning and encrypted content were omitted."
+                otherwise begin block
+                    when not (in-list with ["step-start", "step-finish", "snapshot", "patch", "retry", "compaction", "subtask", "agent", "system", "developer", "config"], kind) then
+                        evaluate warn with report, "Unsupported OpenCode parts were retained as placeholders."
+                        set content to "[Unsupported imported OpenCode part omitted.]"
+                    end when
+                end block
+            end consider
+            when content equals "" then continue repeating end when
+            when message.is-none with nothing then
+                set message to Option.Some holding (message-for with transcript, role, stamp, yes)
+            end when
+            evaluate append-content with (message.unwrap with nothing), content, yes
+        end repeat
+        when role equals "assistant" and (shape-of with (member-of with entry, "error")) does not equal "null" then
+            when message.is-none with nothing then set message to Option.Some holding (message-for with transcript, role, stamp, yes) end when
+            evaluate append-content with (message.unwrap with nothing), "[Historical note: this response ended with an error.]", yes
+        end when
+    end repeat
+    when transcript.problem does not equal "" then give nil.std.core::Result.Error holding transcript.problem end when
+    evaluate finish-transcript with transcript, report
+    give nil.std.core::Result.Ok holding yes
+end paragraph
+
+read-chat-lines receives input as text returns Result of array of `Value`, text begin paragraph
+    variable rows as array of `Value` is []
+    variable start as number is 0
+    variable line-number as number is 0
+    value width is the length of input
+    repeat while start is less than width
+        set line-number to line-number plus 1
+        value next is nil.std.text::index-of-literal-from with input, newline, start
+        value ending is when next is less than 0 give width otherwise give next end when
+        value line is nil.std.text::trim-ascii with (nil.std.text::substring with input, start, (ending minus start))
+        set start to ending plus 1
+        when line equals "" then continue repeating end when
+        value decoded is from-json-bounded with line, import-file-byte-limit
+        when decoded.is-error with nothing then
+            give nil.std.core::Result.Error holding ("Invalid JSON at line " plus (line-number becomes text) plus ".")
+        end when
+        value row is decoded.unwrap with nothing
+        when (shape-of with row) does not equal "object" then
+            give nil.std.core::Result.Error holding ("Import line " plus (line-number becomes text) plus " must contain a JSON object.")
+        end when
+        when (the length of rows) is at least maximum-jsonl-records then give nil.std.core::Result.Error holding "This chat file contains too many records." end when
+        append row to rows
+    end repeat
+    give nil.std.core::Result.Ok holding rows
+end paragraph
+
+decode-chat-lines receives source as text, file-key as text, report as Import-report returns Result of boolean, text begin paragraph
+    value decoded is read-chat-lines with source
+    when decoded.is-error with nothing then give nil.std.core::Result.Error holding (decoded.unwrap-error with nothing) end when
+    value rows is decoded.unwrap with nothing
+    variable claude as boolean is no
+    variable codex as boolean is no
+    variable history as boolean is no
+    repeat for each row in rows
+        value row-kind is entry-text with row, "type"
+        when in-list with ["session_meta", "response_item", "event_msg"], row-kind then set codex to yes end when
+        when (is-message-role with row-kind) and (shape-of with (member-of with row, "message")) equals "object" then set claude to yes end when
+        when (import-has with row, "session_id") and (import-has with row, "text") then set history to yes end when
+    end repeat
+    when claude and codex then give nil.std.core::Result.Error holding "Mixed Claude and Codex records must be imported separately." end when
+    when claude then give read-claude-code with rows, file-key, report end when
+    when codex then give read-codex with rows, file-key, report end when
+    when history then give nil.std.core::Result.Error holding "Prompt history is not a complete conversation. Choose a Codex rollout file." end when
+    give nil.std.core::Result.Error holding "Choose a supported chat export or an Antimatter v55 conversation snapshot."
+end paragraph
+
+legacy-milliseconds receives node as `Value`, fallback-value as number returns number begin paragraph
+    value parsed is (as-i64 with node).unwrap-or with (minus 1)
+    give when parsed is at least 0 and parsed is at most 8640000000000000 give parsed otherwise give fallback-value end when
+end paragraph
+
+Legacy-source-index begin record
+    field keys as array of text
+    field order as array of override integer
+end record
+
+index-legacy-sources receives keys as array of text returns Legacy-source-index begin paragraph
+    give build Legacy-source-index with keys being keys, order being (nil.std.core::stable-sort-indices-text with keys, no)
+end paragraph
+
+unique-legacy-offset receives index as Legacy-source-index, identifier as text returns number begin paragraph
+    when identifier equals "" then give minus 1 end when
+    variable start as number is 0
+    value size is the length of index.order
+    variable limit as number is size
+    repeat while start is less than limit
+        value middle is start plus ((limit minus start) over 2)
+        value offset is index.order at middle
+        when (index.keys at offset) is less than identifier then
+            set start to middle plus 1
+        otherwise set limit to middle
+        end when
+    end repeat
+    when start is at least size then give minus 1 end when
+    value found is index.order at start
+    when (index.keys at found) does not equal identifier then give minus 1 end when
+    when start plus 1 is less than size and (index.keys at (index.order at (start plus 1))) equals identifier then
+        give minus 1
+    end when
+    give found
+end paragraph
+
+Legacy-pin begin record
+    field identifier as text
+    field thread-id as text
+    field message-id as text
+    field snippet as text
+    field source-name as text
+    field created as number
+end record
+
+read-legacy-pins receives snapshot as `Value`, report as Import-report returns array of Legacy-pin begin paragraph
+    value document is member-of with snapshot, "pinned"
+    when (shape-of with document) equals "null" then give [] end when
+    value entries is array-entries with document, maximum-records
+    when entries.is-error with nothing then
+        evaluate warn with report, "Message pins with an invalid or oversized list were skipped."
+        give []
+    end when
+    variable pins as array of Legacy-pin is []
+    variable identifiers as array of text is []
+    variable targets as array of text is []
+    repeat for each row in (entries.unwrap with nothing)
+        value identifier is entry-text with row, "id"
+        value thread-id is entry-text with row, "threadId"
+        value message-id is entry-text with row, "messageId"
+        when not (import-id-valid with identifier) or not (import-id-valid with thread-id) or not (import-id-valid with message-id) then
+            continue repeating
+        end when
+        append identifier to identifiers
+        append (thread-id plus newline plus message-id) to targets
+        append (build Legacy-pin with identifier being identifier, thread-id being thread-id, message-id being message-id,
+            snippet being (nil.std.text::prefix_utf16 with (entry-text with row, "snippet"), 1000),
+            source-name being (nil.std.text::prefix_utf16 with (entry-text with row, "sourceName"), 240),
+            created being (legacy-milliseconds with (member-of with row, "createdAt"), 0)) to pins
+    end repeat
+    value ids is index-legacy-sources with identifiers
+    value pairs is index-legacy-sources with targets
+    variable unique as array of Legacy-pin is []
+    repeat for each pin in pins
+        when (unique-legacy-offset with ids, pin.identifier) is at least 0
+            and (unique-legacy-offset with pairs, (pin.thread-id plus newline plus pin.message-id)) is at least 0 then
+            append pin to unique
+        end when
+    end repeat
+    give unique
+end paragraph
+
+legacy-component receives identifier as text returns text begin paragraph
+    !!! v55's encodeURIComponent also leaves these five ASCII marks unescaped.
+    variable encoded is encode-component with identifier
+    set encoded to nil.std.text::replace with encoded, "%21", "!"
+    set encoded to nil.std.text::replace with encoded, "%27", "'"
+    set encoded to nil.std.text::replace with encoded, "%28", "("
+    set encoded to nil.std.text::replace with encoded, "%29", ")"
+    give nil.std.text::replace with encoded, "%2A", "*"
+end paragraph
+
+legacy-tool-text receives tool as `Value`, saved as `Value`, key as text returns text begin paragraph
+    value retained is text-value-bounded with (member-of with saved, key), import-file-byte-limit
+    give retained.unwrap-or with (entry-text with tool, key)
+end paragraph
+
+Legacy-profile-files begin record
+    field root as text
+    field identity as text
+    field bytes-left as number
+end record
+
+read-legacy-sidecar receives profile as Legacy-profile-files, identifier as text, report as Import-report returns `Value` begin paragraph
+    value empty is (from-json with "{}").unwrap with nothing
+    value relative is "tool-activity/" plus (legacy-component with identifier) plus ".json"
+    value kind is nil.std.io::probe-verified-rooted-path with profile.root, profile.identity, relative
+    when (kind.unwrap-or with "") equals "missing" then give empty end when
+    value limit is when profile.bytes-left is less than import-file-byte-limit give profile.bytes-left otherwise give import-file-byte-limit end when
+    when kind.is-ok with nothing and limit is greater than 0 then
+        value saved is nil.std.io::read-verified-rooted-snapshot with profile.root, profile.identity, relative, limit
+        when saved.is-ok with nothing then
+            value data is nil.std.text::from-bytes with (saved.unwrap with nothing).content
+            set profile.bytes-left to profile.bytes-left minus (the length of data)
+            value decoded is from-json-bounded with data, import-file-byte-limit
+            when decoded.is-ok with nothing then
+                value document is decoded.unwrap with nothing
+                value version is (as-i64 with (member-of with document, "version")).unwrap-or with 0
+                value fields is member-of with document, "entries"
+                when version equals 1 and (shape-of with fields) equals "object" then give fields end when
+            end when
+        end when
+    end when
+    evaluate warn with report, incomplete-legacy-tools
+    give empty
+end paragraph
+
+read-legacy-tools receives conversation as Import-conversation, message as Import-message, tools as array of `Value`,
+    sidecar as `Value`, report as Import-report returns nothing begin paragraph
+    value width is nil.std.text::utf16-length with message.content
+    repeat for each tool in tools
+        value name is entry-text with tool, "toolName"
+        value status is entry-text with tool, "status"
+        when name equals "" or not (in-list with ["done", "failed", "denied"], status) then continue repeating end when
+        when (the length of conversation.call-ids) is at least maximum-records then
+            evaluate warn with report, "Some v55 tool history exceeded the import limits."
+            stop repeating
+        end when
+        value offset is (as-i64 with (member-of with tool, "contentOffset")).unwrap-or with width
+        value position is when offset is at least 0 and offset is at most width give offset otherwise give width end when
+        value activity is entry-text with tool, "activityId"
+        value saved is when activity does not equal "" give (member-of with sidecar, activity) otherwise give sidecar end when
+        value identifier is record-call-at with conversation, message, "", name, (legacy-tool-text with tool, saved, "args"), position, status
+        when identifier does not equal "" then
+            evaluate record-output with conversation, identifier, (legacy-tool-text with tool, saved, "result"), status does not equal "done"
+        end when
+    end repeat
+end paragraph
+
+read-antimatter-snapshot receives snapshot as `Value`, report as Import-report, profile as Option of Legacy-profile-files
+    returns Result of boolean, text begin paragraph
+    value version is (as-i64 with (member-of with snapshot, "version")).unwrap-or with 0
+    when version does not equal 1 and version does not equal 2 then
+        give nil.std.core::Result.Error holding "Choose a version 1 or 2 Antimatter conversations.json file."
+    end when
+    value rows is array-entries with (member-of with snapshot, "threads"), maximum-conversations
+    when rows.is-error with nothing then give nil.std.core::Result.Error holding (rows.unwrap-error with nothing) end when
+    when entry-true with snapshot, "limited" then
+        evaluate warn with report, "Some conversations, drafts, or message pins exceeded the import size limits."
+    end when
+    when entry-true with snapshot, "limitedToolHistory" then
+        evaluate warn with report, incomplete-legacy-tools
+    end when
+    value drafts is member-of with snapshot, "drafts"
+    value threads is rows.unwrap with nothing
+    value pins is read-legacy-pins with snapshot, report
+    variable thread-identifiers as array of text is []
+    repeat for each row in threads
+        append (entry-text with row, "id") to thread-identifiers
+    end repeat
+    value thread-index is index-legacy-sources with thread-identifiers
+    repeat for each row in threads
+        value identifier is entry-text with row, "id"
+        value entries is array-entries with (member-of with row, "messages"), maximum-records
+        when not (import-id-valid with identifier) or entries.is-error with nothing then
+            evaluate warn with report, "Some threads had missing identifiers or invalid message lists and were skipped."
+            continue repeating
+        end when
+        value created is legacy-milliseconds with (member-of with row, "createdAt"), 0
+        value updated is legacy-milliseconds with (member-of with row, "updatedAt"), created
+        value conversation is make-transcript with "antimatter", "antimatter-snapshot", identifier, (entry-text with row, "title"), created, updated
+        value legacy-project is entry-text with row, "projectId"
+        when (the length of legacy-project) is at most 720 then set conversation.legacy-project to legacy-project end when
+        set conversation.pinned-at to legacy-milliseconds with (member-of with row, "pinnedAt"), (minus 1)
+        value draft is entry-text with (member-of with drafts, identifier), "text"
+        when (the length of draft) is at most maximum-legacy-draft-bytes then
+            set conversation.draft-text to draft
+        otherwise when draft does not equal "" then
+            evaluate warn with report, "A text draft exceeded the 64 KiB limit."
+        end when
+        variable sidecar is (from-json with "{}").unwrap with nothing
+        when profile.is-some with nothing and (unique-legacy-offset with thread-index, identifier) is at least 0 then
+            set sidecar to read-legacy-sidecar with (profile.unwrap with nothing), identifier, report
+        end when
+        variable source-identifiers as array of text is []
+        variable visible-offsets as array of number is []
+        repeat for each message in (entries.unwrap with nothing)
+            value role is entry-text with message, "role"
+            value content is entry-text with message, "content"
+            append (entry-text with message, "id") to source-identifiers
+            when not (is-message-role with role) then
+                append (minus 1) to visible-offsets
+                continue repeating
+            end when
+            value meta is member-of with message, "meta"
+            value instant is legacy-milliseconds with (member-of with meta, "createdAt"), created
+            variable history as array of `Value` is []
+            when role equals "assistant" and (import-has with meta, "tools") then
+                value opened is array-entries with (member-of with meta, "tools"), maximum-records
+                when opened.is-ok with nothing then set history to opened.unwrap with nothing
+                otherwise evaluate warn with report, "Some v55 tool history exceeded the import limits." end when
+            end when
+            value entry is build Import-message with role being role, stamped being instant, content being content, tools being []
+            when (the length of history) is greater than 0 then evaluate read-legacy-tools with conversation, entry, history, sidecar, report end when
+            when entry.content equals "" and (the length of entry.tools) equals 0 then
+                append (minus 1) to visible-offsets
+                continue repeating
+            end when
+            append (the length of conversation.messages) to visible-offsets
+            append entry to conversation.messages
+        end repeat
+        when (the length of pins) is greater than 0 and (unique-legacy-offset with thread-index, identifier) is at least 0 then
+            value message-index is index-legacy-sources with source-identifiers
+            repeat for each pin in pins
+                when pin.thread-id does not equal identifier then continue repeating end when
+                value position is unique-legacy-offset with message-index, pin.message-id
+                when position is less than 0 then continue repeating end when
+                value visible is visible-offsets at position
+                when visible is less than 0 then continue repeating end when
+                append (build Import-pin with source-id being pin.identifier, message-offset being visible, snippet being pin.snippet, source-name being pin.source-name,
+                    created being pin.created) to conversation.pins
+            end repeat
+        end when
+        evaluate finish-transcript with conversation, report
+    end repeat
+    give nil.std.core::Result.Ok holding yes
+end paragraph
+
+decode-chat-source receives raw as text, file-key as text, report as Import-report returns Result of boolean, text begin paragraph
+    value decoded is from-json-bounded with raw, import-file-byte-limit
+    when decoded.is-error with nothing then give decode-chat-lines with raw, file-key, report end when
+    value node is decoded.unwrap with nothing
+    value shape is shape-of with node
+    when import-has with node, "threads" then give read-antimatter-snapshot with node, report, Option.None end when
+    when shape equals "array" or (import-has with node, "conversations") then
+        value source is when shape equals "array" give node otherwise give (member-of with node, "conversations") end when
+        value rows is array-entries with source, maximum-conversations
+        when rows.is-error with nothing then give nil.std.core::Result.Error holding (rows.unwrap-error with nothing) end when
+        give read-claude-export with (rows.unwrap with nothing), file-key, report
+    end when
+    when import-has with node, "chat_messages" then give read-claude-export with [node], file-key, report end when
+    when (import-has with node, "info") or (import-has with node, "messages") then give read-opencode with node, report end when
+    give decode-chat-lines with raw, file-key, report
+end paragraph
+
+trim-chat-source receives input as text returns text begin paragraph
+    variable source is nil.std.text::trim-ascii with input
+    when nil.std.text::starts_with with source, "﻿" then
+        set source to nil.std.text::trim-ascii with (nil.std.text::substring with source, 3, ((the length of source) minus 3))
+    end when
+    give source
+end paragraph
+
+public parse-chat-import receives input as text returns Result of Import-report, text begin paragraph
+    value source is trim-chat-source with input
+    when source equals "" then give nil.std.core::Result.Error holding "The selected chat export is empty." end when
+    value digest is nil.std.io::sha256_hex with (nil.std.text::to_bytes with source)
+    when digest.is-error with nothing then give nil.std.core::Result.Error holding "Could not identify this chat export." end when
+    value key is nil.std.text::substring with (digest.unwrap with nothing), 0, 32
+    value report is new-report with nothing
+    value decoded is decode-chat-source with source, key, report
+    when decoded.is-error with nothing then give nil.std.core::Result.Error holding (decoded.unwrap-error with nothing) end when
+    when (the length of report.conversations) equals 0 then
+        when in-list with report.warnings, oversized-history then give Result.Error holding oversized-history end when
+        give nil.std.core::Result.Error holding "The import has no supported user or assistant history."
+    end when
+    give nil.std.core::Result.Ok holding report
+end paragraph
+
+public parse-native-legacy-profile receives selected as text, expected-identity as text returns Result of Import-report, text begin paragraph
+    value invalid is "Choose a readable Antimatter v55 profile folder containing conversations.json."
+    value opened is nil.std.io::inspect-rooted-directory with selected
+    when opened.is-error with nothing then give Result.Error holding invalid end when
+    value root is opened.unwrap with nothing
+    when expected-identity does not equal "" and (root.path does not equal selected or root.identity does not equal expected-identity) then
+        give Result.Error holding "The selected profile folder changed. Choose it again."
+    end when
+    value snapshot is nil.std.io::read-verified-rooted-snapshot with root.path, root.identity, "conversations.json", import-file-byte-limit
+    when snapshot.is-error with nothing then give Result.Error holding invalid end when
+    value data is nil.std.text::from-bytes with (snapshot.unwrap with nothing).content
+    value document is from-json-bounded with (trim-chat-source with data), import-file-byte-limit
+    when document.is-error with nothing then give Result.Error holding invalid end when
+    value report is new-report with nothing
+    value activity is nil.std.io::probe-verified-rooted-path with root.path, root.identity, "tool-activity"
+    variable profile as Option of Legacy-profile-files is Option.None
+    when (activity.unwrap-or with "") equals "directory" then
+        set profile to Option.Some holding (build Legacy-profile-files with root being root.path, identity being root.identity,
+            bytes-left being (maximum-legacy-profile-input minus (the length of data)))
+    otherwise when (activity.unwrap-or with "") does not equal "missing" then
+        evaluate warn with report, incomplete-legacy-tools
+    end when
+    value extracted is read-antimatter-snapshot with (document.unwrap with nothing), report, profile
+    when extracted.is-error with nothing then give Result.Error holding (extracted.unwrap-error with nothing) end when
+    when (the length of report.conversations) equals 0 then give Result.Error holding "The import has no supported user or assistant history." end when
+    give Result.Ok holding report
+end paragraph
+
+json-items receives entries as array of text returns text begin paragraph
+    give "[" plus (nil.std.text::join with (nil.std.collections::vec-from with entries), ",") plus "]"
+end paragraph
+
+tool-result receives transcript as Import-conversation, identifier as text returns Option of Import-output begin paragraph
+    repeat for each item in transcript.outputs
+        when item.id equals identifier then give Option.Some holding item end when
+    end repeat
+    give Option.None
+end paragraph
+
+tool-json receives transcript as Import-conversation, tool as Import-tool, message-id as text, sequence as number returns Result of text, text begin paragraph
+    value captured is tool-result with transcript, tool.id
+    variable status as text is "failed"
+    variable body as text is "[Historical note: no matching tool result was present in this export.]"
+    when captured.is-some with nothing then
+        value result is captured.unwrap with nothing
+        set body to first-text with result.body, "[Historical tool returned empty output.]"
+        when not result.failed then set status to "done" end when
+        when tool.legacy-status does not equal "" then
+            set body to result.body
+            set status to tool.legacy-status
+        end when
+    end when
+    value arguments is chat-json-string with tool.args
+    value result-text is chat-json-string with body
+    when arguments.is-error with nothing or result-text.is-error with nothing then
+        give Result.Error holding "The imported tool activity exceeds the conversation store limit."
+    end when
+    give Result.Ok holding ("{" plus (json-field with "callId", (json-text with (message-id plus "-tool-" plus (sequence becomes text))))
+        plus "," plus (json-field with "requestId", (json-text with message-id))
+        plus "," plus (json-field with "serverName", (json-text with ((import-source-name with transcript.source) plus " history")))
+        plus "," plus (json-field with "toolName", (json-text with tool.name))
+        plus "," plus (json-field with "tier", (json-text with "read"))
+        plus "," plus (json-field with "contentOffset", (tool.position becomes text))
+        plus "," plus (json-field with "args", (arguments.unwrap with nothing).encoded)
+        plus "," plus (json-field with "result", (result-text.unwrap with nothing).encoded)
+        plus "," plus (json-field with "status", (json-text with status))
+        plus "," plus (json-field with "caution", (json-text with history-caution))
+        plus "," plus (json-field with "awaitingApproval", "false") plus "}")
+end paragraph
+
+message-json receives transcript as Import-conversation, message as Import-message, identifier as text returns Result of text, text begin paragraph
+    variable tools as array of text is []
+    repeat for each tool in message.tools
+        value stored is tool-json with transcript, tool, identifier, (the length of tools)
+        when stored.is-error with nothing then give stored end when
+        append (stored.unwrap with nothing) to tools
+    end repeat
+    value stamped is message.stamped becomes text
+    variable metadata is "{" plus (json-field with "createdAt", stamped)
+        plus "," plus (json-field with "sourceName", (json-text with ("Imported " plus (import-source-name with transcript.source) plus " history")))
+    when message.role equals "assistant" then set metadata to metadata plus "," plus (json-field with "finishedAt", stamped) end when
+    when (the length of tools) is greater than 0 then set metadata to metadata plus "," plus (json-field with "tools", (json-items with tools)) end when
+    value content is chat-json-string with message.content
+    when content.is-error with nothing then give Result.Error holding "The imported message exceeds the conversation store limit." end when
+    give Result.Ok holding ("{" plus (json-field with "id", (json-text with identifier))
+        plus "," plus (json-field with "role", (json-text with message.role))
+        plus "," plus (json-field with "content", (content.unwrap with nothing).encoded)
+        plus "," plus (json-field with "meta", (metadata plus "}")) plus "}")
+end paragraph
+
+imported-message-id receives identifier as text, sequence as number returns text begin paragraph
+    give identifier plus "-m" plus (sequence becomes text)
+end paragraph
+
+public imported-pin-id receives identifier as text, offset as number returns text begin paragraph
+    give identifier plus "-p" plus (offset becomes text)
+end paragraph
+
+public imported-pin-json receives transcript as Import-conversation, identifier as text returns array of text begin paragraph
+    variable pins as array of text is []
+    repeat for each pin in transcript.pins
+        value pin-id is imported-pin-id with identifier, pin.message-offset
+        append ("{" plus (json-field with "id", (json-text with pin-id))
+            plus "," plus (json-field with "threadId", (json-text with identifier))
+            plus "," plus (json-field with "messageId", (json-text with (imported-message-id with identifier, pin.message-offset)))
+            plus "," plus (json-field with "snippet", (json-text with pin.snippet))
+            plus "," plus (json-field with "sourceName", (json-text with pin.source-name))
+            plus "," plus (json-field with "createdAt", (pin.created becomes text)) plus "}") to pins
+    end repeat
+    give pins
+end paragraph
+
+public imported-thread-json receives transcript as Import-conversation, identifier as text, project as text, stamped as number
+    returns Result of text, text begin paragraph
+    variable messages as array of text is []
+    repeat for each message in transcript.messages
+        value stored is message-json with transcript, message, (imported-message-id with identifier, (the length of messages))
+        when stored.is-error with nothing then give stored end when
+        append (stored.unwrap with nothing) to messages
+    end repeat
+    value origin is "{" plus (json-field with "source", (json-text with transcript.source))
+        plus "," plus (json-field with "format", (json-text with transcript.format))
+        plus "," plus (json-field with "externalId", (json-text with transcript.external-id))
+        plus "," plus (json-field with "importedAt", (stamped becomes text)) plus "}"
+    value pinned is when transcript.pinned-at is at least 0
+        give ("," plus (json-field with "pinnedAt", (transcript.pinned-at becomes text))) otherwise give "" end when
+    give Result.Ok holding ("{" plus (json-field with "id", (json-text with identifier))
+        plus "," plus (json-field with "title", (json-text with transcript.title))
+        plus "," plus (json-field with "projectId", (json-text with project))
+        plus "," plus (json-field with "createdAt", (transcript.created becomes text))
+        plus "," plus (json-field with "updatedAt", (transcript.updated becomes text))
+        plus pinned
+        plus "," plus (json-field with "revision", "1")
+        plus "," plus (json-field with "messages", (json-items with messages))
+        plus "," plus (json-field with "importedFrom", origin)
+        plus "," plus (json-field with "accessMode", (json-text with "ask"))
+        plus "," plus (json-field with "directory", "null") plus "}")
+end paragraph

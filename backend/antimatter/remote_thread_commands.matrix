@@ -1,0 +1,860 @@
+book antimatter.remote_thread_commands
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read chat-member from antimatter.chat_json
+read nil.std.io
+read nil.std.text
+read random-remote-token from antimatter.remote_pairing_offers
+read allows-capability from antimatter.remote_devices
+read read-providers from antimatter.provider_store
+read read-conversation-state, add-remote-thread, delete-remote-thread, annotate-remote-thread, prepare-remote-chat-response,
+    record-remote-command-receipts, workspace-thread, workspace-revision, chat-response-pending, finished-chat-response,
+    recover-chat-response from antimatter.threads
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read Remote-pairing-error, pairing-error, protocol-safe-integer from antimatter.remote_pairing_protocol
+read receipt-limit, stored-remote-receipts, recent-receipts, receipt-capability, ordinary-receipts-full, read-receipt-history,
+    find-remote-receipt, Remote-receipt-history, receipt-array, encode-receipt-history from antimatter.remote_command_receipts
+read remote-archive-receipt, stage-remote-metadata-receipts from antimatter.remote_metadata_receipts
+read Remote-creation-effect, creation-effect, carry-creation-effects, encode-creation-effect, decode-creation-effect from antimatter.remote_creation_effects
+read Remote-metadata-effect, metadata-effect, carry-metadata-effects, encode-metadata-effect, decode-metadata-effect from antimatter.remote_metadata_effects
+read indexed-command-effect, remember-indexed-effect, encode-turn-effect, valid-turn-effect, legacy-turn-start-exists
+    from antimatter.remote_effect_index
+read rooted-remote-project, remote-creation-root, remote-project-id, remote-read-id, remote-thread-summary from antimatter.remote_readonly
+read live-thread-root from antimatter.thread_workspace
+read Confirmed-root from antimatter.workspace
+read Local-chat, local-thread-busy, local-turn-id-busy, can-queue-local-steer, queue-remote-steer, local-tool-pending, decide-local-tool
+    from antimatter.local_chat
+read Remote-inference, Remote-turn-launch, locate-remote-turn-control, cancel-reserved-remote-turn from antimatter.remote_inference
+read Remote-event-journal, append-remote-steer-ack, append-remote-approval-resolution from antimatter.remote_event_journal
+
+constant command-body-limit as number is 262144
+constant steer-limit as number is 32768
+constant revision-pattern is (nil.std.text::compile-pattern with "0|[1-9][0-9]{0,15}").unwrap with nothing
+
+Remote-thread-command begin record
+    field id as text
+    field workspace-id as text
+    field project-id as text
+    field thread-id as text
+    field expected as text
+    field operation-kind as text
+    field patch as `Value`
+end record
+
+member-text receives node as `Value`, name as text returns text begin paragraph
+    give (text-value with (chat-member with node, name)).unwrap-or with ""
+end paragraph
+
+num receives node as `Value`, name as text returns number begin paragraph
+    give (as-i64 with (chat-member with node, name)).unwrap-or with 0
+end paragraph
+
+invalid returns Remote-pairing-error begin paragraph
+    give pairing-error with "INVALID_REQUEST", 400, "The Remote thread command is invalid."
+end paragraph
+
+unavailable returns Remote-pairing-error begin paragraph
+    give pairing-error with "INTERNAL", 500, "The Remote host could not load this conversation state."
+end paragraph
+
+model-fields receives model as `Value` returns Result of text, Remote-pairing-error begin paragraph
+    value provider-id is nil.std.text::trim with (member-text with model, "providerId")
+    value model-id is nil.std.text::trim with (member-text with model, "modelId")
+    when not (remote-read-id with provider-id) or model-id equals "" or
+        (nil.std.text::prefix-utf16 with model-id, 512) does not equal model-id then give Result.Error holding (invalid with nothing) end when
+    repeat for offset from 0 to (the length of model-id)
+        value octet is nil.std.text::byte-at with model-id, offset
+        when octet is less than 32 or octet equals 127 then give Result.Error holding (invalid with nothing) end when
+    end repeat
+    give Result.Ok holding ((json-field with "providerId", (json-text with provider-id)) plus "," plus (json-field with "modelId", (json-text with model-id)))
+end paragraph
+
+creation-patch receives payload as `Value` returns Result of `Value`, Remote-pairing-error begin paragraph
+    value received is member-text with payload, "title"
+    value title is nil.std.text::trim with received
+    when title equals "" or (nil.std.text::prefix-utf16 with received, 240) does not equal received then
+        give Result.Error holding (invalid with nothing)
+    end when
+    variable encoded as text is json-field with "title", (json-text with title)
+    when (object-has with payload, "model").unwrap-or with no then
+        value model is model-fields with (member-of with payload, "model")
+        when model.is-error with nothing then give Result.Error holding (model.unwrap-error with nothing) end when
+        set encoded to encoded plus "," plus (model.unwrap with nothing)
+    end when
+    give Result.Ok holding ((from-json with ("{" plus encoded plus "}")).unwrap with nothing)
+end paragraph
+
+remote-turn-fields receives payload as `Value` returns Result of text, Remote-pairing-error begin paragraph
+    value request-id is member-text with payload, "requestId"
+    value user-id is member-text with payload, "userMessageId"
+    value response-id is member-text with payload, "responseMessageId"
+    value access is member-text with payload, "accessMode"
+    value content is member-text with payload, "content"
+    value attachments is member-of with payload, "attachmentIds"
+    when not (remote-read-id with request-id) or not (remote-read-id with user-id) or not (remote-read-id with response-id)
+        or (shape-of with attachments) does not equal "array" or
+        (access does not equal "read" and access does not equal "ask" and access does not equal "full") then
+        give Result.Error holding (invalid with nothing)
+    end when
+    when user-id equals response-id then
+        give Result.Error holding (pairing-error with "MESSAGE_CONFLICT", 409, "The user and assistant message identities must be different.")
+    end when
+    when ((nil.std.nildata::size with attachments).unwrap-or with 0) is greater than 0 then
+        give Result.Error holding (pairing-error with "ATTACHMENTS_UNAVAILABLE", 422, "Remote attachments are not enabled.")
+    end when
+    when (nil.std.text::trim with content) equals "" then give Result.Error holding (invalid with nothing) end when
+    value model is model-fields with (member-of with payload, "model")
+    when model.is-error with nothing then give Result.Error holding (model.unwrap-error with nothing) end when
+    give Result.Ok holding ((model.unwrap with nothing) plus "," plus (json-field with "requestId", (json-text with request-id)) plus ","
+        plus (json-field with "userMessageId", (json-text with user-id)) plus "," plus (json-field with "responseMessageId", (json-text with response-id)) plus ","
+        plus (json-field with "accessMode", (json-text with access)) plus "," plus (json-field with "content", (json-text with content)))
+end paragraph
+
+parse-command receives body as text, wall as number returns Result of Remote-thread-command, Remote-pairing-error begin paragraph
+    when (nil.std.text::byte-at with body, command-body-limit) is at least 0 then
+        give Result.Error holding (pairing-error with "LIMIT_EXCEEDED", 413, "The request body is too large.")
+    end when
+    value parsed is from-json-bounded with body, command-body-limit
+    when parsed.is-error with nothing then give Result.Error holding (invalid with nothing) end when
+    value node is parsed.unwrap with nothing
+    value version is as-i64 with (member-of with node, "protocolVersion")
+    when version.is-error with nothing then give Result.Error holding (invalid with nothing) end when
+    when (version.unwrap with nothing) does not equal 1 then
+        give Result.Error holding (pairing-error with "INCOMPATIBLE_PROTOCOL", 426, "This Remote protocol is not supported.")
+    end when
+    value payload is member-of with node, "payload"
+    value id is nil.std.text::trim with (member-text with node, "commandId")
+    value workspace-id is nil.std.text::trim with (member-text with node, "workspaceId")
+    value project-id is nil.std.text::trim with (member-text with node, "projectId")
+    value thread-id is nil.std.text::trim with (member-text with payload, "threadId")
+    value operation-kind is member-text with node, "kind"
+    when not (remote-read-id with id) or not (remote-read-id with workspace-id) or not (remote-read-id with project-id)
+        or (shape-of with payload) does not equal "object" then give Result.Error holding (invalid with nothing) end when
+    when operation-kind equals "turn.cancel" or operation-kind equals "turn.steer" or operation-kind equals "approval.resolve" then
+        value request-id is nil.std.text::trim with (member-text with payload, "requestId")
+        value expected is member-text with node, "expectedThreadRevision"
+        when not (remote-read-id with request-id)
+            or ((object-has with node, "expectedThreadRevision").unwrap-or with no) and not (remote-read-id with expected) then
+            give Result.Error holding (invalid with nothing)
+        end when
+        variable fields is json-field with "requestId", (json-text with request-id)
+        when operation-kind equals "turn.steer" then
+            value instruction is member-text with payload, "note"
+            value immediate is bool-value with (member-of with payload, "now")
+            when immediate.is-error with nothing or (nil.std.text::trim with instruction) equals "" then
+                give Result.Error holding (invalid with nothing)
+            end when
+            when (nil.std.text::prefix-utf16 with instruction, steer-limit) does not equal instruction then
+                give Result.Error holding (pairing-error with "LIMIT_EXCEEDED", 413, "The steering note is too long.")
+            end when
+            set fields to fields plus "," plus (json-field with "note", (json-text with instruction)) plus ","
+                plus (json-field with "now", (when (immediate.unwrap with nothing) give "true" otherwise give "false" end when))
+        otherwise when operation-kind equals "approval.resolve" then
+            value approval-id is nil.std.text::trim with (member-text with payload, "approvalId")
+            value approved is bool-value with (member-of with payload, "approved")
+            when not (remote-read-id with approval-id) or approved.is-error with nothing then give Result.Error holding (invalid with nothing) end when
+            set fields to fields plus "," plus (json-field with "approvalId", (json-text with approval-id)) plus ","
+                plus (json-field with "approved", (when (approved.unwrap with nothing) give "true" otherwise give "false" end when))
+        end when
+        value patch is (from-json with ("{" plus fields plus "}")).unwrap with nothing
+        give Result.Ok holding (build Remote-thread-command with id being id, workspace-id being workspace-id, project-id being project-id,
+            thread-id being "", expected being expected, operation-kind being operation-kind, patch being patch)
+    end when
+    when operation-kind equals "thread.create" then
+        value client-id is nil.std.text::trim with (member-text with payload, "clientThreadId")
+        when not (remote-read-id with client-id) then give Result.Error holding (invalid with nothing) end when
+        value patch is creation-patch with payload
+        when patch.is-error with nothing then give Result.Error holding (patch.unwrap-error with nothing) end when
+        give Result.Ok holding (build Remote-thread-command with id being id, workspace-id being workspace-id, project-id being project-id,
+            thread-id being client-id, expected being "", operation-kind being operation-kind, patch being (patch.unwrap with nothing))
+    end when
+    when operation-kind does not equal "thread.rename" and operation-kind does not equal "thread.set_pinned"
+        and operation-kind does not equal "thread.set_model" and operation-kind does not equal "thread.delete" and operation-kind does not equal "turn.start" then
+        give Result.Error holding (pairing-error with "UNKNOWN_COMMAND", 400, "This command is not supported by this host.")
+    end when
+    when not (remote-read-id with thread-id) then give Result.Error holding (invalid with nothing) end when
+    value expected is member-text with node, "expectedThreadRevision"
+    when not ((object-has with node, "expectedThreadRevision").unwrap-or with no) then
+        give Result.Error holding (pairing-error with "REVISION_REQUIRED", 409, "A current conversation revision is required.")
+    end when
+    when not (((nil.std.text::full-match with revision-pattern, expected).unwrap-or with Option.None).is-some with nothing) or
+        (nil.std.core::parse_i64 with expected) is greater than protocol-safe-integer then
+        give Result.Error holding (pairing-error with "REVISION_INVALID", 409, "The conversation revision is invalid.")
+    end when
+    variable fragment as text is ""
+    when operation-kind equals "turn.start" then
+        value turn-fields is remote-turn-fields with payload
+        when turn-fields.is-error with nothing then give Result.Error holding (turn-fields.unwrap-error with nothing) end when
+        set fragment to turn-fields.unwrap with nothing
+    otherwise when operation-kind equals "thread.rename" then
+        value received is member-text with payload, "title"
+        value title is nil.std.text::trim with received
+        when title equals "" or (nil.std.text::prefix-utf16 with received, 240) does not equal received then
+            give Result.Error holding (invalid with nothing)
+        end when
+        set fragment to json-field with "title", (json-text with title)
+    otherwise when operation-kind equals "thread.set_model" then
+        value model is model-fields with (member-of with payload, "model")
+        when model.is-error with nothing then give Result.Error holding (model.unwrap-error with nothing) end when
+        set fragment to model.unwrap with nothing
+    otherwise when operation-kind equals "thread.set_pinned" then
+        value pinned is bool-value with (member-of with payload, "pinned")
+        when pinned.is-error with nothing then give Result.Error holding (invalid with nothing) end when
+        set fragment to json-field with "pinnedAt", (when pinned.unwrap with nothing give (wall becomes text) otherwise give "null" end when)
+    end when
+    value patch is (from-json with ("{" plus fragment plus "}")).unwrap with nothing
+    give Result.Ok holding (build Remote-thread-command with id being id, workspace-id being workspace-id, project-id being project-id,
+        thread-id being thread-id, expected being expected, operation-kind being operation-kind, patch being patch)
+end paragraph
+
+fingerprint receives command as Remote-thread-command returns text begin paragraph
+    !!! Pin values use a new wall timestamp for a new command, never for replay comparison.
+    value intent is when command.operation-kind equals "thread.set_pinned" give
+        (when (shape-of with (member-of with command.patch, "pinnedAt")) equals "null" give "false" otherwise give "true" end when)
+        otherwise give command.patch.encoded end when
+    give (nil.std.io::sha256_hex with (nil.std.text::to-bytes with (command.workspace-id plus newline plus command.project-id plus newline
+        plus command.thread-id plus newline plus command.expected plus newline plus command.operation-kind plus newline plus intent))).unwrap-or with ""
+end paragraph
+
+public Remote-thread-change begin record
+    field project as text
+    field thread as text
+    field kind as text
+    field summary as text
+end record
+
+public Remote-thread-command-result begin record
+    field replayed as boolean
+    field outcome as `Value`
+    field change as Option of Remote-thread-change
+    field launch as Option of Remote-turn-launch
+end record
+
+public command-response receives recorded as Remote-thread-command-result returns text begin paragraph
+    value replay is when recorded.replayed give "true" otherwise give "false" end when
+    give "{" plus (json-field with "receipt", (member-of with recorded.outcome, "receipt").encoded) plus ","
+        plus (json-field with "replayed", replay) plus "," plus (json-field with "outcome", recorded.outcome.encoded) plus "}"
+end paragraph
+
+command-receipt receives state-root as text, history as Remote-receipt-history, receipts as array of `Value`, device-id as text, command-id as text, wall as number
+    returns Result of Option of `Value`, Remote-pairing-error begin paragraph
+    value hot is find-remote-receipt with receipts, device-id, command-id
+    when hot.is-some with nothing then give Result.Ok holding hot end when
+    value cold is remote-archive-receipt with state-root, history, device-id, command-id, wall
+    when cold.is-error with nothing then give Result.Error holding (pairing-error with "HOST_BUSY", 503,
+        "The Remote command archive could not be verified.") end when
+    give Result.Ok holding (cold.unwrap with nothing)
+end paragraph
+
+missing-capability returns Remote-pairing-error begin paragraph
+    give pairing-error with "CAPABILITY_REQUIRED", 403, "This device does not have the required Remote capability."
+end paragraph
+
+command-history-full returns Remote-pairing-error begin paragraph
+    give pairing-error with "HOST_BUSY", 503, "The Remote command history is full."
+end paragraph
+
+idempotency-conflict returns Remote-pairing-error begin paragraph
+    give pairing-error with "IDEMPOTENCY_CONFLICT", 409, "This command identifier was already used for different content."
+end paragraph
+
+Command-effects begin record
+    field creation as Option of Remote-creation-effect
+    field metadata as Option of Remote-metadata-effect
+    field started-turn as boolean
+end record
+
+find-command-effects receives state-root as text, history as Remote-receipt-history, device-id as text, command-id as text
+    returns Result of Command-effects, Remote-pairing-error begin paragraph
+    value failure is pairing-error with "HOST_BUSY", 503, "The private Remote effect index could not be verified."
+    when history.version is less than 4 then
+        value created is creation-effect with history, device-id, command-id
+        value edited is metadata-effect with history, device-id, command-id
+        when created.is-error with nothing or edited.is-error with nothing then give Result.Error holding failure end when
+        value create is created.unwrap with nothing
+        value edit is edited.unwrap with nothing
+        variable found-creation as Option of Remote-creation-effect is Option.None
+        variable found-metadata as Option of Remote-metadata-effect is Option.None
+        when create.is-some with nothing then set found-creation to Option.Some holding (create.unwrap with nothing) end when
+        when edit.is-some with nothing then set found-metadata to Option.Some holding (edit.unwrap with nothing) end when
+        give Result.Ok holding (build Command-effects with creation being found-creation, metadata being found-metadata,
+            started-turn being (legacy-turn-start-exists with history, device-id, command-id))
+    end when
+    value selected is indexed-command-effect with state-root, history, device-id, command-id
+    when selected.is-error with nothing then give Result.Error holding failure end when
+    value prior is selected.unwrap with nothing
+    when prior.is-none with nothing then
+        give Result.Ok holding (build Command-effects with creation being Option.None, metadata being Option.None, started-turn being no)
+    end when
+    value row is prior.unwrap with nothing
+    value creation is member-of with row, "creation"
+    value metadata is member-of with row, "metadata"
+    value turn is member-of with row, "turnStart"
+    value started is turn.encoded does not equal "null"
+    variable created as Option of Remote-creation-effect is Option.None
+    variable edited as Option of Remote-metadata-effect is Option.None
+    when creation.encoded does not equal "null" then
+        value decoded is decode-creation-effect with creation
+        when decoded.is-error with nothing then give Result.Error holding failure end when
+        set created to Option.Some holding (decoded.unwrap with nothing)
+    end when
+    when metadata.encoded does not equal "null" then
+        value decoded is decode-metadata-effect with metadata
+        when decoded.is-error with nothing then give Result.Error holding failure end when
+        set edited to Option.Some holding (decoded.unwrap with nothing)
+    end when
+    when started and not (valid-turn-effect with turn) then give Result.Error holding failure end when
+    when not started and created.is-none with nothing and edited.is-none with nothing then give Result.Error holding failure end when
+    give Result.Ok holding (build Command-effects with creation being created, metadata being edited, started-turn being started)
+end paragraph
+
+public remote-thread-command-outcome receives state-root as text, device as `Value`, command-id as text, wall as number returns Result of text, Remote-pairing-error begin paragraph
+    value snapshot is read-conversation-state with state-root
+    when snapshot.is-error with nothing then give Result.Error holding (unavailable with nothing) end when
+    value opened is read-receipt-history with (snapshot.unwrap with nothing)
+    when opened.is-error with nothing then give Result.Error holding (unavailable with nothing) end when
+    value history is opened.unwrap with nothing
+    value found is command-receipt with state-root, history, (recent-receipts with history.hot, wall), (member-text with device, "id"), command-id, wall
+    when found.is-error with nothing then give Result.Error holding (found.unwrap-error with nothing) end when
+    value latest is found.unwrap with nothing
+    when latest.is-none with nothing then give Result.Error holding (pairing-error with "NOT_FOUND", 404, "Command outcome not found.") end when
+    value entry is latest.unwrap with nothing
+    when not (allows-capability with device, (receipt-capability with entry)) then give Result.Error holding (missing-capability with nothing) end when
+    give Result.Ok holding (member-of with entry, "outcome").encoded
+end paragraph
+
+make-outcome receives id as text, wall as number, result-fields as text returns `Value` begin paragraph
+    value receipt is "{" plus (json-field with "commandId", (json-text with id)) plus "," plus (json-field with "requestId", "null")
+        plus "," plus (json-field with "disposition", (json-text with "accepted")) plus "," plus (json-field with "acceptedAt", (wall becomes text))
+        plus result-fields plus "}"
+    give (from-json with ("{" plus (json-field with "receipt", receipt) plus "," plus (json-field with "state", (json-text with "applied"))
+        plus "," plus (json-field with "attempts", "1") plus "," plus (json-field with "updatedAt", (wall becomes text)) plus "}")).unwrap with nothing
+end paragraph
+
+append-receipt receives history as Remote-receipt-history, receipts as array of `Value`, entry as `Value` returns `Value` begin paragraph
+    give encode-receipt-history with (receipt-array with receipts, (Option.Some holding entry)), history.slot, history.digest, history
+end paragraph
+
+metadata-receipts receives state-root as text, history as Remote-receipt-history, rows as array of `Value`, entry as `Value`, wall as number,
+    full as boolean returns Result of `Value`, Remote-pairing-error begin paragraph
+    when not full then give Result.Ok holding (append-receipt with history, rows, entry) end when
+    value staged is stage-remote-metadata-receipts with state-root, history, rows, entry, wall
+    when staged.is-error with nothing then give Result.Error holding (pairing-error with "HOST_BUSY", 503,
+        "The Remote command archive could not be verified.") end when
+    value prepared is staged.unwrap with nothing
+    when prepared.is-none with nothing then give Result.Error holding (command-history-full with nothing) end when
+    give Result.Ok holding (prepared.unwrap with nothing)
+end paragraph
+
+remote-model-exists receives state-root as text, provider-id as text, model-id as text returns boolean begin paragraph
+    when provider-id equals "" and model-id equals "" then give yes end when
+    value stored is read-providers with state-root
+    when stored.is-error with nothing then give no end when
+    value loaded is array-items with (member-of with (stored.unwrap with nothing), "sources"), 32
+    when loaded.is-error with nothing then give no end when
+    value sources is loaded.unwrap with nothing
+    repeat for index from 0 to (sources.length with nothing)
+        value provider is (sources.get with index).unwrap with nothing
+        when (member-text with provider, "id") does not equal provider-id then continue repeating end when
+        value available is array-items with (member-of with provider, "models"), 512
+        when available.is-error with nothing then give no end when
+        value models is available.unwrap with nothing
+        repeat for offset from 0 to (models.length with nothing)
+            when (member-text with ((models.get with offset).unwrap with nothing), "id") equals model-id then give yes end when
+        end repeat
+        give no
+    end repeat
+    give no
+end paragraph
+
+!!! Start provenance is written in the same commit as the prepared transcript pair.
+!!! After losing the process, finish only that interrupted pair without running it again.
+public recover-interrupted-remote-turns receives state-root as text, wall as number returns nothing begin paragraph
+    value loaded is read-conversation-state with state-root
+    when loaded.is-error with nothing then give nothing end when
+    value snapshot is loaded.unwrap with nothing
+    value receipts is stored-remote-receipts with snapshot
+    when receipts.is-error with nothing then give nothing end when
+    value entries is receipts.unwrap with nothing
+    repeat for offset from 0 to (entries.length with nothing)
+        value entry is (entries.get with offset).unwrap with nothing
+        value start is member-of with entry, "turnStart"
+        when (shape-of with start) does not equal "object" then continue repeating end when
+        value thread is member-text with start, "threadId"
+        value user-id is member-text with start, "userMessageId"
+        value answer is member-text with start, "responseMessageId"
+        when (chat-response-pending with snapshot, thread, user-id, answer) then
+            value saved is recover-chat-response with state-root, thread, user-id, answer, "", wall, "failed",
+                "The host could not finish this turn. You can retry after reconnecting."
+            when saved.is-error with nothing then say "Could not recover an interrupted paired Chat reply." end when
+        end when
+    end repeat
+end paragraph
+
+ledger-entry receives device-id as text, command-id as text, digest as text, outcome as `Value`, provenance as text returns `Value` begin paragraph
+    give (from-json with ("{" plus (json-field with "deviceId", (json-text with device-id)) plus ","
+        plus (json-field with "commandId", (json-text with command-id)) plus "," plus (json-field with "fingerprint", (json-text with digest)) plus ","
+        plus (json-field with "outcome", outcome.encoded) plus provenance plus "}")).unwrap with nothing
+end paragraph
+
+recover-metadata receives state-root as text, snapshot as `Value`, history as Remote-receipt-history, receipts as array of `Value`,
+    effect as Remote-metadata-effect, device-id as text, command-id as text, wall as number
+    returns Result of Remote-thread-command-result, Remote-pairing-error begin paragraph
+    value full is (ordinary-receipts-full with receipts) or (the length of receipts) is at least receipt-limit
+    value stamp is when full give effect.accepted otherwise give wall end when
+    value outcome is make-outcome with command-id, stamp, ""
+    when not full then
+        value entry is ledger-entry with device-id, command-id, effect.fingerprint, outcome, ""
+        value saved is record-remote-command-receipts with state-root, snapshot, (append-receipt with history, receipts, entry)
+        when saved.is-error with nothing then give Result.Error holding (command-save-error with (saved.unwrap-error with nothing)) end when
+    end when
+    give Result.Ok holding (build Remote-thread-command-result with replayed being full, outcome being outcome, change being Option.None, launch being Option.None)
+end paragraph
+
+record-metadata receives state-root as text, history as Remote-receipt-history, rows as array of `Value`, entry as `Value`,
+    device-id as text, command-id as text, fingerprint as text, wall as number, full as boolean
+    returns Result of `Value`, Remote-pairing-error begin paragraph
+    value proof is encode-metadata-effect with fingerprint, wall
+    value nil-node is (null-value with nothing).unwrap with nothing
+    value indexed is remember-indexed-effect with state-root, history, device-id, command-id, wall, nil-node, proof, nil-node
+    when indexed.is-error with nothing then give Result.Error holding (pairing-error with "HOST_BUSY", 503, (indexed.unwrap-error with nothing)) end when
+    give metadata-receipts with state-root, (indexed.unwrap with nothing), rows, entry, wall, full
+end paragraph
+
+creation-receipt receives command as Remote-thread-command, device-id as text, digest as text, thread-id as text, wall as number returns `Value` begin paragraph
+    value result-data is "{" plus (json-field with "threadId", (json-text with thread-id)) plus ","
+        plus (json-field with "clientThreadId", (json-text with command.thread-id)) plus "}"
+    value outcome is make-outcome with command.id, wall, ("," plus (json-field with "result", result-data))
+    value provenance is "," plus (json-field with "clientThreadId", (json-text with command.thread-id))
+    give ledger-entry with device-id, command.id, digest, outcome, provenance
+end paragraph
+
+admit-creation receives state-root as text, snapshot as `Value`, project-key as text, command as Remote-thread-command
+    returns Result of Confirmed-root, Remote-pairing-error begin paragraph
+    value selected is remote-creation-root with state-root, snapshot, project-key, command.project-id
+    when selected.is-none with nothing then give Result.Error holding (pairing-error with "PROJECT_MISMATCH", 403, "Project is no longer available.") end when
+    when not (remote-model-exists with state-root, (member-text with command.patch, "providerId"), (member-text with command.patch, "modelId")) then
+        give Result.Error holding (pairing-error with "MODEL_UNAVAILABLE", 409, "The selected model is not available on this host.")
+    end when
+    give Result.Ok holding (selected.unwrap with nothing)
+end paragraph
+
+client-creation-conflict receives receipts as array of `Value`, device-id as text, client-id as text returns boolean begin paragraph
+    repeat for each receipt in receipts
+        when (member-text with receipt, "deviceId") equals device-id and (member-text with receipt, "clientThreadId") equals client-id then give yes end when
+    end repeat
+    give no
+end paragraph
+
+client-conflict returns Remote-pairing-error begin paragraph
+    give pairing-error with "CLIENT_THREAD_CONFLICT", 409, "This client conversation has already been created."
+end paragraph
+
+recover-creation receives state-root as text, snapshot as `Value`, project-key as text, device-id as text, command as Remote-thread-command,
+    effect as Remote-creation-effect, history as Remote-receipt-history, receipts as array of `Value`, wall as number
+    returns Result of Remote-thread-command-result, Remote-pairing-error begin paragraph
+    value admitted is admit-creation with state-root, snapshot, project-key, command
+    when admitted.is-error with nothing then give Result.Error holding (admitted.unwrap-error with nothing) end when
+    when effect.client does not equal command.thread-id then give Result.Error holding (unavailable with nothing) end when
+    when client-creation-conflict with receipts, device-id, command.thread-id then give Result.Error holding (client-conflict with nothing) end when
+    !!! A known result can be read at capacity without spending a live Stop slot.
+    value full is (ordinary-receipts-full with receipts) or (the length of receipts) is at least receipt-limit
+    value stamp is when full give effect.accepted otherwise give wall end when
+    value entry is creation-receipt with command, device-id, effect.fingerprint, effect.thread, stamp
+    when not full then
+        value saved is record-remote-command-receipts with state-root, snapshot, (append-receipt with history, receipts, entry)
+        when saved.is-error with nothing then give Result.Error holding (command-save-error with (saved.unwrap-error with nothing)) end when
+    end when
+    give Result.Ok holding (build Remote-thread-command-result with replayed being full, outcome being (member-of with entry, "outcome"),
+        change being Option.None, launch being Option.None)
+end paragraph
+
+apply-creation receives state-root as text, project-key as text, device-id as text, command as Remote-thread-command, digest as text,
+    snapshot as `Value`, history as Remote-receipt-history, receipts as array of `Value`, wall as number
+    returns Result of Remote-thread-command-result, Remote-pairing-error begin paragraph
+    when client-creation-conflict with receipts, device-id, command.thread-id then give Result.Error holding (client-conflict with nothing) end when
+    value admitted is admit-creation with state-root, snapshot, project-key, command
+    when admitted.is-error with nothing then give Result.Error holding (admitted.unwrap-error with nothing) end when
+    value root is admitted.unwrap with nothing
+    value thread-id is (random-remote-token with 16).unwrap-or with ""
+    when thread-id equals "" then give Result.Error holding (unavailable with nothing) end when
+    value proof is encode-creation-effect with digest, command.thread-id, thread-id, wall
+    value nil-node is (null-value with nothing).unwrap with nothing
+    value indexed is remember-indexed-effect with state-root, history, device-id, command.id, wall, proof, nil-node, nil-node
+    when indexed.is-error with nothing then give Result.Error holding (pairing-error with "HOST_BUSY", 503, (indexed.unwrap-error with nothing)) end when
+    value path is json-text with root.root
+    value binding is "{" plus (json-field with "path", path) plus "," plus (json-field with "confirmed", "true") plus ","
+        plus (json-field with "identity", (json-text with root.identity)) plus "}"
+    value entry is creation-receipt with command, device-id, digest, thread-id, wall
+    value patch is nil.std.text::remove-suffix with command.patch.encoded, "}"
+    value document is patch plus "," plus (json-field with "id", (json-text with thread-id)) plus ","
+        plus (json-field with "directory", path) plus "," plus (json-field with "workspaceBinding", binding) plus ","
+        plus (json-field with "projectId", (json-text with "inbox")) plus "," plus (json-field with "accessMode", (json-text with "ask")) plus ","
+        plus (json-field with "createdAt", (wall becomes text)) plus "," plus (json-field with "updatedAt", (wall becomes text)) plus ","
+        plus (json-field with "revision", "1") plus "," plus (json-field with "messages", "[]") plus "}"
+    value created is (from-json with document).unwrap with nothing
+    value saved is add-remote-thread with state-root, snapshot, created, (append-receipt with (indexed.unwrap with nothing), receipts, entry)
+    when saved.is-error with nothing then give Result.Error holding (command-save-error with (saved.unwrap-error with nothing)) end when
+    value metadata is remote-thread-summary with created, thread-id, command.project-id
+    value change is build Remote-thread-change with project being command.project-id, thread being thread-id, kind being "create", summary being metadata
+    give Result.Ok holding (build Remote-thread-command-result with replayed being no, outcome being (member-of with entry, "outcome"),
+        change being (Option.Some holding change), launch being Option.None)
+end paragraph
+
+turn-access-rank receives access as text returns number begin paragraph
+    give when access equals "full" give 3 otherwise when access equals "ask" give 2 otherwise when access equals "read" give 1 otherwise give 0 end when
+end paragraph
+
+message-node receives identifier as text, role as text, prose as text, metadata as text returns `Value` begin paragraph
+    value fields is "{" plus (json-field with "id", (json-text with identifier)) plus ","
+        plus (json-field with "role", (json-text with role)) plus "," plus (json-field with "content", (json-text with prose)) plus ","
+        plus (json-field with "meta", metadata) plus "}"
+    give (from-json with fields).unwrap with nothing
+end paragraph
+
+apply-turn receives state-root as text, device-id as text, command as Remote-thread-command, digest as text,
+    snapshot as `Value`, history as Remote-receipt-history, receipts as array of `Value`, wall as number, row as `Value`,
+    desktop-chat as Option of Local-chat, max-access as text, approval-capable as boolean,
+    root as Confirmed-root, started as boolean returns Result of Remote-thread-command-result, Remote-pairing-error begin paragraph
+    when desktop-chat.is-none with nothing then give Result.Error holding (pairing-error with "HOST_BUSY", 503, "The local Chat service is unavailable.") end when
+    value chat is desktop-chat.unwrap with nothing
+    when local-thread-busy with chat, command.thread-id then
+        give Result.Error holding (pairing-error with "TURN_ACTIVE", 409, "This conversation already has a running turn.")
+    end when
+    value fields is command.patch
+    value access is member-text with fields, "accessMode"
+    when (turn-access-rank with access) is greater than (turn-access-rank with max-access) then
+        give Result.Error holding (pairing-error with "ACCESS_CEILING", 403, "This device cannot request that access level.")
+    end when
+    value effective-access is when approval-capable give access otherwise give "read" end when
+    value provider-id is member-text with fields, "providerId"
+    value model-id is member-text with fields, "modelId"
+    when not (remote-model-exists with state-root, provider-id, model-id) then
+        give Result.Error holding (pairing-error with "MODEL_UNAVAILABLE", 409, "The selected model is not available on this host.")
+    end when
+    value prompt is member-text with fields, "content"
+    value request-id is member-text with fields, "requestId"
+    value user-id is member-text with fields, "userMessageId"
+    value response-id is member-text with fields, "responseMessageId"
+    when (local-turn-id-busy with chat, request-id) or (local-turn-id-busy with chat, response-id) then
+        give Result.Error holding (pairing-error with "TURN_ACTIVE", 409, "That turn request is already running.")
+    end when
+    value messages is chat-member with row, "messages"
+    when (the length of messages.encoded) is greater than 1048576 then
+        give Result.Error holding (pairing-error with "LIMIT_EXCEEDED", 413, "This conversation is too large.")
+    end when
+    value items is array-items with messages, 16384
+    when items.is-error with nothing then give Result.Error holding (unavailable with nothing) end when
+    value rows is items.unwrap with nothing
+    when rows.total-length is greater than 16382 then
+        give Result.Error holding (pairing-error with "LIMIT_EXCEEDED", 413, "This conversation has too many messages.")
+    end when
+    repeat for offset from 0 to (rows.length with nothing)
+        value existing is (rows.get with offset).unwrap with nothing
+        value previous-id is member-text with existing, "id"
+        when previous-id equals user-id or previous-id equals response-id then
+            give Result.Error holding (pairing-error with "MESSAGE_CONFLICT", 409, "A message with that identity already exists.")
+        end when
+    end repeat
+    repeat for each receipt in receipts
+        value prior is member-of with (member-of with receipt, "outcome"), "receipt"
+        when (member-text with prior, "requestId") equals request-id then
+            give Result.Error holding (pairing-error with "TURN_ACTIVE", 409, "That turn request was already used.")
+        end when
+    end repeat
+    !!! An applied start advances the revision and reserves its message IDs. A surviving
+    !!! command identity still prevents dispatch when the caller supplies fresh values.
+    when started then give Result.Error holding (idempotency-conflict with nothing) end when
+    value stamp is json-field with "createdAt", (wall becomes text)
+    value user-row is message-node with user-id, "user", prompt, ("{" plus stamp plus "}")
+    value response-row is message-node with response-id, "assistant", "", ("{" plus stamp plus ","
+        plus (json-field with "modelId", (json-text with model-id)) plus "}")
+    value input is array-append-bounded with messages, user-row, 1048576
+    when input.is-error with nothing then give Result.Error holding (pairing-error with "LIMIT_EXCEEDED", 413, "This conversation is too large.") end when
+    value saved-messages is array-append-bounded with (input.unwrap with nothing), response-row, 1048576
+    when saved-messages.is-error with nothing then give Result.Error holding (pairing-error with "LIMIT_EXCEEDED", 413, "This conversation is too large.") end when
+    value keys is (json-field with "providerId", (json-text with provider-id)) plus "," plus (json-field with "modelId", (json-text with model-id))
+    value model-request is "{"
+        plus (json-field with "providerId", (json-text with provider-id)) plus "," plus (json-field with "model", (json-text with model-id)) plus ","
+        plus (json-field with "threadId", (json-text with command.thread-id)) plus "," plus (json-field with "requestId", (json-text with response-id)) plus ","
+        plus (json-field with "useTools", "true") plus "," plus (json-field with "accessMode", (json-text with effective-access)) plus ","
+        plus (json-field with "messages", (input.unwrap with nothing).encoded) plus "}"
+    value parsed-request is from-json-bounded with model-request, 1048576
+    when parsed-request.is-error with nothing then give Result.Error holding (pairing-error with "LIMIT_EXCEEDED", 413, "This conversation is too large.") end when
+    value changes is from-json-bounded with ("{" plus keys plus ","
+        plus (json-field with "messages", (saved-messages.unwrap with nothing).encoded) plus "}"), 1048576
+    when changes.is-error with nothing then give Result.Error holding (pairing-error with "LIMIT_EXCEEDED", 413, "This conversation is too large.") end when
+    value outcome is make-turn-outcome with command.id, request-id, wall
+    value start is "{" plus (json-field with "threadId", (json-text with command.thread-id)) plus ","
+        plus (json-field with "userMessageId", (json-text with user-id)) plus ","
+        plus (json-field with "responseMessageId", (json-text with response-id)) plus "}"
+    value entry is ledger-entry with device-id, command.id, digest, outcome, ("," plus (json-field with "turnStart", start))
+    value proof is encode-turn-effect with digest, wall, command.thread-id, request-id, user-id, response-id
+    value nil-node is (null-value with nothing).unwrap with nothing
+    value indexed is remember-indexed-effect with state-root, history, device-id, command.id, wall, nil-node, nil-node, proof
+    when indexed.is-error with nothing then give Result.Error holding (pairing-error with "HOST_BUSY", 503, (indexed.unwrap-error with nothing)) end when
+    value saved is prepare-remote-chat-response with state-root, snapshot, command.thread-id, (changes.unwrap with nothing),
+        (append-receipt with (indexed.unwrap with nothing), receipts, entry), wall
+    when saved.is-error with nothing then give Result.Error holding (command-save-error with (saved.unwrap-error with nothing)) end when
+    value metadata is remote-thread-summary with (saved.unwrap with nothing), command.thread-id, command.project-id
+    value change is build Remote-thread-change with project being command.project-id, thread being command.thread-id, kind being "turn", summary being metadata
+    value launch is build Remote-turn-launch with request-id being request-id, user-id being user-id, response-id being response-id,
+        thread-id being command.thread-id, project-id being command.project-id, prompt being prompt,
+        model-request being (parsed-request.unwrap with nothing), root being root
+    give Result.Ok holding (build Remote-thread-command-result with replayed being no, outcome being outcome,
+        change being (Option.Some holding change), launch being (Option.Some holding launch))
+end paragraph
+
+make-turn-outcome receives id as text, request-id as text, wall as number returns `Value` begin paragraph
+    value outcome is make-outcome with id, wall, ""
+    value receipt is member-of with outcome, "receipt"
+    value correlated is (object-set with receipt, "requestId", ((string-value with request-id).unwrap with nothing)).unwrap with nothing
+    give (object-set with outcome, "receipt", correlated).unwrap with nothing
+end paragraph
+
+command-save-error receives failure as text returns Remote-pairing-error begin paragraph
+    when failure equals "The conversation changed; refresh it and try again." then
+        give pairing-error with "REVISION_CONFLICT", 409, failure
+    end when
+    when failure equals "The conversation store is full." then give pairing-error with "LIMIT_EXCEEDED", 413, failure end when
+    give unavailable with nothing
+end paragraph
+
+!!! A saved start receipt and its finished response establish identity after the live turn retires.
+finished-paired-turn receives state-root as text, project-key as text, project-id as text, device-id as text,
+    request-id as text, receipts as array of `Value` returns boolean begin paragraph
+    repeat for each entry in receipts
+        when (member-text with entry, "deviceId") does not equal device-id then continue repeating end when
+        value start is member-of with entry, "turnStart"
+        value thread-id is member-text with start, "threadId"
+        when thread-id equals "" then continue repeating end when
+        value receipt is member-of with (member-of with entry, "outcome"), "receipt"
+        when (member-text with receipt, "requestId") does not equal request-id then continue repeating end when
+        value stored is workspace-thread with state-root, thread-id
+        when stored.is-error with nothing then continue repeating end when
+        value thread is stored.unwrap with nothing
+        value root is live-thread-root with state-root, thread
+        when root.is-error with nothing or (remote-project-id with (root.unwrap with nothing), project-key) does not equal project-id then
+            continue repeating
+        end when
+        when finished-chat-response with thread, (member-text with start, "userMessageId"), (member-text with start, "responseMessageId") then
+            give yes
+        end when
+    end repeat
+    give no
+end paragraph
+
+apply-turn-control receives state-root as text, project-key as text, device-id as text, command as Remote-thread-command,
+    digest as text, snapshot as `Value`, history as Remote-receipt-history, receipts as array of `Value`, wall as number, desktop-chat as Option of Local-chat,
+    inference as Remote-inference, journal as Remote-event-journal, stop-overflow as boolean
+    returns Result of Remote-thread-command-result, Remote-pairing-error begin paragraph
+    when (rooted-remote-project with state-root, snapshot, project-key, command.project-id).is-none with nothing then
+        give Result.Error holding (pairing-error with "PROJECT_MISMATCH", 403, "This command belongs to an unavailable project.")
+    end when
+    value request-id is member-text with command.patch, "requestId"
+    value reserved is locate-remote-turn-control with inference, desktop-chat, state-root, project-key, command.workspace-id,
+        command.project-id, device-id, request-id
+    when reserved.is-error with nothing then
+        value failure is reserved.unwrap-error with nothing
+        when failure.code does not equal "TURN_NOT_FOUND" or command.operation-kind does not equal "turn.cancel"
+            or not (finished-paired-turn with state-root, project-key, command.project-id, device-id, request-id, receipts) then
+            give Result.Error holding failure
+        end when
+        when stop-overflow then give Result.Error holding (command-history-full with nothing) end when
+        value reply is make-turn-outcome with command.id, request-id, wall
+        value finished is (string-value with "already_finished").unwrap with nothing
+        value receipt is (object-set with (member-of with reply, "receipt"), "disposition", finished).unwrap with nothing
+        value completed is (object-set with reply, "state", finished).unwrap with nothing
+        value outcome is (object-set with completed, "receipt", receipt).unwrap with nothing
+        value entry is ledger-entry with device-id, command.id, digest, outcome, ""
+        value saved is record-remote-command-receipts with state-root, snapshot, (append-receipt with history, receipts, entry)
+        when saved.is-error with nothing then give Result.Error holding (command-save-error with (saved.unwrap-error with nothing)) end when
+        give Result.Ok holding (build Remote-thread-command-result with replayed being no, outcome being outcome,
+            change being Option.None, launch being Option.None)
+    end when
+    value target is reserved.unwrap with nothing
+    value chat is desktop-chat.unwrap with nothing
+    value steering is command.operation-kind equals "turn.steer"
+    value deciding is command.operation-kind equals "approval.resolve"
+    value approval-id is member-text with command.patch, "approvalId"
+    when deciding and not (local-tool-pending with chat, target.scope.response-message-id, target.receipt, approval-id) then
+        give Result.Error holding (pairing-error with "APPROVAL_NOT_FOUND", 404, "That approval is no longer pending.")
+    end when
+    when steering and not (can-queue-local-steer with chat, target.scope.response-message-id, target.receipt) then
+        give Result.Error holding (pairing-error with "TURN_NOT_STEERABLE", 409, "That turn cannot accept a steering note.")
+    end when
+    value outcome is make-turn-outcome with command.id, request-id, wall
+    value access-marker is when deciding give ("," plus (json-field with "capability", (json-text with "approvals")))
+        otherwise when stop-overflow give ("," plus (json-field with "liveStopOverflow", "true")) otherwise give "" end when
+    value entry is ledger-entry with device-id, command.id, digest, outcome, access-marker
+    value saved is record-remote-command-receipts with state-root, snapshot, (append-receipt with history, receipts, entry)
+    when saved.is-error with nothing then give Result.Error holding (command-save-error with (saved.unwrap-error with nothing)) end when
+    !!! Receipt publication and the selected control run in the same server turn,
+    !!! without pumping a provider or processing another command in between.
+    when steering or deciding then
+        when deciding then
+            value approved is (bool-value with (member-of with command.patch, "approved")).unwrap with nothing
+            when decide-local-tool with chat, target.scope.response-message-id, target.receipt, approval-id, approved then
+                evaluate append-remote-approval-resolution with journal, target.scope, device-id, approval-id, approved, wall
+            end when
+        otherwise
+            value instruction is member-text with command.patch, "note"
+            value immediate is (bool-value with (member-of with command.patch, "now")).unwrap with nothing
+            when queue-remote-steer with chat, target.scope.response-message-id, target.receipt, instruction, immediate then
+                evaluate append-remote-steer-ack with journal, target.scope, device-id, command.id, wall
+            end when
+        end when
+        give Result.Ok holding (build Remote-thread-command-result with replayed being no, outcome being outcome,
+            change being Option.None, launch being Option.None)
+    end when
+    value checkpointed is cancel-reserved-remote-turn with chat, target
+    variable change as Option of Remote-thread-change is Option.None
+    when checkpointed then
+        value stored is workspace-thread with state-root, target.desktop-thread
+        when stored.is-ok with nothing then
+            value summary is remote-thread-summary with (stored.unwrap with nothing), target.desktop-thread, command.project-id
+            set change to Option.Some holding (build Remote-thread-change with project being command.project-id,
+                thread being target.desktop-thread, kind being "turn", summary being summary)
+        end when
+    end when
+    give Result.Ok holding (build Remote-thread-command-result with replayed being no, outcome being outcome,
+        change being change, launch being Option.None)
+end paragraph
+
+public apply-remote-thread-command receives state-root as text, host-id as text, project-key as text,
+    device as `Value`, body as text, wall as number, desktop-chat as Option of Local-chat,
+    inference as Remote-inference, journal as Remote-event-journal returns Result of Remote-thread-command-result, Remote-pairing-error begin paragraph
+    value submitted is parse-command with body, wall
+    when submitted.is-error with nothing then give Result.Error holding (submitted.unwrap-error with nothing) end when
+    value command is submitted.unwrap with nothing
+    when command.workspace-id does not equal host-id then
+        give Result.Error holding (pairing-error with "WORKSPACE_MISMATCH", 409, "This command belongs to another workspace.")
+    end when
+    value capability is when command.operation-kind equals "approval.resolve" give "approvals" otherwise give "chat" end when
+    when not (allows-capability with device, capability) then give Result.Error holding (missing-capability with nothing) end when
+    value device-id is member-text with device, "id"
+    value loaded is read-conversation-state with state-root
+    when loaded.is-error with nothing then give Result.Error holding (unavailable with nothing) end when
+    value snapshot is loaded.unwrap with nothing
+    value opened is read-receipt-history with snapshot
+    when opened.is-error with nothing then give Result.Error holding (unavailable with nothing) end when
+    value stored is opened.unwrap with nothing
+    value receipts is recent-receipts with stored.hot, wall
+    value digest is fingerprint with command
+    when digest equals "" then give Result.Error holding (unavailable with nothing) end when
+    value found is command-receipt with state-root, stored, receipts, device-id, command.id, wall
+    when found.is-error with nothing then give Result.Error holding (found.unwrap-error with nothing) end when
+    value previous is found.unwrap with nothing
+    when previous.is-some with nothing then
+        value receipt is previous.unwrap with nothing
+        when (member-text with receipt, "fingerprint") does not equal digest then
+            give Result.Error holding (idempotency-conflict with nothing)
+        end when
+        give Result.Ok holding (build Remote-thread-command-result with replayed being yes,
+            outcome being (member-of with receipt, "outcome"), change being Option.None, launch being Option.None)
+    end when
+    value creations is carry-creation-effects with stored
+    when creations.is-error with nothing then give Result.Error holding (pairing-error with "HOST_BUSY", 503, (creations.unwrap-error with nothing)) end when
+    value migrated is carry-metadata-effects with state-root, (creations.unwrap with nothing)
+    when migrated.is-error with nothing then give Result.Error holding (pairing-error with "HOST_BUSY", 503, (migrated.unwrap-error with nothing)) end when
+    value history is migrated.unwrap with nothing
+    value witnessed is find-command-effects with state-root, history, device-id, command.id
+    when witnessed.is-error with nothing then give Result.Error holding (witnessed.unwrap-error with nothing) end when
+    value effects is witnessed.unwrap with nothing
+    value retained is effects.creation
+    when retained.is-some with nothing then
+        value effect is retained.unwrap with nothing
+        when command.operation-kind does not equal "thread.create" or effect.fingerprint does not equal digest then
+            give Result.Error holding (idempotency-conflict with nothing)
+        end when
+        give recover-creation with state-root, snapshot, project-key, device-id, command, effect, history, receipts, wall
+    end when
+    value full is ordinary-receipts-full with receipts
+    value metadata-command is command.operation-kind equals "thread.rename" or command.operation-kind equals "thread.set_pinned" or
+        command.operation-kind equals "thread.set_model" or command.operation-kind equals "thread.delete"
+    value prior-metadata is effects.metadata
+    when prior-metadata.is-some with nothing and (not metadata-command or (prior-metadata.unwrap with nothing).fingerprint does not equal digest) then
+        give Result.Error holding (idempotency-conflict with nothing)
+    end when
+    when effects.started-turn and command.operation-kind does not equal "turn.start" and prior-metadata.is-none with nothing then
+        give Result.Error holding (idempotency-conflict with nothing)
+    end when
+    when ((the length of receipts) is at least receipt-limit and (not metadata-command or not full)) or
+        (full and not metadata-command and command.operation-kind does not equal "turn.cancel") then
+        give Result.Error holding (command-history-full with nothing)
+    end when
+    when command.operation-kind equals "thread.create" then
+        give apply-creation with state-root, project-key, device-id, command, digest, snapshot, history, receipts, wall
+    end when
+    when command.operation-kind equals "turn.cancel" or command.operation-kind equals "turn.steer" or command.operation-kind equals "approval.resolve" then
+        give apply-turn-control with state-root, project-key, device-id, command, digest, snapshot, history, receipts, wall, desktop-chat, inference, journal, full
+    end when
+    value thread is workspace-thread with state-root, command.thread-id
+    when thread.is-error with nothing then give Result.Error holding (pairing-error with "NOT_FOUND", 404, "Conversation not found.") end when
+    value row is thread.unwrap with nothing
+    value rooted is live-thread-root with state-root, row
+    when rooted.is-error with nothing or (remote-project-id with (rooted.unwrap with nothing), project-key) does not equal command.project-id then
+        give Result.Error holding (pairing-error with "PROJECT_MISMATCH", 403, "Conversation belongs to another project.")
+    end when
+    when ((workspace-revision with row) becomes text) does not equal command.expected then
+        give Result.Error holding (pairing-error with "REVISION_CONFLICT", 409, "The conversation changed; refresh it and try again.")
+    end when
+    when command.operation-kind equals "turn.start" then
+        give apply-turn with state-root, device-id, command, digest, snapshot, history, receipts, wall, row, desktop-chat,
+            (member-text with device, "maxAccess"), (allows-capability with device, "approvals"), (rooted.unwrap with nothing), effects.started-turn
+    end when
+    value outcome is make-outcome with command.id, wall, ""
+    value entry is ledger-entry with device-id, command.id, digest, outcome, ""
+    when command.operation-kind equals "thread.delete" then
+        when desktop-chat.is-some with nothing and (local-thread-busy with (desktop-chat.unwrap with nothing), command.thread-id) then
+            give Result.Error holding (pairing-error with "THREAD_BUSY", 409, "Stop the active response before deleting the conversation.")
+        end when
+        when prior-metadata.is-some with nothing then
+            give recover-metadata with state-root, snapshot, history, receipts, (prior-metadata.unwrap with nothing), device-id, command.id, wall
+        end when
+        value recorded is record-metadata with state-root, history, receipts, entry, device-id, command.id, digest, wall, full
+        when recorded.is-error with nothing then give Result.Error holding (recorded.unwrap-error with nothing) end when
+        value saved is delete-remote-thread with state-root, snapshot, command.thread-id, (recorded.unwrap with nothing)
+        when saved.is-error with nothing then give Result.Error holding (command-save-error with (saved.unwrap-error with nothing)) end when
+        value metadata is "{" plus (json-field with "threadId", (json-text with command.thread-id)) plus ","
+            plus (json-field with "revision", (json-text with (((num with snapshot, "revision") plus 1) becomes text))) plus "}"
+        value change is build Remote-thread-change with project being command.project-id, thread being command.thread-id, kind being "delete", summary being metadata
+        give Result.Ok holding (build Remote-thread-command-result with replayed being no, outcome being outcome, change being (Option.Some holding change), launch being Option.None)
+    end when
+    value renaming is command.operation-kind equals "thread.rename"
+    value switching-model is command.operation-kind equals "thread.set_model"
+    value new-provider is member-text with command.patch, "providerId"
+    value new-model is member-text with command.patch, "modelId"
+    when switching-model then
+        when desktop-chat.is-some with nothing and (local-thread-busy with (desktop-chat.unwrap with nothing), command.thread-id) then
+            give Result.Error holding (pairing-error with "THREAD_BUSY", 409, "Wait for the active response before changing the conversation model.")
+        end when
+        when not (remote-model-exists with state-root, new-provider, new-model) then
+            give Result.Error holding (pairing-error with "MODEL_UNAVAILABLE", 409, "The selected model is not available on this host.")
+        end when
+    end when
+    when prior-metadata.is-some with nothing then
+        give recover-metadata with state-root, snapshot, history, receipts, (prior-metadata.unwrap with nothing), device-id, command.id, wall
+    end when
+    value pinned is ((as-i64 with (chat-member with row, "pinnedAt")).unwrap-or with -1) is at least 0
+    value requested-pin is (shape-of with (member-of with command.patch, "pinnedAt")) does not equal "null"
+    value differs is when renaming give ((member-text with row, "title") does not equal (member-text with command.patch, "title"))
+        otherwise when switching-model give ((member-text with row, "providerId") does not equal new-provider or (member-text with row, "modelId") does not equal new-model)
+        otherwise give (pinned does not equal requested-pin) end when
+    value patch is when differs give command.patch otherwise give ((from-json with "{}").unwrap with nothing) end when
+    value recorded is record-metadata with state-root, history, receipts, entry, device-id, command.id, digest, wall, full
+    when recorded.is-error with nothing then give Result.Error holding (recorded.unwrap-error with nothing) end when
+    value saved is annotate-remote-thread with state-root, snapshot, command.thread-id, patch,
+        (recorded.unwrap with nothing), wall
+    when saved.is-error with nothing then give Result.Error holding (command-save-error with (saved.unwrap-error with nothing)) end when
+    variable change as Option of Remote-thread-change is Option.None
+    when (workspace-revision with (saved.unwrap with nothing)) does not equal (workspace-revision with row) then
+        value kind is when renaming give "rename" otherwise when switching-model give "model" otherwise give "pin" end when
+        value summary is remote-thread-summary with (saved.unwrap with nothing), command.thread-id, command.project-id
+        set change to Option.Some holding (build Remote-thread-change with project being command.project-id,
+            thread being command.thread-id, kind being kind, summary being summary)
+    end when
+    give Result.Ok holding (build Remote-thread-command-result with replayed being no, outcome being outcome, change being change, launch being Option.None)
+end paragraph

@@ -1,0 +1,172 @@
+book antimatter.responses_memory_tools
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read Chat-tool-call, json-string, string-member, valid-turn-id, default-tool-batch-buffer from antimatter.chat_protocol
+read member-of, shape-of from antimatter.preferences
+read json-field from antimatter.projects
+read join-wire-items from antimatter.openai_chat_tools
+
+public Responses-memory-answer begin record
+    field calls as array of Chat-tool-call
+    field output as text
+end record
+
+Responses-stream-item begin record
+    field kind-name as text
+    field id as text
+    field call-id as text
+    field tool-name as text
+    field completed as Option of `Value`
+end record
+
+public Responses-tool-stream begin record
+    field output as array of Responses-stream-item
+    field calls as number
+    field bytes as number
+    field replayable as boolean
+end record
+
+public make-responses-tool-stream returns Responses-tool-stream begin paragraph
+    give build Responses-tool-stream with output being [], calls being 0, bytes being 0, replayable being yes
+end paragraph
+
+public observe-responses-tool-stream receives stream as Responses-tool-stream, document as `Value` returns nothing begin paragraph
+    when not stream.replayable then give nothing end when
+    value event is string-member with document, "type"
+    when event does not equal "response.output_item.added" and event does not equal "response.output_item.done" then give nothing end when
+    value count is the length of stream.output
+    value index is (as-i64 with (member-of with document, "output_index")).unwrap-or with -1
+    value item is member-of with document, "item"
+    value identifier is string-member with item, "id"
+    value kind-name is string-member with item, "type"
+    value call-id is string-member with item, "call_id"
+    value tool-name is string-member with item, "name"
+    value opening is event equals "response.output_item.added"
+    when index is less than 0 or index is at least 224 or identifier equals "" or (the length of identifier) is greater than 256
+        or (opening and index does not equal count) or (not opening and index is at least count)
+        or (kind-name does not equal "function_call" and kind-name does not equal "reasoning" and kind-name does not equal "message")
+        or (kind-name equals "function_call" and (not (valid-turn-id with call-id) or not (valid-turn-id with tool-name))) then
+        set stream.replayable to no
+        give nothing
+    end when
+    when opening then
+        append (build Responses-stream-item with kind-name being kind-name, id being identifier, call-id being call-id,
+            tool-name being tool-name, completed being Option.None) to stream.output
+        when kind-name equals "function_call" then set stream.calls to stream.calls plus 1 end when
+        give nothing
+    end when
+    value admitted is stream.output at index
+    set stream.bytes to stream.bytes plus (the length of item.encoded)
+    when admitted.completed.is-some with nothing or admitted.id does not equal identifier or admitted.kind-name does not equal kind-name
+        or admitted.call-id does not equal call-id or admitted.tool-name does not equal tool-name or stream.bytes is greater than 524288 then
+        set stream.replayable to no
+        give nothing
+    end when
+    set admitted.completed to Option.Some holding item
+end paragraph
+
+public complete-responses-tool-prefix receives stream as Responses-tool-stream, limit as number
+    returns Option of `Value` begin paragraph
+    when not stream.replayable or limit is less than 1 or stream.calls is at most limit then give Option.None end when
+    variable calls as number is 0
+    variable output as text is ""
+    repeat for each slot in stream.output
+        when slot.kind-name equals "function_call" then
+            when calls equals limit then stop repeating end when
+            set calls to calls plus 1
+        end when
+        when slot.completed.is-none with nothing then give Option.None end when
+        value item is slot.completed.unwrap with nothing
+        when slot.kind-name equals "function_call" then
+            value validated is completed-call with item
+            when validated.is-error with nothing then give Option.None end when
+            value parsed is from-json-bounded with (validated.unwrap with nothing).arguments, 65536
+            when parsed.is-error with nothing or (shape-of with (parsed.unwrap with nothing)) does not equal "object" then give Option.None end when
+        end when
+        set output to join-wire-items with output, item.encoded
+    end repeat
+    value proof is "{" plus (json-field with "status", (json-string with "completed")) plus ","
+        plus (json-field with "output", ("[" plus output plus "]")) plus "}"
+    value encoded is from-json-bounded with proof, 1048576
+    when encoded.is-error with nothing then give Option.None end when
+    give Option.Some holding (encoded.unwrap with nothing)
+end paragraph
+
+completed-call receives entry as `Value` returns Result of Chat-tool-call, text begin paragraph
+    value status is string-member with entry, "status"
+    when status does not equal "" and status does not equal "completed" then
+        give nil.std.core::Result.Error holding "The Responses provider left a Memory call incomplete."
+    end when
+    value arguments is member-of with entry, "arguments"
+    value encoded is when (shape-of with arguments) equals "object" give arguments.encoded otherwise give ((text-value with arguments).unwrap-or with "") end when
+    when encoded equals "" or (the length of encoded) is greater than 65536 then
+        give nil.std.core::Result.Error holding "The Responses provider returned missing or oversized Memory arguments."
+    end when
+    give nil.std.core::Result.Ok holding (build Chat-tool-call with identifier being (string-member with entry, "call_id"),
+        name being (string-member with entry, "name"), arguments being encoded)
+end paragraph
+
+public finish-responses-memory-round receives response as `Value`, receive-limit as number, replay-limit as number returns Result of Responses-memory-answer, text begin paragraph
+    value parsed is read-responses-round with response, receive-limit, replay-limit
+    when parsed.is-error with nothing then give parsed end when
+    when (the length of (parsed.unwrap with nothing).calls) equals 0 then
+        give nil.std.core::Result.Error holding "The Responses provider ended with no complete Memory calls."
+    end when
+    give parsed
+end paragraph
+
+public replay-responses-prose receives response as `Value` returns text begin paragraph
+    value parsed is read-responses-round with response, default-tool-batch-buffer, default-tool-batch-buffer
+    when parsed.is-error with nothing then give "" end when
+    value reply is parsed.unwrap with nothing
+    give when (the length of reply.calls) equals 0 give reply.output otherwise give "" end when
+end paragraph
+
+read-responses-round receives response as `Value`, receive-limit as number, replay-limit as number returns Result of Responses-memory-answer, text begin paragraph
+    when (string-member with response, "status") does not equal "completed" then
+        give nil.std.core::Result.Error holding "The Responses provider did not complete its Memory calls."
+    end when
+    value item-limit is when receive-limit is greater than default-tool-batch-buffer give 224 otherwise give 128 end when
+    value opened is array-items with (member-of with response, "output"), item-limit
+    when opened.is-error with nothing or (opened.unwrap with nothing).total-length is greater than item-limit then
+        give nil.std.core::Result.Error holding "The Responses output exceeded its item limit."
+    end when
+    value items is opened.unwrap with nothing
+    variable calls as array of Chat-tool-call is []
+    variable replay as text is ""
+    repeat for index from 0 to (items.length with nothing)
+        value item is (items.get with index).unwrap with nothing
+        value kind-name is string-member with item, "type"
+        variable wire is item
+        consider kind-name
+            when "function_call" then begin block
+                when (the length of calls) is at least receive-limit then
+                    give nil.std.core::Result.Error holding "The Responses provider exceeded its tool reply buffer."
+                end when
+                value checked is completed-call with item
+                when checked.is-error with nothing then give nil.std.core::Result.Error holding (checked.unwrap-error with nothing) end when
+                value call is checked.unwrap with nothing
+                append call to calls
+                when (the length of calls) is greater than replay-limit then continue repeating end when
+                !!! Replay the native item and its opaque IDs, with the protocol's string arguments.
+                set wire to (object-set with item, "arguments", ((string-value with call.arguments).unwrap with nothing)).unwrap with nothing
+            end block
+            when "reasoning" then begin block end block
+            when "message" then begin block
+                when (string-member with item, "role") does not equal "assistant" then
+                    give nil.std.core::Result.Error holding "The Responses provider returned an invalid assistant item."
+                end when
+            end block
+            otherwise give nil.std.core::Result.Error holding "The Responses provider returned an unsupported item with its Memory calls."
+        end consider
+        set replay to join-wire-items with replay, wire.encoded
+    end repeat
+    give nil.std.core::Result.Ok holding (build Responses-memory-answer with calls being calls, output being replay)
+end paragraph
+
+public responses-tool-result receives identifier as text, content as text returns text begin paragraph
+    give "{" plus (json-field with "type", (json-string with "function_call_output"))
+        plus "," plus (json-field with "call_id", (json-string with identifier))
+        plus "," plus (json-field with "output", (json-string with content)) plus "}"
+end paragraph

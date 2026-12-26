@@ -1,0 +1,100 @@
+book antimatter.audio_source_stream
+
+read everything from nil.std.core
+read nil.std.datetime
+read nil.std.security
+read nil.std.text
+read read-audio-source from antimatter.audio_documents
+read json-field, json-text from antimatter.projects
+
+public constant wav-response-bytes as number is 4194304
+constant read-lifetime as number is 45000
+constant unavailable as text is "This WAV transfer has expired or no longer belongs to this window."
+
+Pending-source begin record
+    field owner as text
+    field receipt as text
+    field document-id as text
+    field chunks as array of text
+    field next-index as number
+    field expires as number
+end record
+
+public Audio-source-stream begin record
+    field active as Option of Pending-source
+end record
+
+public make-audio-source-stream returns Audio-source-stream begin paragraph
+    give build Audio-source-stream with active being Option.None
+end paragraph
+
+public expire-source-stream receives stream as Audio-source-stream returns nothing begin paragraph
+    when stream.active.is-some with nothing and (nil.std.datetime::monotonic_milliseconds with nothing) is at least (stream.active.unwrap with nothing).expires then
+        set stream.active to Option.None
+    end when
+end paragraph
+
+checked-source receives stream as Audio-source-stream, owner as text, receipt as text returns Result of Pending-source, text begin paragraph
+    evaluate expire-source-stream with stream
+    when stream.active.is-none with nothing then give nil.std.core::Result.Error holding unavailable end when
+    value pending is stream.active.unwrap with nothing
+    when pending.owner does not equal owner or pending.receipt does not equal receipt then
+        give nil.std.core::Result.Error holding unavailable
+    end when
+    give nil.std.core::Result.Ok holding pending
+end paragraph
+
+!!! Split one verified, immutable snapshot. Each outgoing response is bounded so
+!!! interpreter socket retries never have to copy a full-length WAV.
+public begin-audio-source-stream receives stream as Audio-source-stream, state-root as text, owner as text, document-id as text,
+    asset-id as text returns Result of text, text begin paragraph
+    set stream.active to Option.None
+    value loaded is read-audio-source with state-root, document-id, asset-id
+    when loaded.is-error with nothing then give loaded end when
+    value source is loaded.unwrap with nothing
+    value size is the length of source
+    variable chunks as array of text is []
+    variable offset as number is 0
+    repeat while offset is less than size
+        value remaining is size minus offset
+        value amount is when remaining is greater than wav-response-bytes give wav-response-bytes otherwise give remaining end when
+        append (nil.std.text::substring with source, offset, amount) to chunks
+        set offset to offset plus amount
+    end repeat
+    value minted is nil.std.security::random_hex with 24
+    when minted.is-error with nothing then give minted end when
+    value receipt is minted.unwrap with nothing
+    set stream.active to Option.Some holding (build Pending-source with owner being owner, receipt being receipt,
+        document-id being document-id, chunks being chunks, next-index being 0,
+        expires being ((nil.std.datetime::monotonic_milliseconds with nothing) plus read-lifetime))
+    give nil.std.core::Result.Ok holding ("{" plus (json-field with "id", (json-text with receipt))
+        plus "," plus (json-field with "bytes", (size becomes text))
+        plus "," plus (json-field with "chunkBytes", (wav-response-bytes becomes text)) plus "}")
+end paragraph
+
+public read-audio-source-chunk receives stream as Audio-source-stream, owner as text, receipt as text, index as number returns Result of text, text begin paragraph
+    value checked is checked-source with stream, owner, receipt
+    when checked.is-error with nothing then give nil.std.core::Result.Error holding (checked.unwrap-error with nothing) end when
+    value pending is checked.unwrap with nothing
+    when index does not equal pending.next-index then give nil.std.core::Result.Error holding "This WAV transfer chunk is out of order." end when
+    value bytes is pending.chunks at index
+    set pending.next-index to index plus 1
+    when pending.next-index is at least (the length of pending.chunks) then
+        set stream.active to Option.None
+    otherwise
+        set pending.expires to (nil.std.datetime::monotonic_milliseconds with nothing) plus read-lifetime
+    end when
+    give nil.std.core::Result.Ok holding bytes
+end paragraph
+
+public cancel-audio-source-stream receives stream as Audio-source-stream, owner as text, receipt as text returns Result of text, text begin paragraph
+    value checked is checked-source with stream, owner, receipt
+    when checked.is-ok with nothing then set stream.active to Option.None end when
+    give nil.std.core::Result.Ok holding "true"
+end paragraph
+
+public revoke-audio-source-stream receives stream as Audio-source-stream, id as text returns nothing begin paragraph
+    when stream.active.is-some with nothing and (stream.active.unwrap with nothing).document-id equals id then
+        set stream.active to Option.None
+    end when
+end paragraph

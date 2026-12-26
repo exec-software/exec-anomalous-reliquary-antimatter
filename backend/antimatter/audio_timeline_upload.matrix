@@ -1,0 +1,109 @@
+book antimatter.audio_timeline_upload
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read nil.std.security
+read nil.std.text
+read audio-action, audio-project-document from antimatter.audio_documents
+read audio-document-bytes from antimatter.audio_json
+read join-export-fragments from antimatter.binary_export
+read json-text from antimatter.projects
+
+constant upload-lifetime as number is 30000
+constant invalid-upload as text is "This Audio timeline upload has expired or belongs to another window."
+
+Timeline-upload begin record
+    field owner as text
+    field receipt as text
+    field id as text
+    field revision as number
+    field length as number
+    field received as number
+    field fragments as array of text
+    field expires as number
+end record
+
+public Audio-timeline-uploads begin record
+    field pending as Option of Timeline-upload
+end record
+
+public make-audio-timeline-uploads returns Audio-timeline-uploads begin paragraph
+    give build Audio-timeline-uploads with pending being Option.None
+end paragraph
+
+public expire-audio-timeline receives uploads as Audio-timeline-uploads returns nothing begin paragraph
+    when uploads.pending.is-some with nothing
+        and (nil.std.datetime::monotonic_milliseconds with nothing) is at least (uploads.pending.unwrap with nothing).expires then
+        set uploads.pending to Option.None
+    end when
+end paragraph
+
+public begin-audio-timeline receives uploads as Audio-timeline-uploads, state-root as text, owner as text, id as text, revision as number,
+    length as number returns Result of text, text begin paragraph
+    evaluate expire-audio-timeline with uploads
+    when uploads.pending.is-some with nothing then give nil.std.core::Result.Error holding "An Audio timeline upload is already active." end when
+    when length is less than 1 or length is greater than audio-document-bytes then
+        give nil.std.core::Result.Error holding "This Audio session exceeds the 2 MiB timeline limit."
+    end when
+    value checked is audio-project-document with state-root, id, revision
+    when checked.is-error with nothing then give nil.std.core::Result.Error holding (checked.unwrap-error with nothing) end when
+    value minted is nil.std.security::random_hex with 24
+    when minted.is-error with nothing then give minted end when
+    value receipt is minted.unwrap with nothing
+    set uploads.pending to Option.Some holding (build Timeline-upload with owner being owner, receipt being receipt,
+        id being id, revision being revision, length being length, received being 0, fragments being [],
+        expires being ((nil.std.datetime::monotonic_milliseconds with nothing) plus upload-lifetime))
+    give nil.std.core::Result.Ok holding (json-text with receipt)
+end paragraph
+
+checked-upload receives uploads as Audio-timeline-uploads, owner as text, receipt as text returns Result of Timeline-upload, text begin paragraph
+    evaluate expire-audio-timeline with uploads
+    when uploads.pending.is-none with nothing then give nil.std.core::Result.Error holding invalid-upload end when
+    value pending is uploads.pending.unwrap with nothing
+    when pending.owner does not equal owner or pending.receipt does not equal receipt then
+        give nil.std.core::Result.Error holding invalid-upload
+    end when
+    give nil.std.core::Result.Ok holding pending
+end paragraph
+
+public receive-audio-timeline receives uploads as Audio-timeline-uploads, owner as text, receipt as text, offset as number, encoded as text
+    returns Result of text, text begin paragraph
+    value current is checked-upload with uploads, owner, receipt
+    when current.is-error with nothing then give nil.std.core::Result.Error holding (current.unwrap-error with nothing) end when
+    value pending is current.unwrap with nothing
+    when offset does not equal pending.received or encoded equals "" or (the length of encoded) is greater than 262144
+        or (the length of pending.fragments) is at least 32 then
+        give nil.std.core::Result.Error holding "This Audio timeline chunk is out of order or too large."
+    end when
+    value decoded is nil.std.security::decode_base64_bytes with encoded
+    when decoded.is-error with nothing then give nil.std.core::Result.Error holding "This Audio timeline chunk is invalid." end when
+    value bytes is decoded.unwrap with nothing
+    value received is (the length of bytes) plus offset
+    when (the length of bytes) is less than 1 or received is greater than pending.length then
+        give nil.std.core::Result.Error holding "The Audio timeline upload exceeds its stated size."
+    end when
+    append (nil.std.text::from_bytes with bytes) to pending.fragments
+    set pending.received to received
+    set pending.expires to (nil.std.datetime::monotonic_milliseconds with nothing) plus upload-lifetime
+    give nil.std.core::Result.Ok holding (received becomes text)
+end paragraph
+
+public finish-audio-timeline receives uploads as Audio-timeline-uploads, state-root as text, owner as text, receipt as text, publish as boolean
+    returns Result of text, text begin paragraph
+    value current is checked-upload with uploads, owner, receipt
+    when current.is-error with nothing then give nil.std.core::Result.Error holding (current.unwrap-error with nothing) end when
+    value pending is current.unwrap with nothing
+    when not publish then
+        set uploads.pending to Option.None
+        give nil.std.core::Result.Ok holding "true"
+    end when
+    when pending.received does not equal pending.length then
+        give nil.std.core::Result.Error holding "Finish uploading the Audio timeline before saving its edits."
+    end when
+    set uploads.pending to Option.None
+    value source is join-export-fragments with pending.fragments
+    value document is from-json-bounded with source, audio-document-bytes
+    when document.is-error with nothing then give nil.std.core::Result.Error holding "This Audio timeline is invalid." end when
+    give audio-action with state-root, "commit", pending.id, pending.revision, (document.unwrap with nothing)
+end paragraph

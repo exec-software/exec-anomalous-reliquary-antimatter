@@ -1,0 +1,231 @@
+book antimatter.window_screenshot_host
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read RootedDirectory from nil.std.io
+read random-hex from nil.std.security
+read nilwebview
+read nilwebview.screenshot
+read nilwebview.named_screenshot
+read member-of from antimatter.preferences
+read read-observation-command, publish-observation-reply from antimatter.preview_exchange
+read open-capture-exchange, publish-window-capture-owner, window-capture-lost, preview-lease-for, preview-lease-current,
+    Named-screenshot-request, named-screenshot-request-for, publish-named-screenshot-selection, named-screenshot-released,
+    screenshot-authorization-current from antimatter.preview_capture_exchange
+read Native-preview-capture, begin-native-preview-capture, advance-native-preview-capture, finish-native-preview-capture from antimatter.preview_capture_host
+
+Screenshot-capability begin record
+    field target as text
+    field generation as text
+    field valid-until as number
+end record
+
+Named-screenshot-selection begin record
+    field request as Named-screenshot-request
+    field ticket as text
+    field expiry as number
+end record
+
+public Window-screenshot-host begin record
+    field exchange as text
+    field state-root as text
+    field exchange-root as Option of RootedDirectory
+    field authority as text
+    field window-target as Screenshot-capability
+    field screen-target as Screenshot-capability
+    field named-target as Screenshot-capability
+    field next-probe as number
+    field next-named-probe as number
+    field next-check as number
+    field receipt as text
+    field named-receipt as text
+    field named-selection as Option of Named-screenshot-selection
+    field capture as Option of Native-preview-capture
+end record
+
+public make-window-screenshot-host receives exchange as text, state-root as text returns Window-screenshot-host begin paragraph
+    give build Window-screenshot-host with exchange being exchange, state-root being state-root, exchange-root being (open-capture-exchange with exchange),
+        authority being "", next-probe being 0, next-named-probe being 0, next-check being 0, receipt being "", capture being Option.None,
+        named-receipt being "", named-selection being Option.None,
+        window-target being (build Screenshot-capability with target being "window", generation being "", valid-until being 0),
+        screen-target being (build Screenshot-capability with target being "screen", generation being "", valid-until being 0),
+        named-target being (build Screenshot-capability with target being "named", generation being "", valid-until being 0)
+end paragraph
+
+clear-capability receives host as Window-screenshot-host, capability as Screenshot-capability returns nothing begin paragraph
+    when capability.generation does not equal "" and host.exchange-root.is-some with nothing then
+        evaluate publish-window-capture-owner with (host.exchange-root.unwrap with nothing), "", "", capability.target, 0
+    end when
+    set capability.generation to ""
+    set capability.valid-until to 0
+end paragraph
+
+retire-named-selection receives host as Window-screenshot-host, owner as Window returns nothing begin paragraph
+    when host.named-selection.is-none with nothing then give nothing end when
+    value selected is host.named-selection.unwrap with nothing
+    set host.named-selection to Option.None
+    evaluate cancel-named-window-screenshot with owner, selected.ticket
+    evaluate publish-named-screenshot-selection with selected.request, "", no, window-capture-lost
+end paragraph
+
+public retire-window-screenshot-host receives host as Window-screenshot-host, owner as Window returns nothing begin paragraph
+    when host.capture.is-some with nothing then
+        evaluate finish-native-preview-capture with (host.capture.unwrap with nothing), owner, window-capture-lost
+        set host.capture to Option.None
+    end when
+    evaluate clear-capability with host, host.window-target
+    evaluate clear-capability with host, host.screen-target
+    evaluate clear-capability with host, host.named-target
+    evaluate retire-named-selection with host, owner
+    set host.next-probe to 0
+    set host.next-named-probe to 0
+end paragraph
+
+refresh-screenshot-capability receives host as Window-screenshot-host, capability as Screenshot-capability, owner as Window,
+    stamp as number returns nothing begin paragraph
+    value state is when capability.target equals "screen" give (nilwebview::probe-screen-screenshot with owner)
+        otherwise give (nilwebview::probe-window-screenshot with owner) end when
+    value queried is state.unwrap-or with "unavailable"
+    when queried does not equal "available" then
+        when queried does not equal "pending" or (capability.generation does not equal "" and stamp is at least capability.valid-until) then
+            evaluate clear-capability with host, capability
+        end when
+        give nothing
+    end when
+    evaluate publish-screenshot-capability with host, capability, stamp
+end paragraph
+
+publish-screenshot-capability receives host as Window-screenshot-host, capability as Screenshot-capability, stamp as number returns nothing begin paragraph
+    when capability.generation equals "" then set capability.generation to (random-hex with 24).unwrap-or with "" end when
+    value deadline is stamp plus 5000
+    when capability.generation does not equal "" and (publish-window-capture-owner with (host.exchange-root.unwrap with nothing),
+        host.authority, capability.generation, capability.target, deadline) then set capability.valid-until to deadline end when
+end paragraph
+
+advance-named-selection receives host as Window-screenshot-host, owner as Window, ready as boolean, stamp as number returns nothing begin paragraph
+    when not ready then
+        evaluate clear-capability with host, host.named-target
+        evaluate retire-named-selection with host, owner
+        set host.next-named-probe to 0
+        give nothing
+    end when
+    when stamp is at least host.next-named-probe then
+        set host.next-named-probe to stamp plus 1500
+        value status is probe-named-window-screenshot with owner
+        when (status.unwrap-or with "unavailable") equals "available" then
+            evaluate publish-screenshot-capability with host, host.named-target, stamp
+        otherwise
+            evaluate clear-capability with host, host.named-target
+            evaluate retire-named-selection with host, owner
+        end when
+    end when
+    when host.named-target.generation equals "" then give nothing end when
+    when host.named-selection.is-some with nothing then
+        value held is host.named-selection.unwrap with nothing
+        when stamp is at least held.expiry or (named-screenshot-released with held.request) then
+            evaluate retire-named-selection with host, owner
+        end when
+    end when
+    value next is named-screenshot-request-for with (host.exchange-root.unwrap with nothing), stamp
+    when next.is-none with nothing then give nothing end when
+    value request is next.unwrap with nothing
+    when request.receipt equals host.named-receipt or request.authority does not equal host.authority then give nothing end when
+    set host.named-receipt to request.receipt
+    when (named-screenshot-released with request) then
+        evaluate publish-named-screenshot-selection with request, "", no, window-capture-lost
+        give nothing
+    end when
+    when host.capture.is-some with nothing or host.named-selection.is-some with nothing then
+        evaluate publish-named-screenshot-selection with request, "", no, "Antimatter already has a window screenshot request."
+        give nothing
+    end when
+    value native is prepare-named-window-screenshot with owner, request.query
+    when native.is-error with nothing then
+        evaluate publish-named-screenshot-selection with request, "", no, (native.unwrap-error with nothing)
+        give nothing
+    end when
+    value document is from-json-bounded with (native.unwrap with nothing), 2200
+    when document.is-error with nothing then
+        evaluate publish-named-screenshot-selection with request, "", no, window-capture-lost
+        give nothing
+    end when
+    value selected is document.unwrap with nothing
+    value ticket is (text-value with (member-of with selected, "ticket")).unwrap-or with ""
+    value title is (text-value with (member-of with selected, "title")).unwrap-or with ""
+    value ownership is when ticket equals "" give "external"
+        otherwise give ((check-owned-named-window-screenshot with owner, ticket).unwrap-or with "external") end when
+    when ticket equals "" or title equals "" or not (publish-named-screenshot-selection with request, title, (ownership equals "owned"), "") then
+        evaluate cancel-named-window-screenshot with owner, ticket
+        give nothing
+    end when
+    set host.named-selection to Option.Some holding (build Named-screenshot-selection with request being request,
+        ticket being ticket, expiry being (stamp plus 89000))
+end paragraph
+
+start-window-capture receives host as Window-screenshot-host, owner as Window, capture-ready as boolean, stamp as number returns nothing begin paragraph
+    value command is read-observation-command with host.exchange, "screenshot"
+    when command.receipt equals "" or command.receipt equals host.receipt or stamp is at least command.deadline then give nothing end when
+    set host.receipt to command.receipt
+    value bound is preview-lease-for with (host.exchange-root.unwrap with nothing), command
+    when not capture-ready or host.capture.is-some with nothing or bound.is-error with nothing
+        or command.action does not equal "screenshot" or (bound.unwrap with nothing).authority does not equal host.authority
+        or not (preview-lease-current with (bound.unwrap with nothing), stamp) then
+        evaluate publish-observation-reply with host.exchange, "screenshot", command.receipt, window-capture-lost
+        give nothing
+    end when
+    value lease is bound.unwrap with nothing
+    when not (screenshot-authorization-current with lease, host.state-root) then
+        evaluate publish-observation-reply with host.exchange, "screenshot", command.receipt, "Standing screen capture consent changed."
+        give nothing
+    end when
+    variable ticket as text is ""
+    when lease.target equals "named" then
+        when host.named-selection.is-none with nothing then
+            evaluate publish-observation-reply with host.exchange, "screenshot", command.receipt, window-capture-lost
+            give nothing
+        end when
+        value selected is host.named-selection.unwrap with nothing
+        when selected.request.receipt does not equal lease.selection or selected.request.generation does not equal lease.generation
+            or selected.request.authority does not equal lease.authority or stamp is at least selected.expiry
+            or (named-screenshot-released with selected.request) then
+            evaluate publish-observation-reply with host.exchange, "screenshot", command.receipt, window-capture-lost
+            give nothing
+        end when
+        set ticket to selected.ticket
+        set host.named-selection to Option.None
+        evaluate publish-named-screenshot-selection with selected.request, "", no, window-capture-lost
+    end when
+    value started is begin-native-preview-capture with owner, lease, ticket, stamp
+    when started.is-error with nothing then
+        when ticket does not equal "" then evaluate cancel-named-window-screenshot with owner, ticket end when
+        evaluate publish-observation-reply with host.exchange, "screenshot", command.receipt, (started.unwrap-error with nothing)
+    otherwise set host.capture to Option.Some holding (started.unwrap with nothing) end when
+end paragraph
+
+public advance-window-screenshot-host receives host as Window-screenshot-host, owner as Window, authority as text,
+    visible as boolean, capture-ready as boolean, stamp as number returns nothing begin paragraph
+    when host.exchange-root.is-none with nothing then give nothing end when
+    when not visible or authority equals "" or authority does not equal host.authority then
+        evaluate retire-window-screenshot-host with host, owner
+        set host.authority to authority
+        when not visible or authority equals "" then give nothing end when
+    end when
+    when stamp is less than host.next-check then give nothing end when
+    set host.next-check to stamp plus 125
+    when stamp is at least host.next-probe then
+        set host.next-probe to stamp plus 650
+        evaluate refresh-screenshot-capability with host, host.window-target, owner, stamp
+        evaluate refresh-screenshot-capability with host, host.screen-target, owner, stamp
+    end when
+    evaluate advance-named-selection with host, owner, capture-ready, stamp
+    evaluate start-window-capture with host, owner, capture-ready, stamp
+    when host.capture.is-some with nothing then
+        value active is host.capture.unwrap with nothing
+        when not (screenshot-authorization-current with active.lease, host.state-root) then
+            evaluate finish-native-preview-capture with active, owner, "Standing screen capture consent changed."
+            set host.capture to Option.None
+        otherwise when not (advance-native-preview-capture with active, owner, stamp) then
+            set host.capture to Option.None
+        end when
+    end when
+end paragraph

@@ -1,0 +1,113 @@
+book antimatter.catalog_gguf_metadata
+
+read everything from nil.std.core
+read RootedDirectory from nil.std.io
+read nil.std.io
+read nil.std.text
+read GgufMetadata, inspect-metadata from nil.std.model.gguf
+read catalog-text from antimatter.catalog_metadata
+read Catalog-transfer-file from antimatter.catalog_transfer_plan
+
+constant scan-limit as number is 33554432
+constant slice-bytes as number is 1048576
+
+public Catalog-model-facts begin record
+    field architecture as text
+    field model-name as text
+    field context-length as number
+    field file-type as number
+end record
+
+public Catalog-gguf-inspection begin record
+    field stage as number
+    field size as number
+    field goal as number
+    field prefix as text
+    field phase as text
+    field facts as Option of Catalog-model-facts
+end record
+
+public begin-catalog-gguf-inspection receives root as RootedDirectory, path as text, source-file as Catalog-transfer-file
+    returns Result of Catalog-gguf-inspection, text begin paragraph
+    value opened is nil.std.io::open-rooted-file-check with root.path, root.identity, path, source-file.size, source-file.sha256
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    value initial is when source-file.size is less than 65536 give source-file.size otherwise give 65536 end when
+    give Result.Ok holding (build Catalog-gguf-inspection with stage being (opened.unwrap with nothing), size being source-file.size,
+        goal being initial, prefix being "", phase being "read", facts being Option.None)
+end paragraph
+
+public stop-catalog-gguf-inspection receives task as Catalog-gguf-inspection returns nothing begin paragraph
+    when task.stage does not equal 0 then evaluate nil.std.io::close-rooted-file-stage with task.stage, no end when
+    set task.stage to 0
+    set task.prefix to ""
+    set task.phase to "done"
+end paragraph
+
+fail-catalog-gguf-inspection receives task as Catalog-gguf-inspection returns nothing begin paragraph
+    set task.facts to Option.None
+    evaluate stop-catalog-gguf-inspection with task
+end paragraph
+
+read-gguf-prefix receives task as Catalog-gguf-inspection returns nothing begin paragraph
+    value offset is the length of task.prefix
+    value missing is task.goal minus offset
+    value count is when missing is less than slice-bytes give missing otherwise give slice-bytes end when
+    value readout is nil.std.io::read-rooted-file-check with task.stage, offset, count
+    when readout.is-error with nothing then
+        evaluate fail-catalog-gguf-inspection with task
+        give nothing
+    end when
+    set task.prefix to task.prefix plus (nil.std.text::from-bytes with (readout.unwrap with nothing))
+    when (the length of task.prefix) is less than task.goal then give nothing end when
+    value inspected is inspect-metadata with (nil.std.text::to-bytes with task.prefix)
+    when inspected.is-error with nothing then
+        evaluate fail-catalog-gguf-inspection with task
+        give nothing
+    end when
+    value info is inspected.unwrap with nothing
+    when info.required-bytes equals 0 then
+        value raw-name is info.name.unwrap-or with ""
+        value name is when catalog-text with raw-name, 384 give raw-name otherwise give "" end when
+        set task.facts to Option.Some holding (build Catalog-model-facts with architecture being (info.architecture.unwrap-or with ""),
+            model-name being name, context-length being (info.context-length.unwrap-or with -1),
+            file-type being (info.file-type.unwrap-or with -1))
+        set task.prefix to ""
+        set task.phase to "verify"
+        give nothing
+    end when
+    when info.required-bytes is at most task.goal or info.required-bytes is greater than task.size or info.required-bytes is greater than scan-limit then
+        evaluate fail-catalog-gguf-inspection with task
+        give nothing
+    end when
+    value doubled is task.goal times 2
+    value grown is when info.required-bytes is greater than doubled give info.required-bytes otherwise give doubled end when
+    value ceiling is when task.size is less than scan-limit give task.size otherwise give scan-limit end when
+    set task.goal to when grown is less than ceiling give grown otherwise give ceiling end when
+end paragraph
+
+public advance-catalog-gguf-inspection receives task as Catalog-gguf-inspection returns nothing begin paragraph
+    when task.phase equals "read" then
+        evaluate read-gguf-prefix with task
+        give nothing
+    end when
+    when task.phase does not equal "verify" then give nothing end when
+    !!! Read-only prefix inspection does not attest the file checksum. Hash
+    !!! the same pinned file before any metadata can inform engine admission.
+    repeat for window-index from 0 to 8
+        value progress is nil.std.io::verify-rooted-file-stage with task.stage, slice-bytes
+        when progress.is-error with nothing then
+            evaluate fail-catalog-gguf-inspection with task
+            give nothing
+        end when
+        when (progress.unwrap with nothing) equals task.size then
+            value completed is nil.std.io::finish-rooted-file-check with task.stage
+            when completed.is-error with nothing then
+                evaluate fail-catalog-gguf-inspection with task
+            otherwise
+                set task.stage to 0
+                evaluate stop-catalog-gguf-inspection with task
+            end when
+            give nothing
+        end when
+    end repeat
+end paragraph

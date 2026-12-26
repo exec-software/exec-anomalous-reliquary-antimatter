@@ -1,0 +1,133 @@
+book antimatter.catalog_transfer_storage
+
+read everything from nil.std.core
+read nil.std.io
+read RootedDirectory from nil.std.io
+read nil.std.text
+read Catalog-transfer-file from antimatter.catalog_transfer_plan
+
+constant id-form is (nil.std.text::compile-pattern with "[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}").unwrap with nothing
+public constant storage-error as text is "The private model downloads directory changed or is unavailable."
+constant identity-form is (nil.std.text::compile-pattern with "[0-9]{1,20}:[0-9]{1,20}").unwrap with nothing
+constant cache-partial-suffix as text is ".cache-incomplete"
+
+public valid-catalog-download-id receives id as text returns boolean begin paragraph
+    when (the length of id) does not equal 36 then give no end when
+    value checked is nil.std.text::full-match with id-form, id
+    give (checked.is-ok with nothing) and (checked.unwrap with nothing).is-some with nothing
+end paragraph
+
+public valid-catalog-root-identity receives identity as text returns boolean begin paragraph
+    when (the length of identity) is greater than 41 then give no end when
+    value checked is nil.std.text::full-match with identity-form, identity
+    give (checked.is-ok with nothing) and (checked.unwrap with nothing).is-some with nothing
+end paragraph
+
+public catalog-root-available receives root as RootedDirectory returns boolean begin paragraph
+    value current is nil.std.io::inspect-rooted-directory with root.path
+    give (current.is-ok with nothing) and (current.unwrap with nothing).path equals root.path
+        and (current.unwrap with nothing).identity equals root.identity
+        and ((nil.std.io::is-private-directory with root.path).unwrap-or with no)
+end paragraph
+
+private-catalog-child receives parent as RootedDirectory, name as text, create as boolean returns Result of RootedDirectory, text begin paragraph
+    value entry is nil.std.io::probe-verified-rooted-path with parent.path, parent.identity, name
+    when entry.is-error with nothing then give Result.Error holding storage-error end when
+    value path is parent.path plus "/" plus name
+    when (entry.unwrap with nothing) equals "missing" then
+        when not create then give Result.Error holding storage-error end when
+        give nil.std.io::create-verified-rooted-private-directory with parent.path, parent.identity, name
+    end when
+    when not ((nil.std.io::is-private-directory with path).unwrap-or with no) then give Result.Error holding storage-error end when
+    value opened is nil.std.io::inspect-rooted-directory with path
+    value verified-parent is nil.std.io::inspect-rooted-directory with parent.path
+    when opened.is-error with nothing or (opened.unwrap with nothing).path does not equal path or verified-parent.is-error with nothing
+        or (verified-parent.unwrap with nothing).path does not equal parent.path or (verified-parent.unwrap with nothing).identity does not equal parent.identity then
+        give Result.Error holding storage-error
+    end when
+    give opened
+end paragraph
+
+public catalog-transfer-root receives state-root as text, create as boolean returns Result of RootedDirectory, text begin paragraph
+    value root is nil.std.io::inspect-rooted-directory with state-root
+    when root.is-error with nothing then give Result.Error holding storage-error end when
+    give private-catalog-child with (root.unwrap with nothing), "model-downloads", create
+end paragraph
+
+ensure-transfer-parent receives root as RootedDirectory, id as text, path as text returns Result of RootedDirectory, text begin paragraph
+    when not (valid-catalog-download-id with id) then give Result.Error holding storage-error end when
+    value components is nil.std.text::split with id plus "/" plus path, "/"
+    variable parent is root
+    repeat for index from 0 to ((components.length with nothing) minus 1)
+        value child is private-catalog-child with parent, ((components.get with index).unwrap with nothing), yes
+        when child.is-error with nothing then give child end when
+        set parent to child.unwrap with nothing
+    end repeat
+    give Result.Ok holding parent
+end paragraph
+
+public Catalog-transfer-destination begin record
+    field stage as number
+    field published-file as boolean
+end record
+
+public prepare-catalog-transfer-file receives root as RootedDirectory, id as text, file as Catalog-transfer-file
+    returns Result of Catalog-transfer-destination, text begin paragraph
+    when not (catalog-root-available with root) then give Result.Error holding storage-error end when
+    value parent is ensure-transfer-parent with root, id, file.path
+    when parent.is-error with nothing then give Result.Error holding (parent.unwrap-error with nothing) end when
+    value relative is id plus "/" plus file.path
+    value available is nil.std.io::probe-verified-rooted-path with root.path, root.identity, relative
+    when available.is-error with nothing or (available.unwrap with nothing) equals "directory" then give Result.Error holding storage-error end when
+    value published is (available.unwrap with nothing) equals "file"
+    value opened is when published give (nil.std.io::open-rooted-file-check with root.path, root.identity, relative, file.size, file.sha256)
+        otherwise give (nil.std.io::open-rooted-file-stage with root.path, root.identity, relative plus ".incomplete", relative, file.size, file.sha256) end when
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    give Result.Ok holding (build Catalog-transfer-destination with stage being (opened.unwrap with nothing), published-file being published)
+end paragraph
+
+public prepare-catalog-cache-stage receives root as RootedDirectory, id as text, file as Catalog-transfer-file
+    returns Result of number, text begin paragraph
+    when not (valid-catalog-download-id with id) or not (catalog-root-available with root) then
+        give Result.Error holding storage-error
+    end when
+    value relative is id plus "/" plus file.path
+    give nil.std.io::open-rooted-file-stage with root.path, root.identity, relative plus cache-partial-suffix,
+        relative, file.size, file.sha256
+end paragraph
+
+discard-catalog-transfer-stage receives root as RootedDirectory, file as Catalog-transfer-file,
+    relative as text, suffix as text returns Result of boolean, text begin paragraph
+    value partial is relative plus suffix
+    value available is nil.std.io::probe-verified-rooted-path with root.path, root.identity, partial
+    when available.is-error with nothing then give Result.Error holding storage-error end when
+    when (available.unwrap with nothing) equals "missing" then give Result.Ok holding yes end when
+    value opened is nil.std.io::open-rooted-file-stage with root.path, root.identity, partial, relative, file.size, file.sha256
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    give nil.std.io::close-rooted-file-stage with (opened.unwrap with nothing), yes
+end paragraph
+
+public discard-catalog-cache-stage receives root as RootedDirectory, id as text, file as Catalog-transfer-file
+    returns Result of boolean, text begin paragraph
+    when not (valid-catalog-download-id with id) or not (catalog-root-available with root) then
+        give Result.Error holding storage-error
+    end when
+    give discard-catalog-transfer-stage with root, file, id plus "/" plus file.path, cache-partial-suffix
+end paragraph
+
+public clear-catalog-transfer-file receives root as RootedDirectory, id as text, file as Catalog-transfer-file, remove-final as boolean
+    returns Result of boolean, text begin paragraph
+    when not (valid-catalog-download-id with id) or not (catalog-root-available with root) then
+        give Result.Error holding storage-error
+    end when
+    value relative is id plus "/" plus file.path
+    repeat for each suffix in [".incomplete", cache-partial-suffix]
+        value disposed is discard-catalog-transfer-stage with root, file, relative, suffix
+        when disposed.is-error with nothing then give disposed end when
+    end repeat
+    when not remove-final then give Result.Ok holding yes end when
+    value installed is nil.std.io::probe-verified-rooted-path with root.path, root.identity, relative
+    when installed.is-error with nothing or (installed.unwrap with nothing) equals "directory" then give Result.Error holding storage-error end when
+    when (installed.unwrap with nothing) equals "missing" then give Result.Ok holding yes end when
+    give nil.std.io::remove-verified-rooted-entry with root.path, root.identity, relative
+end paragraph

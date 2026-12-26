@@ -1,0 +1,162 @@
+book antimatter.window_host
+
+read nilwebview
+read nilwebview.window_control
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.io.file
+read nil.std.text
+read desktop-read from antimatter.desktop_preferences
+read member-of from antimatter.preferences
+read Window-command, window-state-json, initialize-window-authority, publish-window-state,
+    read-window-command, publish-window-reply, read-window-preference, window-presentation-marker, mark-window-renderer-retired from antimatter.window_exchange
+
+public Window-host begin record
+    field exchange as text
+    field token as text
+    field custom-frame as boolean
+    field client-chrome as boolean
+    field initial-top as boolean
+    field initial-applied as boolean
+    field next-observation as number
+    field reported-state as text
+    field last-request as text
+    field last-preference as text
+    field minimized as boolean
+    field last-presentation as text
+    field pending as Option of Window-command
+end record
+
+public make-window-host receives exchange as text, state-root as text returns Window-host begin paragraph
+    value trusted is exchange does not equal "" and (nil.std.io::is_private_directory with exchange).unwrap-or with no
+    value stored is when trusted and state-root does not equal "" give (desktop-read with state-root).unwrap-or with "{}" otherwise give "{}" end when
+    value settings is (from-json with stored).unwrap-or with ((new-object with nothing).unwrap with nothing)
+    value atop is (bool-value with (member-of with settings, "alwaysOnTop")).unwrap-or with no
+    value custom is (text-value with (member-of with settings, "windowStyle")).unwrap-or with "native"
+    give build Window-host with exchange being (when trusted give exchange otherwise give "" end when), token being "",
+        custom-frame being (custom equals "custom"), client-chrome being no,
+        initial-top being atop, initial-applied being no, next-observation being 0,
+        reported-state being "", minimized being no, last-request being "", last-preference being "", last-presentation being "", pending being Option.None
+end paragraph
+
+public prepare-window-host receives host as Window-host, surface as Window, address as text returns nothing begin paragraph
+    value authority is rotate-window-renderer with host
+    when not (authority.unwrap-or with no) then give nothing end when
+    when host.custom-frame then set host.client-chrome to (configure-client-chrome with surface, address).unwrap-or with no end when
+end paragraph
+
+public rotate-window-renderer receives host as Window-host returns Result of boolean, text begin paragraph
+    set host.token to ""
+    when host.exchange equals "" then give Result.Ok holding no end when
+    value authority is initialize-window-authority with host.exchange
+    when authority.is-error with nothing then give Result.Error holding (authority.unwrap-error with nothing) end when
+    set host.token to authority.unwrap with nothing
+    give Result.Ok holding yes
+end paragraph
+
+public retire-window-renderer receives host as Window-host returns Result of boolean, text begin paragraph
+    give mark-window-renderer-retired with host.exchange, host.token
+end paragraph
+
+public announce-window-host receives host as Window-host, surface as Window, address as text returns number begin paragraph
+    when host.token equals "" then give 0 end when
+    value frame is when host.client-chrome give
+        "Object.defineProperty(window, '__antimatterClientChrome', {value: true}); " otherwise give "" end when
+    value script is "if (window.location.href !== '" plus address plus "') return false; " plus frame
+        plus "Object.defineProperty(window, '__antimatterWindowAuthority', {value: '" plus host.token
+        plus "'}); const post = window.nilwebview?.post; "
+        plus "if (typeof post === 'function') Object.defineProperty(window, '__antimatterAvatarVoiceState', {value: (session, recording, state) => "
+        plus "{ if (typeof session === 'string' && typeof recording === 'string' && state) post({kind:'avatar-voice-state', owner:'"
+        plus host.token plus "', session, recording, active:state.active===true, speaking:state.speaking===true, "
+        plus "canMute:state.canMute===true, muted:state.muted===true}); }}); "
+        plus "window.dispatchEvent(new Event('antimatter:desktop-window-ready')); return true;"
+    value injection is evaluate-function with surface, script
+    when injection.is-error with nothing then give 0 end when
+    give (injection.unwrap with nothing).id
+end paragraph
+
+public acknowledge-hidden-window receives host as Window-host returns nothing begin paragraph
+    when host.last-request does not equal "" and host.reported-state does not equal "" then
+        evaluate publish-window-reply with host.exchange, host.last-request, host.reported-state, ""
+    end when
+end paragraph
+
+command-observed receives command as Window-command, state as WindowStatus returns boolean begin paragraph
+    consider command.action
+        when "minimize" then give state.minimized
+        when "toggle-maximize" then give state.maximized equals command.desired
+        when "toggle-fullscreen" then give state.fullscreen equals command.desired
+        when "toggle-always-on-top" then give state.always-on-top equals command.desired
+        otherwise give no
+    end consider
+end paragraph
+
+apply-command receives command as Window-command, surface as Window returns Result of boolean, text begin paragraph
+    consider command.action
+        when "minimize" then give minimize-window with surface
+        when "toggle-maximize" then give set-window-maximized with surface, command.desired
+        when "toggle-fullscreen" then give set-window-fullscreen with surface, command.desired
+        when "toggle-always-on-top" then give set-window-always-on-top with surface, command.desired
+        otherwise give nil.std.core::Result.Error holding "Unknown window action."
+    end consider
+end paragraph
+
+public advance-window-host receives host as Window-host, surface as Window, stamp as number returns boolean begin paragraph
+    when host.token equals "" or stamp is less than host.next-observation then give no end when
+    set host.next-observation to stamp plus 80
+    value queried is window-state with surface
+    when queried.is-error with nothing then give no end when
+    value state is queried.unwrap with nothing
+    set host.minimized to state.minimized
+    value snapshot is window-state-json with (host.client-chrome and not state.decorated), state.minimized, state.maximized,
+        state.fullscreen, state.always-on-top, state.always-on-top-supported
+    when snapshot does not equal host.reported-state then
+        value written is publish-window-state with host.exchange, snapshot
+        when written.is-ok with nothing then set host.reported-state to snapshot end when
+    end when
+
+    when not host.initial-applied then
+        set host.initial-applied to yes
+        when host.initial-top and state.always-on-top-supported then evaluate set-window-always-on-top with surface, yes end when
+    end when
+    value presentation is window-presentation-marker with host.exchange, host.token, stamp
+    when presentation does not equal "" and presentation does not equal host.last-presentation then
+        value presented is show-window with surface
+        when presented.is-ok with nothing then set host.last-presentation to presentation end when
+    end when
+    when host.pending.is-some with nothing then
+        value waiting is host.pending.unwrap with nothing
+        when command-observed with waiting, state then
+            evaluate publish-window-reply with host.exchange, waiting.id, snapshot, ""
+            set host.pending to Option.None
+        otherwise when stamp is at least waiting.deadline then
+            evaluate publish-window-reply with host.exchange, waiting.id, snapshot, "The window manager did not apply the requested action."
+            set host.pending to Option.None
+        end when
+        give no
+    end when
+    value command is read-window-command with host.exchange
+    when command.id does not equal "" and command.id does not equal host.last-request then
+        set host.last-request to command.id
+        when stamp is less than command.deadline then
+            when command.action equals "close" then give yes end when
+            value applied is apply-command with command, surface
+            when not (applied.unwrap-or with no) then
+                value failure is when applied.is-error with nothing give (applied.unwrap-error with nothing)
+                    otherwise give "The native window did not accept this action." end when
+                evaluate publish-window-reply with host.exchange, command.id, snapshot, failure
+            otherwise
+                set host.pending to Option.Some holding command
+            end when
+            give no
+        end when
+    end when
+    when state.always-on-top-supported then
+        value preference is read-window-preference with host.exchange
+        when preference does not equal "" and preference does not equal host.last-preference then
+            set host.last-preference to preference
+            evaluate set-window-always-on-top with surface, (nil.std.text::starts_with with preference, "true:")
+        end when
+    end when
+    give no
+end paragraph

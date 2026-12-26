@@ -1,0 +1,202 @@
+book antimatter.update_feed
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.collections
+read nil.std.io
+read nil.std.text
+read compare-semver from nil.std.version
+read member-of from antimatter.preferences
+
+constant latest-limit as number is 1048576
+constant notes-limit as number is 262144
+constant artifact-limit as number is 1024
+constant largest-safe-integer as number is 9007199254740991
+constant manifest-name-pattern is (nil.std.text::compile-pattern with "[A-Za-z0-9._+-]{1,200}").unwrap with nothing
+constant digest-pattern is (nil.std.text::compile-pattern with "[0-9a-f]{64}").unwrap with nothing
+
+public Update-feed-root begin record
+    field path as text
+    field identity as text
+end record
+
+public Update-feed-artifact begin record
+    field name as text
+    field relative-path as text
+    field size as number
+    field sha256 as text
+end record
+
+public Update-feed-build begin record
+    field project as text
+    field version as text
+    field build-id as text
+    field relative-build-path as text
+    field git-ref as Option of text
+    field commit as Option of text
+    field published-at as Option of text
+    field artifact as Update-feed-artifact
+    field notes as Option of text
+end record
+
+public Update-feed-check begin record
+    field available as Option of Update-feed-build
+end record
+
+Update-feed-index begin record
+    field listed-build as Update-feed-build
+    field notes-reference as Option of Update-feed-artifact
+end record
+
+feed-text receives document as `Value`, key as text returns text begin paragraph
+    give (text-value with (member-of with document, key)).unwrap-or with ""
+end paragraph
+
+feed-optional-text receives document as `Value`, key as text returns Option of text begin paragraph
+    value value-text is nil.std.text::trim with (feed-text with document, key)
+    when value-text equals "" or (the length of value-text) is greater than 512 then give Option.None end when
+    give Option.Some holding value-text
+end paragraph
+
+feed-name receives value-text as text returns boolean begin paragraph
+    give ((nil.std.text::full-match with manifest-name-pattern, value-text).unwrap-or with Option.None).is-some with nothing
+end paragraph
+
+!!! File references are rooted slash-separated paths, never host paths.
+feed-relative-path receives path as text returns boolean begin paragraph
+    when path equals "" or (the length of path) is greater than 1024 then give no end when
+    value sections is nil.std.text::split with path, "/"
+    repeat for position from 0 to (sections.length with nothing)
+        value section is (sections.get with position).unwrap with nothing
+        when section equals "." or section equals ".." or not (feed-name with section) then give no end when
+    end repeat
+    give yes
+end paragraph
+
+!!! Accept only a folder explicitly selected by the caller. The identity is
+!!! checked again on the descriptor for every manifest or notes read.
+public inspect-update-feed-root receives path as text returns Result of Update-feed-root, text begin paragraph
+    value selected is nil.std.io::inspect_rooted_directory with path
+    when selected.is-error with nothing then give Result.Error holding "The selected release feed is unavailable." end when
+    value opened is selected.unwrap with nothing
+    give Result.Ok holding (build Update-feed-root with path being opened.path, identity being opened.identity)
+end paragraph
+
+read-feed-artifact receives value-row as `Value`, directory as text returns Result of Update-feed-artifact, text begin paragraph
+    value name is feed-text with value-row, "name"
+    value relative is feed-text with value-row, "relative_path"
+    value size is (as-i64 with (member-of with value-row, "size")).unwrap-or with -1
+    value digest is nil.std.text::to-lower with (feed-text with value-row, "sha256")
+    when not (feed-name with name) or not (feed-relative-path with relative) then
+        give Result.Error holding "An update artifact name or path is invalid."
+    end when
+    when size is less than 0 or size is greater than largest-safe-integer then
+        give Result.Error holding "An update artifact has an invalid byte count."
+    end when
+    when not (((nil.std.text::full-match with digest-pattern, digest).unwrap-or with Option.None).is-some with nothing) then
+        give Result.Error holding "An update artifact has an invalid SHA-256 digest."
+    end when
+    give Result.Ok holding (build Update-feed-artifact with name being name, relative-path being (directory plus "/" plus relative),
+        size being size, sha256 being digest)
+end paragraph
+
+verified-update-notes receives root as Update-feed-root, notes-reference as Option of Update-feed-artifact returns Option of text begin paragraph
+    when notes-reference.is-none with nothing then give Option.None end when
+    value artifact is notes-reference.unwrap with nothing
+    when artifact.size is greater than notes-limit or (nil.std.io::basename with artifact.relative-path) does not equal artifact.name then
+        give Option.None
+    end when
+    value read-back is nil.std.io::read_verified_rooted_snapshot with root.path, root.identity, artifact.relative-path, notes-limit
+    when read-back.is-error with nothing then give Option.None end when
+    value file is read-back.unwrap with nothing
+    when file.sha256 does not equal artifact.sha256 or (the length of file.content) does not equal artifact.size
+        or not (nil.std.text::is_valid_utf8 with file.content, no) then give Option.None end when
+    give Option.Some holding (nil.std.text::from_bytes with file.content)
+end paragraph
+
+read-update-feed-index receives root as Update-feed-root returns Result of Update-feed-index, text begin paragraph
+    value loaded is nil.std.io::read_verified_rooted_snapshot with root.path, root.identity, "latest.json", latest-limit
+    when loaded.is-error with nothing then give Result.Error holding "Could not safely read latest.json in the selected release feed." end when
+    value bytes is (loaded.unwrap with nothing).content
+    when not (nil.std.text::is_valid_utf8 with bytes, no) then give Result.Error holding "The release feed is not valid UTF-8." end when
+    value decoded is from-json with (nil.std.text::from_bytes with bytes)
+    when decoded.is-error with nothing then give Result.Error holding "The release feed is not valid JSON." end when
+    value manifest is decoded.unwrap with nothing
+    when (feed-text with manifest, "schema") does not equal "execute.buildd/latest-v2" then
+        give Result.Error holding "The release feed uses an unsupported latest.json schema."
+    end when
+    value project is feed-text with manifest, "project"
+    when project does not equal "antimatter-next" and project does not equal "antimatter" then
+        give Result.Error holding "The release feed does not describe Antimatter Next."
+    end when
+
+    value latest is member-of with manifest, "latest"
+    value build-id is feed-text with latest, "build_id"
+    value version is feed-text with latest, "version"
+    value directory is feed-text with latest, "relative_path"
+    when not (feed-name with build-id) then give Result.Error holding "The latest build has an invalid identifier." end when
+    when (compare-semver with version, version).is-error with nothing then
+        give Result.Error holding "The latest build does not have a semantic version."
+    end when
+    when not (nil.std.text::starts-with with directory, "builds/") or not (feed-relative-path with directory) then
+        give Result.Error holding "The latest build does not name a published folder under builds/."
+    end when
+    value folder is nil.std.io::probe_verified_rooted_path with root.path, root.identity, directory
+    when (folder.unwrap-or with "") does not equal "directory" then
+        give Result.Error holding "The published build folder is missing or unsafe."
+    end when
+
+    value expected is "Antimatter-Next-" plus version plus "-linux-x86_64.tar.gz"
+    value listed is array-items with (member-of with latest, "artifacts"), artifact-limit
+    when listed.is-error with nothing then give Result.Error holding "The latest build has no valid artifact list." end when
+    value artifacts is listed.unwrap with nothing
+    when artifacts.total-length is greater than artifact-limit then give Result.Error holding "The artifact list exceeds its entry limit." end when
+    variable seen as map of text, boolean is map.new with nothing
+    variable package-file as Option of Update-feed-artifact is Option.None
+    variable notes-file as Option of Update-feed-artifact is Option.None
+    repeat for position from 0 to artifacts.total-length
+        value parsed is read-feed-artifact with ((artifacts.get with position).unwrap with nothing), directory
+        when parsed.is-error with nothing then give Result.Error holding (parsed.unwrap-error with nothing) end when
+        value candidate is parsed.unwrap with nothing
+        when (seen.get with candidate.name).is-some with nothing then give Result.Error holding "The latest build lists an artifact more than once." end when
+        evaluate seen.insert with candidate.name, yes
+        when candidate.name equals expected then
+            when candidate.size equals 0 or (nil.std.io::basename with candidate.relative-path) does not equal expected then
+                give Result.Error holding "The published Antimatter Next package metadata is invalid."
+            end when
+            set package-file to Option.Some holding candidate
+        end when
+        when candidate.name equals "RELEASE_NOTES.md" then set notes-file to Option.Some holding candidate end when
+    end repeat
+    when package-file.is-none with nothing then give Result.Error holding "This release has no compatible Antimatter Next Linux x86-64 package." end when
+    value listed-build is build Update-feed-build with project being project, version being version, build-id being build-id,
+        relative-build-path being directory, git-ref being (feed-optional-text with latest, "git_ref"),
+        commit being (feed-optional-text with latest, "commit"), published-at being (feed-optional-text with latest, "published_at"),
+        artifact being (package-file.unwrap with nothing), notes being Option.None
+    give Result.Ok holding (build Update-feed-index with listed-build being listed-build, notes-reference being notes-file)
+end paragraph
+
+read-feed-release receives root as Update-feed-root, index as Update-feed-index returns Update-feed-build begin paragraph
+    value listed-build is index.listed-build
+    set listed-build.notes to verified-update-notes with root, index.notes-reference
+    give listed-build
+end paragraph
+
+!!! Resolve only metadata and release notes. Package bytes stay on the feed.
+public read-update-feed receives root as Update-feed-root returns Result of Update-feed-build, text begin paragraph
+    value index is read-update-feed-index with root
+    when index.is-error with nothing then give Result.Error holding (index.unwrap-error with nothing) end when
+    give Result.Ok holding (read-feed-release with root, (index.unwrap with nothing))
+end paragraph
+
+public check-update-feed receives root as Update-feed-root, running-version as text
+    returns Result of Update-feed-check, text begin paragraph
+    value checked is read-update-feed-index with root
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    value candidate is checked.unwrap with nothing
+    value comparison is compare-semver with candidate.listed-build.version, running-version
+    when comparison.is-error with nothing then give Result.Error holding "The running application does not have a semantic version." end when
+    value available is when (comparison.unwrap with nothing) is greater than 0
+        give (Option.Some holding (read-feed-release with root, candidate)) otherwise give Option.None end when
+    give Result.Ok holding (build Update-feed-check with available being available)
+end paragraph

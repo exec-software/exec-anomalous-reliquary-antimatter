@@ -1,0 +1,474 @@
+book antimatter.remote_effect_index
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read RootedDirectory from nil.std.io
+read nil.std.io
+read nil.std.text
+read random-hex from nil.std.security
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read Remote-receipt-history, receipt-key-matches from antimatter.remote_command_receipts
+read creation-key, decode-creation-effect from antimatter.remote_creation_effects
+read decode-metadata-effect from antimatter.remote_metadata_effects
+read Remote-effect-page, Effect-page-frontier, read-effect-head, open-effect-root, recorded-effect-page, stage-effect-page, stage-migrated-effect-page,
+    effect-page-limit, effect-page-bytes, remote-effect-error from antimatter.remote_effect_pages
+
+constant global-limit as number is 50000
+constant manifest-bytes as number is 262144
+constant max-sequence as number is 9007199254740990
+constant legacy-creation-limit as number is 2048
+constant legacy-metadata-limit as number is 4096
+constant legacy-metadata-bytes as number is 2097152
+constant digest-pattern is (nil.std.text::compile-pattern with "[0-9a-f]{64}").unwrap with nothing
+constant id-pattern is (nil.std.text::compile-pattern with "[A-Za-z0-9_-][A-Za-z0-9._:-]{0,127}").unwrap with nothing
+constant hex-digits as text is "0123456789abcdef"
+
+Effect-index begin record
+    field salt as text
+    field count as number
+    field sequence as number
+    field pages as `Value`
+end record
+
+Effect-seed begin record
+    field key as text
+    field wall as number
+    field sequence as number
+    field creation as `Value`
+    field metadata as `Value`
+    field turn as `Value`
+end record
+
+Effect-bucket begin record
+    field rows as array of Effect-seed
+end record
+
+text-field receives node as `Value`, name as text returns text begin paragraph
+    give (text-value with (member-of with node, name)).unwrap-or with ""
+end paragraph
+
+number-field receives node as `Value`, name as text returns number begin paragraph
+    give (as-i64 with (member-of with node, name)).unwrap-or with -1
+end paragraph
+
+valid-digest receives digest as text returns boolean begin paragraph
+    give ((nil.std.text::full-match with digest-pattern, digest).unwrap-or with Option.None).is-some with nothing
+end paragraph
+
+valid-id receives identifier as text returns boolean begin paragraph
+    give ((nil.std.text::full-match with id-pattern, identifier).unwrap-or with Option.None).is-some with nothing
+end paragraph
+
+public valid-turn-effect receives proof as `Value` returns boolean begin paragraph
+    value user-id is text-field with proof, "userMessageId"
+    value response-id is text-field with proof, "responseMessageId"
+    give (valid-digest with (text-field with proof, "fingerprint")) and (number-field with proof, "acceptedAt") is at least 0 and
+        (valid-id with (text-field with proof, "threadId")) and (valid-id with (text-field with proof, "requestId")) and
+        (valid-id with user-id) and (valid-id with response-id) and user-id does not equal response-id
+end paragraph
+
+!!! The fingerprint binds the project, workspace, revision and normalized payload.
+!!! A durable identity can only suppress a retry. The hot receipt still owns replay and recovery.
+public encode-turn-effect receives digest as text, wall as number, thread-id as text, request-id as text,
+    user-id as text, response-id as text returns `Value` begin paragraph
+    value encoded is "{" plus (json-field with "fingerprint", (json-text with digest)) plus ","
+        plus (json-field with "acceptedAt", (wall becomes text)) plus ","
+        plus (json-field with "threadId", (json-text with thread-id)) plus "," plus (json-field with "requestId", (json-text with request-id)) plus ","
+        plus (json-field with "userMessageId", (json-text with user-id)) plus "," plus (json-field with "responseMessageId", (json-text with response-id)) plus "}"
+    give (from-json with encoded).unwrap with nothing
+end paragraph
+
+legacy-turn-effect receives entry as `Value` returns Option of `Value` begin paragraph
+    value start is member-of with entry, "turnStart"
+    when (shape-of with start) does not equal "object" then give Option.None end when
+    value outcome is member-of with entry, "outcome"
+    value receipt is member-of with outcome, "receipt"
+    value command is text-field with entry, "commandId"
+    when not (valid-id with (text-field with entry, "deviceId")) or not (valid-id with command) or
+        command does not equal (text-field with receipt, "commandId") or (text-field with outcome, "state") does not equal "applied" or
+        (text-field with receipt, "disposition") does not equal "accepted" then give Option.None end when
+    value proof is encode-turn-effect with (text-field with entry, "fingerprint"), (number-field with receipt, "acceptedAt"),
+        (text-field with start, "threadId"), (text-field with receipt, "requestId"),
+        (text-field with start, "userMessageId"), (text-field with start, "responseMessageId")
+    when not (valid-turn-effect with proof) then give Option.None end when
+    give Option.Some holding proof
+end paragraph
+
+public legacy-turn-start-exists receives history as Remote-receipt-history, device as text, command as text returns boolean begin paragraph
+    repeat for offset from 0 to (history.hot.length with nothing)
+        value entry is (history.hot.get with offset).unwrap with nothing
+        when (receipt-key-matches with entry, device, command) and (legacy-turn-effect with entry).is-some with nothing then give yes end when
+    end repeat
+    give no
+end paragraph
+
+decode-index receives node as `Value` returns Result of Effect-index, text begin paragraph
+    value salt is text-field with node, "salt"
+    value count is number-field with node, "count"
+    value sequence is number-field with node, "sequence"
+    value pages is member-of with node, "pages"
+    when not (valid-digest with salt) or count is less than 1 or count is greater than global-limit or
+        sequence is less than count or sequence is greater than max-sequence or (shape-of with pages) does not equal "object" then
+        give Result.Error holding remote-effect-error
+    end when
+    give Result.Ok holding (build Effect-index with salt being salt, count being count, sequence being sequence, pages being pages)
+end paragraph
+
+encode-index receives salt as text, count as number, sequence as number, pages as `Value` returns `Value` begin paragraph
+    value encoded is "{" plus (json-field with "salt", (json-text with salt)) plus "," plus (json-field with "count", (count becomes text))
+        plus "," plus (json-field with "sequence", (sequence becomes text)) plus "," plus (json-field with "pages", pages.encoded) plus "}"
+    give (from-json-bounded with encoded, manifest-bytes).unwrap with nothing
+end paragraph
+
+indexed-history receives history as Remote-receipt-history, index as `Value` returns Remote-receipt-history begin paragraph
+    value nil-node is (null-value with nothing).unwrap with nothing
+    give build Remote-receipt-history with version being 4, hot being history.hot, slot being history.slot, digest being history.digest,
+        creation-effects being nil-node, metadata-effects being nil-node, effect-index being index
+end paragraph
+
+!!! The logical key is the preexisting creation key. The per-profile salt only
+!!! chooses its page and keeps paired devices from selecting a page by command ID.
+effect-prefix receives salt as text, key as text returns text begin paragraph
+    value placed is (nil.std.io::sha256_hex with (nil.std.text::to_bytes with (salt plus newline plus key))).unwrap-or with ""
+    when placed equals "" then give "" end when
+    give nil.std.text::substring with placed, 0, 2
+end paragraph
+
+page-head receives index as Effect-index, prefix as text returns Result of Option of Remote-effect-page, text begin paragraph
+    value found is object-get-bounded with index.pages, prefix, manifest-bytes
+    when found.is-error with nothing then give Result.Error holding remote-effect-error end when
+    value raw is found.unwrap with nothing
+    when raw.is-none with nothing then give Result.Ok holding Option.None end when
+    value page is read-effect-head with prefix, (raw.unwrap with nothing)
+    when page.is-error with nothing then give Result.Error holding remote-effect-error end when
+    give Result.Ok holding (Option.Some holding (page.unwrap with nothing))
+end paragraph
+
+state-profile receives state-root as text returns Result of RootedDirectory, text begin paragraph
+    when not ((nil.std.io::is_private_directory with state-root).unwrap-or with no) then give Result.Error holding remote-effect-error end when
+    give nil.std.io::inspect_rooted_directory with state-root
+end paragraph
+
+public indexed-command-effect receives state-root as text, history as Remote-receipt-history, device as text, command as text
+    returns Result of Option of `Value`, text begin paragraph
+    value decoded is decode-index with history.effect-index
+    when decoded.is-error with nothing then give Result.Error holding remote-effect-error end when
+    value index is decoded.unwrap with nothing
+    value key is creation-key with device, command
+    when key equals "" then give Result.Error holding remote-effect-error end when
+    value found is page-head with index, (effect-prefix with index.salt, key)
+    when found.is-error with nothing then give Result.Error holding remote-effect-error end when
+    value head is found.unwrap with nothing
+    when head.is-none with nothing then give Result.Ok holding Option.None end when
+    value profile is state-profile with state-root
+    when profile.is-error with nothing then give Result.Error holding remote-effect-error end when
+    value root is open-effect-root with (profile.unwrap with nothing), no
+    when root.is-error with nothing then give Result.Error holding remote-effect-error end when
+    value readout is recorded-effect-page with (root.unwrap with nothing), (head.unwrap with nothing)
+    when readout.is-error with nothing then give Result.Error holding remote-effect-error end when
+    value selectors is (from-json with ("{" plus (json-field with "key", (json-text with key)) plus "}")).unwrap with nothing
+    value match-row is array-find-object-by-text-fields-bounded with (readout.unwrap with nothing), selectors, effect-page-limit, effect-page-bytes
+    when match-row.is-error with nothing then give Result.Error holding remote-effect-error end when
+    give Result.Ok holding (match-row.unwrap with nothing)
+end paragraph
+
+effect-row receives seed as Effect-seed returns `Value` begin paragraph
+    variable encoded is (json-field with "key", (quote plus seed.key plus quote)) plus ","
+        plus (json-field with "appliedAt", (seed.wall becomes text)) plus "," plus (json-field with "sequence", (seed.sequence becomes text))
+    when seed.creation.encoded does not equal "null" then set encoded to encoded plus "," plus (json-field with "creation", seed.creation.encoded) end when
+    when seed.metadata.encoded does not equal "null" then set encoded to encoded plus "," plus (json-field with "metadata", seed.metadata.encoded) end when
+    when seed.turn.encoded does not equal "null" then set encoded to encoded plus "," plus (json-field with "turnStart", seed.turn.encoded) end when
+    give build `Value` with encoded being ("{" plus encoded plus "}")
+end paragraph
+
+oldest-page receives index as Effect-index returns Result of Remote-effect-page, text begin paragraph
+    value opened is json-object-fields with index.pages.encoded, manifest-bytes, 256
+    when opened.is-error with nothing then give Result.Error holding remote-effect-error end when
+    value fields is opened.unwrap with nothing
+    variable oldest as Option of Remote-effect-page is Option.None
+    variable total as number is 0
+    repeat for offset from 0 to (fields.length with nothing)
+        value entry is (fields.get with offset).unwrap with nothing
+        value decoded is read-effect-head with entry.name, (build `Value` with encoded being entry.contents)
+        when decoded.is-error with nothing then give Result.Error holding remote-effect-error end when
+        value page is decoded.unwrap with nothing
+        when page.sequence is greater than index.sequence then give Result.Error holding remote-effect-error end when
+        set total to total plus page.count
+        when page.count equals 0 then continue repeating end when
+        when oldest.is-none with nothing then set oldest to Option.Some holding page continue repeating end when
+        value previous is oldest.unwrap with nothing
+        when page.oldest is less than previous.oldest or (page.oldest equals previous.oldest and page.sequence is less than previous.sequence) then
+            set oldest to Option.Some holding page
+        end when
+    end repeat
+    when total does not equal index.count or oldest.is-none with nothing then give Result.Error holding remote-effect-error end when
+    give Result.Ok holding (oldest.unwrap with nothing)
+end paragraph
+
+revise-page receives root as RootedDirectory, prefix as text, previous as Option of Remote-effect-page,
+    remove-key as text, incoming as Option of `Value` returns Result of `Value`, text begin paragraph
+    variable rows as array of `Value` is []
+    variable slot as text is ""
+    variable removed as number is 0
+    when previous.is-some with nothing then
+        value head is previous.unwrap with nothing
+        set slot to head.slot
+        value loaded is recorded-effect-page with root, head
+        when loaded.is-error with nothing then give Result.Error holding remote-effect-error end when
+        value parsed is array-items-bounded with (loaded.unwrap with nothing), effect-page-limit, effect-page-bytes
+        when parsed.is-error with nothing then give Result.Error holding remote-effect-error end when
+        value entries is parsed.unwrap with nothing
+        when entries.total-length does not equal head.count or entries.total-length is greater than effect-page-limit then give Result.Error holding remote-effect-error end when
+        repeat for offset from 0 to (entries.length with nothing)
+            value row is (entries.get with offset).unwrap with nothing
+            when (text-field with row, "key") equals remove-key then set removed to removed plus 1 otherwise append row to rows end when
+        end repeat
+    end when
+    when remove-key does not equal "" and removed does not equal 1 then give Result.Error holding remote-effect-error end when
+    when incoming.is-some with nothing then append (incoming.unwrap with nothing) to rows end when
+    give stage-effect-page with root, prefix, slot, rows
+end paragraph
+
+append-indexed-effect receives root as RootedDirectory, history as Remote-receipt-history, index as Effect-index, seed as Effect-seed
+    returns Result of Remote-receipt-history, text begin paragraph
+    when index.sequence equals max-sequence then give Result.Error holding remote-effect-error end when
+    value prefix is effect-prefix with index.salt, seed.key
+    when prefix equals "" then give Result.Error holding remote-effect-error end when
+    value opened is page-head with index, prefix
+    when opened.is-error with nothing then give Result.Error holding remote-effect-error end when
+    value found is opened.unwrap with nothing
+    variable target as Option of Remote-effect-page is Option.None
+    when found.is-some with nothing then set target to Option.Some holding (found.unwrap with nothing) end when
+    variable count is index.count plus 1
+    variable removed-here as text is ""
+    variable victim as Option of Remote-effect-page is Option.None
+    when index.count equals global-limit then
+        !!! Choose among previously selected pages. Even a new command with an
+        !!! older wall clock keeps its identity through this publication.
+        value oldest is oldest-page with index
+        when oldest.is-error with nothing then give Result.Error holding remote-effect-error end when
+        value page is oldest.unwrap with nothing
+        set count to global-limit
+        when page.prefix equals prefix then set removed-here to page.first-key otherwise set victim to Option.Some holding page end when
+    end when
+    value staged is revise-page with root, prefix, target, removed-here, (Option.Some holding (effect-row with seed))
+    when staged.is-error with nothing then give Result.Error holding (staged.unwrap-error with nothing) end when
+    variable pages is (object-set-bounded with index.pages, prefix, (staged.unwrap with nothing), manifest-bytes).unwrap with nothing
+    when victim.is-some with nothing then
+        value page is victim.unwrap with nothing
+        value retained is revise-page with root, page.prefix, victim, page.first-key, Option.None
+        when retained.is-error with nothing then give Result.Error holding (retained.unwrap-error with nothing) end when
+        set pages to (object-set-bounded with pages, page.prefix, (retained.unwrap with nothing), manifest-bytes).unwrap with nothing
+    end when
+    give Result.Ok holding (indexed-history with history, (encode-index with index.salt, count, seed.sequence, pages))
+end paragraph
+
+bucket-index receives prefix as text returns number begin paragraph
+    value upper is nil.std.text::index-of with hex-digits, (nil.std.text::substring with prefix, 0, 1)
+    value lower is nil.std.text::index-of with hex-digits, (nil.std.text::substring with prefix, 1, 1)
+    give upper times 16 plus lower
+end paragraph
+
+bucket-prefix receives offset as number returns text begin paragraph
+    give (nil.std.text::substring with hex-digits, (offset over 16), 1)
+        plus (nil.std.text::substring with hex-digits, (offset remainder 16), 1)
+end paragraph
+
+add-seed receives buckets as array of Effect-bucket, salt as text, seed as Effect-seed returns boolean begin paragraph
+    when seed.key equals "" then give no end when
+    value prefix is effect-prefix with salt, seed.key
+    when prefix equals "" then give no end when
+    value offset is bucket-index with prefix
+    variable rows is (buckets at offset).rows
+    repeat for position from 0 to (the length of rows)
+        value existing is rows at position
+        when existing.key does not equal seed.key then continue repeating end when
+        !!! Cold legacy metadata is enumerated before hot reuses. Keep the
+        !!! first proof for each kind, matching the old first-match lookup.
+        value creation is when existing.creation.encoded equals "null" give seed.creation otherwise give existing.creation end when
+        value metadata is when existing.metadata.encoded equals "null" give seed.metadata otherwise give existing.metadata end when
+        value turn is when existing.turn.encoded equals "null" give seed.turn otherwise give existing.turn end when
+        value same-effect is (existing.creation.encoded does not equal "null" and seed.creation.encoded does not equal "null") or
+            (existing.metadata.encoded does not equal "null" and seed.metadata.encoded does not equal "null") or
+            (existing.turn.encoded does not equal "null" and seed.turn.encoded does not equal "null")
+        value wall is when not same-effect and seed.wall is less than existing.wall give seed.wall otherwise give existing.wall end when
+        set rows at position to (build Effect-seed with key being existing.key, wall being wall, sequence being existing.sequence,
+            creation being creation, metadata being metadata, turn being turn)
+        set buckets at offset to (build Effect-bucket with rows being rows)
+        give yes
+    end repeat
+    append seed to rows
+    set buckets at offset to (build Effect-bucket with rows being rows)
+    give yes
+end paragraph
+
+seed-creation receives buckets as array of Effect-bucket, salt as text, key as text, node as `Value`, sequence as number returns boolean begin paragraph
+    value decoded is decode-creation-effect with node
+    when decoded.is-error with nothing then give no end when
+    value effect is decoded.unwrap with nothing
+    value nil-node is (null-value with nothing).unwrap with nothing
+    give add-seed with buckets, salt, (build Effect-seed with key being key, wall being effect.accepted, sequence being sequence,
+        creation being node, metadata being nil-node, turn being nil-node)
+end paragraph
+
+migrate-creations receives buckets as array of Effect-bucket, salt as text, history as Remote-receipt-history returns Result of number, text begin paragraph
+    when history.version is less than 2 then give Result.Ok holding 0 end when
+    value creations is history.creation-effects
+    value opened is json-object-fields with creations.encoded, legacy-metadata-bytes, legacy-creation-limit
+    when opened.is-error with nothing then give Result.Error holding remote-effect-error end when
+    value fields is opened.unwrap with nothing
+    value count is fields.length with nothing
+    repeat for offset from 0 to count
+        value entry is (fields.get with offset).unwrap with nothing
+        value node is build `Value` with encoded being entry.contents
+        when entry.kind does not equal "object" or not (valid-digest with entry.name) or
+            not (seed-creation with buckets, salt, entry.name, node, (offset plus 1)) then
+            give Result.Error holding remote-effect-error
+        end when
+    end repeat
+    give Result.Ok holding count
+end paragraph
+
+migrate-metadata receives buckets as array of Effect-bucket, salt as text, history as Remote-receipt-history,
+    previous-sequence as number returns Result of number, text begin paragraph
+    when history.version is less than 3 then give Result.Ok holding previous-sequence end when
+    value stored is array-items-bounded with history.metadata-effects, legacy-metadata-limit, legacy-metadata-bytes
+    when stored.is-error with nothing then give Result.Error holding remote-effect-error end when
+    value entries is stored.unwrap with nothing
+    when entries.total-length is greater than legacy-metadata-limit then give Result.Error holding remote-effect-error end when
+    value nil-node is (null-value with nothing).unwrap with nothing
+    repeat for offset from 0 to (entries.length with nothing)
+        value row is (entries.get with offset).unwrap with nothing
+        value decoded is decode-metadata-effect with row
+        when decoded.is-error with nothing then give Result.Error holding remote-effect-error end when
+        value effect is decoded.unwrap with nothing
+        when effect.device equals "" or effect.command equals "" then give Result.Error holding remote-effect-error end when
+        value key is creation-key with effect.device, effect.command
+        value seed is build Effect-seed with key being key, wall being effect.accepted, sequence being (previous-sequence plus offset plus 1),
+            creation being nil-node, metadata being row, turn being nil-node
+        when not (add-seed with buckets, salt, seed) then give Result.Error holding remote-effect-error end when
+    end repeat
+    give Result.Ok holding (previous-sequence plus (entries.length with nothing))
+end paragraph
+
+migrate-turns receives buckets as array of Effect-bucket, salt as text, history as Remote-receipt-history,
+    previous-sequence as number returns Result of number, text begin paragraph
+    value nil-node is (null-value with nothing).unwrap with nothing
+    variable sequence is previous-sequence
+    repeat for offset from 0 to (history.hot.length with nothing)
+        value entry is (history.hot.get with offset).unwrap with nothing
+        value selected is legacy-turn-effect with entry
+        when selected.is-none with nothing then continue repeating end when
+        value proof is selected.unwrap with nothing
+        value key is creation-key with (text-field with entry, "deviceId"), (text-field with entry, "commandId")
+        set sequence to sequence plus 1
+        value seed is build Effect-seed with key being key, wall being (number-field with proof, "acceptedAt"), sequence being sequence,
+            creation being nil-node, metadata being nil-node, turn being proof
+        when not (add-seed with buckets, salt, seed) then give Result.Error holding remote-effect-error end when
+    end repeat
+    give Result.Ok holding sequence
+end paragraph
+
+migrate-effect-index receives root as RootedDirectory, history as Remote-receipt-history, incoming as Effect-seed
+    returns Result of Remote-receipt-history, text begin paragraph
+    value salt is (random-hex with 32).unwrap-or with ""
+    when not (valid-digest with salt) then give Result.Error holding remote-effect-error end when
+    variable buckets as array of Effect-bucket is []
+    repeat for offset from 0 to 256
+        append (build Effect-bucket with rows being []) to buckets
+    end repeat
+    value creations is migrate-creations with buckets, salt, history
+    when creations.is-error with nothing then give Result.Error holding remote-effect-error end when
+    value metadata is migrate-metadata with buckets, salt, history, (creations.unwrap with nothing)
+    when metadata.is-error with nothing then give Result.Error holding remote-effect-error end when
+    value turns is migrate-turns with buckets, salt, history, (metadata.unwrap with nothing)
+    when turns.is-error with nothing then give Result.Error holding remote-effect-error end when
+    value sequence is (turns.unwrap with nothing) plus 1
+    value newest is build Effect-seed with key being incoming.key, wall being incoming.wall, sequence being sequence,
+        creation being incoming.creation, metadata being incoming.metadata, turn being incoming.turn
+    when not (add-seed with buckets, salt, newest) then give Result.Error holding remote-effect-error end when
+    variable count as number is 0
+    variable manifest as text is "{"
+    repeat for offset from 0 to 256
+        value bucket is buckets at offset
+        when (the length of bucket.rows) equals 0 then continue repeating end when
+        variable rows as array of `Value` is []
+        variable first is bucket.rows at 0
+        repeat for each seed in bucket.rows
+            append (effect-row with seed) to rows
+            when seed.wall is less than first.wall or (seed.wall equals first.wall and seed.sequence is less than first.sequence) then set first to seed end when
+        end repeat
+        value prefix is bucket-prefix with offset
+        value oldest is build Effect-page-frontier with wall being first.wall, sequence being first.sequence, key being first.key
+        value staged is stage-migrated-effect-page with root, prefix, rows, oldest
+        when staged.is-error with nothing then give Result.Error holding (staged.unwrap-error with nothing) end when
+        when count is greater than 0 then set manifest to manifest plus "," end when
+        set manifest to manifest plus (json-field with prefix, (staged.unwrap with nothing).encoded)
+        set count to count plus (the length of rows)
+    end repeat
+    value pages is from-json-bounded with (manifest plus "}"), manifest-bytes
+    when pages.is-error with nothing then give Result.Error holding remote-effect-error end when
+    give Result.Ok holding (indexed-history with history, (encode-index with salt, count, sequence, (pages.unwrap with nothing)))
+end paragraph
+
+public remember-indexed-effect receives state-root as text, history as Remote-receipt-history, device as text, command as text, wall as number,
+    creation as `Value`, metadata as `Value`, turn as `Value` returns Result of Remote-receipt-history, text begin paragraph
+    value profile is state-profile with state-root
+    when profile.is-error with nothing then give Result.Error holding remote-effect-error end when
+    value root is open-effect-root with (profile.unwrap with nothing), yes
+    when root.is-error with nothing then give Result.Error holding remote-effect-error end when
+    value key is creation-key with device, command
+    when key equals "" then give Result.Error holding remote-effect-error end when
+    when history.version is less than 4 then
+        value incoming is build Effect-seed with key being key, wall being wall, sequence being 0, creation being creation, metadata being metadata, turn being turn
+        give migrate-effect-index with (root.unwrap with nothing), history, incoming
+    end when
+    value decoded is decode-index with history.effect-index
+    when decoded.is-error with nothing then give Result.Error holding remote-effect-error end when
+    value index is decoded.unwrap with nothing
+    value seed is build Effect-seed with key being key, wall being wall, sequence being (index.sequence plus 1),
+        creation being creation, metadata being metadata, turn being turn
+    give append-indexed-effect with (root.unwrap with nothing), history, index, seed
+end paragraph
+
+public verify-effect-publication receives profile as RootedDirectory, previous as Remote-receipt-history, candidate as Remote-receipt-history
+    returns boolean begin paragraph
+    when candidate.version is less than 4 or (previous.version equals 4 and previous.effect-index.encoded equals candidate.effect-index.encoded) then give yes end when
+    value next is decode-index with candidate.effect-index
+    when next.is-error with nothing then give no end when
+    value current is next.unwrap with nothing
+    variable old-pages is (new-object with nothing).unwrap with nothing
+    when previous.version equals 4 then
+        value earlier is decode-index with previous.effect-index
+        when earlier.is-error with nothing or (earlier.unwrap with nothing).salt does not equal current.salt then give no end when
+        set old-pages to (earlier.unwrap with nothing).pages
+    end when
+    value old-fields is json-object-fields with old-pages.encoded, manifest-bytes, 256
+    value new-fields is json-object-fields with current.pages.encoded, manifest-bytes, 256
+    when old-fields.is-error with nothing or new-fields.is-error with nothing then give no end when
+    value old is old-fields.unwrap with nothing
+    value fresh is new-fields.unwrap with nothing
+    value root is open-effect-root with profile, no
+    when root.is-error with nothing then give no end when
+    variable previous-position as number is 0
+    repeat for position from 0 to (fresh.length with nothing)
+        value entry is (fresh.get with position).unwrap with nothing
+        variable slot as text is ""
+        when previous-position is less than (old.length with nothing) then
+            value old-entry is (old.get with previous-position).unwrap with nothing
+            when old-entry.name equals entry.name then
+                set previous-position to previous-position plus 1
+                when old-entry.contents equals entry.contents then continue repeating end when
+                value earlier is read-effect-head with old-entry.name, (build `Value` with encoded being old-entry.contents)
+                when earlier.is-error with nothing then give no end when
+                set slot to (earlier.unwrap with nothing).slot
+            end when
+        end when
+        value selected is read-effect-head with entry.name, (build `Value` with encoded being entry.contents)
+        when selected.is-error with nothing then give no end when
+        value head is selected.unwrap with nothing
+        when head.slot equals slot or (recorded-effect-page with (root.unwrap with nothing), head).is-error with nothing then give no end when
+    end repeat
+    give previous-position equals (old.length with nothing)
+end paragraph

@@ -1,0 +1,215 @@
+book antimatter.conversation_transfer
+
+read everything from nil.std.core.option
+read everything from nil.std.core.result
+read `Value` from nil.std.nildata
+read inspect-rooted-directory, RootedDirectory from nil.std.io
+read random-hex from nil.std.security
+read join, substring, to-bytes, decode-utf8 from nil.std.text
+read vec-from from nil.std.collections
+read chat-json-parse, chat-snapshot-byte-limit from antimatter.chat_json
+read Conversation-generation, capture-conversation-generation, load-rooted-conversations,
+    load-rooted-conversation-selection, save-staged-conversations, conversation-needs-transfer from antimatter.threads
+
+public constant conversation-transfer-chunk as number is 524288
+!!! Leave room to decode a slightly oversized patch and refuse without saving.
+constant upload-limit as number is 33554432
+constant ticket-lifetime as number is 120000
+constant expired as text is "The conversation transfer expired or belongs to another window."
+
+Transfer-ticket begin record
+    field id as text
+    field owner as text
+    field page as text
+    field profile as RootedDirectory
+    field until-ms as number
+end record
+
+Pending-write begin record
+    field lease as Transfer-ticket
+    field bytes as number
+    field received as number
+    field parts as array of text
+    field generation as Conversation-generation
+    field requested as number
+end record
+
+Pending-read begin record
+    field lease as Transfer-ticket
+    field document as text
+end record
+
+public Conversation-transfer begin record
+    field writing as Option of Pending-write
+    field reading as array of Pending-read
+end record
+
+public make-conversation-transfer returns Conversation-transfer begin paragraph
+    give build Conversation-transfer with writing being Option.None, reading being []
+end paragraph
+
+public reap-conversation-transfer receives transfer as Conversation-transfer, owner as text, page as text, present as number returns nothing begin paragraph
+    when transfer.writing.is-some with nothing then
+        value lease is (transfer.writing.unwrap with nothing).lease
+        when lease.until-ms is at most present or lease.owner does not equal owner or lease.page does not equal page then
+            set transfer.writing to Option.None
+        end when
+    end when
+    when (the length of transfer.reading) equals 0 then give nothing end when
+    variable remaining as array of Pending-read is []
+    repeat for each job in transfer.reading
+        value lease is job.lease
+        when lease.until-ms is greater than present and lease.owner equals owner and lease.page equals page then append job to remaining end when
+    end repeat
+    set transfer.reading to remaining
+end paragraph
+
+make-transfer-ticket receives profile as RootedDirectory, owner as text, page as text, present as number returns Result of Transfer-ticket, text begin paragraph
+    value issued is random-hex with 24
+    when issued.is-error with nothing then give Result.Error holding "Could not start the private conversation transfer." end when
+    give Result.Ok holding (build Transfer-ticket with id being (issued.unwrap with nothing), owner being owner,
+        page being page, profile being profile, until-ms being (present plus ticket-lifetime))
+end paragraph
+
+live-transfer-profile receives lease as Transfer-ticket returns boolean begin paragraph
+    value live is inspect-rooted-directory with lease.profile.path
+    give live.is-ok with nothing and (live.unwrap with nothing).identity equals lease.profile.identity
+end paragraph
+
+transfer-description receives id as text, bytes as number returns text begin paragraph
+    give "{" plus quote plus "transfer" plus quote plus ":" plus quote plus id plus quote
+        plus "," plus quote plus "bytes" plus quote plus ":" plus (bytes becomes text) plus "}"
+end paragraph
+
+public begin-conversation-write receives transfer as Conversation-transfer, state-root as text, owner as text, page as text,
+    revision as number, bytes as number, present as number returns Result of text, text begin paragraph
+    when bytes is less than 2 or bytes is greater than upload-limit or revision is less than 0 then
+        give Result.Error holding "Choose a conversation snapshot within the 32 MiB transfer limit and a current revision."
+    end when
+    evaluate reap-conversation-transfer with transfer, owner, page, present
+    when transfer.writing.is-some with nothing then give Result.Error holding "A conversation save is already in progress." end when
+    value opened is inspect-rooted-directory with state-root
+    when opened.is-error with nothing then give Result.Error holding "Could not open the private conversation profile." end when
+    value profile is opened.unwrap with nothing
+    value captured is capture-conversation-generation with profile
+    when captured.is-error with nothing then give Result.Error holding (captured.unwrap-error with nothing) end when
+    value generation is captured.unwrap with nothing
+    when generation.revision is less than revision then give Result.Error holding "The conversation changed; reload before saving." end when
+    value issued is make-transfer-ticket with profile, owner, page, present
+    when issued.is-error with nothing then give Result.Error holding (issued.unwrap-error with nothing) end when
+    value lease is issued.unwrap with nothing
+    set transfer.writing to Option.Some holding (build Pending-write with lease being lease, bytes being bytes,
+        received being 0, parts being [], generation being generation, requested being revision)
+    give Result.Ok holding (transfer-description with lease.id, bytes)
+end paragraph
+
+public append-conversation-write receives transfer as Conversation-transfer, owner as text, page as text,
+    id as text, offset as number, body as text, present as number returns Result of text, text begin paragraph
+    evaluate reap-conversation-transfer with transfer, owner, page, present
+    when transfer.writing.is-none with nothing then give Result.Error holding expired end when
+    value job is transfer.writing.unwrap with nothing
+    when job.lease.id does not equal id or not (live-transfer-profile with job.lease) then give Result.Error holding expired end when
+    value bytes is the length of body
+    when offset does not equal job.received or bytes is less than 1 or bytes is greater than conversation-transfer-chunk
+        or bytes is greater than job.bytes minus job.received then
+        give Result.Error holding "Invalid conversation transfer chunk or byte offset."
+    end when
+    !!! Require a full-sized chunk until the final part. This bounds part count
+    !!! independently of the request byte budget.
+    when bytes is less than conversation-transfer-chunk and offset plus bytes does not equal job.bytes then
+        give Result.Error holding "Send a complete conversation transfer chunk."
+    end when
+    append body to job.parts
+    set job.received to offset plus bytes
+    give Result.Ok holding (job.received becomes text)
+end paragraph
+
+stage-conversation-read receives transfer as Conversation-transfer, lease as Transfer-ticket, document as text returns text begin paragraph
+    append (build Pending-read with lease being lease, document being document) to transfer.reading
+    give transfer-description with lease.id, (the length of document)
+end paragraph
+
+public begin-conversation-read receives transfer as Conversation-transfer, state-root as text, owner as text, page as text,
+    prefer-inline as boolean, present as number returns Result of text, text begin paragraph
+    evaluate reap-conversation-transfer with transfer, owner, page, present
+    value opened is inspect-rooted-directory with state-root
+    when opened.is-error with nothing then give Result.Error holding "Could not open the private conversation profile." end when
+    value profile is opened.unwrap with nothing
+    when prefer-inline and not (conversation-needs-transfer with profile) then give Result.Ok holding "null" end when
+    when (the length of transfer.reading) is at least 2 then give Result.Error holding "A conversation read is already in progress." end when
+    value issued is make-transfer-ticket with profile, owner, page, present
+    when issued.is-error with nothing then give Result.Error holding (issued.unwrap-error with nothing) end when
+    value loaded is load-rooted-conversations with profile
+    when loaded.is-error with nothing then give loaded end when
+    give Result.Ok holding (stage-conversation-read with transfer, (issued.unwrap with nothing), (loaded.unwrap with nothing))
+end paragraph
+
+public begin-conversation-selection receives transfer as Conversation-transfer, state-root as text, owner as text, page as text,
+    selection as `Value`, present as number returns Result of text, text begin paragraph
+    value opened is inspect-rooted-directory with state-root
+    when opened.is-error with nothing then give Result.Error holding "Could not open the private conversation profile." end when
+    value profile is opened.unwrap with nothing
+    value loaded is load-rooted-conversation-selection with profile, selection
+    when loaded.is-error with nothing then give loaded end when
+    value payload is loaded.unwrap with nothing
+    when (the length of payload) is at most chat-snapshot-byte-limit then
+        give Result.Ok holding ("{" plus quote plus "stored" plus quote plus ":" plus payload plus "}")
+    end when
+    when (the length of payload) is greater than upload-limit then
+        give Result.Error holding "The conversation selection exceeds the 32 MiB transfer limit."
+    end when
+    evaluate reap-conversation-transfer with transfer, owner, page, present
+    when (the length of transfer.reading) is at least 2 then give Result.Error holding "A conversation read is already in progress." end when
+    value issued is make-transfer-ticket with profile, owner, page, present
+    when issued.is-error with nothing then give Result.Error holding (issued.unwrap-error with nothing) end when
+    give Result.Ok holding (stage-conversation-read with transfer, (issued.unwrap with nothing), payload)
+end paragraph
+
+public finish-conversation-write receives transfer as Conversation-transfer, owner as text, page as text,
+    id as text, exchange as text, present as number, receipt as boolean returns Result of text, text begin paragraph
+    evaluate reap-conversation-transfer with transfer, owner, page, present
+    when transfer.writing.is-none with nothing then give Result.Error holding expired end when
+    value job is transfer.writing.unwrap with nothing
+    when job.lease.id does not equal id or not (live-transfer-profile with job.lease) then give Result.Error holding expired end when
+    when job.bytes does not equal job.received then give Result.Error holding "The conversation transfer is incomplete." end when
+    when not receipt and (the length of transfer.reading) is at least 2 then give Result.Error holding "Finish a conversation read before saving." end when
+    set transfer.writing to Option.None
+    value source is join with (vec-from with job.parts), ""
+    value decoded is decode-utf8 with (to-bytes with source), no
+    when decoded.is-error with nothing then give Result.Error holding "The conversation transfer is invalid UTF-8." end when
+    value parsed is chat-json-parse with (decoded.unwrap with nothing)
+    when parsed.is-error with nothing then give Result.Error holding "The conversation transfer contains invalid JSON." end when
+    value saved is save-staged-conversations with job.generation, (parsed.unwrap with nothing), job.requested, exchange, owner, receipt
+    when receipt or saved.is-error with nothing then give saved end when
+    give Result.Ok holding (stage-conversation-read with transfer, job.lease, (saved.unwrap with nothing))
+end paragraph
+
+public read-conversation-chunk receives transfer as Conversation-transfer, owner as text, page as text,
+    id as text, offset as number, present as number returns Result of text, text begin paragraph
+    evaluate reap-conversation-transfer with transfer, owner, page, present
+    repeat for each job in transfer.reading
+        when job.lease.id does not equal id then continue repeating end when
+        when not (live-transfer-profile with job.lease) then give Result.Error holding expired end when
+        value width is the length of job.document
+        when offset is less than 0 or offset is at least width then
+            give Result.Error holding "Invalid conversation read offset."
+        end when
+        value count is when width minus offset is greater than conversation-transfer-chunk give conversation-transfer-chunk otherwise give (width minus offset) end when
+        give Result.Ok holding (substring with job.document, offset, count)
+    end repeat
+    give Result.Error holding expired
+end paragraph
+
+public close-conversation-transfer receives transfer as Conversation-transfer, owner as text, page as text,
+    id as text, present as number returns Result of text, text begin paragraph
+    evaluate reap-conversation-transfer with transfer, owner, page, present
+    when transfer.writing.is-some with nothing and (transfer.writing.unwrap with nothing).lease.id equals id then
+        set transfer.writing to Option.None
+    end when
+    variable remaining as array of Pending-read is []
+    repeat for each job in transfer.reading
+        when job.lease.id does not equal id then append job to remaining end when
+    end repeat
+    set transfer.reading to remaining
+    give Result.Ok holding "null"
+end paragraph

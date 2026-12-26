@@ -1,0 +1,224 @@
+book antimatter.chat_command_terminals
+
+read everything from nil.std.core
+read nil.std.process.process
+read TerminalOutput from nil.std.process
+read nil.std.text
+read random-hex from nil.std.security
+read json-field, json-text from antimatter.projects
+
+public constant chat-terminal-history as number is 524288
+constant terminal-item-limit as number is 256
+constant terminal-read-size as number is 32768
+constant local-input-pattern as text is begin text
+(?:^|[\s;&|(`]|\$\()\s*sudo(?:\s|$)
+end text
+constant local-input is (nil.std.text::compile-pattern with (nil.std.text::trim with local-input-pattern)).unwrap with nothing
+
+Chat-terminal-chunk begin record
+    field start as number
+    field next as number
+    field data as text
+end record
+
+public Chat-command-terminal begin record
+    field id as text
+    field page as text
+    field run as text
+    field thread as text
+    field activity as text
+    field command as text
+    field cwd as text
+    field started as number
+    field handle as number
+    field columns as number
+    field rows as number
+    field exit as text
+    field cursor as number
+    field private-input as boolean
+    field stopping as boolean
+    field closing as boolean
+    field revoked as boolean
+    field needs-input as boolean
+    field chunks as array of Chat-terminal-chunk
+end record
+
+public Chat-command-terminals begin record
+    field entries as array of Chat-command-terminal
+end record
+
+public make-chat-command-terminals returns Chat-command-terminals begin paragraph
+    give build Chat-command-terminals with entries being []
+end paragraph
+
+public admit-chat-command-terminal receives registry as Chat-command-terminals, page as text, run as text, thread as text,
+    activity as text, command as text, cwd as text, prompt as text returns Result of Chat-command-terminal, text begin paragraph
+    variable active as number is 0
+    repeat for each entry in registry.entries
+        when entry.exit equals "null" then set active to active plus 1 end when
+    end repeat
+    when active is at least 8 then give Result.Error holding "Stop an active command terminal before starting another." end when
+    value generated is random-hex with 24
+    when generated.is-error with nothing then give Result.Error holding "Could not create a private command terminal." end when
+    value needs is (nil.std.text::first-match with local-input, prompt).unwrap-or with Option.None
+    give Result.Ok holding (build Chat-command-terminal with id being ("command-" plus (generated.unwrap with nothing)),
+        page being page, run being run, thread being thread, activity being activity, command being command, cwd being cwd,
+        started being (now in milliseconds), handle being 0, columns being 120, rows being 30, exit being "null",
+        cursor being 0, private-input being no, stopping being no, closing being no, revoked being no,
+        needs-input being (needs.is-some with nothing), chunks being [])
+end paragraph
+
+public retain-chat-command-terminal receives registry as Chat-command-terminals, terminal as Chat-command-terminal returns nothing begin paragraph
+    variable remaining as array of Chat-command-terminal is []
+    variable exited as number is 0
+    repeat for each entry in registry.entries
+        when not entry.revoked and entry.exit does not equal "null" then set exited to exited plus 1 end when
+    end repeat
+    repeat for each entry in registry.entries
+        when entry.revoked and entry.exit does not equal "null" then continue repeating end when
+        when exited is at least 8 and entry.exit does not equal "null" then
+            set exited to exited minus 1
+        otherwise
+            append entry to remaining
+        end when
+    end repeat
+    append terminal to remaining
+    set registry.entries to remaining
+end paragraph
+
+public find-chat-command-terminal receives registry as Chat-command-terminals, page as text, id as text returns Option of Chat-command-terminal begin paragraph
+    repeat for each entry in registry.entries
+        when entry.page equals page and entry.id equals id and not entry.revoked then give Option.Some holding entry end when
+    end repeat
+    give Option.None
+end paragraph
+
+command-terminal-info receives entry as Chat-command-terminal returns text begin paragraph
+    give "{" plus (json-field with "id", (json-text with entry.id)) plus ","
+        plus (json-field with "shell", (json-text with "/bin/bash")) plus ","
+        plus (json-field with "kind", (json-text with "command")) plus ","
+        plus (json-field with "command", (json-text with entry.command)) plus ","
+        plus (json-field with "cwd", (json-text with entry.cwd)) plus ","
+        plus (json-field with "cols", (entry.columns becomes text)) plus ","
+        plus (json-field with "rows", (entry.rows becomes text)) plus ","
+        plus (json-field with "startedAt", (entry.started becomes text)) plus ","
+        plus (json-field with "runId", (json-text with entry.run)) plus ","
+        plus (json-field with "threadId", (json-text with entry.thread)) plus ","
+        plus (json-field with "activityId", (json-text with entry.activity)) plus ","
+        plus (json-field with "privateInput", (when entry.private-input give "true" otherwise give "false" end when)) plus ","
+        plus (json-field with "needsInput", (when entry.needs-input give "true" otherwise give "false" end when)) plus ","
+        plus (json-field with "exit", entry.exit) plus "}"
+end paragraph
+
+public list-chat-command-terminals receives registry as Chat-command-terminals, page as text returns text begin paragraph
+    variable encoded as text is "["
+    repeat for each entry in registry.entries
+        when entry.page does not equal page or entry.revoked or (entry.closing and entry.exit does not equal "null") then continue repeating end when
+        when encoded does not equal "[" then set encoded to encoded plus "," end when
+        set encoded to encoded plus (command-terminal-info with entry)
+    end repeat
+    give encoded plus "]"
+end paragraph
+
+public sample-chat-command-terminal receives entry as Chat-command-terminal returns Result of TerminalOutput, text begin paragraph
+    value observed is nil.std.process::read_streaming_terminal with entry.handle, entry.cursor, terminal-read-size
+    when observed.is-error with nothing then give observed end when
+    value sample is observed.unwrap with nothing
+    set entry.cursor to sample.next
+    when entry.revoked or sample.data equals "" then give observed end when
+    append (build Chat-terminal-chunk with start being sample.start, next being sample.next, data being sample.data) to entry.chunks
+    value count is the length of entry.chunks
+    when count is at most terminal-item-limit and entry.cursor minus (entry.chunks at 0).start is at most chat-terminal-history then give observed end when
+    variable remaining as array of Chat-terminal-chunk is []
+    repeat for index from 0 to count
+        value chunk is entry.chunks at index
+        when index is at least count minus terminal-item-limit and entry.cursor minus chunk.start is at most chat-terminal-history then
+            append chunk to remaining
+        end when
+    end repeat
+    set entry.chunks to remaining
+    give observed
+end paragraph
+
+public complete-chat-command-terminal receives entry as Chat-command-terminal, code as number, signal as number returns nothing begin paragraph
+    set entry.handle to 0
+    !!! An attached renderer can still receive the actual exit without reopening scrollback.
+    when entry.closing then set entry.chunks to [] end when
+    set entry.exit to "{" plus (json-field with "code", (code becomes text))
+        plus (when signal equals 0 give "" otherwise give ("," plus (json-field with "signal", (signal becomes text))) end when) plus "}"
+end paragraph
+
+stop-chat-command-terminal receives entry as Chat-command-terminal returns nothing begin paragraph
+    when entry.handle is at most 0 or entry.stopping then give nothing end when
+    set entry.stopping to yes
+    evaluate nil.std.process::cancel with entry.handle
+end paragraph
+
+public close-chat-command-terminal receives entry as Chat-command-terminal returns nothing begin paragraph
+    when entry.closing then give nothing end when
+    set entry.closing to yes
+    when entry.exit does not equal "null" then
+        set entry.chunks to []
+        give nothing
+    end when
+    set entry.stopping to yes
+    evaluate nil.std.process::force_close_streaming_terminal with entry.handle
+end paragraph
+
+public revoke-chat-command-terminal receives entry as Chat-command-terminal returns nothing begin paragraph
+    set entry.revoked to yes
+    set entry.chunks to []
+    evaluate stop-chat-command-terminal with entry
+end paragraph
+
+public forget-chat-command-page receives registry as Chat-command-terminals, page as text returns nothing begin paragraph
+    variable remaining as array of Chat-command-terminal is []
+    repeat for each entry in registry.entries
+        when entry.page does not equal page then
+            append entry to remaining
+            continue repeating
+        end when
+        when entry.exit equals "null" then
+            !!! Page retirement hides the terminal while its owned process still occupies a slot.
+            evaluate revoke-chat-command-terminal with entry
+            append entry to remaining
+        end when
+    end repeat
+    set registry.entries to remaining
+end paragraph
+
+public read-chat-command-terminal receives entry as Chat-command-terminal, offset as number returns Result of text, text begin paragraph
+    when offset is greater than entry.cursor then give Result.Error holding "Invalid command terminal cursor." end when
+    repeat for each chunk in entry.chunks
+        when chunk.next is at most offset then continue repeating end when
+        when offset is greater than chunk.start then give Result.Error holding "Invalid command terminal cursor." end when
+        value exit is when chunk.next equals entry.cursor give entry.exit otherwise give "null" end when
+        give Result.Ok holding ("{" plus (json-field with "data", (json-text with chunk.data)) plus ","
+            plus (json-field with "start", (chunk.start becomes text)) plus "," plus (json-field with "next", (chunk.next becomes text))
+            plus "," plus (json-field with "exit", exit) plus "}")
+    end repeat
+    give Result.Ok holding ("{" plus (json-field with "data", (json-text with "")) plus ","
+        plus (json-field with "start", (entry.cursor becomes text)) plus "," plus (json-field with "next", (entry.cursor becomes text))
+        plus "," plus (json-field with "exit", entry.exit) plus "}")
+end paragraph
+
+public write-chat-command-terminal receives entry as Chat-command-terminal, encoded as text returns Result of text, text begin paragraph
+    when entry.handle is at most 0 or entry.stopping then give Result.Error holding "The command terminal has stopped." end when
+    when (the length of encoded) is greater than 8192 then give Result.Error holding "Send at most 4096 terminal input bytes at a time." end when
+    value bytes is Convert.try_hex_to_bytes with encoded
+    when bytes.is-error with nothing then give Result.Error holding "Invalid command terminal input encoding." end when
+    value input is nil.std.text::from_bytes with (bytes.unwrap with nothing)
+    when input does not equal "" then set entry.private-input to yes end when
+    value accepted is nil.std.process::write_terminal with entry.handle, input
+    when accepted.is-error with nothing then give Result.Error holding (accepted.unwrap-error with nothing) end when
+    give Result.Ok holding ((accepted.unwrap with nothing) becomes text)
+end paragraph
+
+public resize-chat-command-terminal receives entry as Chat-command-terminal, columns as number, rows as number returns Result of text, text begin paragraph
+    when entry.handle is at most 0 or entry.stopping then give Result.Error holding "The command terminal has stopped." end when
+    value resized is nil.std.process::resize_terminal with entry.handle, columns, rows
+    when resized.is-error with nothing then give Result.Error holding (resized.unwrap-error with nothing) end when
+    set entry.columns to columns
+    set entry.rows to rows
+    give Result.Ok holding "null"
+end paragraph

@@ -1,0 +1,265 @@
+book antimatter.connection_providers
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.text
+read nil.std.security
+read encode-component, target-path, target-query from nilweb.http.uri
+read header-field, no-headers, add-field from nilweb.http.headers
+read mail-recipients, mail-message-id, write-text-mail from nilweb.mail.mime
+read connection-base64url, connection-gmail-header from antimatter.connection_messages
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read Connection-account, Connection-secret, connection-member, connection-text, connection-array-json, connection-request-id from antimatter.connection_store
+
+constant graph-origin as text is "https://graph.microsoft.com"
+constant unsupported as text is "This account's mailbox protocol is unavailable on this build."
+constant invalid-cursor as text is "Invalid page cursor."
+constant invalid-message as text is "Invalid message or channel identifier."
+constant invalid-draft as text is "Check the destination and message before sending."
+constant missing-original as text is "The original message is unavailable for a threaded reply."
+constant mail-reference is (nil.std.text::compile-pattern with "<[^<> ]{1,998}>").unwrap with nothing
+constant email-pattern is (nil.std.text::compile-pattern with "[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+([.][A-Za-z0-9-]+)+").unwrap with nothing
+
+public Connection-draft begin record
+    field destination as text
+    field subject as text
+    field content as text
+    field reply-to as text
+    field id as text
+end record
+
+public Connection-provider-request begin record
+    field host as text
+    field method as text
+    field path as text
+    field fields as array of header-field
+    field body as text
+end record
+
+public connection-email-address receives spelling as text returns boolean begin paragraph
+    give (the length of spelling) is at most 320 and ((nil.std.text::full-match with email-pattern, spelling).unwrap-or with Option.None).is-some with nothing
+end paragraph
+
+recipient-array receives destination as text returns Result of array of text, text begin paragraph
+    value parts is nil.std.text::split with destination, ","
+    when (parts.length with nothing) is greater than 20 then give Result.Error holding invalid-draft end when
+    variable recipients as array of text is []
+    repeat for index from 0 to (parts.length with nothing)
+        value address is nil.std.text::trim with ((parts.get with index).unwrap with nothing)
+        when not (connection-email-address with address) then give Result.Error holding invalid-draft end when
+        append address to recipients
+    end repeat
+    when (the length of recipients) equals 0 then give Result.Error holding invalid-draft end when
+    give Result.Ok holding recipients
+end paragraph
+
+public connection-draft-from-json receives node as `Value` returns Result of Connection-draft, text begin paragraph
+    value destination is connection-member with node, "destination"
+    value subject is connection-member with node, "subject"
+    value content is connection-member with node, "text"
+    value reply is connection-member with node, "replyTo"
+    value id is connection-member with node, "requestId"
+    when not (connection-text with destination, 2048, no) or not (connection-text with subject, 998, yes)
+        or not (connection-text with reply, 1024, yes) or not (connection-request-id with id)
+        or (the length of content) is greater than 65536 or (nil.std.text::trim with content) equals ""
+        or not (nil.std.text::is-valid-utf8 with (nil.std.text::to-bytes with content), no) then
+        give Result.Error holding invalid-draft
+    end when
+    give Result.Ok holding (build Connection-draft with destination being (nil.std.text::trim with destination),
+        subject being (nil.std.text::trim with subject), content being content, reply-to being reply, id being id)
+end paragraph
+
+public connection-draft-fingerprint receives account as text, draft as Connection-draft returns text begin paragraph
+    value encoded is connection-array-json with [(json-text with account), (json-text with draft.destination),
+        (json-text with draft.subject), (json-text with draft.content), (json-text with draft.reply-to)]
+    give (nil.std.io::sha256-hex with (nil.std.text::to-bytes with encoded)).unwrap-or with ""
+end paragraph
+
+public encode-connection-request receives account as Connection-account, secret as Connection-secret, path as text, method as text,
+    body as text returns Result of Connection-provider-request, text begin paragraph
+    value host is consider account.provider
+        when "discord" give "discord.com"
+        when "slack" give "slack.com"
+        when "gmail" give "gmail.googleapis.com"
+        when "teams" give "graph.microsoft.com"
+        when "outlook" give "graph.microsoft.com"
+        otherwise give ""
+    end consider
+    when host equals "" then give Result.Error holding unsupported end when
+    value prefix is when account.provider equals "discord" give "Bot " otherwise give "Bearer " end when
+    variable fields is add-field with (no-headers with nothing), "Authorization", (prefix plus secret.access-token)
+    when account.provider equals "outlook" then
+        set fields to add-field with fields, "Prefer", ("outlook.body-content-type=" plus quote plus "text" plus quote)
+    end when
+    set fields to add-field with fields, "Content-Type", "application/json"
+    give Result.Ok holding (build Connection-provider-request with host being host, method being method,
+        path being path, fields being fields, body being body)
+end paragraph
+
+page-token receives name as text, cursor as text returns text begin paragraph
+    give when cursor equals "" give "" otherwise give ("&" plus name plus "=" plus (encode-component with (nil.std.text::prefix-utf16 with cursor, 1024))) end when
+end paragraph
+
+graph-page receives base as text, cursor as text returns Result of text, text begin paragraph
+    when cursor equals "" then give Result.Ok holding base end when
+    value route is nil.std.text::remove-prefix with cursor, graph-origin
+    when route equals cursor or (target-path with route) does not equal (target-path with base)
+        or (nil.std.text::contains with cursor, "#") then give Result.Error holding invalid-cursor end when
+    give Result.Ok holding route
+end paragraph
+
+public connection-provider-read receives account as Connection-account, secret as Connection-secret, operation as text, folder as text,
+    cursor as text, message as text returns Result of Connection-provider-request, text begin paragraph
+    when not (connection-text with cursor, 8192, yes) then give Result.Error holding invalid-cursor end when
+    when (operation does not equal "folders" and not (connection-text with folder, 1024, no))
+        or (operation equals "message" and not (connection-text with message, 1024, no)) then give Result.Error holding invalid-message end when
+    value provider is account.provider
+    value channel is encode-component with folder
+    value item is encode-component with message
+    variable route as text is ""
+    consider provider
+        when "discord" then begin block
+            set route to consider operation
+                when "folders" give ("/api/v10/guilds/" plus (encode-component with account.guild) plus "/channels")
+                when "messages" give ("/api/v10/channels/" plus channel plus "/messages?limit=50" plus (page-token with "before", cursor))
+                when "message" give ("/api/v10/channels/" plus channel plus "/messages/" plus item)
+                otherwise give ""
+            end consider
+        end block
+        when "slack" then begin block
+            set route to consider operation
+                when "folders" give ("/api/conversations.list?limit=100&exclude_archived=true&types=public_channel%2Cprivate_channel%2Cim%2Cmpim"
+                    plus (page-token with "cursor", cursor))
+                when "messages" give ("/api/conversations.history?channel=" plus channel plus "&limit=15" plus (page-token with "cursor", cursor))
+                when "message" give ("/api/conversations.replies?channel=" plus channel plus "&ts=" plus item plus "&limit=15")
+                otherwise give ""
+            end consider
+        end block
+        when "gmail" then begin block
+            value base is "/gmail/v1/users/me"
+            set route to consider operation
+                when "folders" give (base plus "/labels")
+                when "messages" give (base plus "/messages?labelIds=" plus channel plus "&maxResults=25" plus (page-token with "pageToken", cursor))
+                when "message" give (base plus "/messages/" plus item plus "?format=full")
+                otherwise give ""
+            end consider
+        end block
+        otherwise begin block
+            value teams is provider equals "teams"
+            value parent is when teams give "/v1.0/me/chats" otherwise give "/v1.0/me/mailFolders" end when
+            value base is consider operation
+                when "folders" give (parent plus "?$top=50")
+                when "messages" give (when teams give (parent plus "/" plus channel plus "/messages?$top=50")
+                    otherwise give (parent plus "/" plus channel plus "/messages?$top=25&$select=id,from,subject,bodyPreview,receivedDateTime") end when)
+                when "message" give (when teams give ("/v1.0/chats/" plus channel plus "/messages/" plus item)
+                    otherwise give ("/v1.0/me/messages/" plus item) end when)
+                otherwise give ""
+            end consider
+            value observed is graph-page with base, cursor
+            when observed.is-error with nothing then give Result.Error holding (observed.unwrap-error with nothing) end when
+            set route to observed.unwrap with nothing
+        end block
+    end consider
+    when route equals "" then give Result.Error holding invalid-message end when
+    give encode-connection-request with account, secret, route, "GET", ""
+end paragraph
+
+json-pair receives label as text, content as text returns text begin paragraph
+    give json-field with label, (json-text with content)
+end paragraph
+
+send-payload receives account as Connection-account, draft as Connection-draft returns Result of text, text begin paragraph
+    value provider is account.provider
+    value target is draft.destination
+    value body is draft.content
+    value reply is draft.reply-to
+    when provider equals "discord" then
+        when not (connection-text with target, 1024, no) then give Result.Error holding invalid-draft end when
+        value nonce is nil.std.text::prefix-utf16 with (nil.std.text::replace with draft.id, "-", ""), 25
+        value parent is when reply equals "" give "" otherwise give ("," plus (json-field with "message_reference", ("{" plus (json-pair with "message_id", reply) plus "}"))) end when
+        give Result.Ok holding ("{" plus (json-pair with "content", body) plus "," plus (json-pair with "nonce", nonce)
+            plus "," plus (json-field with "enforce_nonce", "true") plus "," plus (json-field with "allowed_mentions", ("{" plus (json-field with "parse", "[]") plus "}")) plus parent plus "}")
+    end when
+    when provider equals "slack" then
+        when not (connection-text with target, 1024, no) then give Result.Error holding invalid-draft end when
+        value thread is when reply equals "" give "" otherwise give ("," plus (json-pair with "thread_ts", reply)) end when
+        give Result.Ok holding ("{" plus (json-pair with "channel", target) plus "," plus (json-pair with "text", body)
+            plus "," plus (json-pair with "client_msg_id", draft.id) plus "," plus (json-field with "unfurl_links", "false")
+            plus "," plus (json-field with "unfurl_media", "false") plus "," plus (json-pair with "parse", "none")
+            plus "," plus (json-field with "link_names", "false") plus thread plus "}")
+    end when
+    value content is "{" plus (json-pair with "contentType", "text") plus "," plus (json-pair with "content", body) plus "}"
+    when provider equals "teams" then
+        when reply does not equal "" then give Result.Error holding "Threaded replies are not supported for Teams chats. Send a new chat message." end when
+        when not (connection-text with target, 1024, no) then give Result.Error holding invalid-draft end when
+        give Result.Ok holding ("{" plus (json-field with "body", content) plus "}")
+    end when
+    value addresses is recipient-array with target
+    when addresses.is-error with nothing then give Result.Error holding (addresses.unwrap-error with nothing) end when
+    when provider does not equal "outlook" then give Result.Error holding unsupported end when
+    variable recipients as array of text is []
+    repeat for each address in (addresses.unwrap with nothing)
+        append ("{" plus (json-field with "emailAddress", ("{" plus (json-pair with "address", address) plus "}")) plus "}") to recipients
+    end repeat
+    value message-data is "{" plus (json-pair with "subject", draft.subject) plus "," plus (json-field with "body", content)
+        plus "," plus (json-field with "toRecipients", (connection-array-json with recipients)) plus "}"
+    value retain is when reply equals "" give ("," plus (json-field with "saveToSentItems", "true")) otherwise give "" end when
+    give Result.Ok holding ("{" plus (json-field with "message", message-data) plus retain plus "}")
+end paragraph
+
+public connection-provider-send receives account as Connection-account, secret as Connection-secret, draft as Connection-draft
+    returns Result of Connection-provider-request, text begin paragraph
+    value payload is send-payload with account, draft
+    when payload.is-error with nothing then give Result.Error holding (payload.unwrap-error with nothing) end when
+    value destination is encode-component with draft.destination
+    value route is consider account.provider
+        when "discord" give ("/api/v10/channels/" plus destination plus "/messages")
+        when "slack" give "/api/chat.postMessage"
+        when "teams" give ("/v1.0/chats/" plus destination plus "/messages")
+        otherwise give (when draft.reply-to equals "" give "/v1.0/me/sendMail"
+            otherwise give ("/v1.0/me/messages/" plus (encode-component with draft.reply-to) plus "/reply") end when)
+    end consider
+    give encode-connection-request with account, secret, route, "POST", (payload.unwrap with nothing)
+end paragraph
+
+public connection-gmail-original receives account as Connection-account, secret as Connection-secret, draft as Connection-draft
+    returns Result of Connection-provider-request, text begin paragraph
+    value recipients is mail-recipients with draft.destination
+    when recipients.is-error with nothing then give Result.Error holding (recipients.unwrap-error with nothing) end when
+    value path is "/gmail/v1/users/me/messages/" plus (encode-component with draft.reply-to) plus "?format=metadata&metadataHeaders=Message-ID&metadataHeaders=References"
+    give encode-connection-request with account, secret, path, "GET", ""
+end paragraph
+
+public connection-gmail-send receives account as Connection-account, secret as Connection-secret, draft as Connection-draft,
+    original as Option of `Value`, stamp as number returns Result of Connection-provider-request, text begin paragraph
+    value recipients is mail-recipients with draft.destination
+    when recipients.is-error with nothing then give Result.Error holding (recipients.unwrap-error with nothing) end when
+    variable thread as text is ""
+    variable reply as text is ""
+    variable references as array of text is []
+    when draft.reply-to does not equal "" then
+        when original.is-none with nothing then give Result.Error holding missing-original end when
+        value message is original.unwrap with nothing
+        when (connection-member with message, "id") does not equal draft.reply-to then give Result.Error holding missing-original end when
+        set thread to connection-member with message, "threadId"
+        set reply to nil.std.text::trim with (connection-gmail-header with message, "message-id")
+        when not (connection-text with thread, 1024, no) or not (mail-message-id with reply) then give Result.Error holding missing-original end when
+        value history is (nil.std.text::find-all-matches with mail-reference, (connection-gmail-header with message, "references")).unwrap-or with []
+        value count is the length of history
+        value first is when count is greater than 19 give (count minus 19) otherwise give 0 end when
+        repeat for index from first to count
+            value reference-id is history at index
+            when reference-id does not equal reply and (mail-message-id with reference-id) then append reference-id to references end when
+        end repeat
+        append reply to references
+    end when
+    value mail is write-text-mail with account.address, (recipients.unwrap with nothing), draft.subject, draft.content,
+        ("<" plus draft.id plus "@antimatter.local>"), reply, references, stamp
+    when mail.is-error with nothing then give Result.Error holding (mail.unwrap-error with nothing) end when
+    value raw is connection-base64url with (mail.unwrap with nothing)
+    when raw equals "" then give Result.Error holding invalid-draft end when
+    value thread-json is when thread equals "" give "" otherwise give ("," plus (json-pair with "threadId", thread)) end when
+    give encode-connection-request with account, secret, "/gmail/v1/users/me/messages/send", "POST",
+        ("{" plus (json-pair with "raw", raw) plus thread-json plus "}")
+end paragraph

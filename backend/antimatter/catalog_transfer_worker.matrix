@@ -1,0 +1,250 @@
+book antimatter.catalog_transfer_worker
+
+read everything from nil.std.core
+read nil.std.io
+read RootedDirectory from nil.std.io
+read nil.std.text
+read read-byte-content-range from nilweb.http.content_range
+read response-batch from nilweb.http.response_framing
+read Catalog-origin from antimatter.catalog_browser
+read Catalog-transfer-file from antimatter.catalog_transfer_plan
+read open-hugging-face-cache-file from antimatter.catalog_hf_cache
+read prepare-catalog-cache-stage, discard-catalog-cache-stage from antimatter.catalog_transfer_storage
+read Catalog-transfer-target, catalog-redirect-status, catalog-transfer-redirect, open-catalog-transfer,
+    validate-catalog-transfer-head from antimatter.catalog_transfer_wire
+read Local-exchange, close-exchange, poll-exchange from antimatter.local_exchange
+
+public Catalog-transfer-worker begin record
+    field stage as number
+    field target as Catalog-transfer-target
+    field exchange as Option of Local-exchange
+    field offset as number
+    field request-offset as number
+    field size as number
+    field checked as number
+    field cache-source as number
+    field cache-stage as number
+    field published-file as boolean
+    field hops as number
+    field phase as text
+    field detail as text
+end record
+
+public make-catalog-transfer-worker receives stage as number, target as Catalog-transfer-target, file as Catalog-transfer-file, published-file as boolean
+    returns Result of Catalog-transfer-worker, text begin paragraph
+    value existing is nil.std.io::rooted-file-stage-size with stage
+    when existing.is-error with nothing then
+        evaluate nil.std.io::close-rooted-file-stage with stage, no
+        give Result.Error holding (existing.unwrap-error with nothing)
+    end when
+    value offset is existing.unwrap with nothing
+    give Result.Ok holding (build Catalog-transfer-worker with stage being stage, target being target, exchange being Option.None,
+        offset being offset, request-offset being offset, size being file.size, checked being 0, published-file being published-file,
+        cache-source being 0, cache-stage being 0, hops being 0, phase being "checking", detail being "")
+end paragraph
+
+public try-catalog-cache receives worker as Catalog-transfer-worker, cache as text, root as RootedDirectory, id as text,
+    repo as text, revision as text, file as Catalog-transfer-file returns nothing begin paragraph
+    !!! An interrupted import cannot become a network resume prefix.
+    value clean is discard-catalog-cache-stage with root, id, file
+    when (clean.is-error with nothing) or worker.published-file or worker.offset does not equal 0 then give nothing end when
+    value source is open-hugging-face-cache-file with cache, repo, revision, file
+    when source equals 0 then give nothing end when
+    value stage is prepare-catalog-cache-stage with root, id, file
+    when stage.is-error with nothing then
+        evaluate nil.std.io::close-rooted-file-stage with source, no
+        give nothing
+    end when
+    evaluate begin-held-catalog-cache-import with worker, source, (stage.unwrap with nothing)
+end paragraph
+
+public begin-held-catalog-cache-import receives worker as Catalog-transfer-worker, source as number, stage as number returns nothing begin paragraph
+    when worker.published-file or worker.phase does not equal "checking" or worker.offset does not equal 0 then
+        evaluate nil.std.io::close-rooted-file-stage with source, no
+        evaluate nil.std.io::close-rooted-file-stage with stage, yes
+        give nothing
+    end when
+    set worker.cache-source to source
+    set worker.cache-stage to stage
+    set worker.phase to "cache"
+end paragraph
+
+discard-cache-import receives worker as Catalog-transfer-worker returns nothing begin paragraph
+    when worker.cache-source does not equal 0 then evaluate nil.std.io::close-rooted-file-stage with worker.cache-source, no end when
+    when worker.cache-stage does not equal 0 then evaluate nil.std.io::close-rooted-file-stage with worker.cache-stage, yes end when
+    set worker.cache-source to 0
+    set worker.cache-stage to 0
+    set worker.offset to 0
+end paragraph
+
+close-transfer-exchange receives worker as Catalog-transfer-worker returns nothing begin paragraph
+    when worker.exchange.is-some with nothing then
+        evaluate close-exchange with (worker.exchange.unwrap with nothing)
+        set worker.exchange to Option.None
+    end when
+end paragraph
+
+public suspend-catalog-transfer-worker receives worker as Catalog-transfer-worker, discard as boolean returns Result of boolean, text begin paragraph
+    evaluate close-transfer-exchange with worker
+    when worker.cache-stage does not equal 0 then evaluate discard-cache-import with worker end when
+    when worker.stage equals 0 then give Result.Ok holding yes end when
+    value stage is worker.stage
+    set worker.stage to 0
+    give nil.std.io::close-rooted-file-stage with stage, discard
+end paragraph
+
+advance-cache-import receives worker as Catalog-transfer-worker returns nothing begin paragraph
+    value copied is nil.std.io::copy-rooted-file-check with worker.cache-source, worker.cache-stage, worker.offset, 1048576
+    when copied.is-error with nothing or (copied.unwrap with nothing) is at most worker.offset then
+        evaluate discard-cache-import with worker
+        set worker.phase to "checking"
+        give nothing
+    end when
+    set worker.offset to copied.unwrap with nothing
+    when worker.offset is less than worker.size then give nothing end when
+
+    value published is nil.std.io::publish-rooted-file-stage with worker.cache-stage
+    when published.is-error with nothing then
+        value problem is published.unwrap-error with nothing
+        when nil.std.text::ends-with with problem, "publication durability uncertain" then
+            set worker.cache-stage to 0
+            evaluate discard-cache-import with worker
+            evaluate fail-transfer with worker, problem, no
+            give nothing
+        end when
+        evaluate discard-cache-import with worker
+        set worker.phase to "checking"
+        give nothing
+    end when
+    evaluate nil.std.io::close-rooted-file-stage with worker.cache-source, no
+    set worker.cache-source to 0
+    set worker.cache-stage to 0
+    value removed is suspend-catalog-transfer-worker with worker, yes
+    when removed.is-error with nothing then
+        evaluate fail-transfer with worker, (removed.unwrap-error with nothing), no
+        give nothing
+    end when
+    set worker.phase to "ready"
+end paragraph
+
+fail-transfer receives worker as Catalog-transfer-worker, detail as text, discard as boolean returns nothing begin paragraph
+    value closed is suspend-catalog-transfer-worker with worker, discard
+    when discard and (closed.is-ok with nothing) then set worker.offset to 0 end when
+    set worker.phase to "failed"
+    set worker.detail to when closed.is-error with nothing give (closed.unwrap-error with nothing) otherwise give detail end when
+end paragraph
+
+start-transfer-request receives worker as Catalog-transfer-worker, origin as Catalog-origin, token as text returns nothing begin paragraph
+    value exchange is open-catalog-transfer with origin, worker.target, worker.request-offset, worker.size, token
+    when exchange.is-error with nothing then
+        evaluate fail-transfer with worker, (exchange.unwrap-error with nothing), no
+        give nothing
+    end when
+    set worker.exchange to Option.Some holding (exchange.unwrap with nothing)
+    set worker.phase to "connecting"
+end paragraph
+
+restart-on-unavailable-range receives worker as Catalog-transfer-worker, head as response-batch returns boolean begin paragraph
+    when head.status does not equal 416 or worker.request-offset equals 0 then give no end when
+    value stated is read-byte-content-range with head.fields
+    when stated.is-error with nothing then give no end when
+    value interval is stated.unwrap with nothing
+    give not interval.satisfied and interval.complete-length equals worker.size
+end paragraph
+
+accept-transfer-head receives worker as Catalog-transfer-worker, origin as Catalog-origin, head as response-batch, token as text returns nothing begin paragraph
+    when catalog-redirect-status with head.status then
+        value redirected is catalog-transfer-redirect with origin, worker.target, head.fields
+        when worker.hops is at least 8 or redirected.is-error with nothing then
+            evaluate fail-transfer with worker, "Could not follow the model download redirect.", no
+            give nothing
+        end when
+        evaluate close-transfer-exchange with worker
+        set worker.target to redirected.unwrap with nothing
+        set worker.hops to worker.hops plus 1
+        evaluate start-transfer-request with worker, origin, token
+        give nothing
+    end when
+    when restart-on-unavailable-range with worker, head then
+        evaluate close-transfer-exchange with worker
+        set worker.request-offset to 0
+        evaluate start-transfer-request with worker, origin, token
+        give nothing
+    end when
+    value checked is validate-catalog-transfer-head with head.status, head.fields, worker.request-offset, worker.size
+    when checked.is-error with nothing then
+        evaluate fail-transfer with worker, (checked.unwrap-error with nothing), no
+        give nothing
+    end when
+    when (checked.unwrap with nothing) does not equal worker.offset then
+        value reset is nil.std.io::reset-rooted-file-stage with worker.stage
+        when reset.is-error with nothing then
+            evaluate fail-transfer with worker, (reset.unwrap-error with nothing), no
+            give nothing
+        end when
+        set worker.offset to 0
+    end when
+    set worker.phase to "transferring"
+end paragraph
+
+read-transfer-batch receives worker as Catalog-transfer-worker, origin as Catalog-origin, token as text returns nothing begin paragraph
+    value polled is poll-exchange with (worker.exchange.unwrap with nothing)
+    when polled.is-error with nothing then
+        evaluate fail-transfer with worker, "The model download was interrupted. Retry to resume it.", no
+        give nothing
+    end when
+    value batch is polled.unwrap with nothing
+    when batch.head-ready then evaluate accept-transfer-head with worker, origin, batch, token end when
+    when worker.phase does not equal "transferring" then give nothing end when
+    when batch.body does not equal "" then
+        value written is nil.std.io::append-rooted-file-stage with worker.stage, worker.offset, (nil.std.text::to-bytes with batch.body)
+        when written.is-error with nothing then
+            evaluate fail-transfer with worker, (written.unwrap-error with nothing), no
+            give nothing
+        end when
+        set worker.offset to written.unwrap with nothing
+    end when
+    when batch.complete then
+        evaluate close-transfer-exchange with worker
+        when worker.offset does not equal worker.size then
+            evaluate fail-transfer with worker, "The model download ended early. Retry to resume it.", no
+            give nothing
+        end when
+        set worker.phase to "finishing"
+    end when
+end paragraph
+
+public advance-catalog-transfer-worker receives worker as Catalog-transfer-worker, origin as Catalog-origin, token as text returns nothing begin paragraph
+    consider worker.phase
+        when "cache" then evaluate advance-cache-import with worker
+        when "checking" then begin block
+            when worker.checked is less than worker.offset then
+                value progress is nil.std.io::verify-rooted-file-stage with worker.stage, 1048576
+                when progress.is-error with nothing then
+                    evaluate fail-transfer with worker, (progress.unwrap-error with nothing), no
+                    give nothing
+                end when
+                set worker.checked to progress.unwrap with nothing
+            end when
+            when worker.checked equals worker.offset then
+                when worker.offset equals worker.size then set worker.phase to "finishing"
+                otherwise evaluate start-transfer-request with worker, origin, token end when
+            end when
+        end block
+        when "connecting" then evaluate read-transfer-batch with worker, origin, token
+        when "transferring" then evaluate read-transfer-batch with worker, origin, token
+        when "finishing" then begin block
+            value published is when worker.published-file give (nil.std.io::finish-rooted-file-check with worker.stage)
+                otherwise give (nil.std.io::publish-rooted-file-stage with worker.stage) end when
+            when published.is-ok with nothing then
+                set worker.stage to 0
+                set worker.phase to "ready"
+            otherwise
+                value failure is published.unwrap-error with nothing
+                when nil.std.text::ends-with with failure, "publication durability uncertain" then set worker.stage to 0 end when
+                evaluate fail-transfer with worker, failure, (not worker.published-file and (nil.std.text::ends-with with failure, "checksum does not match"))
+            end when
+        end block
+        otherwise give nothing
+    end consider
+end paragraph

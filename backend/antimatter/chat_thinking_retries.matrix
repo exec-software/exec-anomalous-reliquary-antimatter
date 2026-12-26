@@ -1,0 +1,101 @@
+book antimatter.chat_thinking_retries
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read member-of, tool-fields-allowed from antimatter.preferences
+read json-field from antimatter.projects
+read read-bounded-state, save-private-profile-record from antimatter.state
+
+constant preference-file as text is "chat-thinking-retries.json"
+constant preference-limit as number is 16384
+constant maximum-retries as number is 16
+constant cutoff-retry as text is "Antimatter saw that your previous reply reached its output limit before you wrote an answer or made a tool call. Use the tool results already in this conversation and take the next concrete step. Make the tool call or write a short answer now."
+constant reasoning-retry as text is "Antimatter saw that your previous reply contained only thinking. Use the tool results already in this conversation and put the next step in a tool call or an ordinary text reply."
+
+public Thinking-retry-limit begin record
+    field enabled as boolean
+    field limit as number
+end record
+
+public Thinking-retry-settings begin record
+    field cutoff as Thinking-retry-limit
+    field reasoning as Thinking-retry-limit
+end record
+
+normalize-retries receives input as `Value` returns Thinking-retry-limit begin paragraph
+    value enabled is (bool-value with (member-of with input, "enabled")).unwrap-or with yes
+    value requested is (as-i64 with (member-of with input, "limit")).unwrap-or with 2
+    value limit is when requested is less than 1 give 2 otherwise when requested is greater than maximum-retries
+        give maximum-retries otherwise give requested end when
+    give build Thinking-retry-limit with enabled being enabled, limit being limit
+end paragraph
+
+public read-thinking-retries receives state-root as text returns Result of Thinking-retry-settings, text begin paragraph
+    value stored is read-bounded-state with state-root, preference-file, "", preference-limit
+    when stored.is-error with nothing then give Result.Error holding "Could not read Chat reply retry settings." end when
+    variable rails is (new-object with nothing).unwrap with nothing
+    when (stored.unwrap with nothing) equals "" then
+        value legacy is (read-bounded-state with state-root, "developer.json", "", preference-limit).unwrap-or with ""
+        value parsed is from-json-bounded with legacy, preference-limit
+        when parsed.is-ok with nothing and ((as-i64 with (member-of with (parsed.unwrap with nothing), "version")).unwrap-or with 0) equals 1 then
+            set rails to member-of with (parsed.unwrap with nothing), "guardrails"
+        end when
+    otherwise
+        value parsed is from-json-bounded with (stored.unwrap with nothing), preference-limit
+        when parsed.is-error with nothing or ((as-i64 with (member-of with (parsed.unwrap with nothing), "version")).unwrap-or with 0) does not equal 1 then
+            give Result.Error holding "Could not read Chat reply retry settings."
+        end when
+        set rails to parsed.unwrap with nothing
+    end when
+    give Result.Ok holding (build Thinking-retry-settings with
+        cutoff being (normalize-retries with (member-of with rails, "thinkingRetries")),
+        reasoning being (normalize-retries with (member-of with rails, "thinkingOnlyRetries")))
+end paragraph
+
+retry-limit-json receives policy as Thinking-retry-limit returns text begin paragraph
+    give "{" plus (json-field with "enabled", (when policy.enabled give "true" otherwise give "false" end when))
+        plus "," plus (json-field with "limit", (policy.limit becomes text)) plus "}"
+end paragraph
+
+retry-fields receives policy as Thinking-retry-settings returns text begin paragraph
+    give (json-field with "thinkingRetries", (retry-limit-json with policy.cutoff))
+        plus "," plus (json-field with "thinkingOnlyRetries", (retry-limit-json with policy.reasoning))
+end paragraph
+
+public thinking-retry-settings-json receives policy as Thinking-retry-settings returns text begin paragraph
+    give "{" plus (retry-fields with policy) plus "}"
+end paragraph
+
+public update-thinking-retries receives state-root as text, key as text, input as `Value` returns Result of text, text begin paragraph
+    value invalid is "Choose an enabled setting and a retry limit from 1 to 16."
+    when (key does not equal "thinkingRetries" and key does not equal "thinkingOnlyRetries")
+        or not (tool-fields-allowed with input, ["enabled", "limit"]) then give Result.Error holding invalid end when
+    value enabled is bool-value with (member-of with input, "enabled")
+    value limit is (as-i64 with (member-of with input, "limit")).unwrap-or with 0
+    when enabled.is-error with nothing or limit is less than 1 or limit is greater than maximum-retries then give Result.Error holding invalid end when
+    value loaded is read-thinking-retries with state-root
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    value policy is loaded.unwrap with nothing
+    value before is retry-fields with policy
+    value changed is build Thinking-retry-limit with enabled being (enabled.unwrap with nothing), limit being limit
+    when key equals "thinkingRetries" then set policy.cutoff to changed otherwise set policy.reasoning to changed end when
+    value fields is retry-fields with policy
+    when fields does not equal before and not (save-private-profile-record with state-root, preference-file, ("{" plus (json-field with "version", "1")
+        plus "," plus fields plus "}"), preference-limit) then give Result.Error holding "Could not save Chat reply retry settings." end when
+    give Result.Ok holding ("{" plus fields plus "}")
+end paragraph
+
+public thinking-retry-nudge receives policy as Thinking-retry-settings, cutoff as boolean, used as number returns text begin paragraph
+    value selected is when cutoff give policy.cutoff otherwise give policy.reasoning end when
+    when not selected.enabled or used is at least selected.limit then give "" end when
+    give when cutoff give cutoff-retry otherwise give reasoning-retry end when
+end paragraph
+
+public thinking-retry-error receives cutoff as boolean, reasoned as boolean, used as number returns text begin paragraph
+    value explanation is when cutoff give "The model reached its output limit before writing an answer."
+        otherwise give "The model ended its reply with only reasoning and no answer." end when
+    value thinking is when cutoff and reasoned give " Its output budget went to reasoning." otherwise give "" end when
+    value retries is when used equals 0 give "" otherwise when used equals 1 give " Antimatter retried once."
+        otherwise give (" Antimatter retried " plus (used becomes text) plus " times.") end when
+    give explanation plus thinking plus retries
+end paragraph

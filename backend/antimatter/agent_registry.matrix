@@ -1,0 +1,370 @@
+book antimatter.agent_registry
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read RootedDirectory from nil.std.io
+read nil.std.collections
+read nil.std.io
+read nil.std.text
+read agent-starters from antimatter.agent_starters
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read state-bytes from antimatter.state
+
+constant maximum-yaml as number is 65536
+constant maximum-entries as number is 256
+constant maximum-list as number is 64
+constant agent-id-pattern is (nil.std.text::compile-pattern with "[a-z0-9][a-z0-9-]{0,63}").unwrap with nothing
+constant unavailable-directory as text is "The Agents directory must be a private directory in this Antimatter profile."
+constant unavailable-file as text is "This agent must use one private YAML file with its ID as the filename."
+constant marker-name as text is ".seeded"
+constant legacy-starter-ids as array of text is ["code-reviewer", "test-writer", "docs-writer", "researcher", "shell-runner"]
+
+Agent-file begin record
+    field ui-json as text
+    field revision as text
+end record
+
+member-text receives input as `Value`, key as text returns text begin paragraph
+    give (text-value with (member-of with input, key)).unwrap-or with ""
+end paragraph
+
+agent-text receives input as `Value`, key as text returns text begin paragraph
+    give nil.std.text::trim with (member-text with input, key)
+end paragraph
+
+valid-agent-id receives id as text returns boolean begin paragraph
+    give ((nil.std.text::full-match with agent-id-pattern, id).unwrap-or with Option.None).is-some with nothing
+end paragraph
+
+agent-directory receives state-root as text, create as boolean returns Result of RootedDirectory, text begin paragraph
+    value checked is nil.std.io::inspect_rooted_directory with state-root
+    when checked.is-error with nothing then give Result.Error holding unavailable-directory end when
+    value root is checked.unwrap with nothing
+    value path is root.path plus "/agents"
+    variable probed is nil.std.io::probe_verified_rooted_path with root.path, root.identity, "agents"
+    when probed.is-error with nothing then give Result.Error holding unavailable-directory end when
+    when (probed.unwrap with nothing) equals "missing" then
+        when not create then give Result.Ok holding (build RootedDirectory with path being path, identity being "") end when
+        value made is nil.std.io::create_verified_rooted_private_directory with root.path, root.identity, "agents"
+        when made.is-ok with nothing then give made end when
+        set probed to nil.std.io::probe_verified_rooted_path with root.path, root.identity, "agents"
+    end when
+    when (probed.unwrap-or with "") does not equal "directory" or not ((nil.std.io::is_private_directory with path).unwrap-or with no) then
+        give Result.Error holding unavailable-directory
+    end when
+    give nil.std.io::inspect_rooted_directory with path
+end paragraph
+
+agent-filename receives root as RootedDirectory, id as text returns Result of text, text begin paragraph
+    when not (valid-agent-id with id) then give Result.Error holding "Use lowercase letters, numbers and hyphens for the agent ID." end when
+    when root.identity equals "" then give Result.Ok holding "" end when
+    value yaml-name is id plus ".yaml"
+    value yml-name is id plus ".yml"
+    value yaml-kind is nil.std.io::probe_verified_rooted_path with root.path, root.identity, yaml-name
+    value yml-kind is nil.std.io::probe_verified_rooted_path with root.path, root.identity, yml-name
+    when yaml-kind.is-error with nothing or yml-kind.is-error with nothing then give Result.Error holding unavailable-file end when
+    value long-type is yaml-kind.unwrap with nothing
+    value short-type is yml-kind.unwrap with nothing
+    when long-type equals "file" and short-type equals "missing" then give Result.Ok holding yaml-name end when
+    when short-type equals "file" and long-type equals "missing" then give Result.Ok holding yml-name end when
+    when long-type equals "missing" and short-type equals "missing" then give Result.Ok holding "" end when
+    give Result.Error holding unavailable-file
+end paragraph
+
+agent-list-field receives raw as `Value`, key as text returns Result of text, text begin paragraph
+    value node is member-of with raw, key
+    when (shape-of with node) equals "null" then give Result.Ok holding "[]" end when
+    value entries is array-items with node, maximum-list
+    when entries.is-error with nothing or (entries.unwrap with nothing).total-length is greater than maximum-list then
+        give Result.Error holding "Use at most 64 agent tags or tool names."
+    end when
+    value items is entries.unwrap with nothing
+    variable parts as array of text is []
+    repeat for index from 0 to items.total-length
+        value entry is nil.std.text::trim with ((text-value with ((items.get with index).unwrap with nothing)).unwrap-or with "")
+        when (the length of entry) is greater than 256 then give Result.Error holding "Use shorter agent tags or tool names." end when
+        when entry does not equal "" then append (json-text with entry) to parts end when
+    end repeat
+    give Result.Ok holding ("[" plus (nil.std.text::join with (nil.std.collections::vec_from with parts), ",") plus "]")
+end paragraph
+
+normalize-agent receives input as `Value`, id as text, stored as boolean returns Result of `Value`, text begin paragraph
+    when (shape-of with input) does not equal "object" then give Result.Error holding "An agent needs a YAML mapping." end when
+    value intended is agent-text with input, "id"
+    when intended does not equal "" and intended does not equal id then give Result.Error holding unavailable-file end when
+    variable name is agent-text with input, "name"
+    when stored and name equals "" then set name to id end when
+    value description is agent-text with input, "description"
+    value provider is agent-text with input, "provider"
+    value model is agent-text with input, "model"
+    value prompt is member-text with input, "prompt"
+    when name equals "" or (the length of name) is greater than 512 or (the length of description) is greater than 2048 or
+        (the length of provider) is greater than 512 or (the length of model) is greater than 1024 or (the length of prompt) is greater than 32768 then
+        give Result.Error holding "Enter an agent name and shorten oversized fields."
+    end when
+    value tags is agent-list-field with input, "tags"
+    when tags.is-error with nothing then give Result.Error holding (tags.unwrap-error with nothing) end when
+    value tools is agent-list-field with input, "tools"
+    when tools.is-error with nothing then give Result.Error holding (tools.unwrap-error with nothing) end when
+    value mode is agent-text with input, "access"
+    value access is when mode equals "full" or mode equals "ask" give mode otherwise give "read" end when
+    value round-field is when stored give "max_rounds" otherwise give "maxRounds" end when
+    value proposed is (as-i64 with (member-of with input, round-field)).unwrap-or with 8
+    value rounds is when proposed is less than 1 give 1 otherwise give proposed end when
+    value fields as array of text is [
+        (json-field with "id", (json-text with id)), (json-field with "name", (json-text with name)),
+        (json-field with "description", (json-text with description)), (json-field with "tags", (tags.unwrap with nothing)),
+        (json-field with "provider", (when provider equals "" give "null" otherwise give (json-text with provider) end when)),
+        (json-field with "model", (when model equals "" give "null" otherwise give (json-text with model) end when)),
+        (json-field with "tools", (tools.unwrap with nothing)), (json-field with "maxRounds", (rounds becomes text)),
+        (json-field with "access", (json-text with access)), (json-field with "prompt", (json-text with prompt))]
+    give from-json with ("{" plus (nil.std.text::join with (nil.std.collections::vec_from with fields), ",") plus "}")
+end paragraph
+
+yaml-agent receives agent as `Value` returns text begin paragraph
+    value keys as array of text is ["id", "name", "description", "tags", "tools", "maxRounds", "access", "provider", "model", "prompt"]
+    variable yaml as text is ""
+    repeat for each key in keys
+        value field-value is member-of with agent, key
+        when (shape-of with field-value) equals "null" then continue repeating end when
+        value yaml-key is when key equals "maxRounds" give "max_rounds" otherwise give key end when
+        set yaml to yaml plus yaml-key plus ": " plus field-value.encoded plus newline
+    end repeat
+    give yaml
+end paragraph
+
+read-agent-bytes receives root as RootedDirectory, filename as text, maximum as number returns Result of nil.std.io::FileSnapshotWithPermissions, text begin paragraph
+    when not ((nil.std.io::is_private_regular_file with (root.path plus "/" plus filename)).unwrap-or with no) then
+        give Result.Error holding unavailable-file
+    end when
+    value checked is nil.std.io::read_verified_rooted_snapshot_with_permissions with root.path, root.identity, filename, maximum
+    when checked.is-error with nothing then give Result.Error holding unavailable-file end when
+    value snapshot is checked.unwrap with nothing
+    when snapshot.permissions does not equal 384 and snapshot.permissions does not equal 256 then give Result.Error holding unavailable-file end when
+    give checked
+end paragraph
+
+agent-editor-data receives agent as `Value`, path as text, revision as text returns text begin paragraph
+    value with-path is (object-set with agent, "path", ((string-value with path).unwrap with nothing)).unwrap with nothing
+    value with-builtin is (object-set with with-path, "builtin", ((boolean-value with no).unwrap with nothing)).unwrap with nothing
+    value editor is (object-set with with-builtin, "revision", ((string-value with revision).unwrap with nothing)).unwrap with nothing
+    give editor.encoded
+end paragraph
+
+load-agent receives root as RootedDirectory, filename as text, id as text returns Result of Agent-file, text begin paragraph
+    value readout is read-agent-bytes with root, filename, maximum-yaml
+    when readout.is-error with nothing then give Result.Error holding (readout.unwrap-error with nothing) end when
+    value snapshot is readout.unwrap with nothing
+    value source is nil.std.text::decode-utf8 with snapshot.content, no
+    when source.is-error with nothing then give Result.Error holding "The agent file must be UTF-8 YAML." end when
+    value parsed is from-yaml with (source.unwrap with nothing)
+    when parsed.is-error with nothing then give Result.Error holding "The agent file could not be read as YAML." end when
+    value decoded is normalize-agent with (parsed.unwrap with nothing), id, yes
+    when decoded.is-error with nothing then give Result.Error holding (decoded.unwrap-error with nothing) end when
+    value editor is agent-editor-data with (decoded.unwrap with nothing), (root.path plus "/" plus filename), snapshot.sha256
+    give Result.Ok holding (build Agent-file with ui-json being editor, revision being snapshot.sha256)
+end paragraph
+
+public preview-agent-import receives state-root as text, name as text, source as text returns Result of text, text begin paragraph
+    value suffix is when nil.std.text::ends-with with name, ".yaml" give ".yaml" otherwise give ".yml" end when
+    when not (nil.std.text::ends-with with name, suffix) or (the length of name) is greater than 255 then
+        give Result.Error holding "Choose an Agent profile with a .yaml or .yml extension."
+    end when
+    when (the length of source) is greater than maximum-yaml then give Result.Error holding "The agent YAML is larger than 64 KiB." end when
+    value parsed is from-yaml with source
+    when parsed.is-error with nothing then give Result.Error holding "The agent file could not be read as YAML." end when
+    value raw is parsed.unwrap with nothing
+    value stored-id is agent-text with raw, "id"
+    value id is when stored-id equals "" give (nil.std.text::remove-suffix with name, suffix) otherwise give stored-id end when
+    when not (valid-agent-id with id) then give Result.Error holding "Use lowercase letters, numbers and hyphens for the agent ID." end when
+    value normalized is normalize-agent with raw, id, yes
+    when normalized.is-error with nothing then give Result.Error holding (normalized.unwrap-error with nothing) end when
+
+    value location is agent-directory with state-root, no
+    when location.is-error with nothing then give Result.Error holding (location.unwrap-error with nothing) end when
+    value root is location.unwrap with nothing
+    value checked is agent-filename with root, id
+    when checked.is-error with nothing then give checked end when
+    value filename is checked.unwrap with nothing
+    variable revision as text is ""
+    when filename does not equal "" then
+        value existing is load-agent with root, filename, id
+        when existing.is-error with nothing then give Result.Error holding (existing.unwrap-error with nothing) end when
+        set revision to (existing.unwrap with nothing).revision
+    end when
+    give Result.Ok holding (agent-editor-data with (normalized.unwrap with nothing), "", revision)
+end paragraph
+
+save-agent receives root as RootedDirectory, input as `Value` returns Result of text, text begin paragraph
+    value id is agent-text with input, "id"
+    value checked is agent-filename with root, id
+    when checked.is-error with nothing then give checked end when
+    value existing is checked.unwrap with nothing
+    value normalized is normalize-agent with input, id, no
+    when normalized.is-error with nothing then give Result.Error holding (normalized.unwrap-error with nothing) end when
+    value yaml is yaml-agent with (normalized.unwrap with nothing)
+    when (the length of yaml) is greater than maximum-yaml then give Result.Error holding "The agent YAML is larger than 64 KiB." end when
+    value revision is agent-text with input, "revision"
+    value filename is when existing equals "" give (id plus ".yaml") otherwise give existing end when
+    when existing equals "" then
+        when revision does not equal "" then give Result.Error holding "The agent no longer exists." end when
+        value room is nil.std.io::list_verified_rooted_directory with root.path, root.identity, "", (maximum-entries minus 1)
+        when room.is-error with nothing then give Result.Error holding "The Agents directory is full or unavailable." end when
+        value created is nil.std.io::create_verified_rooted_file with root.path, root.identity, filename, (state-bytes with yaml), no
+        when created.is-error with nothing then give Result.Error holding "Could not create this agent." end when
+    otherwise
+        value loaded is load-agent with root, filename, id
+        when revision equals "" then give Result.Error holding "An agent already uses this ID." end when
+        when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+        when (loaded.unwrap with nothing).revision does not equal revision then
+            give Result.Error holding "This agent changed. Reopen it before saving."
+        end when
+        value replaced is nil.std.io::replace_verified_rooted_snapshot with root.path, root.identity, filename, revision, (state-bytes with yaml), maximum-yaml
+        when replaced.is-error with nothing then give Result.Error holding "The agent changed or could not be saved." end when
+    end when
+    value saved is load-agent with root, filename, id
+    when saved.is-error with nothing then give Result.Error holding (saved.unwrap-error with nothing) end when
+    give Result.Ok holding (saved.unwrap with nothing).ui-json
+end paragraph
+
+seed-agents receives root as RootedDirectory returns Result of boolean, text begin paragraph
+    value marker is nil.std.io::probe_verified_rooted_path with root.path, root.identity, marker-name
+    when marker.is-error with nothing then give Result.Error holding "Could not read the Agents starter marker." end when
+    variable revision as text is ""
+    variable known as array of text is []
+    when (marker.unwrap with nothing) does not equal "missing" then
+        value saved is read-agent-bytes with root, marker-name, 16384
+        when saved.is-error with nothing then give Result.Error holding "Could not read the Agents starter marker." end when
+        value snapshot is saved.unwrap with nothing
+        set revision to snapshot.sha256
+        value lines is nil.std.text::split with (nil.std.text::from-bytes with snapshot.content), newline
+        repeat for index from 0 to (lines.length with nothing)
+            value id is nil.std.text::trim with ((lines.get with index).unwrap with nothing)
+            when valid-agent-id with id then append id to known end when
+        end repeat
+        when (the length of known) equals 0 then set known to legacy-starter-ids end when
+    end when
+    value starters is (array-items with ((from-json with agent-starters).unwrap with nothing), 32).unwrap with nothing
+    variable changed is revision equals ""
+    variable offered as array of `Value` is []
+    repeat for index from 0 to starters.total-length
+        value starter is (starters.get with index).unwrap with nothing
+        value id is agent-text with starter, "id"
+        when (nil.std.collections::vec_from with known).contains with id then continue repeating end when
+        set changed to yes
+        value occupied is agent-filename with root, id
+        when occupied.is-ok with nothing and (occupied.unwrap with nothing) equals "" then append starter to offered end when
+        append id to known
+    end repeat
+    when not changed then give Result.Ok holding yes end when
+    value additional is (the length of offered) plus (when revision equals "" give 1 otherwise give 0 end when)
+    value room is nil.std.io::list_verified_rooted_directory with root.path, root.identity, "", (maximum-entries minus additional)
+    when room.is-error with nothing then give Result.Error holding "The Agents directory is full or unavailable." end when
+    repeat for each starter in offered
+        value created is save-agent with root, starter
+        when created.is-error with nothing then give Result.Error holding (created.unwrap-error with nothing) end when
+    end repeat
+    value content is state-bytes with ((nil.std.text::join with (nil.std.collections::vec_from with known), newline) plus newline)
+    when revision equals "" then give nil.std.io::create_verified_rooted_file with root.path, root.identity, marker-name, content, no end when
+    value replaced is nil.std.io::replace_verified_rooted_snapshot with root.path, root.identity, marker-name, revision, content, 16384
+    when replaced.is-error with nothing then give Result.Error holding "Could not update the Agents starter marker." end when
+    give Result.Ok holding yes
+end paragraph
+
+route-agent-metadata receives profile as Agent-file returns text begin paragraph
+    value agent is (from-json with profile.ui-json).unwrap with nothing
+    variable fields as array of text is []
+    repeat for each key in ["id", "name", "description", "tags", "tools", "maxRounds", "access", "revision"]
+        append (json-field with key, (member-of with agent, key).encoded) to fields
+    end repeat
+    give "{" plus (nil.std.text::join with (nil.std.collections::vec-from with fields), ",") plus "}"
+end paragraph
+
+list-agents receives root as RootedDirectory, routing as boolean returns Result of text, text begin paragraph
+    value seeded is seed-agents with root
+    when seeded.is-error with nothing then give Result.Error holding (seeded.unwrap-error with nothing) end when
+    value entries is nil.std.io::list_verified_rooted_directory with root.path, root.identity, "", maximum-entries
+    when entries.is-error with nothing then give Result.Error holding "Could not list the Agents directory." end when
+    variable rows as array of text is []
+    repeat for each entry in (entries.unwrap with nothing)
+        when entry.kind does not equal "file" then continue repeating end when
+        value suffix is when nil.std.text::ends-with with entry.name, ".yaml" give ".yaml" otherwise give ".yml" end when
+        when not (nil.std.text::ends-with with entry.name, suffix) then continue repeating end when
+        value id is nil.std.text::remove-suffix with entry.name, suffix
+        value unique is agent-filename with root, id
+        when (unique.unwrap-or with "") does not equal entry.name then continue repeating end when
+        value loaded is load-agent with root, entry.name, id
+        when loaded.is-error with nothing then continue repeating end when
+        value profile is loaded.unwrap with nothing
+        append (when routing give (route-agent-metadata with profile) otherwise give profile.ui-json end when) to rows
+    end repeat
+    give Result.Ok holding ("[" plus (nil.std.text::join with (nil.std.collections::vec_from with rows), ",") plus "]")
+end paragraph
+
+public agent-route-catalog receives state-root as text returns Result of text, text begin paragraph
+    value location is agent-directory with state-root, yes
+    when location.is-error with nothing then give Result.Error holding (location.unwrap-error with nothing) end when
+    give list-agents with (location.unwrap with nothing), yes
+end paragraph
+
+public agent-registry receives state-root as text, action as text, id as text, input as `Value` returns Result of text, text begin paragraph
+    value location is agent-directory with state-root, (action equals "save" or action equals "list")
+    when location.is-error with nothing then give Result.Error holding (location.unwrap-error with nothing) end when
+    value root is location.unwrap with nothing
+    when action equals "list" then give list-agents with root, no end when
+    when action equals "location" then give Result.Ok holding (json-text with root.path) end when
+    when action equals "save" then
+        value seeded is seed-agents with root
+        when seeded.is-error with nothing then give Result.Error holding (seeded.unwrap-error with nothing) end when
+        give save-agent with root, input
+    end when
+    value checked is agent-filename with root, id
+    when checked.is-error with nothing then give checked end when
+    value filename is checked.unwrap with nothing
+    when filename equals "" then give Result.Ok holding "null" end when
+    value loaded is load-agent with root, filename, id
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    value revision is (text-value with input).unwrap-or with ""
+    when (loaded.unwrap with nothing).revision does not equal revision then
+        give Result.Error holding "This agent changed. Reopen it before deleting."
+    end when
+    value removed is nil.std.io::remove_verified_rooted_entry with root.path, root.identity, filename
+    when removed.is-error with nothing then give Result.Error holding "Could not delete this agent." end when
+    give Result.Ok holding "null"
+end paragraph
+
+public agent-definition receives state-root as text, id as text returns Result of `Value`, text begin paragraph
+    value directory is agent-directory with state-root, yes
+    when directory.is-error with nothing then give Result.Error holding (directory.unwrap-error with nothing) end when
+    value root is directory.unwrap with nothing
+    value seeded is seed-agents with root
+    when seeded.is-error with nothing then give Result.Error holding (seeded.unwrap-error with nothing) end when
+    give agent-definition-in-directory with root, id
+end paragraph
+
+public registered-agent-directory-identity receives state-root as text returns Result of text, text begin paragraph
+    value directory is agent-directory with state-root, no
+    when directory.is-error with nothing or (directory.unwrap with nothing).identity equals "" then
+        give Result.Error holding unavailable-directory
+    end when
+    give Result.Ok holding (directory.unwrap with nothing).identity
+end paragraph
+
+public registered-agent-definition receives state-root as text, id as text, expected-directory as text returns Result of `Value`, text begin paragraph
+    value directory is agent-directory with state-root, no
+    when directory.is-error with nothing or expected-directory equals "" or (directory.unwrap with nothing).identity does not equal expected-directory then
+        give Result.Error holding "The Agent profile directory changed."
+    end when
+    give agent-definition-in-directory with (directory.unwrap with nothing), id
+end paragraph
+
+agent-definition-in-directory receives root as RootedDirectory, id as text returns Result of `Value`, text begin paragraph
+    value candidate is agent-filename with root, id
+    when candidate.is-error with nothing then give Result.Error holding (candidate.unwrap-error with nothing) end when
+    value filename is candidate.unwrap with nothing
+    when filename equals "" then give Result.Error holding "Choose an agent that still has a profile." end when
+    value profile is load-agent with root, filename, id
+    when profile.is-error with nothing then give Result.Error holding (profile.unwrap-error with nothing) end when
+    give from-json with (profile.unwrap with nothing).ui-json
+end paragraph

@@ -1,0 +1,194 @@
+book antimatter.chat_question
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.text
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+
+public constant ask-tool-name as text is "ask_user"
+
+Question-option begin record
+    field label as text
+    field description as text
+end record
+
+Question-item begin record
+    field header as text
+    field prompt as text
+    field options as array of Question-option
+    field multiple as boolean
+end record
+
+public Chat-question begin record
+    field items as array of Question-item
+    field encoded as text
+end record
+
+public Question-answer begin record
+    field kind as text
+    field result as text
+end record
+
+public ask-tool-definition returns text begin paragraph
+    give begin text
+        {"type":"function","function":{"name":"ask_user","description":"Ask the person a short multiple-choice question and wait for their answer in this turn. Reserve it for a decision that genuinely belongs to them. Look up details you can find yourself and make routine choices yourself. Use the separate approval flow for tool permissions. Prefer one question and put your recommended option first. Explain what each choice means. Free text and Discuss instead are always available. Do not ask the same question twice.","parameters":{"type":"object","properties":{"questions":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"object","properties":{"header":{"type":"string","description":"A short label for the decision."},"question":{"type":"string","description":"Ask one complete question."},"options":{"type":"array","maxItems":4,"items":{"type":"object","properties":{"label":{"type":"string"},"description":{"type":"string"}},"required":["label"],"additionalProperties":false}},"multiSelect":{"type":"boolean"}},"required":["header","question","options"],"additionalProperties":false}}},"required":["questions"],"additionalProperties":false}}}
+    end text
+end paragraph
+
+clean-question-text receives raw as text, limit as number, multiline as boolean returns text begin paragraph
+    variable cleaned is raw
+    when multiline then
+        value carriage is nil.std.text::from_byte with 13
+        set cleaned to nil.std.text::replace with cleaned, (carriage plus newline), newline
+        set cleaned to nil.std.text::replace with cleaned, carriage, newline
+    end when
+    repeat for code from 0 to 32
+        when multiline and (code equals 9 or code equals 10) then continue repeating end when
+        set cleaned to nil.std.text::replace with cleaned, (nil.std.text::from_byte with code), " "
+    end repeat
+    set cleaned to nil.std.text::replace with cleaned, (nil.std.text::from_byte with 127), " "
+    when not multiline then set cleaned to nil.std.text::fold_whitespace with cleaned, no end when
+    give nil.std.text::prefix_utf16 with (nil.std.text::trim with cleaned), limit
+end paragraph
+
+question-text receives node as `Value`, limit as number, multiline as boolean returns text begin paragraph
+    give clean-question-text with ((text-value with node).unwrap-or with ""), limit, multiline
+end paragraph
+
+json-list-append receives list as text, entry as text returns text begin paragraph
+    when list equals "" then give entry end when
+    give list plus "," plus entry
+end paragraph
+
+parse-question-options receives input as `Value` returns Result of array of Question-option, text begin paragraph
+    value found is object-get with input, "options"
+    when found.is-error with nothing then give Result.Error holding "A question must be an object." end when
+    value given is found.unwrap with nothing
+    when given.is-none with nothing then give Result.Ok holding [] end when
+    value raw is given.unwrap with nothing
+    when (shape-of with raw) does not equal "array" then give Result.Error holding "Question options must be a list." end when
+    value count is (size with raw).unwrap with nothing
+    when count is greater than 4 then give Result.Error holding "Offer at most four options per question." end when
+    variable options as array of Question-option is []
+    value candidates is (array-items with raw, 4).unwrap with nothing
+    repeat for offset from 0 to count
+        value candidate is (candidates.get with offset).unwrap with nothing
+        value label-node is when (shape-of with candidate) equals "object" give (member-of with candidate, "label") otherwise give candidate end when
+        value label is question-text with label-node, 60, no
+        when label equals "" then give Result.Error holding "Every question option needs a label." end when
+        value key is nil.std.text::lowercase_unicode with label
+        repeat for each option in options
+            when (nil.std.text::lowercase_unicode with option.label) equals key then
+                give Result.Error holding "Use distinct option labels for each question."
+            end when
+        end repeat
+        append (build Question-option with label being label,
+            description being (question-text with (member-of with candidate, "description"), 200, no)) to options
+    end repeat
+    give Result.Ok holding options
+end paragraph
+
+encode-question receives item as Question-item returns text begin paragraph
+    variable options is ""
+    repeat for each candidate in item.options
+        value description is when candidate.description equals "" give "null" otherwise give (json-text with candidate.description) end when
+        set options to json-list-append with options, ("{" plus (json-field with "label", (json-text with candidate.label))
+            plus "," plus (json-field with "description", description) plus "}")
+    end repeat
+    give "{" plus (json-field with "header", (json-text with item.header)) plus "," plus (json-field with "question", (json-text with item.prompt))
+        plus "," plus (json-field with "options", ("[" plus options plus "]")) plus ","
+        plus (json-field with "multiSelect", (when item.multiple give "true" otherwise give "false" end when)) plus "}"
+end paragraph
+
+public parse-chat-question receives arguments as text returns Result of Chat-question, text begin paragraph
+    when (the length of arguments) is greater than 24576 then give Result.Error holding "Keep the question brief." end when
+    value payload is from-json with arguments
+    when payload.is-error with nothing then give Result.Error holding "Questions must be valid JSON." end when
+    value raw is member-of with (payload.unwrap with nothing), "questions"
+    when (shape-of with raw) does not equal "array" then give Result.Error holding "Pass a list of one to four questions." end when
+    value count is (size with raw).unwrap with nothing
+    when count is less than 1 or count is greater than 4 then give Result.Error holding "Ask one to four questions." end when
+    variable items as array of Question-item is []
+    variable encoded is ""
+    value supplied is (array-items with raw, 4).unwrap with nothing
+    repeat for offset from 0 to count
+        value item is (supplied.get with offset).unwrap with nothing
+        value prompt is question-text with (member-of with item, "question"), 300, no
+        when prompt equals "" then give Result.Error holding "Every question needs a sentence asking what to decide." end when
+        value requested-header is question-text with (member-of with item, "header"), 16, no
+        value header is when requested-header equals "" give (nil.std.text::prefix_utf16 with prompt, 16) otherwise give requested-header end when
+        value options is parse-question-options with item
+        when options.is-error with nothing then give Result.Error holding (options.unwrap-error with nothing) end when
+        value question is build Question-item with header being header, prompt being prompt, options being (options.unwrap with nothing),
+            multiple being ((bool-value with (member-of with item, "multiSelect")).unwrap-or with no)
+        append question to items
+        set encoded to json-list-append with encoded, (encode-question with question)
+    end repeat
+    give Result.Ok holding (build Chat-question with items being items, encoded being ("{" plus (json-field with "questions", ("[" plus encoded plus "]")) plus "}"))
+end paragraph
+
+answer-selection receives item as Question-item, raw as `Value` returns text begin paragraph
+    when (shape-of with raw) does not equal "array" then give "" end when
+    value checked is array-items with raw, 16
+    when checked.is-error with nothing then give "" end when
+    value selected is checked.unwrap with nothing
+    variable chosen as array of text is []
+    variable rendered is ""
+    repeat for offset from 0 to (selected.length with nothing)
+        value candidate is (selected.get with offset).unwrap with nothing
+        value supplied is nil.std.text::lowercase_unicode with (question-text with candidate, 60, no)
+        repeat for each option in item.options
+            when supplied does not equal (nil.std.text::lowercase_unicode with option.label) then continue repeating end when
+            when not item.multiple then give option.label end when
+            when not (array-contains with chosen, option.label) then
+                append option.label to chosen
+                when rendered does not equal "" then set rendered to rendered plus ", " end when
+                set rendered to rendered plus option.label
+            end when
+            stop repeating
+        end repeat
+    end repeat
+    give rendered
+end paragraph
+
+array-contains receives items as array of text, wanted as text returns boolean begin paragraph
+    repeat for each item in items
+        when item equals wanted then give yes end when
+    end repeat
+    give no
+end paragraph
+
+public read-question-answer receives question as Chat-question, submission as `Value` returns Result of Question-answer, text begin paragraph
+    value kind is (text-value with (member-of with submission, "kind")).unwrap-or with ""
+    when kind equals "dismissed" then
+        give Result.Ok holding (build Question-answer with kind being kind, result being
+            "The user closed the question without answering. Do not ask it again. Carry on with independent work and say what you assumed, or stop and say what you need.")
+    end when
+    when kind equals "discuss" then
+        value note-text is question-text with (member-of with submission, "note"), 2000, yes
+        value added is when note-text equals "" give "" otherwise give (" They said: " plus note-text) end when
+        give Result.Ok holding (build Question-answer with kind being kind, result being
+            ("The user would rather talk this through than pick an option." plus added
+                plus " Do not ask it again. End this turn with a short reply about the decision and let the user answer in conversation."))
+    end when
+    when kind does not equal "answered" then give Result.Error holding "Choose Answer, Discuss instead, or Dismiss." end when
+    value raw is member-of with submission, "answers"
+    value count is ((size with raw).unwrap-or with minus 1)
+    when (shape-of with raw) does not equal "array" or count does not equal (the length of question.items) then
+        give Result.Error holding "Each question needs one answer."
+    end when
+    value answers is (array-items with raw, 4).unwrap with nothing
+    variable result is "The user answered:"
+    repeat for index from 0 to count
+        value answer is (answers.get with index).unwrap with nothing
+        value item is question.items at index
+        value chosen is answer-selection with item, (member-of with answer, "chosen")
+        value typed is question-text with (member-of with answer, "text"), 2000, yes
+        when typed equals "" and chosen equals "" then give Result.Error holding "Choose an offered option or type an answer for every question." end when
+        value rendered is when typed equals "" give chosen otherwise when chosen equals "" give typed otherwise give (chosen plus " — they also said: " plus typed) end when
+        set result to result plus newline plus item.header plus ": " plus item.prompt plus newline plus "  → " plus rendered
+    end repeat
+    give Result.Ok holding (build Question-answer with kind being kind,
+        result being (result plus newline plus "Take this as decided and carry on in this turn. Do not ask or confirm it again."))
+end paragraph

@@ -1,0 +1,459 @@
+book antimatter.remote_host
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.text
+read nil.std.system.power
+read everything from nilweb.server.engine
+read everything from antimatter.remote_devices
+read everything from antimatter.remote_http
+read local-remote-event-changes from antimatter.remote_event_journal
+read everything from antimatter.remote_identity
+read everything from antimatter.remote_pairing_offers
+read Remote-host-preferences, configure-remote-host-settings, read-remote-host-settings, remote-bind-address-available,
+    remote-offline-state, remote-host-unavailable from antimatter.remote_settings
+read member-of from antimatter.preferences
+read Local-chat, set-desktop-text-publication from antimatter.local_chat
+read Provider-session from antimatter.local_provider
+read stop-remote-inference, advance-remote-inference, desktop-remote-turns-json, stop-desktop-remote-turn, steer-desktop-remote-turn from antimatter.remote_inference
+read publish-remote-desktop-text, publish-remote-desktop-approvals from antimatter.remote_desktop_text
+read json-field, json-text from antimatter.projects
+read remote-pairing-qr-supported from antimatter.remote_pairing_qr
+read pairing-window-owner from antimatter.remote_clipboard_exchange
+read enroll-remote-listener-projects from antimatter.remote_readonly
+
+constant keep-awake-retry-ms as number is 15000
+constant transport-error as text is "Remote could not bind to the selected network address and port."
+constant keyring-error as text is "Remote could not verify the protected host identity and device store."
+
+Remote-rebind-authority begin record
+    field identity as Verified-remote-identity
+    field device-checksum as text
+    field device-key as text
+end record
+
+public Remote-host begin record
+    field available as boolean
+    field enabled as boolean
+    field phase as text
+    field address as text
+    field port as number
+    field endpoint as text
+    field certificate-pin as text
+    field complaint as text
+    field identity-service as Remote-identity-service
+    field identity-receipt as text
+    field listener-identity as Option of Remote-listener-identity
+    field devices as Option of Remote-device-store
+    field wire as Option of engine
+    field rebind-authority as Option of Remote-rebind-authority
+    field http as Remote-http-session
+    field keep-awake as boolean
+    field awake-ticket as number
+    field awake-status as text
+    field awake-retry-after as number
+    field verify-after as number
+    field pairing-owner as text
+    field state-root as text
+    field host-version as text
+    field desktop-chat as Option of Local-chat
+    field providers as Option of Provider-session
+    field trust-file as text
+    field verify-pairing-after as number
+end record
+
+public make-remote-host receives keyring-enabled as boolean returns Remote-host begin paragraph
+    give build Remote-host with available being keyring-enabled, enabled being no, phase being "off", address being "", port being 43128,
+        endpoint being "", certificate-pin being "", complaint being "", identity-service being (make-remote-identity-service with keyring-enabled),
+        identity-receipt being "", listener-identity being Option.None, devices being Option.None, wire being Option.None,
+        rebind-authority being Option.None,
+        http being (make-remote-http-session with nothing), keep-awake being no, awake-ticket being 0,
+        awake-status being "idle", awake-retry-after being 0, verify-after being 0, pairing-owner being "", verify-pairing-after being 0,
+        state-root being "", host-version being "", desktop-chat being Option.None, providers being Option.None, trust-file being ""
+end paragraph
+
+public remote-host-active receives host as Remote-host returns boolean begin paragraph
+    give host.phase does not equal "off"
+end paragraph
+
+public remote-host-thread-changes receives host as Remote-host, epoch as text, after as number returns text begin paragraph
+    when host.phase does not equal "running" then
+        give begin text
+            {"cursor":{"epoch":"","sequence":0},"reset":true,"changes":[]}
+        end text
+    end when
+    give local-remote-event-changes with host.http.journal, epoch, after
+end paragraph
+
+public remote-host-desktop-turns receives host as Remote-host returns text begin paragraph
+    give desktop-remote-turns-json with host.http.inference
+end paragraph
+
+public stop-remote-host-desktop-turn receives host as Remote-host, thread-id as text, request-id as text, response-id as text returns boolean begin paragraph
+    when host.phase does not equal "running" or host.desktop-chat.is-none with nothing or host.devices.is-none with nothing then give no end when
+    give stop-desktop-remote-turn with host.http.inference, (host.desktop-chat.unwrap with nothing),
+        host.state-root, (host.devices.unwrap with nothing).key, thread-id, request-id, response-id
+end paragraph
+
+public steer-remote-host-desktop-turn receives host as Remote-host, thread-id as text, request-id as text, response-id as text,
+    note-id as text, action as text, instruction as text returns boolean begin paragraph
+    when host.phase does not equal "running" or host.desktop-chat.is-none with nothing or host.devices.is-none with nothing then give no end when
+    give steer-desktop-remote-turn with host.http.inference, (host.desktop-chat.unwrap with nothing),
+        host.state-root, (host.devices.unwrap with nothing).key, thread-id, request-id, response-id, note-id, action, instruction
+end paragraph
+
+release-keep-awake receives host as Remote-host returns nothing begin paragraph
+    when host.awake-ticket does not equal 0 then
+        evaluate nil.std.system.power::sleep_inhibit_release with host.awake-ticket
+        set host.awake-ticket to 0
+    end when
+    set host.awake-status to "idle"
+    set host.awake-retry-after to 0
+end paragraph
+
+update-keep-awake receives host as Remote-host, present as number returns nothing begin paragraph
+    when not host.keep-awake or host.phase does not equal "running" or host.wire.is-none with nothing
+        or not (host.wire.unwrap with nothing).live then
+        evaluate release-keep-awake with host
+        give nothing
+    end when
+    when host.awake-ticket does not equal 0 then
+        value status is nil.std.system.power::sleep_inhibit_status with host.awake-ticket
+        value next is status.unwrap-or with "unavailable"
+        when next equals "active" or next equals "pending" then
+            set host.awake-status to next
+            give nothing
+        end when
+        evaluate release-keep-awake with host
+        set host.awake-status to "unavailable"
+        set host.awake-retry-after to present plus keep-awake-retry-ms
+    end when
+    when present is less than host.awake-retry-after then give nothing end when
+    value started is nil.std.system.power::sleep_inhibit_begin with "Antimatter", "Keep this computer awake while Remote is available"
+    when started.is-error with nothing then
+        set host.awake-status to "unavailable"
+        set host.awake-retry-after to present plus keep-awake-retry-ms
+        give nothing
+    end when
+    set host.awake-ticket to started.unwrap with nothing
+    set host.awake-status to "pending"
+end paragraph
+
+close-remote-listener receives host as Remote-host returns nothing begin paragraph
+    when host.wire.is-some with nothing then evaluate stop-engine with (host.wire.unwrap with nothing) end when
+    set host.wire to Option.None
+    set host.http.waits to []
+    when host.devices.is-some with nothing then evaluate close-remote-device-store with (host.devices.unwrap with nothing) end when
+    set host.devices to Option.None
+    evaluate close-remote-identity with host.identity-service
+    set host.listener-identity to Option.None
+    set host.identity-receipt to ""
+    set host.certificate-pin to ""
+    set host.pairing-owner to ""
+end paragraph
+
+clear-remote-host receives host as Remote-host returns nothing begin paragraph
+    !!! The desktop's lifecycle revision belongs to this process, even when
+    !!! the network session and its device event epochs are replaced.
+    value inference is host.http.inference
+    evaluate stop-remote-inference with inference, host.http.desktop-chat, "", host.http.journal
+    when host.desktop-chat.is-some with nothing then
+        evaluate set-desktop-text-publication with (host.desktop-chat.unwrap with nothing), no
+    end when
+    evaluate close-remote-listener with host
+    evaluate release-keep-awake with host
+    set host.keep-awake to no
+    set host.rebind-authority to Option.None
+    set host.phase to "off"
+    set host.http to make-remote-http-session with nothing
+    set host.http.inference to inference
+    set host.http.state-root to host.state-root
+    set host.http.host-version to host.host-version
+    set host.http.desktop-chat to host.desktop-chat
+    set host.http.providers to host.providers
+    set host.http.trust-file to host.trust-file
+end paragraph
+
+public stop-remote-host receives host as Remote-host returns nothing begin paragraph
+    evaluate clear-remote-host with host
+    set host.enabled to no
+    set host.complaint to ""
+end paragraph
+
+fail-host receives host as Remote-host, complaint as text returns nothing begin paragraph
+    evaluate clear-remote-host with host
+    set host.complaint to complaint
+end paragraph
+
+https-origin receives address as text, port as number returns text begin paragraph
+    value host is when nil.std.text::contains with address, ":" give ("[" plus address plus "]") otherwise give address end when
+    give "https://" plus host plus ":" plus (port becomes text)
+end paragraph
+
+start-remote-host receives host as Remote-host, state-root as text, settings as Remote-host-preferences, present as number returns nothing begin paragraph
+    when host.phase equals "running" then
+        value previous is host.devices.unwrap with nothing
+        when not (remote-device-store-current with previous) then
+            evaluate fail-host with host, keyring-error
+            give nothing
+        end when
+        !!! Keep the scoped conversation/event session while the new listener is checked.
+        set host.rebind-authority to Option.Some holding (build Remote-rebind-authority with identity being previous.offers.identity,
+            device-checksum being previous.checksum, device-key being previous.key)
+    end when
+    when host.rebind-authority.is-some with nothing then
+        evaluate close-remote-listener with host
+        set host.verify-after to present
+    otherwise
+        evaluate stop-remote-host with host
+    end when
+    set host.complaint to ""
+    set host.enabled to yes
+    set host.address to settings.address
+    set host.port to settings.port
+    set host.keep-awake to settings.keep-awake
+    set host.endpoint to https-origin with host.address, host.port
+    value begun is prepare-remote-listener-identity with host.identity-service, state-root, present
+    when begun.is-error with nothing then
+        evaluate fail-host with host, keyring-error
+        give nothing
+    end when
+    set host.phase to "identity"
+    set host.identity-receipt to begun.unwrap with nothing
+end paragraph
+
+public restore-remote-host receives host as Remote-host, state-root as text, present as number returns nothing begin paragraph
+    when not host.available or host.enabled then give nothing end when
+    value loaded is read-remote-host-settings with state-root
+    when loaded.is-error with nothing then give nothing end when
+    value saved is loaded.unwrap with nothing
+    when not saved.enabled then give nothing end when
+    when not (remote-bind-address-available with saved.address) then
+        set host.complaint to "The saved Remote network address is no longer available. Choose an address to allow connections."
+        give nothing
+    end when
+    evaluate start-remote-host with host, state-root, saved, present
+end paragraph
+
+public configure-remote-host receives host as Remote-host, state-root as text, patch as `Value`, present as number returns Result of text, text begin paragraph
+    when not host.available then give Result.Error holding remote-host-unavailable end when
+    value configured is configure-remote-host-settings with state-root, patch, host.enabled
+    when configured.is-error with nothing then give Result.Error holding (configured.unwrap-error with nothing) end when
+    value settings is configured.unwrap with nothing
+    value desired is settings.enabled
+    when desired and (not (remote-host-active with host) or host.address does not equal settings.address or host.port does not equal settings.port) then
+        evaluate start-remote-host with host, state-root, settings, present
+    otherwise when not desired then
+        evaluate stop-remote-host with host
+    otherwise
+        set host.keep-awake to settings.keep-awake
+        evaluate update-keep-awake with host, present
+    end when
+    give remote-host-state with host, state-root
+end paragraph
+
+public remote-host-state receives host as Remote-host, state-root as text returns Result of text, text begin paragraph
+    value base-state is remote-offline-state with state-root
+    when base-state.is-error with nothing or not host.available then give base-state end when
+    value preferences is read-remote-host-settings with state-root
+    when preferences.is-error with nothing then give Result.Error holding (preferences.unwrap-error with nothing) end when
+    value saved is preferences.unwrap with nothing
+    value running is host.phase equals "running"
+    value address is when saved.address equals "" give "null" otherwise give (json-text with saved.address) end when
+    value endpoint is when running give (json-text with host.endpoint) otherwise give "null" end when
+    value pin is when running give (json-text with host.certificate-pin) otherwise give "null" end when
+    value base is (from-json with (base-state.unwrap with nothing)).unwrap with nothing
+    value pairing is running and (remote-pairing-qr-supported with nothing)
+    value complaint is when host.complaint equals "" give (member-of with base, "error").encoded otherwise give (json-text with host.complaint) end when
+    give Result.Ok holding ("{" plus (json-field with "hostAvailable", "true") plus ","
+        plus (json-field with "enabled", (when host.enabled give "true" otherwise give "false" end when)) plus ","
+        plus (json-field with "running", (when running give "true" otherwise give "false" end when)) plus ","
+        plus (json-field with "starting", (when (remote-host-active with host) and not running give "true" otherwise give "false" end when)) plus ","
+        plus (json-field with "pairingAvailable", (when pairing give "true" otherwise give "false" end when)) plus ","
+        plus (json-field with "address", address) plus ","
+        plus (json-field with "endpoint", endpoint) plus "," plus (json-field with "certificatePin", pin) plus ","
+        plus (json-field with "interfaces", (member-of with base, "interfaces").encoded) plus ","
+        plus (json-field with "interfacesAvailable", (member-of with base, "interfacesAvailable").encoded) plus ","
+        plus (json-field with "savedAddress", (member-of with base, "savedAddress").encoded) plus ","
+        plus (json-field with "port", (member-of with base, "port").encoded) plus ","
+        plus (json-field with "keepAwake", (member-of with base, "keepAwake").encoded) plus ","
+        plus (json-field with "keepAwakeStatus", (json-text with host.awake-status)) plus ","
+        plus (json-field with "devices", (member-of with base, "devices").encoded) plus "," plus (json-field with "error", complaint) plus "}")
+end paragraph
+
+prepare-devices receives host as Remote-host, present as number returns nothing begin paragraph
+    evaluate advance-remote-identity with host.identity-service, present
+    when remote-identity-active with host.identity-service then give nothing end when
+    value taken is take-remote-listener-identity with host.identity-service, host.identity-receipt, present
+    when taken.is-error with nothing then
+        evaluate fail-host with host, keyring-error
+        give nothing
+    end when
+    value material is taken.unwrap with nothing
+    when host.rebind-authority.is-some with nothing then
+        value expected is (host.rebind-authority.unwrap with nothing).identity
+        value current is material.verified
+        when current.root.path does not equal expected.root.path or current.root.identity does not equal expected.root.identity
+            or current.host-id does not equal expected.host-id or current.certificate-pin does not equal expected.certificate-pin
+            or current.checksum does not equal expected.checksum then
+            evaluate fail-host with host, keyring-error
+            give nothing
+        end when
+    end when
+    value session is make-remote-pairing-offers with material.verified, host.endpoint
+    when session.is-error with nothing then
+        evaluate fail-host with host, keyring-error
+        give nothing
+    end when
+    value prepared is prepare-remote-device-store with (session.unwrap with nothing), host.available, present
+    when prepared.is-error with nothing then
+        evaluate fail-host with host, keyring-error
+        give nothing
+    end when
+    set host.listener-identity to Option.Some holding material
+    set host.devices to Option.Some holding (prepared.unwrap with nothing)
+    set host.phase to "devices"
+end paragraph
+
+bind-remote-listener receives host as Remote-host, present as number returns nothing begin paragraph
+    value devices is host.devices.unwrap with nothing
+    evaluate advance-remote-device-store with devices, present
+    when devices.phase equals "closed" then
+        evaluate fail-host with host, devices.problem
+        give nothing
+    end when
+    when devices.phase does not equal "ready" then give nothing end when
+    when host.rebind-authority.is-some with nothing then
+        value expected is host.rebind-authority.unwrap with nothing
+        when devices.key does not equal expected.device-key or devices.checksum does not equal expected.device-checksum
+            or not (remote-device-store-current with devices) then
+            evaluate fail-host with host, keyring-error
+            give nothing
+        end when
+    end when
+    value material is host.listener-identity.unwrap with nothing
+    set host.listener-identity to Option.None
+    when not (remote-bind-address-available with host.address) or not (remote-identity-current with material.verified) then
+        evaluate fail-host with host, transport-error
+        give nothing
+    end when
+    value wire is start-tls-engine with host.address, host.port, 32, material.certificate-pem, material.private-key-pem
+    when not wire.live then
+        evaluate fail-host with host, transport-error
+        give nothing
+    end when
+    evaluate enroll-remote-listener-projects with host.state-root, devices.key
+    set host.wire to Option.Some holding wire
+    set host.certificate-pin to material.verified.certificate-pin
+    set host.phase to "running"
+    set host.rebind-authority to Option.None
+    set host.verify-after to present plus 250
+    when host.desktop-chat.is-some with nothing then
+        evaluate set-desktop-text-publication with (host.desktop-chat.unwrap with nothing), yes
+    end when
+    evaluate update-keep-awake with host, present
+end paragraph
+
+public advance-remote-host receives host as Remote-host, wall as number, present as number returns nothing begin paragraph
+    when host.rebind-authority.is-some with nothing then
+        value expected is host.rebind-authority.unwrap with nothing
+        when present is at least host.verify-after then
+            when not (remote-identity-current with expected.identity) then
+                evaluate fail-host with host, keyring-error
+                give nothing
+            end when
+            set host.verify-after to present plus 250
+        end when
+        evaluate advance-remote-inference with host.http.inference, host.desktop-chat, host.state-root, expected.device-key, host.http.journal, wall
+    end when
+    consider host.phase
+        when "identity" then evaluate prepare-devices with host, present
+        when "devices" then evaluate bind-remote-listener with host, present
+        when "running" then begin block
+            value devices is host.devices.unwrap with nothing
+            when devices.phase does not equal "ready" then
+                evaluate fail-host with host, devices.problem
+                give nothing
+            end when
+            when present is at least host.verify-after then
+                when not (remote-pairing-session-current with devices.offers) then
+                    evaluate fail-host with host, keyring-error
+                    give nothing
+                end when
+                set host.verify-after to present plus 250
+            end when
+            evaluate expire-remote-pairing-offer with devices.offers, present
+            when host.desktop-chat.is-some with nothing then
+                evaluate publish-remote-desktop-text with (host.desktop-chat.unwrap with nothing), host.http.journal,
+                    host.state-root, devices.offers.identity.host-id, devices.key, wall
+                set host.http.published-approvals to publish-remote-desktop-approvals with (host.desktop-chat.unwrap with nothing),
+                    host.http.journal, host.state-root, devices.offers.identity.host-id, devices.key, wall, host.http.published-approvals
+            end when
+            value wire is host.wire.unwrap with nothing
+            evaluate route-remote-http with host.http, wire, (pump with wire, 0), devices, wall, present
+            evaluate advance-remote-http with host.http, wire, devices, wall, present
+            when not wire.live then
+                evaluate fail-host with host, transport-error
+                give nothing
+            end when
+            evaluate update-keep-awake with host, present
+        end block
+        otherwise begin block end block
+    end consider
+end paragraph
+
+public begin-remote-host-pairing receives host as Remote-host, owner as text, wall as number, present as number
+    returns Result of Remote-pairing-offer-view, text begin paragraph
+    when host.phase does not equal "running" then give Result.Error holding "Turn on Remote connections before pairing a device." end when
+    value devices is host.devices.unwrap with nothing
+    value offer is begin-remote-pairing-offer with devices.offers, owner, wall, present
+    when offer.is-ok with nothing then
+        set host.pairing-owner to owner
+        set host.verify-pairing-after to present
+    end when
+    give offer
+end paragraph
+
+public remote-host-pairing-code receives host as Remote-host, owner as text, id as text, present as number returns Result of text, text begin paragraph
+    when host.phase does not equal "running" then give Result.Error holding "The Remote pairing offer is unavailable." end when
+    value devices is host.devices.unwrap with nothing
+    give owned-pairing-code with devices.offers, owner, id, present
+end paragraph
+
+public cancel-remote-host-pairing receives host as Remote-host, owner as text, id as text, present as number returns boolean begin paragraph
+    when host.phase does not equal "running" then give no end when
+    value devices is host.devices.unwrap with nothing
+    give cancel-remote-pairing-offer with devices.offers, owner, id, present
+end paragraph
+
+public invalidate-remote-host-owner receives host as Remote-host, owner as text returns nothing begin paragraph
+    when host.phase does not equal "running" then give nothing end when
+    value devices is host.devices.unwrap with nothing
+    evaluate revoke-pairing-owner with devices.offers, owner
+end paragraph
+
+public remote-host-pairing-id receives host as Remote-host returns text begin paragraph
+    when host.phase does not equal "running" or host.pairing-owner equals "" then give "" end when
+    give active-pairing-id with (host.devices.unwrap with nothing).offers, host.pairing-owner
+end paragraph
+
+public check-remote-pairing-window receives host as Remote-host, exchange as text, present as number returns nothing begin paragraph
+    when host.pairing-owner equals "" or present is less than host.verify-pairing-after then give nothing end when
+    set host.verify-pairing-after to present plus 125
+    when (active-pairing-id with (host.devices.unwrap with nothing).offers, host.pairing-owner) equals "" then
+        set host.pairing-owner to ""
+        give nothing
+    end when
+    when (pairing-window-owner with exchange) does not equal host.pairing-owner then
+        evaluate invalidate-remote-host-owner with host, host.pairing-owner
+        set host.pairing-owner to ""
+    end when
+end paragraph
+
+public revoke-remote-host-device receives host as Remote-host, id as text, wall as number returns Result of boolean, text begin paragraph
+    when host.phase does not equal "running" then give Result.Error holding "Turn on Remote connections before revoking a device." end when
+    value devices is host.devices.unwrap with nothing
+    value revoked is revoke-remote-device with devices, id, wall
+    when revoked.unwrap-or with no then evaluate cancel-remote-http-device with host.http, (host.wire.unwrap with nothing), id end when
+    give revoked
+end paragraph

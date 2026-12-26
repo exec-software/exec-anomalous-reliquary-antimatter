@@ -1,0 +1,439 @@
+book antimatter.updates
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read nil.std.io
+read nil.std.process.process
+read nil.std.text
+read new-uuid from antimatter.identifiers
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read read-bounded-state, store-state from antimatter.state
+read valid-id from antimatter.recovery_exchange
+read recovery-restart-lifetime, unmounted-restart-lifetime, recovery-restart-marker,
+    read-recovery-restart, reply-recovery-restart from antimatter.recovery_restart
+read Update-feed-root, Update-feed-build, check-update-feed from antimatter.update_feed
+
+constant settings-file as text is "update-settings.json"
+constant default-feed as text is "/mnt/releases/antimatter-next"
+constant worker-limit as number is 2097152
+constant check-interval as number is 14400000
+constant empty-settings as text is begin text
+    {"version":1,"feedPath":null,"feedIdentity":null,"automatic":true}
+end text
+constant unanswered-restart as text is begin text
+    ["The Antimatter window did not finish saving before restart."]
+end text
+
+public Update-service begin record
+    field status as text
+    field version as text
+    field install-kind as text
+    field interpreter as text
+    field program as text
+    field session as text
+    field installer as text
+    field feed-path as text
+    field feed-identity as text
+    field automatic as boolean
+    field checked-at as number
+    field next-check as number
+    field handle as number
+    field available as `Value`
+    field artifact as `Value`
+    field ready-version as text
+    field restart-receipt as text
+    field restart-until as number
+    field restart-at as number
+    field restart-automatic as boolean
+    field restart-recovery as boolean
+    field next-recovery-check as number
+    field restart-committed as boolean
+    field restart-blockers as `Value`
+    field problem as text
+end record
+
+update-text receives document as `Value`, key as text returns text begin paragraph
+    give (text-value with (member-of with document, key)).unwrap-or with ""
+end paragraph
+
+worker-field receives document as `Value`, key as text returns `Value` begin paragraph
+    value missing is (null-value with nothing).unwrap with nothing
+    give ((object-get-bounded with document, key, worker-limit).unwrap-or with Option.None).unwrap-or with missing
+end paragraph
+
+json-nullable-text receives supplied as text returns text begin paragraph
+    give when supplied equals "" give "null" otherwise give (json-text with supplied) end when
+end paragraph
+
+json-option-text receives supplied as Option of text returns text begin paragraph
+    give when supplied.is-some with nothing give (json-text with (supplied.unwrap with nothing)) otherwise give "null" end when
+end paragraph
+
+public make-update-service receives state-root as text, version as text, bundle as text, data-home as text,
+    interpreter as text, program as text, session as text, native as boolean returns Update-service begin paragraph
+    value installed-prefix is data-home plus "/antimatter-next-install/releases/"
+    value installed is data-home does not equal "" and (nil.std.text::starts-with with bundle, installed-prefix)
+    value install-kind is when installed give "installer" otherwise when bundle equals "" give "development" otherwise give "unmanaged" end when
+    value update-worker is bundle plus "/bin/antimatter-apply-update"
+    value installer is when installed and native and session does not equal "" and (nil.std.io::is_executable with update-worker)
+        give update-worker otherwise give "" end when
+    value blank is (null-value with nothing).unwrap with nothing
+    value service is build Update-service with status being "idle", version being version, install-kind being install-kind,
+        interpreter being interpreter, program being program, session being session, installer being installer,
+        feed-path being "", feed-identity being "", automatic being yes,
+        checked-at being 0, next-check being ((nil.std.datetime::monotonic-milliseconds with nothing) plus 2000),
+        handle being 0, available being blank, artifact being blank, ready-version being "",
+        restart-receipt being "", restart-until being 0, restart-at being 0, restart-automatic being no,
+        restart-recovery being no, next-recovery-check being 0,
+        restart-committed being no, restart-blockers being ((new-array with nothing).unwrap with nothing), problem being ""
+    value saved is read-bounded-state with state-root, settings-file, empty-settings, 32768
+    when saved.is-error with nothing then
+        set service.status to "failed"
+        set service.problem to (saved.unwrap-error with nothing)
+        give service
+    end when
+    value loaded is from-json with (saved.unwrap with nothing)
+    when loaded.is-error with nothing or ((as-i64 with (member-of with (loaded.unwrap with nothing), "version")).unwrap-or with 0) does not equal 1 then
+        set service.status to "failed"
+        set service.problem to "The saved update settings are unreadable."
+        give service
+    end when
+    value settings is loaded.unwrap with nothing
+    value path is update-text with settings, "feedPath"
+    value identity is update-text with settings, "feedIdentity"
+    when (nil.std.io::is_absolute with path) and identity does not equal "" then
+        set service.feed-path to path
+        set service.feed-identity to identity
+    end when
+    set service.automatic to ((bool-value with (member-of with settings, "automatic")).unwrap-or with yes)
+    give service
+end paragraph
+
+public update-service-state receives manager as Update-service, authorized as boolean returns text begin paragraph
+    value path is when authorized give manager.feed-path otherwise give "" end when
+    value can-apply is when authorized and manager.installer does not equal "" give "true" otherwise give "false" end when
+    value installation is "{" plus (json-field with "kind", (json-text with manager.install-kind))
+        plus "," plus (json-field with "canApply", can-apply) plus "," plus (json-field with "reason", "null") plus "}"
+    value feed is "{" plus (json-field with "path", (json-nullable-text with path)) plus ","
+        plus (json-field with "configured", (when path equals "" give "false" otherwise give "true" end when))
+        plus "," plus (json-field with "defaultPath", (json-text with default-feed)) plus "}"
+    value restart is "{" plus (json-field with "pending", (when authorized and manager.restart-receipt does not equal "" give "true" otherwise give "false" end when))
+        plus "," plus (json-field with "blockers", (when authorized give manager.restart-blockers.encoded otherwise give "[]" end when))
+        plus "," plus (json-field with "error", "null") plus "}"
+    value preparation is when authorized and manager.restart-receipt does not equal "" give (restart-request with manager) otherwise give "null" end when
+    give "{" plus (json-field with "status", (json-text with (when authorized give manager.status otherwise give "offline" end when)))
+        plus "," plus (json-field with "version", (json-text with manager.version))
+        plus "," plus (json-field with "install", installation)
+        plus "," plus (json-field with "feed", feed)
+        plus "," plus (json-field with "automatic", (when authorized and manager.automatic give "true" otherwise give "false" end when))
+        plus "," plus (json-field with "lastCheckedAt", (when authorized and manager.checked-at is greater than 0 give (manager.checked-at becomes text) otherwise give "null" end when))
+        plus "," plus (json-field with "available", (when authorized give manager.available.encoded otherwise give "null" end when))
+        plus "," plus (json-field with "readyVersion", (when authorized give (json-nullable-text with manager.ready-version) otherwise give "null" end when))
+        plus "," plus (json-field with "restart", restart)
+        plus "," plus (json-field with "restartRequest", preparation)
+        plus "," plus (json-field with "error", (when authorized give (json-nullable-text with manager.problem) otherwise give "null" end when))
+        plus "," plus (json-field with "progress", "null") plus "," plus (json-field with "logPath", "null") plus "}"
+end paragraph
+
+save-update-settings receives state-root as text, path as text, identity as text, automatic as boolean returns Result of boolean, text begin paragraph
+    value settings is "{" plus (json-field with "version", "1") plus ","
+        plus (json-field with "feedPath", (json-nullable-text with path)) plus ","
+        plus (json-field with "feedIdentity", (json-nullable-text with identity)) plus ","
+        plus (json-field with "automatic", (when automatic give "true" otherwise give "false" end when)) plus "}"
+    give store-state with state-root, settings-file, settings
+end paragraph
+
+clear-update-result receives manager as Update-service returns nothing begin paragraph
+    value blank is (null-value with nothing).unwrap with nothing
+    set manager.available to blank
+    set manager.artifact to blank
+    set manager.problem to ""
+end paragraph
+
+public stop-update-check receives manager as Update-service returns nothing begin paragraph
+    when manager.handle is greater than 0 then
+        evaluate nil.std.process::cancel with manager.handle
+        set manager.handle to 0
+    end when
+end paragraph
+
+public begin-update-check receives manager as Update-service, state-root as text returns Result of text, text begin paragraph
+    when manager.handle is greater than 0 or manager.ready-version does not equal "" then give Result.Ok holding (update-service-state with manager, yes) end when
+    set manager.next-check to ((nil.std.datetime::monotonic-milliseconds with nothing) plus check-interval)
+    evaluate clear-update-result with manager
+    when manager.feed-path equals "" then
+        set manager.status to "offline"
+        set manager.checked-at to (now in milliseconds)
+        give Result.Ok holding (update-service-state with manager, yes)
+    end when
+    value working is nil.std.io::inspect_rooted_directory with state-root
+    when working.is-error with nothing then give Result.Error holding "Could not access the Antimatter profile for an update check." end when
+    when not (nil.std.io::is_absolute with manager.interpreter) or not (nil.std.io::is_absolute with manager.program) then
+        give Result.Error holding "Open Antimatter through its launcher to check for updates."
+    end when
+    value directory is working.unwrap with nothing
+    value arguments as array of text is ["--no-ai", manager.program, "--", "--read-update-feed", manager.version, manager.feed-path, manager.feed-identity]
+    value started is nil.std.process::start_verified with directory.path, directory.identity, manager.interpreter, arguments, "", 30000, worker-limit
+    when started.is-error with nothing then give Result.Error holding "Could not start the local release check." end when
+    set manager.handle to started.unwrap with nothing
+    set manager.status to "checking"
+    give Result.Ok holding (update-service-state with manager, yes)
+end paragraph
+
+public configure-update-feed receives manager as Update-service, state-root as text, path as text, identity as text returns Result of text, text begin paragraph
+    when manager.status equals "installing" then give Result.Error holding "Wait for the current update to finish installing." end when
+    value saved is save-update-settings with state-root, path, identity, manager.automatic
+    when saved.is-error with nothing then give Result.Error holding (saved.unwrap-error with nothing) end when
+    evaluate stop-update-check with manager
+    set manager.feed-path to path
+    set manager.feed-identity to identity
+    give begin-update-check with manager, state-root
+end paragraph
+
+public configure-update-automatic receives manager as Update-service, state-root as text, automatic as boolean returns Result of text, text begin paragraph
+    value saved is save-update-settings with state-root, manager.feed-path, manager.feed-identity, automatic
+    when saved.is-error with nothing then give Result.Error holding (saved.unwrap-error with nothing) end when
+    set manager.automatic to automatic
+    give Result.Ok holding (update-service-state with manager, yes)
+end paragraph
+
+public begin-update-install receives manager as Update-service, state-root as text returns Result of text, text begin paragraph
+    when manager.handle is greater than 0 or manager.ready-version does not equal "" then
+        give Result.Error holding "An update operation is already in progress."
+    end when
+    when manager.installer equals "" then give Result.Error holding "Apply updates from an installed Antimatter Next desktop." end when
+    when manager.feed-identity equals "" then give Result.Error holding "Choose a trusted release folder before installing." end when
+    value version is (text-value with (worker-field with manager.available, "version")).unwrap-or with ""
+    value build-id is (text-value with (worker-field with manager.available, "buildId")).unwrap-or with ""
+    value checksum is update-text with manager.artifact, "sha256"
+    when version equals "" or build-id equals "" or checksum equals "" then
+        give Result.Error holding "Check for a new release before installing."
+    end when
+    value working is nil.std.io::inspect_rooted_directory with state-root
+    when working.is-error with nothing then give Result.Error holding "Could not access the Antimatter profile for an update." end when
+    value directory is working.unwrap with nothing
+    value arguments as array of text is ["--no-ai", manager.program, "--", "--install-update-feed",
+        manager.feed-path, manager.feed-identity, manager.version, version, build-id, checksum, manager.session, manager.installer]
+    value started is nil.std.process::start_verified with directory.path, directory.identity, manager.interpreter, arguments, "", 300000, worker-limit
+    when started.is-error with nothing then give Result.Error holding "Could not start the local update installer." end when
+    set manager.handle to started.unwrap with nothing
+    set manager.status to "installing"
+    set manager.problem to ""
+    give Result.Ok holding (update-service-state with manager, yes)
+end paragraph
+
+restart-request receives manager as Update-service returns text begin paragraph
+    value version is when manager.restart-recovery give manager.version otherwise give manager.ready-version end when
+    give "{" plus (json-field with "requestId", (json-text with manager.restart-receipt)) plus ","
+        plus (json-field with "version", (json-text with version)) plus "}"
+end paragraph
+
+prepare-restart receives manager as Update-service, receipt as text, automatic as boolean, recovery as boolean returns nothing begin paragraph
+    value stamp is nil.std.datetime::monotonic-milliseconds with nothing
+    set manager.restart-receipt to receipt
+    set manager.restart-until to stamp plus 18000
+    set manager.restart-at to stamp plus 30000
+    set manager.restart-automatic to automatic
+    set manager.restart-recovery to recovery
+    set manager.restart-blockers to (new-array with nothing).unwrap with nothing
+end paragraph
+
+public begin-update-restart receives manager as Update-service, automatic as boolean returns Result of text, text begin paragraph
+    when manager.ready-version equals "" or manager.installer equals "" then give Result.Error holding "Install an update before restarting into it." end when
+    when manager.restart-committed or manager.restart-recovery then give Result.Error holding "Antimatter is restarting." end when
+    when manager.restart-receipt does not equal "" then give Result.Ok holding (restart-request with manager) end when
+    value minted is new-uuid with nothing
+    when minted.is-error with nothing then give minted end when
+    evaluate prepare-restart with manager, (minted.unwrap with nothing), automatic, no
+    give Result.Ok holding (restart-request with manager)
+end paragraph
+
+commit-restart receives manager as Update-service, marker as text returns Result of boolean, text begin paragraph
+    value marked is store-state with manager.session, marker, "1"
+    when marked.is-ok with nothing then
+        set manager.restart-committed to yes
+        set manager.restart-until to ((nil.std.datetime::monotonic-milliseconds with nothing) plus 15000)
+    end when
+    give marked
+end paragraph
+
+public advance-recovery-restart receives manager as Update-service, work-active as boolean returns nothing begin paragraph
+    value stamp is nil.std.datetime::monotonic-milliseconds with nothing
+    when stamp is less than manager.next-recovery-check then give nothing end when
+    set manager.next-recovery-check to stamp plus 150
+    value waiting is read-recovery-restart with manager.session
+    when waiting.is-error with nothing then give nothing end when
+    value request is waiting.unwrap with nothing
+    value lifetime is when request.phase equals "mounted" give recovery-restart-lifetime otherwise give unmounted-restart-lifetime end when
+    when (request.phase does not equal "mounted" and request.phase does not equal "unmounted") or not (valid-id with request.id)
+        or request.expires is at most stamp or request.expires is greater than stamp plus lifetime then give nothing end when
+    when work-active or manager.status equals "installing" or manager.restart-committed or manager.restart-receipt does not equal "" then
+        evaluate reply-recovery-restart with manager.session, request.id, "blocked", "Wait for active work to finish and close open terminals before restarting."
+        give nothing
+    end when
+    when request.phase equals "mounted" then
+        value published is reply-recovery-restart with manager.session, request.id, "prepare", ""
+        when published.is-ok with nothing then
+            evaluate prepare-restart with manager, request.id, no, yes
+            when manager.restart-until is greater than request.expires then set manager.restart-until to request.expires end when
+        end when
+        give nothing
+    end when
+    value committed is commit-restart with manager, recovery-restart-marker
+    when committed.is-ok with nothing then
+        evaluate reply-recovery-restart with manager.session, request.id, "restarting", ""
+    otherwise
+        evaluate reply-recovery-restart with manager.session, request.id, "blocked", "Could not restart Antimatter from this session."
+    end when
+end paragraph
+
+public finish-update-restart receives manager as Update-service, receipt as text, details as `Value`, work-active as boolean, audio-active as boolean
+    returns Result of boolean, text begin paragraph
+    when manager.restart-receipt equals "" or manager.restart-receipt does not equal receipt or
+        (nil.std.datetime::monotonic-milliseconds with nothing) is at least manager.restart-until then give Result.Ok holding no end when
+    set manager.restart-receipt to ""
+    value recovery is manager.restart-recovery
+    set manager.restart-recovery to no
+    when manager.restart-automatic and not manager.automatic then give Result.Ok holding no end when
+    value entries is array-items with details, 64
+    when entries.is-error with nothing then
+        when recovery then evaluate reply-recovery-restart with manager.session, receipt, "blocked", "The window returned invalid restart blockers." end when
+        give Result.Error holding "The window returned invalid restart blockers."
+    end when
+    value listed is entries.unwrap with nothing
+    variable blockers is (new-array with nothing).unwrap with nothing
+    repeat for index from 0 to (listed.length with nothing)
+        value node is (listed.get with index).unwrap with nothing
+        value detail is text-value with node
+        when detail.is-ok with nothing then
+            value line is (string-value with (nil.std.text::prefix_utf16 with (detail.unwrap with nothing), 500)).unwrap with nothing
+            set blockers to (array-append with blockers, line).unwrap with nothing
+        end when
+    end repeat
+    when work-active then
+        value line is (string-value with "Wait for active work to finish and close open terminals.").unwrap with nothing
+        set blockers to (array-append with blockers, line).unwrap with nothing
+    end when
+    when audio-active then
+        value line is (string-value with "The Audio workbench is playing or exporting.").unwrap with nothing
+        set blockers to (array-append with blockers, line).unwrap with nothing
+    end when
+    set manager.restart-blockers to blockers
+    when ((nil.std.nildata::size with blockers).unwrap-or with 1) is greater than 0 then
+        when recovery then
+            value reason is when work-active give "Wait for active work to finish and close open terminals before restarting."
+                otherwise when audio-active give "Pause playback or finish the Audio export before restarting."
+                otherwise give "The Antimatter window could not save its changes before restarting." end when
+            evaluate reply-recovery-restart with manager.session, receipt, "blocked", reason
+        end when
+        give Result.Ok holding no
+    end when
+    value marker is when recovery give recovery-restart-marker otherwise give "restart-update" end when
+    value marked is commit-restart with manager, marker
+    when recovery then
+        when marked.is-ok with nothing then
+            evaluate reply-recovery-restart with manager.session, receipt, "restarting", ""
+        otherwise
+            evaluate reply-recovery-restart with manager.session, receipt, "blocked", "Could not restart Antimatter from this session."
+        end when
+    end when
+    give marked
+end paragraph
+
+public schedule-update-restart receives manager as Update-service, work-active as boolean returns nothing begin paragraph
+    when manager.automatic and manager.ready-version does not equal "" and manager.restart-receipt equals ""
+        and not manager.restart-committed and not work-active
+        and (nil.std.datetime::monotonic-milliseconds with nothing) is at least manager.restart-at then
+        evaluate begin-update-restart with manager, yes
+    end when
+end paragraph
+
+available-update receives candidate as Update-feed-build returns text begin paragraph
+    give "{" plus (json-field with "version", (json-text with candidate.version))
+        plus "," plus (json-field with "buildId", (json-text with candidate.build-id))
+        plus "," plus (json-field with "publishedAt", (json-option-text with candidate.published-at))
+        plus "," plus (json-field with "commit", (json-option-text with candidate.commit))
+        plus "," plus (json-field with "bytes", (candidate.artifact.size becomes text))
+        plus "," plus (json-field with "notes", (json-option-text with candidate.notes)) plus "}"
+end paragraph
+
+public read-update-feed-worker receives version as text, path as text, identity as text returns text begin paragraph
+    value root is build Update-feed-root with path being path, identity being identity
+    value checked is check-update-feed with root, version
+    when checked.is-error with nothing then give "{" plus (json-field with "error", (json-text with (checked.unwrap-error with nothing))) plus "}" end when
+    value found is (checked.unwrap with nothing).available
+    value current as text is begin text
+        {"available":null,"artifact":null}
+    end text
+    when found.is-none with nothing then give current end when
+    value candidate is found.unwrap with nothing
+    value artifact is "{" plus (json-field with "path", (json-text with candidate.artifact.relative-path))
+        plus "," plus (json-field with "bytes", (candidate.artifact.size becomes text))
+        plus "," plus (json-field with "sha256", (json-text with candidate.artifact.sha256)) plus "}"
+    give "{" plus (json-field with "available", (available-update with candidate)) plus "," plus (json-field with "artifact", artifact) plus "}"
+end paragraph
+
+public advance-update-service receives manager as Update-service, state-root as text returns nothing begin paragraph
+    when manager.restart-committed and (nil.std.datetime::monotonic-milliseconds with nothing) is at least manager.restart-until then
+        set manager.restart-committed to no
+        set manager.restart-at to ((nil.std.datetime::monotonic-milliseconds with nothing) plus 30000)
+    end when
+    when manager.restart-receipt does not equal "" and (nil.std.datetime::monotonic-milliseconds with nothing) is at least manager.restart-until then
+        when manager.restart-recovery then
+            evaluate reply-recovery-restart with manager.session, manager.restart-receipt, "blocked", "The Antimatter window did not finish saving before restart."
+        end when
+        set manager.restart-receipt to ""
+        set manager.restart-recovery to no
+        set manager.restart-blockers to (from-json with unanswered-restart).unwrap with nothing
+    end when
+    when manager.handle is at most 0 then
+        when manager.installer does not equal "" and manager.feed-path does not equal "" and manager.ready-version equals ""
+            and (nil.std.datetime::monotonic-milliseconds with nothing) is at least manager.next-check then
+            evaluate begin-update-check with manager, state-root
+        end when
+        give nothing
+    end when
+    value pending is nil.std.process::poll with manager.handle
+    when pending.is-ok with nothing and (pending.unwrap with nothing).is-none with nothing then give nothing end when
+    value applying is manager.status equals "installing"
+    set manager.handle to 0
+    set manager.checked-at to (now in milliseconds)
+    set manager.status to "failed"
+    set manager.problem to when applying give "Could not install the selected release." otherwise give "Could not read the selected release feed." end when
+    when pending.is-error with nothing then give nothing end when
+    value outcome is (pending.unwrap with nothing).unwrap with nothing
+    when outcome.timed-out and not applying then
+        set manager.status to "offline"
+        set manager.problem to "The selected release folder did not answer in time."
+        give nothing
+    end when
+    when outcome.exit-code does not equal 0 or outcome.signal does not equal 0 or outcome.cancelled or outcome.output-limited then give nothing end when
+    value decoded is from-json-bounded with outcome.stdout, worker-limit
+    when decoded.is-error with nothing then give nothing end when
+    value reply is decoded.unwrap with nothing
+    value problem is (text-value with (worker-field with reply, "error")).unwrap-or with ""
+    when problem does not equal "" then
+        set manager.problem to problem
+        give nothing
+    end when
+    when applying then
+        value installed is (text-value with (worker-field with reply, "installedVersion")).unwrap-or with ""
+        value requested is (text-value with (worker-field with manager.available, "version")).unwrap-or with ""
+        when installed does not equal "" and installed equals requested then
+            set manager.ready-version to installed
+            set manager.status to "ready"
+            set manager.problem to ""
+            set manager.restart-at to ((nil.std.datetime::monotonic-milliseconds with nothing) plus 2500)
+        end when
+        give nothing
+    end when
+    evaluate clear-update-result with manager
+    set manager.available to worker-field with reply, "available"
+    set manager.artifact to worker-field with reply, "artifact"
+    set manager.status to when ((kind-bounded with manager.available, worker-limit).unwrap-or with "") equals "object" give "available" otherwise give "current" end when
+    when manager.status equals "available" and manager.automatic and manager.installer does not equal "" then
+        evaluate begin-update-install with manager, state-root
+    end when
+end paragraph

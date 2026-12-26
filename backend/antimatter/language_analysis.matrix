@@ -1,0 +1,596 @@
+book antimatter.language_analysis
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read nil.std.io.file
+read nil.std.io.path
+read nil.std.process.process
+read ProcessResult from nil.std.process
+read nil.std.text
+read random-hex from nil.std.security
+read member-of, shape-of from antimatter.preferences
+read Project-tools, project-manifest, project-description, json-text, json-field, bounded-text,
+    diagnostic-json, source-span-json from antimatter.projects
+read Confirmed-root, relative-to-root from antimatter.workspace
+read editor-root from antimatter.editor_bridge
+read language-file-uri from antimatter.language_server
+
+constant maximum-source-bytes as number is 1048576
+constant maximum-document-count as number is 256
+constant maximum-analysis-bytes as number is 1048576
+constant maximum-requests as number is 16
+constant receipt-lifetime-ms as number is 30000
+constant build-deadline-ms as number is 15000
+constant compiler-deadline-ms as number is 10000
+constant pending-json as text is begin text
+    {"done":false}
+end text
+
+Source-buffer begin record
+    field relative as text
+    field contents as text
+end record
+
+Analysis-job begin record
+    field receipt as text
+    field action as text
+    field workspace as Confirmed-root
+    field thread as text
+    field tools as Project-tools
+    field manifest as text
+    field primary as text
+    field cursor as number
+    field inputs as array of Source-buffer
+    field handle as number
+    field stage as text
+    field expires as number
+    field cancelled as boolean
+    field outcome as Result of text, text
+end record
+
+public Language-analysis begin record
+    field jobs as array of Analysis-job
+end record
+
+public make-language-analysis returns Language-analysis begin paragraph
+    give build Language-analysis with jobs being []
+end paragraph
+
+public language-analysis-active receives service as Language-analysis returns boolean begin paragraph
+    repeat for each job in service.jobs
+        when job.stage does not equal "done" then give yes end when
+    end repeat
+    give no
+end paragraph
+
+absolute-source receives workspace as Confirmed-root, relative as text returns text begin paragraph
+    give when workspace.root equals "/" give ("/" plus relative) otherwise give (workspace.root plus "/" plus relative) end when
+end paragraph
+
+source-language receives path as text returns text begin paragraph
+    value lower is nil.std.text::to_lower with path
+    when nil.std.text::ends_with with lower, ".ny" then give "ny" end when
+    when (nil.std.text::ends_with with lower, ".matrix") or (nil.std.text::ends_with with lower, ".mat") then give "matrix" end when
+    give ""
+end paragraph
+
+text-member receives value-node as `Value`, key as text returns text begin paragraph
+    give (text-value with (member-of with value-node, key)).unwrap-or with ""
+end paragraph
+
+number-member receives value-node as `Value`, key as text, fallback as number returns number begin paragraph
+    give (as-i64 with (member-of with value-node, key)).unwrap-or with fallback
+end paragraph
+
+at-index receives list as `Value`, position as number returns `Value` begin paragraph
+    give ((array-get with list, position).unwrap with nothing).unwrap with nothing
+end paragraph
+
+load-source-buffer receives workspace as Confirmed-root, input as `Value` returns Result of Source-buffer, text begin paragraph
+    value candidate is text-member with input, "path"
+    value source-body is text-value with (member-of with input, "text")
+    when candidate equals "" or source-body.is-error with nothing then give Result.Error holding "A source path and UTF-8 text are required." end when
+    value contents is source-body.unwrap with nothing
+    when (the length of contents) is greater than maximum-source-bytes then give Result.Error holding "Live analysis supports source buffers up to 1 MiB." end when
+    value resolved is relative-to-root with workspace.root, candidate, no
+    when resolved.is-error with nothing then give Result.Error holding (resolved.unwrap-error with nothing) end when
+    value relative is resolved.unwrap with nothing
+    when (source-language with relative) equals "" then give Result.Error holding "Live analysis requires a Ny or Matrix source file." end when
+    value checked is nil.std.io::read_verified_rooted_snapshot with workspace.root, workspace.identity, relative, maximum-source-bytes
+    when checked.is-error with nothing then give Result.Error holding "A source file could not be verified inside the Code workspace." end when
+    give Result.Ok holding (build Source-buffer with relative being relative, contents being contents)
+end paragraph
+
+input-buffers receives workspace as Confirmed-root, document as `Value`, primary as Source-buffer returns Result of array of Source-buffer, text begin paragraph
+    variable documents as array of Source-buffer is [primary]
+    value supplied is member-of with document, "documents"
+    value shape is shape-of with supplied
+    when shape equals "null" then give Result.Ok holding documents end when
+    when shape does not equal "array" then give Result.Error holding "Expected an array of open source buffers." end when
+    value count is (size with supplied).unwrap with nothing
+    when count is greater than maximum-document-count then give Result.Error holding "There are too many open source buffers for live analysis." end when
+    repeat for index from 0 to count
+        value item is at-index with supplied, index
+        value spelling is text-member with item, "path"
+        value resolved is relative-to-root with workspace.root, spelling, no
+        when resolved.is-error with nothing then give Result.Error holding (resolved.unwrap-error with nothing) end when
+        value relative is resolved.unwrap with nothing
+        when relative equals primary.relative then continue repeating end when
+        repeat for each known in documents
+            when known.relative equals relative then give Result.Error holding "An open source buffer was supplied more than once." end when
+        end repeat
+        value buffer is load-source-buffer with workspace, item
+        when buffer.is-error with nothing then give Result.Error holding (buffer.unwrap-error with nothing) end when
+        append (buffer.unwrap with nothing) to documents
+    end repeat
+    when (the length of documents) is greater than maximum-document-count then
+        give Result.Error holding "There are too many open source buffers for live analysis."
+    end when
+    give Result.Ok holding documents
+end paragraph
+
+cursor-offset receives contents as text, document as `Value` returns Result of number, text begin paragraph
+    value line is number-member with document, "line", 0
+    value target is number-member with document, "character", 0
+    when line is less than 0 or target is less than 0 then give Result.Error holding "Invalid NIL editor position." end when
+    value line-break is nil.std.text::from_byte with 10
+    when line is greater than (nil.std.text::count with contents, line-break) then give Result.Error holding "Invalid NIL editor line." end when
+    variable beginning as number is 0
+    repeat for index from 0 to line
+        set beginning to (nil.std.text::index_of_from with contents, line-break, beginning) plus 1
+    end repeat
+    value line-end is nil.std.text::index_of_from with contents, line-break, beginning
+    variable limit is when line-end is less than 0 give (the length of contents) otherwise give line-end end when
+    when limit is greater than beginning and (nil.std.text::byte_at with contents, (limit minus 1)) equals 13 then set limit to limit minus 1 end when
+    variable offset is beginning
+    variable units as number is 0
+    repeat while offset is less than limit and units is less than target
+        value octet is nil.std.text::byte_at with contents, offset
+        variable width as number is 1
+        when octet is at least 192 then set width to 2 end when
+        when octet is at least 224 then set width to 3 end when
+        when octet is at least 240 then set width to 4 end when
+        set offset to offset plus width
+        set units to units plus (when width equals 4 give 2 otherwise give 1 end when)
+    end repeat
+    when units does not equal target or offset is greater than limit then give Result.Error holding "Invalid NIL editor character." end when
+    give Result.Ok holding offset
+end paragraph
+
+end-job receives job as Analysis-job, stamp as number, outcome as Result of text, text returns nothing begin paragraph
+    set job.handle to 0
+    set job.stage to "done"
+    set job.expires to stamp plus receipt-lifetime-ms
+    set job.inputs to []
+    set job.outcome to outcome
+end paragraph
+
+cancel-job receives job as Analysis-job, stamp as number returns nothing begin paragraph
+    when job.stage equals "done" or job.cancelled then give nothing end when
+    set job.cancelled to yes
+    when job.handle does not equal 0 then
+        evaluate nil.std.process::cancel with job.handle
+        give nothing
+    end when
+    evaluate end-job with job, stamp, (Result.Error holding "The live analysis request was superseded.")
+end paragraph
+
+public retire-language-analysis receives service as Language-analysis, root as text, identity as text returns nothing begin paragraph
+    value stamp is nil.std.datetime::monotonic_milliseconds with nothing
+    variable retained as array of Analysis-job is []
+    repeat for each job in service.jobs
+        when job.workspace.root equals root and job.workspace.identity equals identity then
+            append job to retained
+        otherwise
+            evaluate cancel-job with job, stamp
+            when job.handle does not equal 0 then append job to retained end when
+        end when
+    end repeat
+    set service.jobs to retained
+end paragraph
+
+public cancel-language-analysis receives service as Language-analysis returns nothing begin paragraph
+    evaluate retire-language-analysis with service, "", ""
+end paragraph
+
+public start-language-analysis receives service as Language-analysis, tools as Project-tools,
+    workspace as Confirmed-root, thread as text, action as text, document as `Value` returns Result of text, text begin paragraph
+    when action does not equal "diagnostics" and action does not equal "completion" and action does not equal "definition" then
+        give Result.Error holding "Choose a supported NIL compiler analysis operation."
+    end when
+    when tools.compiler equals "" or tools.standard-path equals "" then
+        give Result.Error holding "Live analysis needs the configured NIL compiler and standard library."
+    end when
+    value checked is load-source-buffer with workspace, document
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    value primary is checked.unwrap with nothing
+    value selected is project-manifest with workspace, primary.relative
+    when selected.is-error with nothing then give selected end when
+    value manifest is selected.unwrap with nothing
+    when manifest does not equal "" and tools.builder equals "" then give Result.Error holding "Project live analysis needs the configured nilbuild." end when
+    value buffers is input-buffers with workspace, document, primary
+    when buffers.is-error with nothing then give Result.Error holding (buffers.unwrap-error with nothing) end when
+    variable offset as number is 0
+    when action does not equal "diagnostics" then
+        value located is cursor-offset with primary.contents, document
+        when located.is-error with nothing then give Result.Error holding (located.unwrap-error with nothing) end when
+        set offset to located.unwrap with nothing
+    end when
+    value stamp is nil.std.datetime::monotonic_milliseconds with nothing
+    variable retained as array of Analysis-job is []
+    repeat for each previous in service.jobs
+        when previous.workspace.identity equals workspace.identity and previous.thread equals thread and previous.primary equals primary.relative
+            and previous.action equals action then evaluate cancel-job with previous, stamp end when
+        when previous.stage does not equal "done" or previous.expires is greater than stamp then append previous to retained end when
+    end repeat
+    when (the length of retained) is at least maximum-requests then
+        give Result.Error holding "NIL live analysis is busy; retry shortly."
+    end when
+    value generated is random-hex with 24
+    when generated.is-error with nothing then give generated end when
+    value receipt is generated.unwrap with nothing
+    value stage is when manifest equals "" give "analyze" otherwise give "describe" end when
+    append (build Analysis-job with receipt being receipt, action being action, workspace being workspace, thread being thread,
+        tools being tools, manifest being manifest, primary being primary.relative, cursor being offset,
+        inputs being (buffers.unwrap with nothing), handle being 0, stage being stage, expires being (stamp plus receipt-lifetime-ms),
+        cancelled being no, outcome being (Result.Ok holding "null")) to retained
+    set service.jobs to retained
+    give Result.Ok holding (json-text with receipt)
+end paragraph
+
+analysis-input receives job as Analysis-job returns text begin paragraph
+    variable encoded as text is ""
+    repeat for each buffer in job.inputs
+        when encoded does not equal "" then set encoded to encoded plus "," end when
+        set encoded to encoded plus "{" plus (json-field with "path", (json-text with (absolute-source with job.workspace, buffer.relative)))
+            plus "," plus (json-field with "text", (json-text with buffer.contents)) plus "}"
+    end repeat
+    give "{" plus (json-field with "schema", (json-text with "nil.analysis.workspace.v1")) plus ","
+        plus (json-field with "sources", ("[" plus encoded plus "]")) plus "}"
+end paragraph
+
+compiler-arguments receives job as Analysis-job, description as `Value` returns array of text begin paragraph
+    value primary is absolute-source with job.workspace, job.primary
+    variable arguments as array of text is ["--analyze", "--workspace-stdin", primary, "-I", job.tools.standard-path]
+    consider job.action
+        when "definition" then append "--semantic-index" to arguments
+        when "completion" then begin block
+            append "--completion-at" to arguments
+            append (job.cursor becomes text) to arguments
+        end block
+        otherwise begin block end block
+    end consider
+    when job.manifest equals "" then
+        value parent is nil.std.io::dirname with primary
+        append "-I" to arguments
+        append parent to arguments
+        when parent does not equal job.workspace.root then
+            append "-I" to arguments
+            append job.workspace.root to arguments
+        end when
+        give arguments
+    end when
+    value includes is member-of with description, "includePaths"
+    repeat for index from 0 to ((size with includes).unwrap-or with 0)
+        value path is (text-value with (at-index with includes, index)).unwrap-or with ""
+        append "-I" to arguments
+        append path to arguments
+    end repeat
+    value policy is member-of with description, "analysis"
+    value rules is member-of with policy, "disabledRules"
+    repeat for index from 0 to ((size with rules).unwrap-or with 0)
+        append "--disable-rule" to arguments
+        append ((text-value with (at-index with rules, index)).unwrap-or with "") to arguments
+    end repeat
+    when (bool-value with (member-of with policy, "warningsAsErrors")).unwrap-or with no then
+        append "--warnings-as-errors" to arguments
+    end when
+    give arguments
+end paragraph
+
+launch-compiler receives job as Analysis-job, description as `Value` returns Result of number, text begin paragraph
+    value input is analysis-input with job
+    when (the length of input) is greater than maximum-analysis-bytes then
+        give Result.Error holding "The open source buffers exceed the live analysis request limit."
+    end when
+    give nil.std.process::start_verified with job.workspace.root, job.workspace.identity, job.tools.compiler,
+        (compiler-arguments with job, description), input, compiler-deadline-ms, maximum-analysis-bytes
+end paragraph
+
+launch-analysis receives job as Analysis-job returns Result of number, text begin paragraph
+    when job.stage equals "describe" then
+        value arguments is ["describe", "--workspace-root", job.workspace.root, "--workspace-root-identity", job.workspace.identity,
+            "--project", job.manifest, "--sdk", job.tools.standard-path, "--format", "json"]
+        give nil.std.process::start_verified with job.workspace.root, job.workspace.identity, job.tools.builder,
+            arguments, "", build-deadline-ms, maximum-analysis-bytes
+    end when
+    give launch-compiler with job, ((null-value with nothing).unwrap with nothing)
+end paragraph
+
+current-source receives job as Analysis-job, source as Source-buffer returns boolean begin paragraph
+    repeat for each buffer in job.inputs
+        when buffer.relative equals source.relative then give buffer.contents equals source.contents end when
+    end repeat
+    value disk is nil.std.io::read_verified_rooted_snapshot with job.workspace.root, job.workspace.identity, source.relative, maximum-source-bytes
+    give disk.is-ok with nothing and (nil.std.text::from_bytes with (disk.unwrap with nothing).content) equals source.contents
+end paragraph
+
+reported-sources receives job as Analysis-job, list as `Value` returns Option of array of Source-buffer begin paragraph
+    variable output as array of Source-buffer is []
+    value count is (size with list).unwrap-or with 0
+    repeat for index from 0 to count
+        value item is at-index with list, index
+        value path is text-member with item, "path"
+        value contents is text-value with (member-of with item, "text")
+        when contents.is-error with nothing or not (nil.std.text::starts_with with path, "/") then continue repeating end when
+        value tracked is relative-to-root with job.workspace.root, path, no
+        when tracked.is-error with nothing then continue repeating end when
+        value source is build Source-buffer with relative being (tracked.unwrap with nothing), contents being (contents.unwrap with nothing)
+        when not (current-source with job, source) then give Option.None end when
+        append source to output
+    end repeat
+    give Option.Some holding output
+end paragraph
+
+buffer-for receives buffers as array of Source-buffer, relative as text returns Option of Source-buffer begin paragraph
+    repeat for each source in buffers
+        when source.relative equals relative then give Option.Some holding source end when
+    end repeat
+    give Option.None
+end paragraph
+
+analysis-diagnostics receives job as Analysis-job, report as `Value` returns text begin paragraph
+    value verified is reported-sources with job, (member-of with report, "sources")
+    when verified.is-none with nothing then give "[]" end when
+    variable sources is verified.unwrap with nothing
+    append (job.inputs at 0) to sources
+    value diagnostics is member-of with report, "diagnostics"
+    value count is (size with diagnostics).unwrap-or with 0
+    variable encoded as text is ""
+    repeat for index from 0 to (when count is less than 128 give count otherwise give 128 end when)
+        value item is at-index with diagnostics, index
+        variable path is text-member with item, "path"
+        when path equals "" then set path to job.primary end when
+        value location is relative-to-root with job.workspace.root, path, no
+        when location.is-error with nothing then continue repeating end when
+        value relative is location.unwrap with nothing
+        value source is buffer-for with sources, relative
+        when source.is-none with nothing then continue repeating end when
+        value code is text-member with item, "code"
+        value hint is text-member with item, "hint"
+        variable description is text-member with item, "message"
+        when description equals "" then continue repeating end when
+        when code does not equal "" then set description to code plus ": " plus description end when
+        when hint does not equal "" then set description to description plus (nil.std.text::from_byte with 10) plus hint end when
+        value offset is number-member with item, "start", (minus 1)
+        value width is number-member with item, "length", 0
+        value contents is (source.unwrap with nothing).contents
+        when offset is at least 0 and (source-span-json with contents, offset, width) equals "" then continue repeating end when
+        value severity-name is text-member with item, "severity"
+        variable severity as number is 3
+        when severity-name equals "error" then set severity to 1 end when
+        when severity-name equals "warning" then set severity to 2 end when
+        when encoded does not equal "" then set encoded to encoded plus "," end when
+        set encoded to encoded plus (diagnostic-json with relative, description, severity, contents, offset, width)
+    end repeat
+    give "[" plus encoded plus "]"
+end paragraph
+
+cursor-symbol receives items as `Value`, count as number, key as text, primary as text, cursor as number, previous as number returns number begin paragraph
+    variable selected is previous
+    repeat for index from 0 to count
+        value item is at-index with items, index
+        when (text-member with item, "path") does not equal primary then continue repeating end when
+        value offset is number-member with item, "start", (minus 1)
+        value width is number-member with item, "length", (minus 1)
+        when offset is less than 0 or offset is greater than cursor or width is less than (cursor minus offset) then continue repeating end when
+        value identifier is number-member with item, key, (minus 1)
+        when identifier is less than 0 then continue repeating end when
+        when selected is at least 0 and selected does not equal identifier then give minus 2 end when
+        set selected to identifier
+    end repeat
+    give selected
+end paragraph
+
+analysis-definition receives job as Analysis-job, report as `Value` returns text begin paragraph
+    value semantic is member-of with report, "semantic"
+    when (text-member with semantic, "schema") does not equal "nil.semantic.v1" then give "[]" end when
+    value primary is absolute-source with job.workspace, job.primary
+    value checked is reported-sources with job, (member-of with semantic, "sources")
+    when checked.is-none with nothing then give "[]" end when
+    value sources is checked.unwrap with nothing
+    when (buffer-for with sources, job.primary).is-none with nothing then give "[]" end when
+    value symbols is member-of with semantic, "symbols"
+    value references is member-of with semantic, "references"
+    value symbol-count is (size with symbols).unwrap-or with 0
+    value reference-count is (size with references).unwrap-or with 0
+    when symbol-count is greater than 4096 or reference-count is greater than 8192 then give "[]" end when
+    value referenced is cursor-symbol with references, reference-count, "symbol_id", primary, job.cursor, (minus 1)
+    when referenced equals (minus 2) then give "[]" end when
+    value selected is cursor-symbol with symbols, symbol-count, "id", primary, job.cursor, referenced
+    when selected is less than 0 then give "[]" end when
+    repeat for index from 0 to symbol-count
+        value symbol is at-index with symbols, index
+        when (number-member with symbol, "id", (minus 1)) does not equal selected then continue repeating end when
+        value path is text-member with symbol, "path"
+        value verified is relative-to-root with job.workspace.root, path, no
+        when verified.is-error with nothing then give "[]" end when
+        value relative is verified.unwrap with nothing
+        value source is buffer-for with sources, relative
+        when source.is-none with nothing then give "[]" end when
+        value coordinates is source-span-json with (source.unwrap with nothing).contents,
+            (number-member with symbol, "start", (minus 1)), (number-member with symbol, "length", (minus 1))
+        when coordinates equals "" then give "[]" end when
+        value uri is language-file-uri with path
+        give "[{" plus (json-field with "path", (json-text with relative)) plus ","
+            plus (json-field with "uri", (json-text with uri)) plus "," plus (json-field with "range", coordinates) plus "}]"
+    end repeat
+    give "[]"
+end paragraph
+
+analysis-completion receives job as Analysis-job, report as `Value` returns text begin paragraph
+    value completion is member-of with report, "completion"
+    value primary is absolute-source with job.workspace, job.primary
+    when (text-member with completion, "schema") does not equal "nil.completion.v1"
+        or (text-member with completion, "path") does not equal primary
+        or (number-member with completion, "cursor", (minus 1)) does not equal job.cursor then give "[]" end when
+    value checked is reported-sources with job, (member-of with completion, "sources")
+    when checked.is-none with nothing then give "[]" end when
+    value sources is checked.unwrap with nothing
+    value active is buffer-for with sources, job.primary
+    when active.is-none with nothing then give "[]" end when
+    value offset is number-member with completion, "start", (minus 1)
+    value width is number-member with completion, "length", (minus 1)
+    when offset is greater than job.cursor or width is less than (job.cursor minus offset) then give "[]" end when
+    value coordinates is source-span-json with (active.unwrap with nothing).contents, offset, width
+    when coordinates equals "" then give "[]" end when
+    value items is member-of with completion, "items"
+    value count is (size with items).unwrap-or with 0
+    variable encoded as text is ""
+    repeat for index from 0 to (when count is less than 128 give count otherwise give 128 end when)
+        value item is at-index with items, index
+        value label is text-member with item, "name"
+        value insert-text is text-member with item, "insert_text"
+        when label equals "" or insert-text equals "" then continue repeating end when
+        variable mode as number is 6
+        consider text-member with item, "kind"
+            when "function" then set mode to 3
+            when "method" then set mode to 2
+            when "field" then set mode to 5
+            otherwise begin block end block
+        end consider
+        value edit is "{" plus (json-field with "range", coordinates) plus "," plus (json-field with "newText", (json-text with insert-text)) plus "}"
+        when encoded does not equal "" then set encoded to encoded plus "," end when
+        set encoded to encoded plus "{" plus (json-field with "label", (json-text with label)) plus ","
+            plus (json-field with "kind", (mode becomes text)) plus ","
+            plus (json-field with "detail", (json-text with (text-member with item, "type"))) plus "," plus (json-field with "textEdit", edit) plus "}"
+    end repeat
+    give "[" plus encoded plus "]"
+end paragraph
+
+analysis-result receives job as Analysis-job, stdout as text, code as number returns Result of text, text begin paragraph
+    value parsed is from-json with stdout
+    when parsed.is-error with nothing then give Result.Error holding "The NIL compiler did not return a readable analysis report." end when
+    value report is parsed.unwrap with nothing
+    value primary is absolute-source with job.workspace, job.primary
+    value success is bool-value with (member-of with report, "success")
+    when (text-member with report, "schema") does not equal "nil.analysis.v1" or (text-member with report, "source") does not equal primary
+        or (text-member with report, "language") does not equal (source-language with primary)
+        or success.is-error with nothing or (success.unwrap with nothing) does not equal (code equals 0) then
+        give Result.Error holding "The NIL compiler returned an invalid analysis report."
+    end when
+    consider job.action
+        when "completion" then give Result.Ok holding (analysis-completion with job, report)
+        when "definition" then give Result.Ok holding (analysis-definition with job, report)
+        otherwise give Result.Ok holding (analysis-diagnostics with job, report)
+    end consider
+end paragraph
+
+advance-analysis-job receives job as Analysis-job, state-root as text, status as ProcessResult, stamp as number returns nothing begin paragraph
+    set job.handle to 0
+    when job.cancelled then
+        evaluate end-job with job, stamp, (Result.Error holding "The live analysis request was superseded.")
+        give nothing
+    end when
+    when status.timed-out or status.output-limited or status.cancelled or status.signal does not equal 0
+        or (job.stage equals "describe" and status.exit-code does not equal 0)
+        or (status.exit-code does not equal 0 and status.exit-code does not equal 1) then
+        value errors is nil.std.text::trim with status.stderr
+        value message is when errors equals "" give "The NIL compiler could not finish live analysis." otherwise give (bounded-text with errors, 1000) end when
+        evaluate end-job with job, stamp, (Result.Error holding message)
+        give nothing
+    end when
+    value verified is editor-root with state-root, job.workspace.root, job.thread, job.workspace.identity
+    when verified.is-error with nothing then
+        evaluate end-job with job, stamp, (Result.Error holding (verified.unwrap-error with nothing))
+        give nothing
+    end when
+    when job.stage equals "describe" then
+        value description is project-description with job.workspace, job.manifest, status.stdout
+        when description.is-error with nothing then
+            evaluate end-job with job, stamp, description
+            give nothing
+        end when
+        value parsed is from-json with (description.unwrap with nothing)
+        value started is launch-compiler with job, (parsed.unwrap with nothing)
+        when started.is-error with nothing then
+            evaluate end-job with job, stamp, (Result.Error holding (started.unwrap-error with nothing))
+        otherwise
+            set job.handle to started.unwrap with nothing
+            set job.stage to "analyze"
+        end when
+        give nothing
+    end when
+    evaluate end-job with job, stamp, (analysis-result with job, status.stdout, status.exit-code)
+end paragraph
+
+public advance-language-analysis receives service as Language-analysis, state-root as text returns nothing begin paragraph
+    value stamp is nil.std.datetime::monotonic_milliseconds with nothing
+    variable running as boolean is no
+    variable retained as array of Analysis-job is []
+    repeat for each job in service.jobs
+        when job.handle does not equal 0 then
+            consider nil.std.process::poll with job.handle
+                when Result.Ok holding completion then consider completion
+                    when Option.Some holding status then evaluate advance-analysis-job with job, state-root, status, stamp
+                    otherwise begin block end block
+                end consider
+                when Result.Error holding message then evaluate end-job with job, stamp, (Result.Error holding message)
+            end consider
+            when job.handle does not equal 0 then set running to yes end when
+        end when
+        when job.stage does not equal "done" or job.expires is greater than stamp then append job to retained end when
+    end repeat
+    set service.jobs to retained
+    when running then give nothing end when
+    repeat for each job in service.jobs
+        when job.stage equals "done" then continue repeating end when
+        when job.expires is at most stamp then
+            evaluate end-job with job, stamp, (Result.Error holding "The live analysis request expired while waiting for the compiler.")
+            continue repeating
+        end when
+        value verified is editor-root with state-root, job.workspace.root, job.thread, job.workspace.identity
+        when verified.is-error with nothing then
+            evaluate end-job with job, stamp, (Result.Error holding (verified.unwrap-error with nothing))
+            continue repeating
+        end when
+        value started is launch-analysis with job
+        when started.is-error with nothing then
+            value message is started.unwrap-error with nothing
+            when nil.std.text::contains with message, "no process job handles are available" then give nothing end when
+            evaluate end-job with job, stamp, (Result.Error holding message)
+        otherwise
+            set job.handle to started.unwrap with nothing
+            give nothing
+        end when
+    end repeat
+end paragraph
+
+public read-language-analysis receives service as Language-analysis, state-root as text, receipt as text returns Result of text, text begin paragraph
+    variable retained as array of Analysis-job is []
+    variable reply as Result of text, text is Result.Error holding "This live analysis request expired."
+    repeat for each job in service.jobs
+        when job.receipt does not equal receipt then
+            append job to retained
+            continue repeating
+        end when
+        when job.stage does not equal "done" then
+            when job.cancelled then give Result.Error holding "The live analysis request was superseded." end when
+            give Result.Ok holding pending-json
+        end when
+        value workspace is editor-root with state-root, job.workspace.root, job.thread, job.workspace.identity
+        when workspace.is-error with nothing then
+            set reply to Result.Error holding (workspace.unwrap-error with nothing)
+            continue repeating
+        end when
+        when job.outcome.is-error with nothing then
+            set reply to job.outcome
+            continue repeating
+        end when
+        set reply to Result.Ok holding ("{" plus (json-field with "done", "true") plus ","
+            plus (json-field with "result", (job.outcome.unwrap with nothing)) plus "}")
+    end repeat
+    set service.jobs to retained
+    give reply
+end paragraph

@@ -1,0 +1,302 @@
+book antimatter.v55_source_import
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read Editor-session, start-native-directory-pick, poll-native-directory-pick from antimatter.editor_bridge
+read Provider-session, prepare-v55-source-definition, save-v55-source-definitions from antimatter.local_provider
+read Portable-model-profiles, Portable-model-review, maximum-portable-models, review-v55-model-profiles,
+    describe-v55-model-profiles, save-portable-model-profiles from antimatter.model_workloads
+read maximum-sources, read-providers from antimatter.provider_store
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read new-uuid from antimatter.identifiers
+read Confirmed-root from antimatter.workspace
+
+constant native-purpose as text is "v55-source-import"
+constant profile-purpose as text is "v55-profile-import"
+constant unavailable as text is "This v55 import has expired or belongs to another window."
+
+Source-import-preview begin record
+    field sources as array of `Value`
+    field legacy-selection as `Value`
+    field invalid as number
+end record
+
+Pending-source-import begin record
+    field owner as text
+    field receipt as text
+    field expires as number
+    field purpose as text
+    field preview as Option of Source-import-preview
+    field model-preview as Option of Portable-model-review
+end record
+
+public V55-source-import begin record
+    field pending as Option of Pending-source-import
+end record
+
+public make-v55-source-import returns V55-source-import begin paragraph
+    give build V55-source-import with pending being Option.None
+end paragraph
+
+public reap-v55-source-import receives actor as V55-source-import returns nothing begin paragraph
+    when actor.pending.is-some with nothing and (actor.pending.unwrap with nothing).expires is at most (nil.std.datetime::monotonic-milliseconds with nothing) then
+        set actor.pending to Option.None
+    end when
+end paragraph
+
+current-import receives actor as V55-source-import, owner as text, receipt as text returns Option of Pending-source-import begin paragraph
+    evaluate reap-v55-source-import with actor
+    when actor.pending.is-none with nothing then give Option.None end when
+    value active is actor.pending.unwrap with nothing
+    when active.owner does not equal owner or active.receipt does not equal receipt then give Option.None end when
+    give actor.pending
+end paragraph
+
+public begin-v55-source-import receives actor as V55-source-import, editor as Editor-session, owner as text, profiles as boolean returns Result of text, text begin paragraph
+    value purpose is when profiles give profile-purpose otherwise give native-purpose end when
+    value started is start-native-directory-pick with editor, "Choose the Antimatter v55 application data folder", purpose
+    when started.is-error with nothing then give started end when
+    value receipt is started.unwrap with nothing
+    set actor.pending to Option.Some holding (build Pending-source-import with owner being owner, receipt being receipt,
+        expires being ((nil.std.datetime::monotonic-milliseconds with nothing) plus 300000), purpose being purpose,
+        preview being Option.None, model-preview being Option.None)
+    give Result.Ok holding (json-text with receipt)
+end paragraph
+
+text-member receives document as `Value`, key as text returns text begin paragraph
+    give (text-value with (member-of with document, key)).unwrap-or with ""
+end paragraph
+
+id-present receives ids as array of text, id as text returns boolean begin paragraph
+    repeat for each candidate in ids
+        when candidate equals id then give yes end when
+    end repeat
+    give no
+end paragraph
+
+read-legacy-json receives root as text, identity as text, filename as text, limit as number returns Result of `Value`, text begin paragraph
+    value file is nil.std.io::read-verified-rooted-snapshot with root, identity, filename, limit
+    when file.is-error with nothing then give Result.Error holding "The selected v55 file must be readable, regular, and within the size limit." end when
+    value bytes is (file.unwrap with nothing).content
+    when not (nil.std.text::is-valid-utf8 with bytes, no) then give Result.Error holding "The selected v55 file is not UTF-8 JSON." end when
+    give from-json with (nil.std.text::from-bytes with bytes)
+end paragraph
+
+read-model-choice receives root as text, identity as text, sources as array of `Value` returns `Value` begin paragraph
+    value empty is (null-value with nothing).unwrap with nothing
+    value opened is read-legacy-json with root, identity, "model.json", 16384
+    when opened.is-error with nothing then give empty end when
+    value saved is opened.unwrap with nothing
+    when ((as-i64 with (member-of with saved, "version")).unwrap-or with 0) does not equal 1 then give empty end when
+    value provider-id is text-member with saved, "providerId"
+    value model-id is text-member with saved, "modelId"
+    repeat for each source in sources
+        when (text-member with source, "id") does not equal provider-id then continue repeating end when
+        value models is member-of with source, "models"
+        repeat for index from 0 to ((size with models).unwrap with nothing)
+            value model is ((array-get with models, index).unwrap with nothing).unwrap with nothing
+            when (text-member with model, "id") equals model-id then
+                give (from-json with ("{" plus (json-field with "providerId", (json-text with provider-id))
+                    plus "," plus (json-field with "modelId", (json-text with model-id)) plus "}")).unwrap with nothing
+            end when
+        end repeat
+    end repeat
+    give empty
+end paragraph
+
+review-sources receives root as text, identity as text returns Result of Source-import-preview, text begin paragraph
+    value opened is read-legacy-json with root, identity, "sources.json", 2097152
+    when opened.is-error with nothing then give Result.Error holding "Choose a folder containing a regular v55 sources.json file no larger than 2 MiB." end when
+    value legacy is opened.unwrap with nothing
+    value version is (as-i64 with (member-of with legacy, "version")).unwrap-or with 0
+    value rows is member-of with legacy, "sources"
+    value bounded is array-items-bounded with rows, 128, 2097152
+    when version does not equal 1 or bounded.is-error with nothing then give Result.Error holding "Expected a v55 version 1 source catalog." end when
+    value review-rows is bounded.unwrap with nothing
+    when review-rows.total-length is greater than 128 then give Result.Error holding "The v55 catalog contains more than 128 sources." end when
+    variable prepared as array of `Value` is []
+    variable ids as array of text is []
+    variable invalid as number is 0
+    repeat for offset from 0 to review-rows.total-length
+        value input is (review-rows.get with offset).unwrap with nothing
+        value candidate is prepare-v55-source-definition with input
+        when candidate.is-error with nothing then
+            set invalid to invalid plus 1
+            continue repeating
+        end when
+        value source is candidate.unwrap with nothing
+        value id is text-member with source, "id"
+        when id-present with ids, id then
+            set invalid to invalid plus 1
+            continue repeating
+        end when
+        append id to ids
+        append source to prepared
+    end repeat
+    give Result.Ok holding (build Source-import-preview with sources being prepared, invalid being invalid,
+        legacy-selection being (read-model-choice with root, identity, prepared))
+end paragraph
+
+preview-response receives pending as Pending-source-import, state-root as text returns Result of text, text begin paragraph
+    value opened is read-providers with state-root
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    value current is opened.unwrap with nothing
+    value existing is member-of with current, "sources"
+    variable ids as array of text is []
+    repeat for offset from 0 to ((size with existing).unwrap with nothing)
+        append (text-member with ((array-get with existing, offset).unwrap with nothing).unwrap with nothing, "id") to ids
+    end repeat
+    value reviewed is pending.preview.unwrap with nothing
+    variable items as array of text is []
+    repeat for each source in reviewed.sources
+        value id is text-member with source, "id"
+        value duplicate is when id-present with ids, id give "true" otherwise give "false" end when
+        value models is member-of with source, "models"
+        variable names as array of text is []
+        repeat for offset from 0 to ((size with models).unwrap with nothing)
+            value model is ((array-get with models, offset).unwrap with nothing).unwrap with nothing
+            append (json-text with (text-member with model, "id")) to names
+        end repeat
+        value identifiers is "[" plus (nil.std.text::join with (nil.std.collections::vec-from with names), ",") plus "]"
+        append ("{" plus (json-field with "id", (json-text with id)) plus ","
+            plus (json-field with "name", (json-text with (text-member with source, "name"))) plus ","
+            plus (json-field with "baseUrl", (json-text with (text-member with source, "baseUrl"))) plus ","
+            plus (json-field with "protocol", (json-text with (text-member with source, "protocol"))) plus ","
+            plus (json-field with "models", identifiers) plus "," plus (json-field with "alreadyPresent", duplicate) plus "}") to items
+    end repeat
+    value rows is "[" plus (nil.std.text::join with (nil.std.collections::vec-from with items), ",") plus "]"
+    value requested is when (shape-of with (member-of with current, "choice")) equals "null"
+        and not (id-present with ids, (text-member with reviewed.legacy-selection, "providerId")) give reviewed.legacy-selection.encoded otherwise give "null" end when
+    value response is "{" plus (json-field with "receipt", (json-text with pending.receipt)) plus ","
+        plus (json-field with "rows", rows) plus "," plus (json-field with "choice", requested) plus ","
+        plus (json-field with "invalid", (reviewed.invalid becomes text)) plus ","
+        plus (json-field with "availableSlots", ((maximum-sources minus (the length of ids)) becomes text)) plus "}"
+    give Result.Ok holding ("{" plus (json-field with "done", "true") plus "," plus (json-field with "preview", response) plus "}")
+end paragraph
+
+public poll-v55-source-import receives actor as V55-source-import, editor as Editor-session, state-root as text,
+    owner as text, receipt as text returns Result of text, text begin paragraph
+    value current is current-import with actor, owner, receipt
+    when current.is-none with nothing then give Result.Error holding unavailable end when
+    value pending is current.unwrap with nothing
+    when pending.preview.is-some with nothing then give preview-response with pending, state-root end when
+    when pending.model-preview.is-some with nothing then give model-preview-response with pending, state-root end when
+    value polled is poll-native-directory-pick with editor, receipt, pending.purpose
+    when polled.problem does not equal "" then
+        set actor.pending to Option.None
+        give Result.Error holding polled.problem
+    end when
+    when polled.folder.is-none with nothing then give Result.Ok holding ("{" plus (json-field with "done", "false") plus "}") end when
+    set actor.pending to Option.None
+    value folder is polled.folder.unwrap with nothing
+    when folder.root equals "" then give Result.Ok holding ("{" plus (json-field with "done", "true") plus "," plus (json-field with "preview", "null") plus "}") end when
+    give prepare-source-preview with actor, state-root, pending, folder
+end paragraph
+
+public review-v55-source-folder receives actor as V55-source-import, state-root as text, owner as text, folder as Confirmed-root,
+    profiles as boolean returns Result of text, text begin paragraph
+    value minted is new-uuid with nothing
+    when minted.is-error with nothing then give minted end when
+    value purpose is when profiles give profile-purpose otherwise give native-purpose end when
+    value pending is build Pending-source-import with owner being owner, receipt being (minted.unwrap with nothing),
+        expires being 0, purpose being purpose, preview being Option.None, model-preview being Option.None
+    give prepare-source-preview with actor, state-root, pending, folder
+end paragraph
+
+prepare-source-preview receives actor as V55-source-import, state-root as text, pending as Pending-source-import,
+    folder as Confirmed-root returns Result of text, text begin paragraph
+    value prepared is review-sources with folder.root, folder.identity
+    when prepared.is-error with nothing then give Result.Error holding (prepared.unwrap-error with nothing) end when
+    when pending.purpose equals profile-purpose then
+        value document is read-legacy-json with folder.root, folder.identity, "model-profiles.json", 1048576
+        when document.is-error with nothing then give Result.Error holding "Choose a v55 folder with a readable model-profiles.json file no larger than 1 MiB." end when
+        value profiles is review-v55-model-profiles with state-root, (document.unwrap with nothing), (prepared.unwrap with nothing).sources
+        when profiles.is-error with nothing then give Result.Error holding (profiles.unwrap-error with nothing) end when
+        set pending.model-preview to Option.Some holding (profiles.unwrap with nothing)
+        set pending.expires to (nil.std.datetime::monotonic-milliseconds with nothing) plus 900000
+        value review is model-preview-response with pending, state-root
+        when review.is-ok with nothing then set actor.pending to Option.Some holding pending end when
+        give review
+    end when
+    set pending.preview to Option.Some holding (prepared.unwrap with nothing)
+    set pending.expires to (nil.std.datetime::monotonic-milliseconds with nothing) plus 900000
+    value response is preview-response with pending, state-root
+    when response.is-ok with nothing then set actor.pending to Option.Some holding pending end when
+    give response
+end paragraph
+
+model-preview-response receives pending as Pending-source-import, state-root as text returns Result of text, text begin paragraph
+    value response is describe-v55-model-profiles with state-root, (pending.model-preview.unwrap with nothing), pending.receipt
+    when response.is-error with nothing then give response end when
+    give Result.Ok holding ("{" plus (json-field with "done", "true") plus "," plus (json-field with "preview", (response.unwrap with nothing)) plus "}")
+end paragraph
+
+public commit-v55-model-profiles receives actor as V55-source-import, state-root as text, owner as text, receipt as text,
+    input as `Value` returns Result of text, text begin paragraph
+    value current is current-import with actor, owner, receipt
+    when current.is-none with nothing or (current.unwrap with nothing).model-preview.is-none with nothing then give Result.Error holding unavailable end when
+    value reviewed is (current.unwrap with nothing).model-preview.unwrap with nothing
+    value checked is array-items-bounded with (member-of with input, "selected"), maximum-portable-models, 16384
+    when checked.is-error with nothing then give Result.Error holding "Select reviewed model profiles." end when
+    value ids is checked.unwrap with nothing
+    when ids.total-length is less than 1 or ids.total-length is greater than maximum-portable-models then
+        give Result.Error holding "Select reviewed model profiles."
+    end when
+    variable seen as array of text is []
+    variable selected as array of Portable-model-profiles is []
+    repeat for index from 0 to ids.total-length
+        value id is (text-value with ((ids.get with index).unwrap with nothing)).unwrap-or with ""
+        when id equals "" or (id-present with seen, id) then give Result.Error holding "Select each reviewed model once." end when
+        append id to seen
+        repeat for each row in reviewed.rows
+            when row.slot equals id then
+                append row to selected
+                stop repeating
+            end when
+        end repeat
+    end repeat
+    when (the length of selected) does not equal ids.total-length then give Result.Error holding "Select only models from this review." end when
+    value saved is save-portable-model-profiles with state-root, selected
+    when saved.is-ok with nothing then set actor.pending to Option.None end when
+    give saved
+end paragraph
+
+public commit-v55-source-import receives actor as V55-source-import, session as Provider-session, state-root as text,
+    owner as text, receipt as text, input as `Value` returns Result of text, text begin paragraph
+    value current is current-import with actor, owner, receipt
+    when current.is-none with nothing or (current.unwrap with nothing).preview.is-none with nothing then give Result.Error holding unavailable end when
+    value reviewed is (current.unwrap with nothing).preview.unwrap with nothing
+    value checked is array-items-bounded with (member-of with input, "selected"), maximum-sources, 16384
+    when checked.is-error with nothing then give Result.Error holding "Select the reviewed sources to import." end when
+    value identifiers is checked.unwrap with nothing
+    when identifiers.total-length is less than 1 or identifiers.total-length is greater than maximum-sources then
+        give Result.Error holding "Select the reviewed sources to import."
+    end when
+    variable seen as array of text is []
+    variable selected as array of `Value` is []
+    repeat for offset from 0 to identifiers.total-length
+        value id is (text-value with ((identifiers.get with offset).unwrap with nothing)).unwrap-or with ""
+        when id equals "" or (id-present with seen, id) then give Result.Error holding "Select each reviewed source once." end when
+        append id to seen
+        repeat for each candidate in reviewed.sources
+            when (text-member with candidate, "id") equals id then
+                append candidate to selected
+                stop repeating
+            end when
+        end repeat
+    end repeat
+    when (the length of selected) does not equal identifiers.total-length then give Result.Error holding "Select only sources from this review." end when
+    value restore is (bool-value with (member-of with input, "restoreChoice")).unwrap-or with no
+    value requested is when restore give reviewed.legacy-selection otherwise give ((null-value with nothing).unwrap with nothing) end when
+    value committed is save-v55-source-definitions with session, state-root, selected, requested
+    when committed.is-ok with nothing then set actor.pending to Option.None end when
+    give committed
+end paragraph
+
+public discard-v55-source-import receives actor as V55-source-import, owner as text, receipt as text returns Result of text, text begin paragraph
+    when (current-import with actor, owner, receipt).is-none with nothing then give Result.Error holding unavailable end when
+    set actor.pending to Option.None
+    give Result.Ok holding "true"
+end paragraph

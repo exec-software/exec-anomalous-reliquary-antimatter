@@ -1,0 +1,1127 @@
+book antimatter.agent_tasks
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.collections
+read nil.std.text
+read agent-definition, registered-agent-definition from antimatter.agent_registry
+read Routed-agent from antimatter.agent_router
+read everything from antimatter.agent_task_store
+read archive-agent-report, trim-agent-reports, read-agent-report, render-agent-report from antimatter.agent_run_reports
+read Agent-schedule, parse-agent-schedule from antimatter.agent_schedule
+read agent-paused, agent-time, set-agent-plan, set-agent-schedule-paused, finish-agent-schedule,
+    finish-reporting-schedule, should-notify-agent-result from antimatter.agent_schedule_state
+read new-uuid from antimatter.identifiers
+read record-scheduled-carbon-result from antimatter.carbon
+read workspace-thread from antimatter.threads
+read Agent-progress, make-agent-progress from antimatter.agent_progress
+read Chat-schedule-intent, agent-routing-enabled, has-schedule-roster from antimatter.chat_schedule_tools
+read Chat-agent-intent, Chat-agent-result, Chat-agent-ref, Chat-agent-guidance from antimatter.chat_agent_tools
+read capture-child-read-activity from antimatter.chat_agent_activity
+read Agent-task-workspace, admit-agent-task-workspace, encode-agent-task-workspace, restore-agent-task-workspace,
+    restore-manual-agent-writes, restore-scheduled-agent-writes, agent-task-workspace-current, agent-task-write-endpoint-current, task-workspace-revoked from antimatter.agent_task_workspace
+read sign-agent-schedule-writes from antimatter.agent_schedule_write_grant
+read Local-chat, start-local-turn, start-agent-text-turn, start-chat-agent-workspace-turn, start-workspace-agent-task, start-progress-turn, drain-local-turn, cancel-local-turn,
+    local-chat-activity, append-agent-turn-guidance, chat-agent-parent-current from antimatter.local_chat
+read Provider-session, Provider-target, provider-chat-target, provider-agent-model, provider-target-current from antimatter.local_provider
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+
+constant maximum-live as number is 16
+constant maximum-chat-runs as number is 2
+constant maximum-schedules as number is 16
+constant maximum-prompt as number is 12000
+constant maximum-answer as number is 24576
+
+Agent-ticket begin record
+    field id as text
+    field endpoint as Provider-target
+    field model as text
+    field brief as text
+    field parent as Option of Chat-agent-intent
+    field write-workspace as Option of Agent-task-workspace
+    field pending-guide as text
+    field guide-immediately as boolean
+end record
+
+Agent-run begin record
+    field task-id as text
+    field turn-id as text
+    field receipt as text
+    field cursor as number
+    field answer as text
+    field delivered-guidance as text
+    field guidance-rounds as number
+    field guidance-bytes as number
+    field guidance-available as boolean
+    field parent as Option of Chat-agent-intent
+    field prompt as text
+    field workspace as Option of Agent-task-workspace
+    field progress as Option of Agent-progress
+    field require-progress as boolean
+end record
+
+Queued-agent begin record
+    field id as text
+    field provider as text
+    field due as number
+    field scheduled as boolean
+    field ticket-index as number
+end record
+
+public Agent-notice begin record
+    field task-id as text
+    field failed as boolean
+end record
+
+public Agent-tasks begin record
+    field store as Option of Task-store
+    field pending as array of Agent-ticket
+    field schedules as array of `Value`
+    field running as Option of Agent-run
+    field chat-runs as array of Agent-run
+    field next-task as Option of Queued-agent
+    field notice as Option of Agent-notice
+    field problem as text
+end record
+
+refresh-agent-schedules receives queue as Agent-tasks returns nothing begin paragraph
+    variable enabled as array of `Value` is []
+    repeat for each row in (queue.store.unwrap with nothing).rows
+        when (scheduled-agent-task with row) and (active-task with row) then append row to enabled end when
+    end repeat
+    set queue.schedules to enabled
+end paragraph
+
+public make-agent-tasks receives state-root as text returns Agent-tasks begin paragraph
+    value queue is build Agent-tasks with store being Option.None, pending being [], schedules being [], running being Option.None, chat-runs being [], next-task being Option.None, notice being Option.None, problem being ""
+    value opened is open-task-store with state-root
+    when opened.is-error with nothing then
+        set queue.problem to opened.unwrap-error with nothing
+        give queue
+    end when
+    value store is opened.unwrap with nothing
+    set queue.store to Option.Some holding store
+    variable restored as array of `Value` is []
+    variable changed as boolean is no
+    repeat for each row in store.rows
+        when ((manual-task with row) or (chat-agent-task with row)) and (active-task with row) then
+            value was-running is (task-field with row, "state") equals "running"
+            value terminal is when was-running give "failed" otherwise give "cancelled" end when
+            value reason is when was-running give "Antimatter stopped during this task." otherwise give "Antimatter stopped before this task started." end when
+            append (finish-task-row with row, terminal, reason, "") to restored
+            set changed to yes
+        otherwise when (scheduled-agent-task with row) and (task-field with row, "state") equals "running" then
+            append (finish-agent-schedule with row, "failed", "Antimatter stopped during this scheduled run. Resume it to continue.", "", yes) to restored
+            set changed to yes
+        otherwise
+            append row to restored
+        end when
+    end repeat
+    when changed then
+        value recovered is save-task-rows with store, restored
+        when recovered.is-error with nothing then set queue.problem to recovered.unwrap-error with nothing end when
+    end when
+    evaluate refresh-agent-schedules with queue
+    give queue
+end paragraph
+
+project-task receives row as `Value` returns text begin paragraph
+    variable projected is row
+    when task-workspace-scoped with row then
+        value access is when (task-field with row, "workspaceAccess") equals "write"
+            give "write" otherwise give "read" end when
+        set projected to task-text with projected, "workspaceAccess", access
+    end when
+    repeat for each field-name in ["answer", "scheduleBrief", "scheduleOrigin", "scheduleProtocol", "managedSchedule", "scheduleThread",
+        "deliveredGuidance", "guidanceRounds", "workspaceGrant", "scheduleWriteMac", "scheduleWorkspaceBinding"]
+        set projected to (object-remove with projected, field-name).unwrap with nothing
+    end repeat
+    give projected.encoded
+end paragraph
+
+queue-json receives queue as Agent-tasks returns text begin paragraph
+    variable tasks as array of text is []
+    repeat for each row in (queue.store.unwrap with nothing).rows
+        when not (visible-agent-task with row) then continue repeating end when
+        value can-guide is queue.running.is-some with nothing and (queue.running.unwrap with nothing).guidance-available
+            and (queue.running.unwrap with nothing).task-id equals (task-field with row, "id")
+        value shown is when can-guide give (task-value with row, "canGuide", "true") otherwise give row end when
+        append (project-task with shown) to tasks
+    end repeat
+    give "[" plus (nil.std.text::join with (nil.std.collections::vec_from with tasks), ",") plus "]"
+end paragraph
+
+public describe-agent-tasks receives queue as Agent-tasks, action as text returns Result of text, text begin paragraph
+    when queue.problem does not equal "" then give Result.Error holding queue.problem end when
+    when action equals "tasks" then give Result.Ok holding (queue-json with queue) end when
+    variable active as array of text is []
+    variable queued-count as number is 0
+    variable running-count as number is 0
+    variable done-count as number is 0
+    variable failed-count as number is 0
+    variable cancelled-count as number is 0
+    variable scheduled-count as number is 0
+    repeat for each row in (queue.store.unwrap with nothing).rows
+        when not (visible-agent-task with row) then continue repeating end when
+        value scheduled is scheduled-agent-task with row
+        value phase is task-field with row, "state"
+        consider phase
+            when "queued" then set queued-count to queued-count plus 1
+            when "running" then set running-count to running-count plus 1
+            when "done" then set done-count to done-count plus 1
+            when "failed" then set failed-count to failed-count plus 1
+            otherwise set cancelled-count to cancelled-count plus 1
+        end consider
+        when not (active-task with row) then continue repeating end when
+        when scheduled and phase equals "queued" then
+            when not (agent-paused with row) then set scheduled-count to scheduled-count plus 1 end when
+            continue repeating
+        end when
+        append ("{" plus (json-field with "taskId", (member-of with row, "id").encoded)
+            plus "," plus (json-field with "agentId", (member-of with row, "agentId").encoded)
+            plus "," plus (json-field with "agentName", (member-of with row, "agentName").encoded)
+            plus "," plus (json-field with "title", (member-of with row, "title").encoded)
+            plus "," plus (json-field with "state", (json-text with phase))
+            plus "," plus (json-field with "startedAt", (member-of with row, "startedAt").encoded)
+            plus "," plus (json-field with "carbonId", "null") plus "}") to active
+    end repeat
+    value counts is "{" plus (json-field with "queued", (queued-count becomes text)) plus "," plus (json-field with "running", (running-count becomes text))
+        plus "," plus (json-field with "done", (done-count becomes text)) plus "," plus (json-field with "failed", (failed-count becomes text))
+        plus "," plus (json-field with "cancelled", (cancelled-count becomes text)) plus "}"
+    when action equals "counts" then give Result.Ok holding counts end when
+    give Result.Ok holding ("{" plus (json-field with "active", ("[" plus (nil.std.text::join with (nil.std.collections::vec_from with active), ",") plus "]"))
+        plus "," plus (json-field with "counts", counts)
+        plus "," plus (json-field with "busy", (when running-count is greater than 0 give "true" otherwise give "false" end when))
+        plus "," plus (json-field with "executionAvailable", "true")
+        plus "," plus (json-field with "manualTextOnly", "true")
+        plus "," plus (json-field with "routedTextAvailable", "true")
+        plus "," plus (json-field with "scheduledTextAvailable", "true")
+        plus "," plus (json-field with "scheduledWaiting", (scheduled-count becomes text))
+        plus "," plus (json-field with "taskRevision", (json-text with (queue.store.unwrap with nothing).revision)) plus "}")
+end paragraph
+
+write-task receives queue as Agent-tasks, old-id as text, next as Option of `Value` returns Result of boolean, text begin paragraph
+    value store is queue.store.unwrap with nothing
+    variable rows as array of `Value` is []
+    when next.is-some with nothing then append (next.unwrap with nothing) to rows end when
+    repeat for each row in store.rows
+        when (task-field with row, "id") does not equal old-id then append row to rows end when
+    end repeat
+    value saved is save-task-rows with store, rows
+    when saved.is-ok with nothing then
+        evaluate refresh-agent-schedules with queue
+        when (the length of rows) is greater than (the length of store.rows) then
+            repeat for each row in rows
+                when (scheduled-agent-task with row) and (find-task-index with store.rows, (task-field with row, "id")) is less than 0 then
+                    evaluate trim-agent-reports with store.root, row, 0
+                end when
+            end repeat
+        end when
+    end when
+    give saved
+end paragraph
+
+forget-ticket receives queue as Agent-tasks, id as text returns nothing begin paragraph
+    variable retained as array of Agent-ticket is []
+    repeat for each ticket in queue.pending
+        when ticket.id does not equal id then append ticket to retained
+        otherwise set ticket.endpoint.credential to "" end when
+    end repeat
+    set queue.pending to retained
+end paragraph
+
+new-task-row receives id as text, agent-id as text, name as text, title as text, prompt as text, provider as text, model as text returns `Value` begin paragraph
+    value fields as array of text is [(json-field with "id", (json-text with id)), (json-field with "agentId", (json-text with agent-id)),
+        (json-field with "agentName", (json-text with name)), (json-field with "title", (json-text with title)), (json-field with "prompt", (json-text with prompt)),
+        (json-field with "providerId", (json-text with provider)), (json-field with "model", (json-text with model)),
+        (json-field with "createdAt", ((now in milliseconds) becomes text))]
+    value initial is begin text
+        ,"source":"manual","state":"queued","workspace":null,"reply":null,"parent":null,
+        "startedAt":null,"finishedAt":null,"carbonId":null,"schedule":null,"spec":null,"paused":false,
+        "dueAt":null,"error":null,"summary":null,"runs":[],"notify":"never","notifyTo":null}
+    end text
+    give (from-json with ("{" plus (nil.std.text::join with (nil.std.collections::vec_from with fields), ",") plus initial)).unwrap with nothing
+end paragraph
+
+agent-notify-choice receives input as `Value` returns Result of text, text begin paragraph
+    value mode is (text-value with input).unwrap-or with ""
+    when mode equals "never" or mode equals "always" or mode equals "notable" then give Result.Ok holding mode end when
+    give Result.Error holding "Choose a desktop alert for notable progress, after every run, or never."
+end paragraph
+
+public enqueue-agent-task receives queue as Agent-tasks, session as Provider-session, state-root as text, input as `Value`,
+    conversation-choice as `Value`, exchange as text, owner as text returns Result of text, text begin paragraph
+    give enqueue-task with queue, session, state-root, input, conversation-choice, "", Option.None, Option.None, exchange, owner
+end paragraph
+
+public enqueue-routed-agent-task receives queue as Agent-tasks, session as Provider-session, state-root as text, routed as Routed-agent,
+    prompt as text, conversation-choice as `Value` returns Result of text, text begin paragraph
+    value raw is "{" plus (json-field with "agentId", (json-text with routed.id))
+        plus "," plus (json-field with "title", (json-text with routed.title))
+        plus "," plus (json-field with "prompt", (json-text with prompt)) plus "}"
+    value input is from-json with raw
+    when input.is-error with nothing then give Result.Error holding "Could not prepare the routed Agent task." end when
+    give enqueue-task with queue, session, state-root, (input.unwrap with nothing), conversation-choice, "", (Option.Some holding routed), Option.None, "", ""
+end paragraph
+
+public enqueue-chat-agent-task receives queue as Agent-tasks, chat as Local-chat, session as Provider-session, state-root as text,
+    parent as Chat-agent-intent returns Result of Chat-agent-ref, text begin paragraph
+    when not (chat-agent-parent-current with chat, parent) then give Result.Error holding "The originating conversation changed." end when
+    value raw is "{" plus (json-field with "agentId", (json-text with parent.draft.agent-id))
+        plus "," plus (json-field with "title", (json-text with parent.draft.title))
+        plus "," plus (json-field with "prompt", (json-text with parent.draft.brief)) plus "}"
+    value model-selection is "{" plus (json-field with "providerId", (json-text with parent.provider-id))
+        plus "," plus (json-field with "modelId", (json-text with parent.model-id)) plus "}"
+    value saved is enqueue-task with queue, session, state-root, ((from-json with raw).unwrap with nothing),
+        ((from-json with model-selection).unwrap with nothing), "", Option.None, (Option.Some holding parent), "", ""
+    when saved.is-error with nothing then give Result.Error holding (saved.unwrap-error with nothing) end when
+    value task is (from-json with (saved.unwrap with nothing)).unwrap with nothing
+    give Result.Ok holding (build Chat-agent-ref with task-id being (task-field with task, "id"),
+        agent-id being (task-field with task, "agentId"), agent-name being (task-field with task, "agentName"), title being (task-field with task, "title"))
+end paragraph
+
+enqueue-task receives queue as Agent-tasks, session as Provider-session, state-root as text, input as `Value`,
+    conversation-choice as `Value`, schedule-thread as text, routed as Option of Routed-agent, intent as Option of Chat-agent-intent,
+    exchange as text, owner as text returns Result of text, text begin paragraph
+    when queue.problem does not equal "" then give Result.Error holding queue.problem end when
+    when (shape-of with input) does not equal "object" then give Result.Error holding "Choose a manual Agent task." end when
+    value requested-source is task-field with input, "source"
+    value scheduled is requested-source equals "schedule"
+    when requested-source does not equal "" and requested-source does not equal "manual" and not scheduled then
+        give Result.Error holding "Choose a manual task or author a schedule in the Antimatter window."
+    end when
+    value unavailable as array of text is ["workspace", "workspaceGrant", "workspaceAccess", "everyMinutes", "scheduleText", "notifyTo", "reply", "parent", "startNow"]
+    repeat for each key in unavailable
+        when (shape-of with (member-of with input, key)) does not equal "null" then
+            give Result.Error holding "Agent text tasks use the prompt and standing brief without workspace access."
+        end when
+    end repeat
+    value spec is member-of with input, "spec"
+    variable plan as Option of Agent-schedule is Option.None
+    variable notify as text is "never"
+    when scheduled then
+        value timing is parse-agent-schedule with spec
+        when timing.is-error with nothing then give Result.Error holding (timing.unwrap-error with nothing) end when
+        value requested-notify is member-of with input, "notify"
+        when (shape-of with requested-notify) does not equal "null" then
+            value checked is agent-notify-choice with requested-notify
+            when checked.is-error with nothing then give checked end when
+            set notify to checked.unwrap with nothing
+        end when
+        value draft is timing.unwrap with nothing
+        set plan to Option.Some holding draft
+        when (the length of queue.schedules) is at least maximum-schedules then give Result.Error holding "The Agent schedule list is full." end when
+    otherwise
+        value live is (the length of queue.pending) plus (the length of queue.chat-runs)
+            plus (when queue.running.is-some with nothing give 1 otherwise give 0 end when)
+        when (shape-of with spec) does not equal "null" then give Result.Error holding "Create repeating tasks from Scheduled." end when
+        when live is at least maximum-live then give Result.Error holding "The Agent task queue is full." end when
+    end when
+    value text-input is nil.std.text::trim with (task-field with input, "prompt")
+    when text-input equals "" or (the length of text-input) is greater than maximum-prompt then
+        give Result.Error holding "Enter an Agent task with 1–12,000 bytes of text."
+    end when
+    value id is nil.std.text::trim with (task-field with input, "agentId")
+    value origin is when intent.is-some with nothing give (intent.unwrap with nothing).draft.workspace otherwise give Option.None end when
+    value found is when origin.is-some with nothing give (registered-agent-definition with state-root, id, (origin.unwrap with nothing).profile-directory-id)
+        otherwise give (agent-definition with state-root, id) end when
+    when found.is-error with nothing then give Result.Error holding (found.unwrap-error with nothing) end when
+    value agent is found.unwrap with nothing
+    when routed.is-some with nothing and (task-field with agent, "revision") does not equal (routed.unwrap with nothing).revision then
+        give Result.Error holding "The selected Agent changed during routing. Route the task again."
+    end when
+    when intent.is-some with nothing and (task-field with agent, "revision") does not equal (intent.unwrap with nothing).draft.revision then
+        give Result.Error holding "The Agent profile changed after this conversation started."
+    end when
+    value selection is member-of with input, "workspaceSelection"
+    value write-option is member-of with input, "workspaceWriteGrant"
+    value writes is (shape-of with write-option) does not equal "null"
+    value write-binding is (text-value with write-option).unwrap-or with ""
+    when writes and write-binding equals "" then
+        give Result.Error holding "Choose the confirmed workspace again to allow file changes."
+    end when
+    when writes and ((requested-source does not equal "manual" and not scheduled) or owner equals "" or (shape-of with selection) equals "null"
+        or schedule-thread does not equal "" or routed.is-some with nothing or intent.is-some with nothing) then
+        give Result.Error holding "File changes require a named Agent and a confirmed workspace selected in the Antimatter window."
+    end when
+    variable workspace as Option of Agent-task-workspace is Option.None
+    when (shape-of with selection) does not equal "null" then
+        when schedule-thread does not equal "" or intent.is-some with nothing or routed.is-some with nothing then
+            give Result.Error holding "Select the workspace in a named Agent task from the Antimatter window."
+        end when
+        value granted is admit-agent-task-workspace with state-root, selection, id, (task-field with agent, "revision"),
+            (when writes give exchange otherwise give "" end when), (when writes give owner otherwise give "" end when), write-binding
+        when granted.is-error with nothing then give Result.Error holding (granted.unwrap-error with nothing) end when
+        set workspace to Option.Some holding (granted.unwrap with nothing)
+    end when
+    value target is provider-agent-model with session, state-root, (task-field with agent, "provider"),
+        (task-field with agent, "model"), conversation-choice
+    when target.is-error with nothing then
+        when routed.is-some with nothing and (shape-of with conversation-choice) equals "null" then give Result.Ok holding "null" end when
+        give Result.Error holding (target.unwrap-error with nothing)
+    end when
+    value resolved is target.unwrap with nothing
+    value endpoint is resolved.endpoint
+    value model is resolved.model
+    value minted is new-uuid with nothing
+    when minted.is-error with nothing then give minted end when
+    value task-id is minted.unwrap with nothing
+    value name is task-field with agent, "name"
+    variable title is nil.std.text::prefix_utf16 with (nil.std.text::trim with (task-field with input, "title")), 120
+    when title equals "" then set title to nil.std.text::prefix_utf16 with text-input, 58 end when
+    variable row is new-task-row with task-id, id, name, title, text-input, endpoint.provider-id, model
+    when workspace.is-some with nothing then
+        value granted is workspace.unwrap with nothing
+        set row to task-value with (task-text with row, "workspace", granted.scope.root.root), "workspaceGrant", (encode-agent-task-workspace with granted)
+        when writes then set row to task-text with row, "workspaceAccess", "write" end when
+    end when
+    when routed.is-some with nothing then set row to task-text with row, "source", "router" end when
+    when intent.is-some with nothing then
+        value parent is intent.unwrap with nothing
+        value origin-link is "{" plus (json-field with "threadId", (json-text with parent.thread-id))
+            plus "," plus (json-field with "messageId", (json-text with parent.turn-id)) plus "}"
+        set row to task-value with (task-text with row, "source", "chat"), "parent", origin-link
+    end when
+    value brief is task-field with agent, "prompt"
+    when scheduled then
+        value checked is set-agent-plan with (task-text with row, "source", "schedule"), (plan.unwrap with nothing), (agent-time with row, "createdAt")
+        when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+        set row to checked.unwrap with nothing
+        set row to task-value with row, "managedSchedule", "true"
+        set row to task-text with row, "scheduleOwner", (when schedule-thread equals "" give "user" otherwise give "chat" end when)
+        when schedule-thread does not equal "" then set row to task-text with row, "scheduleThread", schedule-thread end when
+        set row to task-text with row, "notify", notify
+        set row to task-text with row, "scheduleBrief", brief
+        set row to task-text with row, "scheduleOrigin", endpoint.base-url
+        set row to task-text with row, "scheduleProtocol", endpoint.protocol
+        when writes then
+            value authenticated is sign-agent-schedule-writes with state-root, row, write-binding, endpoint
+            when authenticated.is-error with nothing then give authenticated end when
+            set row to task-text with (task-text with row, "scheduleWorkspaceBinding", write-binding), "scheduleWriteMac", (authenticated.unwrap with nothing)
+        end when
+    end when
+    value written is write-task with queue, "", (Option.Some holding row)
+    when written.is-error with nothing then give Result.Error holding (written.unwrap-error with nothing) end when
+    when not scheduled then
+        append (build Agent-ticket with id being task-id, endpoint being endpoint, model being model, brief being brief, parent being intent,
+            write-workspace being (when writes give workspace otherwise give Option.None end when),
+            pending-guide being "", guide-immediately being no) to queue.pending
+    end when
+    give Result.Ok holding (project-task with row)
+end paragraph
+
+schedule-tool-summary receives row as `Value`, limit as number returns text begin paragraph
+    variable runs as array of text is []
+    value history is array-items with (member-of with row, "runs"), limit
+    when limit is greater than 0 and history.is-ok with nothing then
+        value entries is history.unwrap with nothing
+        repeat for index from 0 to (entries.length with nothing)
+            value run is (entries.get with index).unwrap with nothing
+            append ("{" plus (json-field with "finishedAt", (member-of with run, "finishedAt").encoded)
+                plus "," plus (json-field with "ok", (member-of with run, "ok").encoded)
+                plus "," plus (json-field with "notable", (member-of with run, "notable").encoded) plus "}") to runs
+        end repeat
+    end when
+    value stored-owner is task-field with row, "scheduleOwner"
+    value origin is when stored-owner equals "chat" give "chat" otherwise give "user" end when
+    value fields as array of text is [(json-field with "id", (member-of with row, "id").encoded),
+        (json-field with "title", (member-of with row, "title").encoded), (json-field with "agent", (member-of with row, "agentId").encoded),
+        (json-field with "schedule", (member-of with row, "schedule").encoded), (json-field with "state", (member-of with row, "state").encoded),
+        (json-field with "paused", (member-of with row, "paused").encoded), (json-field with "nextRunAt", (member-of with row, "dueAt").encoded),
+        (json-field with "notify", (member-of with row, "notify").encoded), (json-field with "origin", (json-text with origin)),
+        (json-field with "runs", ("[" plus (nil.std.text::join with (nil.std.collections::vec_from with runs), ",") plus "]"))]
+    give "{" plus (nil.std.text::join with (nil.std.collections::vec_from with fields), ",") plus "}"
+end paragraph
+
+list-tool-schedules receives queue as Agent-tasks, asked as number returns text begin paragraph
+    value limit is when asked is less than 0 give 0 otherwise when asked is greater than 20 give 20 otherwise give asked end when
+    variable schedules as array of text is []
+    variable total as number is 0
+    variable transmitted as number is 0
+    repeat for each row in (queue.store.unwrap with nothing).rows
+        when not (scheduled-agent-task with row) or (schedule-archived with row) then continue repeating end when
+        set total to total plus 1
+        when (the length of schedules) is at least 48 then continue repeating end when
+        value item is schedule-tool-summary with row, limit
+        when transmitted plus (the length of item) is greater than 40000 then continue repeating end when
+        set transmitted to transmitted plus (the length of item)
+        append item to schedules
+    end repeat
+    give "{" plus (json-field with "total", (total becomes text))
+        plus "," plus (json-field with "schedules", ("[" plus (nil.std.text::join with (nil.std.collections::vec_from with schedules), ",") plus "]")) plus "}"
+end paragraph
+
+public run-chat-schedule-intent receives queue as Agent-tasks, session as Provider-session, state-root as text, intent as Chat-schedule-intent
+    returns Result of text, text begin paragraph
+    when queue.problem does not equal "" then give Result.Error holding queue.problem end when
+    when not (agent-routing-enabled with state-root) or not (has-schedule-roster with state-root) then
+        give Result.Error holding "Chat scheduling requires Agent Routing and an available agent."
+    end when
+    when intent.name equals "list_schedules" then
+        value asked is (as-i64 with (member-of with intent.arguments, "runs")).unwrap-or with 3
+        give Result.Ok holding (list-tool-schedules with queue, asked)
+    end when
+    when intent.name equals "update_schedule" or intent.name equals "cancel_schedule" then
+        give change-chat-schedule with queue, intent
+    end when
+    when intent.name does not equal "schedule_task" then give Result.Error holding "This scheduling tool is unavailable." end when
+    value model-choice is "{" plus (json-field with "providerId", (json-text with intent.provider-id))
+        plus "," plus (json-field with "modelId", (json-text with intent.model-id)) plus "}"
+    value saved is enqueue-task with queue, session, state-root, intent.arguments, ((from-json with model-choice).unwrap with nothing),
+        intent.thread-id, Option.None, Option.None, "", ""
+    when saved.is-error with nothing then give saved end when
+    value row is (from-json with (saved.unwrap with nothing)).unwrap with nothing
+    give Result.Ok holding (schedule-tool-summary with row, 0)
+end paragraph
+
+choose-ready-agent receives queue as Agent-tasks, present as number returns Option of Queued-agent begin paragraph
+    when queue.problem does not equal "" then give Option.None end when
+    value rows is (queue.store.unwrap with nothing).rows
+    variable ready as Option of Queued-agent is Option.None
+    repeat for ticket-index from 0 to (the length of queue.pending)
+        value ticket is queue.pending at ticket-index
+        when ticket.parent.is-some with nothing then
+            when (the length of queue.chat-runs) is at least maximum-chat-runs then continue repeating end when
+        otherwise when queue.running.is-some with nothing then continue repeating end when
+        value index is find-task-index with rows, ticket.id
+        when index is at least 0 then
+            set ready to Option.Some holding (build Queued-agent with id being ticket.id, provider being ticket.endpoint.provider-id,
+                due being (agent-time with (rows at index), "createdAt"), scheduled being no, ticket-index being ticket-index)
+            stop repeating
+        end when
+    end repeat
+    when queue.running.is-some with nothing then give ready end when
+    repeat for each row in queue.schedules
+        when (task-field with row, "state") does not equal "queued" or (agent-paused with row) then continue repeating end when
+        value due is agent-time with row, "dueAt"
+        when due is at most 0 or due is greater than present then continue repeating end when
+        when ready.is-some with nothing and due is at least (ready.unwrap with nothing).due then continue repeating end when
+        set ready to Option.Some holding (build Queued-agent with id being (task-field with row, "id"), provider being (task-field with row, "providerId"),
+            due being due, scheduled being yes, ticket-index being -1)
+    end repeat
+    give ready
+end paragraph
+
+public next-agent-provider receives queue as Agent-tasks returns text begin paragraph
+    value ready is choose-ready-agent with queue, (now in milliseconds)
+    set queue.next-task to ready
+    give when ready.is-some with nothing give (ready.unwrap with nothing).provider otherwise give "" end when
+end paragraph
+
+public queue-agent-guidance receives queue as Agent-tasks, chat as Local-chat, id as text, submitted as text
+    returns Result of text, text begin paragraph
+    value guidance is nil.std.text::trim with submitted
+    when guidance equals "" or (nil.std.text::utf16_length with guidance) is greater than 12000 then
+        give Result.Error holding "Agent guidance must contain 1–12,000 characters."
+    end when
+    value inactive is "This manual Agent task is no longer running. Start a new task for follow-up work."
+    when queue.problem does not equal "" or queue.running.is-none with nothing then give Result.Error holding inactive end when
+    value run is queue.running.unwrap with nothing
+    when run.task-id does not equal id then give Result.Error holding inactive end when
+    value rows is (queue.store.unwrap with nothing).rows
+    value index is find-task-index with rows, id
+    when index is less than 0 then give Result.Error holding inactive end when
+    value row is rows at index
+    when not (manual-task with row) or (task-field with row, "state") does not equal "running" then
+        give Result.Error holding inactive
+    end when
+    when not run.guidance-available then
+        give Result.Error holding "This Agent run cannot accept live guidance."
+    end when
+    value accepted is append-run-guidance with chat, run, guidance, no
+    when accepted.is-error with nothing then give Result.Error holding (accepted.unwrap-error with nothing) end when
+    give Result.Ok holding "null"
+end paragraph
+
+append-run-guidance receives chat as Local-chat, run as Agent-run, guidance as text, immediate as boolean returns Result of boolean, text begin paragraph
+    value bytes is run.guidance-bytes plus (the length of guidance) plus (when run.guidance-bytes equals 0 give 0 otherwise give 2 end when)
+    when bytes is greater than 65536 or not (append-agent-turn-guidance with chat, run.turn-id, run.receipt, guidance, immediate) then
+        give Result.Error holding "This Agent run cannot accept more guidance."
+    end when
+    set run.guidance-bytes to bytes
+    give Result.Ok holding yes
+end paragraph
+
+public agent-work-active receives queue as Agent-tasks returns boolean begin paragraph
+    give queue.running.is-some with nothing or (the length of queue.chat-runs) is greater than 0 or (the length of queue.pending) is greater than 0
+        or (choose-ready-agent with queue, (now in milliseconds)).is-some with nothing
+end paragraph
+
+settle-task receives queue as Agent-tasks, row as `Value`, state as text, problem as text, answer as text, turn-id as text,
+    progress as Option of Agent-progress, original-prompt as text returns Result of boolean, text begin paragraph
+    value task-id is task-field with row, "id"
+    value scheduled is scheduled-agent-task with row
+    value root is (queue.store.unwrap with nothing).root
+    value report is when scheduled give (archive-agent-report with root, (task-text with row, "prompt", original-prompt), turn-id, answer)
+        otherwise give "" end when
+    value tagged is when scheduled
+        give (task-value with row, "carbonId", (when report equals "" give "null" otherwise give (json-text with report) end when))
+        otherwise give row end when
+    variable next is when scheduled
+        give (finish-reporting-schedule with tagged, state, problem, answer, (state equals "cancelled"), progress)
+        otherwise give (finish-task-row with row, state, problem, answer) end when
+    value rounds is (as-i64 with (member-of with row, "guidanceRounds")).unwrap-or with 0
+    when not scheduled and not (task-workspace-scoped with row) and state equals "done" and rounds is greater than 0 then
+        set next to task-text with next, "summary", (((rounds plus 1) becomes text) plus " rounds, 0 tool calls")
+    end when
+    value saved is write-task with queue, task-id, (Option.Some holding next)
+    when saved.is-ok with nothing and scheduled and (task-field with row, "state") equals "running"
+        and (agent-time with row, "startedAt") is greater than 0 then
+        evaluate trim-agent-reports with root, row, 49
+    end when
+    give saved
+end paragraph
+
+queue-agent-notice receives queue as Agent-tasks, row as `Value`, state as text, progress as Option of Agent-progress returns nothing begin paragraph
+    when not (scheduled-agent-task with row) or not (should-notify-agent-result with row, state, progress) then give nothing end when
+    value task-id is task-field with row, "id"
+    value failed is state equals "failed"
+    set queue.notice to Option.Some holding (build Agent-notice with task-id being task-id, failed being failed)
+    value thread is task-field with row, "scheduleThread"
+    when (task-field with row, "scheduleOwner") equals "chat" and thread does not equal "" then
+        value state-root is (queue.store.unwrap with nothing).root.path
+        when (workspace-thread with state-root, thread).is-ok with nothing then
+            evaluate record-scheduled-carbon-result with state-root, thread, task-id, failed
+        end when
+    end when
+end paragraph
+
+public take-agent-notice receives queue as Agent-tasks returns Option of Agent-notice begin paragraph
+    value pending is queue.notice
+    set queue.notice to Option.None
+    give pending
+end paragraph
+
+public has-agent-schedule receives queue as Agent-tasks, id as text returns boolean begin paragraph
+    when queue.store.is-none with nothing then give no end when
+    value rows is (queue.store.unwrap with nothing).rows
+    value index is find-task-index with rows, id
+    give index is at least 0 and (scheduled-agent-task with (rows at index))
+end paragraph
+
+settle-running receives queue as Agent-tasks, row as `Value`, run as Agent-run, state as text, problem as text returns nothing begin paragraph
+    value missing is state equals "done" and run.require-progress and (task-field with row, "notify") equals "notable"
+        and (run.progress.unwrap with nothing).report-text equals ""
+    value terminal is when missing give "failed" otherwise give state end when
+    value detail is when missing give "The Agent finished without reporting progress." otherwise give problem end when
+    value settled is settle-task with queue, row, terminal, detail, run.answer, run.turn-id, run.progress, run.prompt
+    when settled.is-ok with nothing then evaluate queue-agent-notice with queue, row, terminal, run.progress
+    otherwise set queue.problem to settled.unwrap-error with nothing end when
+    evaluate remove-agent-run with queue, run.task-id
+end paragraph
+
+scheduled-agent-ticket receives session as Provider-session, state-root as text, row as `Value` returns Result of Agent-ticket, text begin paragraph
+    value provider is task-field with row, "providerId"
+    value model is task-field with row, "model"
+    value blueprint is task-field with row, "scheduleBrief"
+    value prompt is task-field with row, "prompt"
+    when (the length of blueprint) is greater than 32768 or prompt equals "" or (the length of prompt) is greater than maximum-prompt
+        or (parse-agent-schedule with (member-of with row, "spec")).is-error with nothing then
+        give Result.Error holding "This scheduled task is invalid. Edit its schedule before resuming."
+    end when
+    value admitted is provider-chat-target with session, state-root, provider, model
+    when admitted.is-error with nothing then give Result.Error holding (admitted.unwrap-error with nothing) end when
+    value endpoint is admitted.unwrap with nothing
+    when endpoint.base-url does not equal (task-field with row, "scheduleOrigin") or endpoint.protocol does not equal (task-field with row, "scheduleProtocol") then
+        give Result.Error holding "The scheduled inference endpoint changed. Save a new schedule for that source."
+    end when
+    give Result.Ok holding (build Agent-ticket with id being (task-field with row, "id"), endpoint being endpoint, model being model,
+        brief being blueprint, parent being Option.None, write-workspace being Option.None, pending-guide being "", guide-immediately being no)
+end paragraph
+
+start-agent-task receives queue as Agent-tasks, chat as Local-chat, session as Provider-session, state-root as text, trust-file as text,
+    ready as Queued-agent returns nothing begin paragraph
+    value rows is (queue.store.unwrap with nothing).rows
+    value index is find-task-index with rows, ready.id
+    when index is less than 0 then
+        evaluate forget-ticket with queue, ready.id
+        give nothing
+    end when
+    value row is rows at index
+    value minted is new-uuid with nothing
+    when minted.is-error with nothing then
+        set queue.problem to "Could not create an Agent turn identity."
+        give nothing
+    end when
+    value request-id is "agent-" plus (minted.unwrap with nothing)
+    value policy is task-field with row, "notify"
+    variable progress as Option of Agent-progress is Option.None
+    when ready.scheduled and (policy equals "notable" or policy equals "always") then
+        value history is (array-get with (member-of with row, "runs"), 0).unwrap-or with Option.None
+        value previous is when history.is-some with nothing give (task-field with (history.unwrap with nothing), "note") otherwise give "" end when
+        set progress to Option.Some holding (make-agent-progress with previous)
+    end when
+    value run is build Agent-run with task-id being ready.id, turn-id being request-id, receipt being "", cursor being 0, answer being "",
+        delivered-guidance being "", guidance-rounds being 0, guidance-bytes being 0, guidance-available being no, parent being Option.None,
+        workspace being Option.None, prompt being (task-field with row, "prompt"), progress being progress, require-progress being (ready.scheduled and policy equals "notable")
+    value target is when ready.scheduled give (scheduled-agent-ticket with session, state-root, row)
+        otherwise give (Result.Ok holding (queue.pending at ready.ticket-index)) end when
+    when target.is-error with nothing then
+        value paused is finish-agent-schedule with row, "failed", (target.unwrap-error with nothing), (task-field with row, "answer"), yes
+        value written is write-task with queue, ready.id, (Option.Some holding paused)
+        when written.is-ok with nothing then evaluate queue-agent-notice with queue, row, "failed", Option.None
+        otherwise set queue.problem to written.unwrap-error with nothing end when
+        give nothing
+    end when
+    value ticket is target.unwrap with nothing
+    set run.parent to ticket.parent
+    when ticket.parent.is-some with nothing then
+        value parent is ticket.parent.unwrap with nothing
+        when not (chat-agent-parent-current with chat, parent) then
+            evaluate forget-ticket with queue, ticket.id
+            evaluate settle-running with queue, row, run, "cancelled", "The originating conversation closed."
+            give nothing
+        end when
+        value workspace is parent.draft.workspace
+        value definition is when workspace.is-some with nothing
+            give (registered-agent-definition with state-root, parent.draft.agent-id, (workspace.unwrap with nothing).profile-directory-id)
+            otherwise give (agent-definition with state-root, parent.draft.agent-id) end when
+        when definition.is-error with nothing or (task-field with (definition.unwrap with nothing), "revision") does not equal parent.draft.revision then
+            evaluate forget-ticket with queue, ticket.id
+            evaluate settle-running with queue, row, run, "failed", "The selected Agent profile changed while the task was queued."
+            give nothing
+        end when
+    end when
+    when not ready.scheduled and not (provider-target-current with session, state-root, ticket.endpoint) then
+        evaluate forget-ticket with queue, ticket.id
+        evaluate settle-running with queue, row, run, "failed", "The queued inference source or credential changed. Dispatch a new task."
+        give nothing
+    end when
+    value workspace-writes is (task-field with row, "workspaceAccess") equals "write"
+        or (shape-of with (member-of with row, "scheduleWriteMac")) does not equal "null"
+        or (shape-of with (member-of with row, "scheduleWorkspaceBinding")) does not equal "null"
+    when workspace-writes and not ready.scheduled and ticket.write-workspace.is-none with nothing then
+        evaluate reject-task-workspace with queue, row, run, task-workspace-revoked
+        give nothing
+    end when
+    when workspace-writes or ticket.write-workspace.is-some with nothing or (shape-of with (member-of with row, "workspace")) does not equal "null"
+        or (shape-of with (member-of with row, "workspaceGrant")) does not equal "null" then
+        value grant is when ticket.write-workspace.is-some with nothing
+            give (restore-manual-agent-writes with state-root, row, (ticket.write-workspace.unwrap with nothing))
+            otherwise when workspace-writes and ready.scheduled
+                give (restore-scheduled-agent-writes with state-root, row, session, ticket.endpoint)
+                otherwise give (restore-agent-task-workspace with state-root, row) end when
+        when grant.is-error with nothing then
+            evaluate reject-task-workspace with queue, row, run, (grant.unwrap-error with nothing)
+            give nothing
+        end when
+        set run.workspace to Option.Some holding (grant.unwrap with nothing)
+    end when
+    value running is task-value with (task-value with (task-text with row, "state", "running"),
+        "startedAt", ((now in milliseconds) becomes text)), "carbonId", "null"
+    value saved is write-task with queue, ticket.id, (Option.Some holding running)
+    when saved.is-error with nothing then
+        set queue.problem to saved.unwrap-error with nothing
+        give nothing
+    end when
+    when not ready.scheduled then evaluate forget-ticket with queue, ticket.id end when
+    value message is "{" plus (json-field with "role", (json-text with "user"))
+        plus "," plus (json-field with "content", (member-of with row, "prompt").encoded) plus "}"
+    value request is (from-json with ("{" plus (json-field with "requestId", (json-text with request-id))
+        plus "," plus (json-field with "providerId", (json-text with ticket.endpoint.provider-id))
+        plus "," plus (json-field with "model", (json-text with ticket.model))
+        plus "," plus (json-field with "messages", ("[" plus message plus "]")) plus "}")).unwrap with nothing
+    set run.guidance-available to not ready.scheduled
+    value scoped is (run.parent.is-some with nothing) and (ticket.parent.unwrap with nothing).draft.workspace.is-some with nothing
+    value opened is when scoped give (start-chat-agent-workspace-turn with chat, session, state-root, trust-file, request, ticket.brief, (ticket.parent.unwrap with nothing))
+        otherwise when run.workspace.is-some with nothing give (start-workspace-agent-task with chat, session, state-root, trust-file, request, ticket.brief,
+            (run.workspace.unwrap with nothing), progress, run.guidance-available)
+        otherwise when run.guidance-available give (start-agent-text-turn with chat, session, state-root, trust-file, request, ticket.brief)
+        otherwise when progress.is-some with nothing
+            give (start-progress-turn with chat, session, state-root, trust-file, request, ticket.brief, (progress.unwrap with nothing))
+        otherwise give (start-local-turn with chat, session, state-root, trust-file, request, ticket.brief, no) end when
+    set ticket.endpoint.credential to ""
+    when opened.is-error with nothing then
+        evaluate settle-running with queue, running, run, "failed", (opened.unwrap-error with nothing)
+        give nothing
+    end when
+    set run.receipt to task-field with ((from-json with (opened.unwrap with nothing)).unwrap with nothing), "receipt"
+    when (run.parent.is-some with nothing) then
+        when ticket.pending-guide does not equal "" then
+            value accepted is append-run-guidance with chat, run, ticket.pending-guide, ticket.guide-immediately
+            when accepted.is-error with nothing then
+                evaluate cancel-local-turn with chat, run.turn-id, run.receipt
+                evaluate settle-running with queue, running, run, "failed", (accepted.unwrap-error with nothing)
+                give nothing
+            end when
+        end when
+        append run to queue.chat-runs
+    otherwise set queue.running to Option.Some holding run end when
+end paragraph
+
+reject-task-workspace receives queue as Agent-tasks, row as `Value`, run as Agent-run, problem as text returns nothing begin paragraph
+    evaluate forget-ticket with queue, run.task-id
+    set run.answer to ""
+    when not (scheduled-agent-task with row) then
+        evaluate settle-running with queue, row, run, "failed", problem
+        give nothing
+    end when
+    value paused is finish-agent-schedule with row, "failed", problem, "", yes
+    value written is write-task with queue, run.task-id, (Option.Some holding paused)
+    when written.is-ok with nothing then evaluate queue-agent-notice with queue, row, "failed", Option.None
+    otherwise set queue.problem to written.unwrap-error with nothing end when
+    evaluate remove-agent-run with queue, run.task-id
+end paragraph
+
+remove-agent-run receives queue as Agent-tasks, id as text returns nothing begin paragraph
+    when queue.running.is-some with nothing and (queue.running.unwrap with nothing).task-id equals id then
+        set queue.running to Option.None
+        give nothing
+    end when
+    variable retained as array of Agent-run is []
+    repeat for each run in queue.chat-runs
+        when run.task-id does not equal id then append run to retained end when
+    end repeat
+    set queue.chat-runs to retained
+end paragraph
+
+owned-chat-agent-row receives queue as Agent-tasks, id as text, parent as Chat-agent-intent returns Option of `Value` begin paragraph
+    when queue.store.is-none with nothing then give Option.None end when
+    value rows is (queue.store.unwrap with nothing).rows
+    value index is find-task-index with rows, id
+    when index is less than 0 then give Option.None end when
+    value row is rows at index
+    value link is member-of with row, "parent"
+    when not (chat-agent-task with row) or (task-field with link, "threadId") does not equal parent.thread-id
+        or (task-field with link, "messageId") does not equal parent.turn-id then give Option.None end when
+    give Option.Some holding row
+end paragraph
+
+public queue-chat-agent-guidance receives queue as Agent-tasks, chat as Local-chat, guidance as Chat-agent-guidance
+    returns Result of boolean, text begin paragraph
+    value absent is "This Agent is not running. Start a new task for follow-up work."
+    value loaded is owned-chat-agent-row with queue, guidance.task-id, guidance.parent
+    when loaded.is-none with nothing or not (active-task with (loaded.unwrap with nothing)) or queue.problem does not equal ""
+        or not (chat-agent-parent-current with chat, guidance.parent) then give Result.Error holding absent end when
+    when guidance.message equals "" then give Result.Error holding "Agent guidance must contain 1–12,000 characters." end when
+    repeat for each run in queue.chat-runs
+        when run.task-id equals guidance.task-id then give append-run-guidance with chat, run, guidance.message, guidance.interrupt end when
+    end repeat
+    repeat for each ticket in queue.pending
+        when ticket.id does not equal guidance.task-id or ticket.parent.is-none with nothing then continue repeating end when
+        value parent is ticket.parent.unwrap with nothing
+        when parent.receipt does not equal guidance.parent.receipt or parent.occurrence does not equal guidance.parent.occurrence then give Result.Error holding absent end when
+        value notes is when ticket.pending-guide equals "" give guidance.message otherwise give (ticket.pending-guide plus newline plus newline plus guidance.message) end when
+        when (the length of notes) is greater than 65536 then give Result.Error holding "This Agent run cannot accept more guidance." end when
+        set ticket.pending-guide to notes
+        set ticket.guide-immediately to ticket.guide-immediately or guidance.interrupt
+        give Result.Ok holding yes
+    end repeat
+    give Result.Error holding absent
+end paragraph
+
+public poll-chat-agent-task receives queue as Agent-tasks, id as text, parent as Chat-agent-intent
+    returns Option of Result of Chat-agent-result, text begin paragraph
+    value loaded is owned-chat-agent-row with queue, id, parent
+    when loaded.is-none with nothing or queue.problem does not equal "" then
+        give Option.Some holding (Result.Error holding "The Agent response is no longer available.")
+    end when
+    value row is loaded.unwrap with nothing
+    when active-task with row then give Option.None end when
+    give Option.Some holding (Result.Ok holding (build Chat-agent-result with phase being (task-field with row, "state"),
+        answer being (task-field with row, "answer")))
+end paragraph
+
+public stop-chat-agent-task receives queue as Agent-tasks, chat as Local-chat, id as text, parent as Chat-agent-intent returns nothing begin paragraph
+    value loaded is owned-chat-agent-row with queue, id, parent
+    when loaded.is-none with nothing or not (active-task with (loaded.unwrap with nothing)) then give nothing end when
+    repeat for each run in queue.chat-runs
+        when run.task-id equals id then evaluate cancel-local-turn with chat, run.turn-id, run.receipt end when
+    end repeat
+    evaluate remove-agent-run with queue, id
+    evaluate forget-ticket with queue, id
+    value saved is write-task with queue, id, (Option.Some holding (finish-task-row with (loaded.unwrap with nothing), "cancelled",
+        "The parent conversation stopped waiting for this Agent.", ""))
+    when saved.is-error with nothing then set queue.problem to saved.unwrap-error with nothing end when
+end paragraph
+
+collect-agent-output receives chat as Local-chat, run as Agent-run returns Result of `Value`, text begin paragraph
+    value drained is drain-local-turn with chat, run.turn-id, run.receipt, run.cursor
+    when drained.is-error with nothing then give Result.Error holding "The Agent response is no longer available." end when
+    value batch is (from-json with (drained.unwrap with nothing)).unwrap with nothing
+    value events is (array-items with (member-of with batch, "events"), 2048).unwrap with nothing
+    repeat for index from 0 to events.total-length
+        value event is (events.get with index).unwrap with nothing
+        value kind is task-field with event, "kind"
+        value fragment is task-field with event, "content"
+        when kind equals "steered" then
+            when run.delivered-guidance does not equal "" then
+                set run.delivered-guidance to run.delivered-guidance plus newline plus newline
+            end when
+            set run.delivered-guidance to run.delivered-guidance plus fragment
+            set run.guidance-rounds to run.guidance-rounds plus 1
+            when (run.parent.is-some with nothing) then set run.answer to "" end when
+        otherwise when kind equals "tool" and run.parent.is-some with nothing then
+            value parent is run.parent.unwrap with nothing
+            when parent.draft.workspace.is-some with nothing then
+                evaluate capture-child-read-activity with parent.activity, (parent.draft.workspace.unwrap with nothing), run.turn-id, fragment, chat.grants
+            end when
+        otherwise when kind equals "content" then
+            when (the length of run.answer) plus (the length of fragment) is greater than maximum-answer then
+                give Result.Error holding "The Agent response exceeded 24 KiB."
+            end when
+            set run.answer to run.answer plus fragment
+        end when
+    end repeat
+    set run.cursor to (as-i64 with (member-of with batch, "cursor")).unwrap with nothing
+    give Result.Ok holding batch
+end paragraph
+
+with-delivered-guidance receives row as `Value`, run as Agent-run returns `Value` begin paragraph
+    when (task-field with row, "deliveredGuidance") equals run.delivered-guidance then give row end when
+    give task-value with (task-text with row, "deliveredGuidance", run.delivered-guidance),
+        "guidanceRounds", (run.guidance-rounds becomes text)
+end paragraph
+
+public advance-agent-tasks receives queue as Agent-tasks, chat as Local-chat, session as Provider-session, state-root as text,
+    trust-file as text, can-start as boolean returns nothing begin paragraph
+    when queue.problem does not equal "" then give nothing end when
+    when can-start and queue.next-task.is-some with nothing and (local-chat-activity with chat).running is less than 4
+        and (the length of chat.turns) is less than 32 then
+        evaluate start-agent-task with queue, chat, session, state-root, trust-file, (queue.next-task.unwrap with nothing)
+    end when
+    when queue.running.is-some with nothing then evaluate advance-agent-run with queue, chat, (queue.running.unwrap with nothing) end when
+    value private-runs is queue.chat-runs
+    repeat for each run in private-runs
+        evaluate advance-agent-run with queue, chat, run
+    end repeat
+end paragraph
+
+advance-agent-run receives queue as Agent-tasks, chat as Local-chat, run as Agent-run returns nothing begin paragraph
+    when queue.problem does not equal "" then give nothing end when
+    value rows is (queue.store.unwrap with nothing).rows
+    value index is find-task-index with rows, run.task-id
+    when index is less than 0 then
+        evaluate cancel-local-turn with chat, run.turn-id, run.receipt
+        evaluate remove-agent-run with queue, run.task-id
+        give nothing
+    end when
+    value row is rows at index
+    value collected is collect-agent-output with chat, run
+    value witnessed is with-delivered-guidance with row, run
+    when run.workspace.is-some with nothing and (collected.is-error with nothing or
+        (task-field with (collected.unwrap with nothing), "phase") does not equal "running")
+        and (not (agent-task-workspace-current with (queue.store.unwrap with nothing).root.path, (run.workspace.unwrap with nothing))
+            or not (agent-task-write-endpoint-current with (queue.store.unwrap with nothing).root.path, (run.workspace.unwrap with nothing))) then
+        evaluate cancel-local-turn with chat, run.turn-id, run.receipt
+        evaluate reject-task-workspace with queue, row, run, task-workspace-revoked
+        give nothing
+    end when
+    when collected.is-error with nothing then
+        evaluate cancel-local-turn with chat, run.turn-id, run.receipt
+        evaluate settle-running with queue, witnessed, run, "failed", (collected.unwrap-error with nothing)
+        give nothing
+    end when
+    value batch is collected.unwrap with nothing
+    value phase is task-field with batch, "phase"
+    when phase equals "running" then
+        when witnessed.encoded does not equal row.encoded then
+            value saved is write-task with queue, run.task-id, (Option.Some holding witnessed)
+            when saved.is-error with nothing then
+                evaluate cancel-local-turn with chat, run.turn-id, run.receipt
+                set queue.problem to saved.unwrap-error with nothing
+                evaluate remove-agent-run with queue, run.task-id
+            end when
+        end when
+        give nothing
+    end when
+    value state is when phase equals "complete" give "done" otherwise when phase equals "cancelled" give "cancelled" otherwise give "failed" end when
+    evaluate settle-running with queue, witnessed, run, state, (task-field with batch, "error")
+end paragraph
+
+public agent-task-request receives queue as Agent-tasks, chat as Local-chat, action as text, id as text returns Result of text, text begin paragraph
+    when queue.problem does not equal "" then give Result.Error holding queue.problem end when
+    value store is queue.store.unwrap with nothing
+    value rows is store.rows
+    when action equals "runTranscript" then give read-agent-report with store.root, rows, id end when
+    value index is find-task-index with rows, id
+    when index is less than 0 or not (visible-agent-task with (rows at index)) then
+        when action equals "session" then give Result.Ok holding "null" end when
+        give Result.Error holding "This Agent task could not be found."
+    end when
+    variable row as `Value` is rows at index
+    value phase is task-field with row, "state"
+    value owns-run is queue.running.is-some with nothing and (queue.running.unwrap with nothing).task-id equals id
+    when action equals "session" then
+        when owns-run then
+            value run is queue.running.unwrap with nothing
+            when run.workspace.is-some with nothing and not (agent-task-workspace-current with store.root.path, (run.workspace.unwrap with nothing)) then
+                give Result.Ok holding "null"
+            end when
+        end when
+        value content is when owns-run give (queue.running.unwrap with nothing).answer otherwise give (task-field with row, "answer") end when
+        value revision is when owns-run give (queue.running.unwrap with nothing).cursor otherwise give 0 end when
+        value transcript is "{" plus (json-field with "sessionId", (json-text with id)) plus "," plus (json-field with "revision", (revision becomes text))
+            plus "," plus (json-field with "content", (json-text with content)) plus "," plus (json-field with "tools", "[]") plus "}"
+        variable markdown as text is "null"
+        value report-id is task-field with row, "carbonId"
+        when not owns-run then
+            value delivered is task-field with row, "deliveredGuidance"
+            when (manual-task with row) and (content does not equal "" or delivered does not equal "") then
+                set markdown to json-text with (render-agent-report with row, content, delivered)
+            otherwise when (scheduled-agent-task with row) and report-id does not equal "" then
+                value loaded is read-agent-report with store.root, [row], report-id
+                when loaded.is-ok with nothing then
+                    value record-value is (from-json with (loaded.unwrap with nothing)).unwrap with nothing
+                    set markdown to (member-of with record-value, "markdown").encoded
+                end when
+            end when
+        end when
+        give Result.Ok holding ("{" plus (json-field with "task", (project-task with row)) plus "," plus (json-field with "transcript", transcript)
+            plus "," plus (json-field with "path", "null") plus "," plus (json-field with "markdown", markdown) plus "}")
+    end when
+    when action equals "cancelTask" and (active-task with row) then
+        variable answer as text is ""
+        value turn-id is when owns-run give (queue.running.unwrap with nothing).turn-id otherwise give "" end when
+        value original-prompt is when owns-run give (queue.running.unwrap with nothing).prompt otherwise give (task-field with row, "prompt") end when
+        when owns-run then
+            value run is queue.running.unwrap with nothing
+            when manual-task with row then
+                evaluate collect-agent-output with chat, run
+                set row to with-delivered-guidance with row, run
+            end when
+            set answer to run.answer
+            evaluate cancel-local-turn with chat, run.turn-id, run.receipt
+            set queue.running to Option.None
+        end when
+        evaluate forget-ticket with queue, id
+        value cancelled is settle-task with queue, row, "cancelled", "Stopped by the user.", answer, turn-id, Option.None, original-prompt
+        when cancelled.is-error with nothing then
+            set queue.problem to cancelled.unwrap-error with nothing
+            give Result.Error holding queue.problem
+        end when
+    end when
+    when action equals "removeTask" then
+        when phase equals "running" or ((active-task with row) and not (scheduled-agent-task with row)) then
+            give Result.Error holding "Stop this Agent task before removing it."
+        end when
+        value removed is write-task with queue, id, Option.None
+        when removed.is-error with nothing then give Result.Error holding (removed.unwrap-error with nothing) end when
+        when scheduled-agent-task with row then evaluate trim-agent-reports with store.root, row, 0 end when
+    end when
+    give Result.Ok holding (queue-json with queue)
+end paragraph
+
+revise-agent-schedule receives queue as Agent-tasks, row as `Value`, input as `Value`, from-chat as boolean returns Result of `Value`, text begin paragraph
+    value present is now in milliseconds
+    variable next as `Value` is row
+    value has-timing is (object-has with input, "spec").unwrap-or with no
+    value has-notify is (object-has with input, "notify").unwrap-or with no
+    when not from-chat and not has-timing and not has-notify then give Result.Error holding "Choose a schedule change." end when
+    when has-timing then
+        value parsed is parse-agent-schedule with (member-of with input, "spec")
+        when parsed.is-error with nothing then give Result.Error holding (parsed.unwrap-error with nothing) end when
+        when not (active-task with row) and (the length of queue.schedules) is at least maximum-schedules then
+            give Result.Error holding "The Agent schedule list is full."
+        end when
+        value checked is set-agent-plan with row, (parsed.unwrap with nothing), present
+        when checked.is-error with nothing then give checked end when
+        set next to checked.unwrap with nothing
+    end when
+    when has-notify then
+        value checked is agent-notify-choice with (member-of with input, "notify")
+        when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+        set next to task-text with next, "notify", (checked.unwrap with nothing)
+    end when
+    when from-chat then
+        value title is task-field with input, "title"
+        value brief is task-field with input, "task_brief"
+        when title does not equal "" then set next to task-text with next, "title", title end when
+        when brief does not equal "" then set next to task-text with next, "prompt", brief end when
+        value paused is bool-value with (member-of with input, "paused")
+        when paused.is-ok with nothing then give set-agent-schedule-paused with next, (paused.unwrap with nothing), present end when
+    end when
+    give Result.Ok holding next
+end paragraph
+
+change-chat-schedule receives queue as Agent-tasks, intent as Chat-schedule-intent returns Result of text, text begin paragraph
+    value id is task-field with intent.arguments, "task"
+    value rows is (queue.store.unwrap with nothing).rows
+    value index is find-task-index with rows, id
+    when index is less than 0 then give Result.Error holding "That schedule no longer exists." end when
+    value row is rows at index
+    when not (scheduled-agent-task with row) or (schedule-archived with row) then give Result.Error holding "That schedule is unavailable." end when
+    when (task-field with row, "workspaceAccess") equals "write" then
+        give Result.Error holding "Open Schedules in the Antimatter window to manage this schedule’s workspace file access."
+    end when
+    variable next as `Value` is row
+    when intent.name equals "cancel_schedule" then
+        when (task-field with row, "state") equals "running" then
+            give Result.Error holding "This schedule is running. Pause its future runs and let this run finish."
+        end when
+        set next to task-text with next, "state", "cancelled"
+        set next to task-value with next, "scheduleArchived", "true"
+        set next to task-value with next, "paused", "false"
+        set next to task-value with next, "dueAt", "null"
+        set next to task-value with next, "finishedAt", ((now in milliseconds) becomes text)
+    otherwise
+        value changed is revise-agent-schedule with queue, row, intent.arguments, yes
+        when changed.is-error with nothing then give Result.Error holding (changed.unwrap-error with nothing) end when
+        set next to changed.unwrap with nothing
+    end when
+    value saved is write-task with queue, id, (Option.Some holding next)
+    when saved.is-error with nothing then give Result.Error holding (saved.unwrap-error with nothing) end when
+    give Result.Ok holding (schedule-tool-summary with next, 2)
+end paragraph
+
+public agent-schedule-request receives queue as Agent-tasks, action as text, id as text, input as `Value` returns Result of text, text begin paragraph
+    when queue.problem does not equal "" then give Result.Error holding queue.problem end when
+    value rows is (queue.store.unwrap with nothing).rows
+    value index is find-task-index with rows, id
+    when index is less than 0 or not (scheduled-agent-task with (rows at index)) then give Result.Error holding "Choose a scheduled Agent task." end when
+    value row is rows at index
+    when schedule-archived with row then give Result.Error holding "This cancelled schedule is retained for its reports." end when
+    variable next as `Value` is row
+    when action equals "setSchedulePaused" then
+        value paused is bool-value with input
+        when paused.is-error with nothing then give Result.Error holding "Choose whether to pause this schedule." end when
+        value changed is set-agent-schedule-paused with row, (paused.unwrap with nothing), (now in milliseconds)
+        when changed.is-error with nothing then give Result.Error holding (changed.unwrap-error with nothing) end when
+        set next to changed.unwrap with nothing
+    otherwise
+        value changed is revise-agent-schedule with queue, row, input, no
+        when changed.is-error with nothing then give Result.Error holding (changed.unwrap-error with nothing) end when
+        set next to changed.unwrap with nothing
+    end when
+    value written is write-task with queue, id, (Option.Some holding next)
+    when written.is-error with nothing then give Result.Error holding (written.unwrap-error with nothing) end when
+    give Result.Ok holding (project-task with next)
+end paragraph
+
+public stop-agent-tasks receives queue as Agent-tasks, chat as Local-chat returns nothing begin paragraph
+    repeat for each run in queue.chat-runs
+        evaluate cancel-local-turn with chat, run.turn-id, run.receipt
+    end repeat
+    set queue.chat-runs to []
+    when queue.running.is-some with nothing then
+        value run is queue.running.unwrap with nothing
+        value entries is (queue.store.unwrap with nothing).rows
+        value index is find-task-index with entries, run.task-id
+        when index is at least 0 and (manual-task with (entries at index)) then
+            evaluate collect-agent-output with chat, run
+        end when
+        evaluate cancel-local-turn with chat, run.turn-id, run.receipt
+    end when
+    when queue.store.is-none with nothing or queue.problem does not equal "" then give nothing end when
+    value store is queue.store.unwrap with nothing
+    variable rows as array of `Value` is []
+    variable changed as boolean is no
+    repeat for each row in store.rows
+        when ((manual-task with row) or (chat-agent-task with row)) and (active-task with row) then
+            value owns-run is queue.running.is-some with nothing and (queue.running.unwrap with nothing).task-id equals (task-field with row, "id")
+            value witnessed is when owns-run give (with-delivered-guidance with row, (queue.running.unwrap with nothing)) otherwise give row end when
+            value answer is when owns-run give (queue.running.unwrap with nothing).answer otherwise give "" end when
+            append (finish-task-row with witnessed, "cancelled", "Antimatter stopped before this task finished.", answer) to rows
+            set changed to yes
+        otherwise when (scheduled-agent-task with row) and (task-field with row, "state") equals "running" then
+            value answer is when queue.running.is-some with nothing and (queue.running.unwrap with nothing).task-id equals (task-field with row, "id")
+                give (queue.running.unwrap with nothing).answer otherwise give "" end when
+            append (finish-agent-schedule with row, "cancelled", "Antimatter stopped during this scheduled run. Resume it to continue.", answer, yes) to rows
+            set changed to yes
+        otherwise append row to rows end when
+    end repeat
+    when changed then evaluate save-task-rows with store, rows end when
+    set queue.running to Option.None
+    set queue.pending to []
+end paragraph

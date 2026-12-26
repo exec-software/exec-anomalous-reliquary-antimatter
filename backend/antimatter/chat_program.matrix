@@ -1,0 +1,177 @@
+book antimatter.chat_program
+
+read everything from nil.std.core
+read RootedDirectory from nil.std.io
+read nil.std.io
+read nil.std.process
+read nil.std.text
+read nil.std.system.environment
+read Confirmed-root from antimatter.workspace
+read Chat-command-plan, confirmed-command-directory from antimatter.chat_shell
+read Vault-command-grants, redact-vault-text from antimatter.vault_command_grants
+read random-remote-token from antimatter.remote_pairing_offers
+
+constant logs-folder as text is "program-logs"
+constant log-error as text is "The private program log directory is unavailable."
+constant log-tail as number is 12000
+constant readable-log-limit as number is 1073741824
+constant desktop-environment as array of text is ["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS",
+    "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_CURRENT_DESKTOP",
+    "XDG_SESSION_TYPE", "LANG", "LC_ALL", "LC_CTYPE", "TERM"]
+constant command-boundary as text is begin text
+(?:^|[;&|(\n`]\s*|\$\(\s*)
+end text
+constant machine-command as text is begin text
+(?:sudo\s|(?:apt|apt-get|aptitude|snap|dnf|yum|zypper)\s+(?:-\S+\s+)*(?:install|reinstall|remove|purge|upgrade|dist-upgrade|full-upgrade|autoremove)(?!\w)
+|dpkg\s+(?:-\S+\s+)*(?:-i|--install|-r|--remove|-P|--purge)(?!\w)
+|pacman\s+-[A-Za-z]*[SRU]
+|(?:npm|pnpm)\s+(?:install|i|add)(?!\w)[^;&|\n]*\s(?:-g|--global)(?!\w)
+|yarn\s+global\s+add(?!\w)
+|(?:pip3?|python3?\s+-m\s+pip)\s+install(?!\w)[^;&|\n]*\s--user(?!\w)
+|gnome-screenshot|spectacle|flameshot|scrot|maim|grim|shutter|ksnip|screencapture|snippingtool|xfce4-screenshooter|deepin-screenshot
+|import\s+(?:-\S+\s+)*(?:-window(?!\w)|[^;&|\n]*\.(?:png|jpg|jpeg)(?!\w))
+|xwd\s+(?:-\S+\s+)*-root(?!\w))
+end text
+constant global-python as text is begin text
+--break-system-packages(?!\w)
+end text
+constant machine-wide is (nil.std.text::compile-pattern with
+    ((nil.std.text::trim with global-python) plus "|" plus (nil.std.text::trim with command-boundary)
+        plus (nil.std.text::replace with (nil.std.text::trim with machine-command), newline, ""))).unwrap with nothing
+
+public Chat-program-job begin record
+    field handle as number
+    field pid as number
+    field location as RootedDirectory
+    field filename as text
+    field display as text
+    field cancelled as boolean
+end record
+
+constant capture-command as text is begin text
+(?:^|[^A-Za-z0-9_])(?:gnome-screenshot|spectacle|flameshot|scrot|maim|grim|shutter|ksnip|screencapture|snippingtool|xfce4-screenshooter|deepin-screenshot)(?![A-Za-z0-9_])
+|(?:^|[^A-Za-z0-9_])import\s+(?:-\S+\s+)*(?:-window(?!\w)|[^;&|\n]*\.(?:png|jpg|jpeg)(?!\w))
+|(?:^|[^A-Za-z0-9_])xwd\s+(?:-\S+\s+)*-root(?!\w)
+end text
+constant capture-pattern is nil.std.text::compile-pattern with (nil.std.text::replace with (nil.std.text::trim with capture-command), newline, "")
+
+public launch-needs-confirmation receives command as text, allow-machine-wide as boolean returns boolean begin paragraph
+    when allow-machine-wide then
+        when capture-pattern.is-error with nothing then give yes end when
+        value capture is nil.std.text::search-pattern with (capture-pattern.unwrap with nothing), command, 0
+        give capture.is-error with nothing or (capture.unwrap with nothing).is-some with nothing
+    end when
+    value checked is nil.std.text::search-pattern with machine-wide, command, 0
+    give checked.is-error with nothing or (checked.unwrap with nothing).is-some with nothing
+end paragraph
+
+program-log-directory receives profile as text returns Result of RootedDirectory, text begin paragraph
+    value root-check is nil.std.io::inspect-rooted-directory with profile
+    when root-check.is-error with nothing or not ((nil.std.io::is-private-directory with profile).unwrap-or with no) then
+        give Result.Error holding log-error
+    end when
+    value root is root-check.unwrap with nothing
+    value found is (nil.std.io::probe-verified-rooted-path with root.path, root.identity, logs-folder).unwrap-or with ""
+    when found equals "missing" then
+        value created is nil.std.io::create-verified-rooted-private-directory with root.path, root.identity, logs-folder
+        when created.is-ok with nothing then give created end when
+    end when
+    value path is root.path plus "/" plus logs-folder
+    when ((nil.std.io::probe-verified-rooted-path with root.path, root.identity, logs-folder).unwrap-or with "") does not equal "directory"
+        or not ((nil.std.io::is-private-directory with path).unwrap-or with no) then give Result.Error holding log-error end when
+    value checked is nil.std.io::inspect-rooted-directory with path
+    when checked.is-error with nothing or (checked.unwrap with nothing).path does not equal path then give Result.Error holding log-error end when
+    give checked
+end paragraph
+
+program-environment receives workspace as Confirmed-root returns array of text begin paragraph
+    value path is (nil.std.system::get-environment-variable with "PATH").unwrap-or with "/usr/bin:/bin"
+    value home is (nil.std.system::get-environment-variable with "HOME").unwrap-or with workspace.root
+    variable bindings as array of text is ["PATH=" plus path, "HOME=" plus home]
+    repeat for each name in desktop-environment
+        value present is nil.std.system::get-environment-variable with name
+        when present.is-some with nothing then append (name plus "=" plus (present.unwrap with nothing)) to bindings end when
+    end repeat
+    give bindings
+end paragraph
+
+public start-chat-program receives grants as Vault-command-grants, profile as text, workspace as Confirmed-root,
+    plan as Chat-command-plan returns Result of Chat-program-job, text begin paragraph
+    when (redact-vault-text with grants, plan.command) does not equal plan.command then
+        give Result.Error holding "Choose a command that does not contain a Vault credential."
+    end when
+    value checked is confirmed-command-directory with workspace, plan.cwd
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    value cwd is checked.unwrap with nothing
+    value inspected is program-log-directory with profile
+    when inspected.is-error with nothing then give Result.Error holding (inspected.unwrap-error with nothing) end when
+    value log-directory is inspected.unwrap with nothing
+    value token is (random-remote-token with 16).unwrap-or with ""
+    when token equals "" then give Result.Error holding "Could not allocate a log for the program." end when
+    value filename is token plus ".log"
+    value started is nil.std.process::start_logged_detached_verified with cwd.path, cwd.identity, "/bin/bash",
+        ["--noprofile", "--norc", "-c", plan.command], (program-environment with workspace), log-directory.path,
+        log-directory.identity, filename, plan.timeout
+    when started.is-error with nothing then give Result.Error holding "The approved local program could not start." end when
+    value launched is started.unwrap with nothing
+    give Result.Ok holding (build Chat-program-job with handle being launched.handle, pid being launched.pid,
+        location being log-directory, filename being filename, display being plan.display, cancelled being no)
+end paragraph
+
+public cancel-chat-program receives job as Chat-program-job returns nothing begin paragraph
+    when job.handle equals 0 or job.cancelled then give nothing end when
+    evaluate nil.std.process::cancel_logged_detached with job.handle
+    set job.cancelled to yes
+end paragraph
+
+public reap-chat-program receives job as Chat-program-job returns boolean begin paragraph
+    when job.handle equals 0 then give yes end when
+    value checked is nil.std.process::poll_logged_detached with job.handle
+    when checked.is-ok with nothing and (checked.unwrap with nothing).is-none with nothing then give no end when
+    set job.handle to 0
+    give yes
+end paragraph
+
+program-log-tail receives job as Chat-program-job returns text begin paragraph
+    value opened is nil.std.io::open-rooted-file-reader with job.location.path, job.location.identity, job.filename, readable-log-limit
+    when opened.is-error with nothing then give "" end when
+    value file is opened.unwrap with nothing
+    value size is nil.std.io::rooted-file-stage-size with file
+    value total is size.unwrap-or with 0
+    value offset is when total is greater than log-tail give total minus log-tail otherwise give 0 end when
+    variable output as text is ""
+    when size.is-ok with nothing and total is greater than 0 then
+        value bytes is nil.std.io::read-rooted-file-check with file, offset, log-tail
+        when bytes.is-ok with nothing then
+            set output to (nil.std.text::decode-utf8 with (bytes.unwrap with nothing), no).unwrap-or with "[non-text output]"
+        end when
+    end when
+    evaluate nil.std.io::close-rooted-file-stage with file, no
+    give output
+end paragraph
+
+public poll-chat-program receives job as Chat-program-job, grants as Vault-command-grants returns Option of Result of text, text begin paragraph
+    value checked is nil.std.process::poll_logged_detached with job.handle
+    when checked.is-error with nothing then
+        evaluate cancel-chat-program with job
+        set job.handle to 0
+        give Option.Some holding (Result.Error holding "The local program's startup could not be observed.")
+    end when
+    value completion is checked.unwrap with nothing
+    when completion.is-none with nothing then give Option.None end when
+    set job.handle to 0
+    value observed is completion.unwrap with nothing
+    when job.cancelled or observed.cancelled then give Option.Some holding (Result.Error holding "The approved program was stopped.") end when
+    value pid is job.pid becomes text
+    value status is when observed.running
+        give ("The program is running with PID " plus pid plus ". Stop its process group with kill -- -" plus pid plus ".")
+        otherwise when observed.signal is greater than 0
+            give ("The program stopped during startup with signal " plus (observed.signal becomes text) plus ".")
+        otherwise give ("The program exited during startup with status " plus (observed.exit-code becomes text) plus ".") end when
+    value report is status plus newline plus "Log at " plus job.location.path plus "/" plus job.filename
+        plus newline plus (redact-vault-text with grants, (program-log-tail with job))
+    when not observed.running and (observed.signal is greater than 0 or observed.exit-code does not equal 0) then
+        give Option.Some holding (Result.Error holding report)
+    end when
+    give Option.Some holding (Result.Ok holding report)
+end paragraph

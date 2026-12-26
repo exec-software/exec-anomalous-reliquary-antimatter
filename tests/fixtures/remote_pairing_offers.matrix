@@ -1,0 +1,150 @@
+book antimatter.tests.remote_pairing_offers
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime.std_time
+read nil.std.io
+read nil.std.system.std_sys
+read nil.std.text
+read nil.std.threading
+read everything from antimatter.remote_identity
+read everything from antimatter.remote_pairing_offers
+read everything from antimatter.remote_pairing_protocol
+read json-field, json-text from antimatter.projects
+read member-of from antimatter.preferences
+
+constant owner as text is "111111111111111111111111111111111111111111111111"
+constant stranger as text is "222222222222222222222222222222222222222222222222"
+constant wrong-secret as text is "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+constant endpoint as text is "https://[::1]:43128"
+constant wall as number is 1700000000000
+
+profile-identity receives profile as text returns Result of Verified-remote-identity, text begin paragraph
+    value service is make-remote-identity-service with yes
+    value started is prepare-remote-identity with service, profile, (nil.std.datetime::monotonic_milliseconds with nothing)
+    when started.is-error with nothing then give Result.Error holding "Fixture preparation failed." end when
+    value receipt-json is (from-json with (started.unwrap with nothing)).unwrap with nothing
+    value receipt is (text-value with (member-of with receipt-json, "receipt")).unwrap with nothing
+    value deadline is (nil.std.datetime::monotonic_milliseconds with nothing) plus 7000
+    repeat while (nil.std.datetime::monotonic_milliseconds with nothing) is less than deadline
+        value current is nil.std.datetime::monotonic_milliseconds with nothing
+        evaluate advance-remote-identity with service, current
+        when not (remote-identity-active with service) then give remote-identity-from-receipt with service, receipt, current end when
+        evaluate sleep-ms with 5
+    end repeat
+    give Result.Error holding "Fixture preparation timed out."
+end paragraph
+
+exchange-body receives id as text, major as number, capability-json as text returns text begin paragraph
+    give "{" plus (json-field with "offerId", (json-text with id)) plus ","
+        plus (json-field with "deviceName", (json-text with " Fixture phone ")) plus ","
+        plus (json-field with "clientVersion", (json-text with " 0.55 ")) plus ","
+        plus (json-field with "protocol", ("{" plus (json-field with "major", (major becomes text)) plus "," plus (json-field with "minor", "7") plus "}")) plus ","
+        plus (json-field with "requestedCapabilities", capability-json) plus "}"
+end paragraph
+
+secret-of receives code as text returns text begin paragraph
+    value start is nil.std.text::index-of with code, "&secret="
+    give nil.std.text::substring with code, (start plus 8), 43
+end paragraph
+
+both-capabilities returns text begin paragraph
+    give "[" plus (json-text with "approvals") plus "," plus (json-text with "terminal") plus "," plus (json-text with "chat")
+        plus "," plus (json-text with "chat") plus "]"
+end paragraph
+
+test-exchange receives offers as Remote-pairing-offers, identity as Verified-remote-identity returns number begin paragraph
+    value first is (begin-remote-pairing-offer with offers, owner, wall, 10).unwrap with nothing
+    when (the length of first.id) does not equal 22 or first.expires-at does not equal (wall plus 120000)
+        or first.endpoint does not equal endpoint or first.max-access does not equal "full" then give 10 end when
+    when (owned-pairing-code with offers, stranger, first.id, 11).is-ok with nothing
+        or (cancel-remote-pairing-offer with offers, stranger, first.id, 11) then give 11 end when
+    value code is (owned-pairing-code with offers, owner, first.id, 11).unwrap with nothing
+    value prefix is "ANTIMATTER-PAIRING-V1?endpoint=https%3A%2F%2F%5B%3A%3A1%5D%3A43128&host=" plus identity.host-id plus "&offer=" plus first.id plus "&secret="
+    when not (nil.std.text::starts-with with code, prefix) or
+        not (nil.std.text::ends-with with code, ("%3D&expires=" plus (first.expires-at becomes text))) then give 12 end when
+    value pin-start is (nil.std.text::index-of with code, "&pin=") plus 5
+    value pin-end is nil.std.text::index-of with code, "&expires="
+    value escaped-pin is nil.std.text::substring with code, pin-start, (pin-end minus pin-start)
+    value slashes is nil.std.text::replace with escaped-pin, "%2F", "/"
+    value additions is nil.std.text::replace with slashes, "%2B", "+"
+    when (nil.std.text::replace with additions, "%3D", "=") does not equal identity.certificate-pin then give 23 end when
+    value secret is secret-of with code
+    value bearer is "Pair " plus secret
+    value body is exchange-body with first.id, 1, (both-capabilities with nothing)
+    value invalid-protocol is parse-remote-pairing-exchange with bearer, (exchange-body with first.id, 2, "[]")
+    when (invalid-protocol.unwrap-error with nothing).status does not equal 426 then give 13 end when
+    value unrecognized is parse-remote-pairing-exchange with bearer, (exchange-body with first.id, 1, ("[" plus (json-text with "alien") plus "]"))
+    when (unrecognized.unwrap-error with nothing).status does not equal 400 then give 14 end when
+    value missing is parse-remote-pairing-exchange with bearer, "{}"
+    when (missing.unwrap-error with nothing).status does not equal 400 then give 15 end when
+    value malformed is parse-remote-pairing-exchange with ("Bearer " plus secret), body
+    when (malformed.unwrap-error with nothing).status does not equal 401 then give 16 end when
+    value invalid is (parse-remote-pairing-exchange with ("Pair " plus wrong-secret), body).unwrap with nothing
+    value wrong is consume-remote-pairing-offer with offers, invalid, 12
+    when (wrong.unwrap-error with nothing).code does not equal "PAIRING_OFFER_INVALID" then give 17 end when
+    value request is (parse-remote-pairing-exchange with bearer, body).unwrap with nothing
+    when (the length of request.requested) does not equal 3 then give 20 end when
+    value international is nil.std.text::replace with body, " Fixture phone ", (nil.std.text::repeat with "🎬", 40)
+    when (parse-remote-pairing-exchange with bearer, international).is-error with nothing then give 21 end when
+    value oversized is nil.std.text::replace with body, " Fixture phone ", (nil.std.text::repeat with "🎬", 41)
+    when ((parse-remote-pairing-exchange with bearer, oversized).unwrap-error with nothing).status does not equal 413 then give 22 end when
+    value accepted is (consume-remote-pairing-offer with offers, request, 13).unwrap with nothing
+    when accepted.host-id does not equal identity.host-id or accepted.certificate-pin does not equal identity.certificate-pin
+        or accepted.device-name does not equal "Fixture phone" or accepted.client-version does not equal "0.55"
+        or accepted.minor-version does not equal 7 or accepted.max-access does not equal "full"
+        or (the length of accepted.capabilities) does not equal 2 or accepted.capabilities at 0 does not equal "chat"
+        or accepted.capabilities at 1 does not equal "approvals" then give 18 end when
+    when (consume-remote-pairing-offer with offers, request, 14).is-ok with nothing
+        or (owned-pairing-code with offers, owner, first.id, 14).is-ok with nothing then give 19 end when
+    give 0
+end paragraph
+
+test-lifecycle receives offers as Remote-pairing-offers, identity as Verified-remote-identity returns number begin paragraph
+    value first is (begin-remote-pairing-offer with offers, owner, wall, 500).unwrap with nothing
+    value opened is (owned-pairing-code with offers, owner, first.id, 500).unwrap with nothing
+    value request is (parse-remote-pairing-exchange with ("Pair " plus (secret-of with opened)), (exchange-body with first.id, 1, "[]")).unwrap with nothing
+    value restarted is (make-remote-pairing-offers with identity, endpoint).unwrap with nothing
+    when (consume-remote-pairing-offer with restarted, request, 500).is-ok with nothing then give 30 end when
+    value second is (begin-remote-pairing-offer with offers, owner, wall, 501).unwrap with nothing
+    when second.id equals first.id or (consume-remote-pairing-offer with offers, request, 501).is-ok with nothing
+        or (cancel-remote-pairing-offer with offers, owner, first.id, 501) then give 31 end when
+    when (owned-pairing-code with offers, owner, second.id, 120500).is-error with nothing
+        or (owned-pairing-code with offers, owner, second.id, 120501).is-ok with nothing then give 32 end when
+    value third is (begin-remote-pairing-offer with offers, owner, wall, 120502).unwrap with nothing
+    evaluate revoke-pairing-owner with offers, stranger
+    when not (cancel-remote-pairing-offer with offers, owner, third.id, 120503) then give 33 end when
+    value fourth is (begin-remote-pairing-offer with offers, owner, wall, 120504).unwrap with nothing
+    evaluate revoke-pairing-owner with offers, owner
+    when (owned-pairing-code with offers, owner, fourth.id, 120505).is-ok with nothing then give 34 end when
+    evaluate retire-remote-pairing-offers with restarted
+    when (begin-remote-pairing-offer with restarted, owner, wall, 120506).is-ok with nothing then give 35 end when
+    value fifth is (begin-remote-pairing-offer with offers, owner, wall, 120507).unwrap with nothing
+    value fifth-code is (owned-pairing-code with offers, owner, fifth.id, 120507).unwrap with nothing
+    value fifth-request is (parse-remote-pairing-exchange with ("Pair " plus (secret-of with fifth-code)),
+        (exchange-body with fifth.id, 1, "[]")).unwrap with nothing
+    value changed is nil.std.io::replace_verified_rooted_snapshot with identity.root.path, identity.root.identity, "tls.json", identity.checksum,
+        (nil.std.text::to-bytes with "{}"), 32768
+    when changed.is-error with nothing then give 36 end when
+    when (consume-remote-pairing-offer with offers, fifth-request, 120508).is-ok with nothing
+        or (owned-pairing-code with offers, owner, fifth.id, 120508).is-ok with nothing
+        or (begin-remote-pairing-offer with offers, owner, wall, 120509).is-ok with nothing then give 37 end when
+    give 0
+end paragraph
+
+main returns number begin paragraph
+    value root is nil.std.system::arg with 0
+    value verified is profile-identity with root
+    when verified.is-error with nothing then give 1 end when
+    value identity is verified.unwrap with nothing
+    repeat for each rejected in ["http://localhost:43128", "https://192.0.2.1:0", "https://999.0.2.1:43128", "https://user@192.0.2.1:43128"]
+        when (make-remote-pairing-offers with identity, rejected).is-ok with nothing then give 2 end when
+    end repeat
+    when (make-remote-pairing-offers with identity, "https://192.0.2.1:43128").is-error with nothing then give 4 end when
+    value created is make-remote-pairing-offers with identity, endpoint
+    when created.is-error with nothing then give 3 end when
+    value offers is created.unwrap with nothing
+    value exchanged is test-exchange with offers, identity
+    when exchanged does not equal 0 then give exchanged end when
+    give test-lifecycle with offers, identity
+end paragraph

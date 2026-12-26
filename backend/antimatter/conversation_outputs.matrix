@@ -1,0 +1,171 @@
+book antimatter.conversation_outputs
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.io
+read RootedDirectory from nil.std.io
+read nil.std.security
+read nil.std.text
+read member-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read state-bytes from antimatter.state
+read live-thread-root from antimatter.thread_workspace
+read active-workspace-thread from antimatter.threads
+read Confirmed-root, relative-to-root from antimatter.workspace
+
+constant output-byte-limit as number is 4194304
+constant receipt-byte-limit as number is 65536
+constant unknown-output as text is "This output has no verified record for the current conversation."
+constant changed-output as text is "The reported output or its folder changed after the conversation wrote it."
+constant receipt-pattern is (nil.std.text::compile-pattern with "[0-9a-f]{48}").unwrap with nothing
+
+public Conversation-output-plan begin record
+    field in-code as boolean
+    field workspace as Confirmed-root
+    field relative as text
+    field checksum as text
+    field folder as RootedDirectory
+end record
+
+output-text receives node as `Value`, key as text returns text begin paragraph
+    give (text-value with (member-of with node, key)).unwrap-or with ""
+end paragraph
+
+output-filename receives thread-id as text, relative as text returns text begin paragraph
+    value separator is nil.std.text::from-byte with 0
+    value digest is nil.std.io::sha256_hex with (state-bytes with (thread-id plus separator plus relative))
+    when digest.is-error with nothing then give "" end when
+    give "chat-output-" plus (digest.unwrap with nothing) plus ".json"
+end paragraph
+
+output-parent-path receives root as Confirmed-root, relative as text returns text begin paragraph
+    value slash is nil.std.text::last_index_of with relative, "/"
+    when slash is less than 0 then give root.root end when
+    value anchor is when root.root equals "/" give "/" otherwise give (root.root plus "/") end when
+    give anchor plus (nil.std.text::substring with relative, 0, slash)
+end paragraph
+
+verified-output-parent receives root as Confirmed-root, relative as text returns Result of RootedDirectory, text begin paragraph
+    value parent-path is output-parent-path with root, relative
+    value inspected is nil.std.io::inspect_rooted_directory with parent-path
+    when inspected.is-error with nothing or (inspected.unwrap with nothing).path does not equal parent-path then
+        give Result.Error holding changed-output
+    end when
+    give inspected
+end paragraph
+
+private-output-store receives state-root as text returns Result of RootedDirectory, text begin paragraph
+    value inspected is nil.std.io::inspect_rooted_directory with state-root
+    when inspected.is-error with nothing then give Result.Error holding unknown-output end when
+    value root is inspected.unwrap with nothing
+    when not ((nil.std.io::is_private_directory with root.path).unwrap-or with no) then
+        give Result.Error holding unknown-output
+    end when
+    give inspected
+end paragraph
+
+!!! A successful workspace publication supplies its host-derived path and bytes.
+!!! Failure to record never changes or undoes the underlying write.
+public record-conversation-output receives state-root as text, thread-id as text, root as Confirmed-root, relative as text, contents as text returns text begin paragraph
+    value profile is private-output-store with state-root
+    value filename is output-filename with thread-id, relative
+    value minted is nil.std.security::random_hex with 24
+    value expected is nil.std.io::sha256_hex with (state-bytes with contents)
+    when profile.is-error with nothing or filename equals "" or minted.is-error with nothing or expected.is-error with nothing then give "" end when
+    value folder is verified-output-parent with root, relative
+    value observed is nil.std.io::read_versioned_rooted_snapshot with root.root, root.identity, relative, output-byte-limit
+    when folder.is-error with nothing or observed.is-error with nothing then give "" end when
+    value file is observed.unwrap with nothing
+    when file.sha256 does not equal (expected.unwrap with nothing) then give "" end when
+    value owner is profile.unwrap with nothing
+    value token is minted.unwrap with nothing
+    value encoded is "{" plus (json-field with "version", "1") plus "," plus (json-field with "receipt", (json-text with token))
+        plus "," plus (json-field with "threadId", (json-text with thread-id)) plus "," plus (json-field with "path", (json-text with relative))
+        plus "," plus (json-field with "workspace", (json-text with root.root)) plus "," plus (json-field with "workspaceIdentity", (json-text with root.identity))
+        plus "," plus (json-field with "folderIdentity", (json-text with (folder.unwrap with nothing).identity))
+        plus "," plus (json-field with "checksum", (json-text with file.sha256)) plus "," plus (json-field with "revision", (json-text with file.revision)) plus "}" plus newline
+    when (the length of encoded) is greater than receipt-byte-limit then give "" end when
+    value located is nil.std.io::probe_verified_rooted_path with owner.path, owner.identity, filename
+    when located.is-error with nothing then give "" end when
+    value bytes is state-bytes with encoded
+    when (located.unwrap with nothing) equals "missing" then
+        value created is nil.std.io::create_verified_rooted_file with owner.path, owner.identity, filename, bytes, no
+        give when created.is-ok with nothing give token otherwise give "" end when
+    end when
+    when not ((nil.std.io::is_private_regular_file with (owner.path plus "/" plus filename)).unwrap-or with no) then give "" end when
+    value previous is nil.std.io::read_verified_rooted_snapshot_with_permissions with owner.path, owner.identity, filename, receipt-byte-limit
+    when previous.is-error with nothing or (previous.unwrap with nothing).permissions does not equal 384 then give "" end when
+    value checksum is (previous.unwrap with nothing).sha256
+    value updated is nil.std.io::replace_verified_rooted_snapshot with owner.path, owner.identity, filename, checksum, bytes, receipt-byte-limit
+    give when updated.is-ok with nothing give token otherwise give "" end when
+end paragraph
+
+read-output-receipt receives state-root as text, root as Confirmed-root, thread-id as text, relative as text, token as text returns Result of `Value`, text begin paragraph
+    value profile is private-output-store with state-root
+    value name is output-filename with thread-id, relative
+    when profile.is-error with nothing or name equals "" then give Result.Error holding unknown-output end when
+    value owner is profile.unwrap with nothing
+    when not ((nil.std.io::is_private_regular_file with (owner.path plus "/" plus name)).unwrap-or with no) then
+        give Result.Error holding unknown-output
+    end when
+    value opened is nil.std.io::read_verified_rooted_snapshot_with_permissions with owner.path, owner.identity, name, receipt-byte-limit
+    when opened.is-error with nothing then give Result.Error holding unknown-output end when
+    value snapshot is opened.unwrap with nothing
+    when snapshot.permissions does not equal 384 or not (nil.std.text::is_valid_utf8 with snapshot.content, no) then
+        give Result.Error holding unknown-output
+    end when
+    value loaded is from-json-bounded with (nil.std.text::from-bytes with snapshot.content), receipt-byte-limit
+    when loaded.is-error with nothing then give Result.Error holding unknown-output end when
+    value record-node is loaded.unwrap with nothing
+    when ((as-i64 with (member-of with record-node, "version")).unwrap-or with 0) does not equal 1
+        or (output-text with record-node, "threadId") does not equal thread-id or (output-text with record-node, "path") does not equal relative
+        or (output-text with record-node, "receipt") does not equal token then give Result.Error holding unknown-output end when
+    when (output-text with record-node, "workspace") does not equal root.root
+        or (output-text with record-node, "workspaceIdentity") does not equal root.identity then
+        give Result.Error holding "The conversation's confirmed workspace changed since it wrote this output."
+    end when
+    give loaded
+end paragraph
+
+regular-editor-text receives relative as text, bytes as array of override byte, permissions as number returns boolean begin paragraph
+    when (permissions remainder 2) equals 1 or ((permissions over 8) remainder 2) equals 1 or ((permissions over 64) remainder 2) equals 1 then give no end when
+    value name is nil.std.text::to_lower with relative
+    repeat for each suffix in [".desktop", ".appimage", ".lnk", ".url", ".exe", ".com", ".nil"]
+        when nil.std.text::ends-with with name, suffix then give no end when
+    end repeat
+    give nil.std.text::is_valid_utf8 with bytes, no
+end paragraph
+
+public prepare-conversation-output receives state-root as text, thread-id as text, requested as text, token as text returns Result of Conversation-output-plan, text begin paragraph
+    when not (((nil.std.text::full-match with receipt-pattern, token).unwrap-or with Option.None).is-some with nothing) then
+        give Result.Error holding unknown-output
+    end when
+    value selected is active-workspace-thread with state-root
+    when selected.is-error with nothing or (output-text with (selected.unwrap with nothing), "id") does not equal thread-id then
+        give Result.Error holding "Open the conversation that wrote this output."
+    end when
+    value checked is live-thread-root with state-root, (selected.unwrap with nothing)
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    value root is checked.unwrap with nothing
+    value contained is relative-to-root with root.root, requested, no
+    when contained.is-error with nothing then give Result.Error holding unknown-output end when
+    value relative is contained.unwrap with nothing
+    value receipt is read-output-receipt with state-root, root, thread-id, relative, token
+    when receipt.is-error with nothing then give Result.Error holding (receipt.unwrap-error with nothing) end when
+    value entry is receipt.unwrap with nothing
+    value parent is verified-output-parent with root, relative
+    when parent.is-error with nothing or (parent.unwrap with nothing).identity does not equal (output-text with entry, "folderIdentity") then
+        give Result.Error holding changed-output
+    end when
+    value typed is nil.std.io::read_verified_rooted_snapshot_with_permissions with root.root, root.identity, relative, output-byte-limit
+    value observed is nil.std.io::read_versioned_rooted_snapshot with root.root, root.identity, relative, output-byte-limit
+    when observed.is-error with nothing or typed.is-error with nothing then give Result.Error holding changed-output end when
+    value snapshot is observed.unwrap with nothing
+    value file is typed.unwrap with nothing
+    value checksum is output-text with entry, "checksum"
+    when snapshot.revision does not equal (output-text with entry, "revision") or snapshot.sha256 does not equal checksum or file.sha256 does not equal checksum then
+        give Result.Error holding changed-output
+    end when
+    give Result.Ok holding (build Conversation-output-plan with in-code being (regular-editor-text with relative, snapshot.content, file.permissions),
+        workspace being root, relative being relative, checksum being checksum, folder being (parent.unwrap with nothing))
+end paragraph

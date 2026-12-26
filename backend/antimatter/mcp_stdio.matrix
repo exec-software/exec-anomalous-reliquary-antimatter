@@ -1,0 +1,829 @@
+book antimatter.mcp_stdio
+
+read advertised-tool-annotations from antimatter.mcp_annotations
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime.std_time
+read nil.std.io
+read nil.std.process
+read nil.std.text
+read RootedDirectory from nil.std.io
+read everything from antimatter.mcp_catalog
+read path-tool from antimatter.native_projects
+read plugin-launch-current from antimatter.plugin_mcp
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+
+constant operation-ms as number is 10000
+constant session-ms as number is 3600000
+constant line-bytes as number is 131072
+constant catalog-bytes as number is 262144
+constant maximum-tools as number is 128
+constant maximum-pages as number is 8
+constant maximum-active as number is 2
+constant maximum-held as number is 8
+constant tool-name-pattern is (nil.std.text::compile-pattern with "[A-Za-z0-9._-]{1,128}").unwrap with nothing
+constant changed-config as text is "The saved MCP configuration changed during this turn."
+constant environment-pattern is (nil.std.text::compile-pattern with "[A-Za-z_][A-Za-z0-9_]{0,127}").unwrap with nothing
+
+Mcp-tool begin record
+    field name as text
+    field row as text
+    field description as text
+    field schema as text
+end record
+
+public Mcp-admission begin record
+    field route as text
+    field server as text
+    field server-name as text
+    field name as text
+    field fingerprint as text
+    field discovery-job as number
+    field tool-row as text
+    field definition as text
+end record
+
+Mcp-session begin record
+    field identifier as text
+    field fingerprint as text
+    field launch-fingerprint as text
+    field job as number
+    field phase as text
+    field deadline as number
+    field stdout-offset as number
+    field stderr-offset as number
+    field input-buffer as text
+    field request-id as number
+    field capability-tools as boolean
+    field server-info as text
+    field publish-info as text
+    field published-tools as text
+    field disabled as array of text
+    field published-catalog as array of Mcp-tool
+    field receiving-tools as array of Mcp-tool
+    field receiving-bytes as number
+    field cursors as array of text
+    field complaint as text
+    field completion as Option of Result of text, text
+end record
+
+public Mcp-invocation begin record
+    field session as Mcp-session
+    field admission as Mcp-admission
+    field arguments as text
+    field next-config-check as number
+    field retired as boolean
+end record
+
+public Mcp-stdio begin record
+    field sessions as array of Mcp-session
+    field retiring as array of Mcp-session
+    field invoking as boolean
+    field check-after as number
+    field home as text
+    field path as text
+end record
+
+public make-mcp-stdio receives home as text, path as text returns Mcp-stdio begin paragraph
+    give build Mcp-stdio with sessions being [], retiring being [], invoking being no, check-after being 0, home being home, path being path
+end paragraph
+
+mcp-text receives item as `Value`, key as text returns text begin paragraph
+    give (text-value with (member-of with item, key)).unwrap-or with ""
+end paragraph
+
+monotonic-now returns number begin paragraph
+    give nil.std.datetime::monotonic_milliseconds with nothing
+end paragraph
+
+text-in receives entries as array of text, wanted as text returns boolean begin paragraph
+    repeat for each entry in entries
+        when entry equals wanted then give yes end when
+    end repeat
+    give no
+end paragraph
+
+accepted-config receives configs as array of Mcp-catalog-row, identifier as text returns Option of Mcp-catalog-row begin paragraph
+    repeat for each row in configs
+        when row.identifier equals identifier and (mcp-connectable with row) then give Option.Some holding row end when
+    end repeat
+    give Option.None
+end paragraph
+
+tracked-session receives manager as Mcp-stdio, identifier as text returns Option of Mcp-session begin paragraph
+    repeat for each session in manager.sessions
+        when session.identifier equals identifier then give Option.Some holding session end when
+    end repeat
+    give Option.None
+end paragraph
+
+config-strings receives item as `Value`, field-name as text, limit as number returns Result of array of text, text begin paragraph
+    value node is member-of with item, field-name
+    when (shape-of with node) equals "null" then give Result.Ok holding [] end when
+    value parsed is array-items with node, limit
+    when parsed.is-error with nothing or (parsed.unwrap with nothing).total-length is greater than limit then
+        give Result.Error holding "The saved MCP server has an invalid argument or tool list."
+    end when
+    value array-held is parsed.unwrap with nothing
+    variable result as array of text is []
+    repeat for index from 0 to array-held.total-length
+        value entry is text-value with ((array-held.get with index).unwrap with nothing)
+        when entry.is-error with nothing then give Result.Error holding "The saved MCP server list must contain text." end when
+        append (entry.unwrap with nothing) to result
+    end repeat
+    give Result.Ok holding result
+end paragraph
+
+config-environment receives manager as Mcp-stdio, item as `Value`, workspace as text returns Result of array of text, text begin paragraph
+    variable keys as array of text is []
+    variable environment as array of text is []
+    value custom is member-of with item, "env"
+    when (shape-of with custom) equals "object" then
+        repeat for index from 0 to 251
+            value entry is object-key with custom, index
+            when entry.is-error with nothing then give Result.Error holding "The saved MCP environment is invalid." end when
+            value candidate is entry.unwrap with nothing
+            when not (candidate.is-some with nothing) then stop repeating end when
+            when index is at least 250 then give Result.Error holding "The saved MCP environment has too many entries." end when
+            value key is candidate.unwrap with nothing
+            when key equals "CODING_WORKSPACE_PATH" or key equals "ANTIMATTER_WORKSPACE" then continue repeating end when
+            value valid-name is nil.std.text::full-match with environment-pattern, key
+            value content is text-value with (member-of with custom, key)
+            when not ((valid-name.unwrap-or with Option.None).is-some with nothing) or (content.is-error with nothing) then
+                give Result.Error holding "The saved MCP environment has an invalid name or value."
+            end when
+            append key to keys
+            append (key plus "=" plus (content.unwrap with nothing)) to environment
+        end repeat
+    otherwise when (shape-of with custom) does not equal "null" then
+        give Result.Error holding "The saved MCP environment must be an object."
+    end when
+    when not (text-in with keys, "PATH") then append ("PATH=" plus manager.path) to environment end when
+    when not (text-in with keys, "HOME") then append ("HOME=" plus manager.home) to environment end when
+    when not (text-in with keys, "LANG") then append "LANG=C.UTF-8" to environment end when
+    append ("CODING_WORKSPACE_PATH=" plus workspace) to environment
+    append ("ANTIMATTER_WORKSPACE=" plus workspace) to environment
+    give Result.Ok holding environment
+end paragraph
+
+request-json receives id as number, method as text, parameters as text returns text begin paragraph
+    give "{" plus (json-field with "jsonrpc", (json-text with "2.0")) plus "," plus (json-field with "id", (id becomes text))
+        plus "," plus (json-field with "method", (json-text with method)) plus "," plus (json-field with "params", parameters) plus "}"
+end paragraph
+
+send-message receives session as Mcp-session, message as text returns boolean begin paragraph
+    value sent is nil.std.process::write_input with session.job, (message plus newline)
+    give (sent.unwrap-or with 0) equals (the length of message) plus 1
+end paragraph
+
+close-session receives session as Mcp-session, complaint as text returns nothing begin paragraph
+    set session.complaint to complaint
+    set session.publish-info to "null"
+    set session.published-tools to "[]"
+    set session.published-catalog to []
+    set session.input-buffer to ""
+    set session.receiving-tools to []
+    set session.cursors to []
+    when session.job is greater than 0 then
+        evaluate nil.std.process::close_input with session.job
+        set session.deadline to (monotonic-now with nothing) plus 1000
+        set session.phase to "closing"
+    otherwise
+        set session.phase to "closed"
+    end when
+end paragraph
+
+mcp-initialize receives session as Mcp-session returns boolean begin paragraph
+    value init is begin text
+    {"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"antimatter","version":"1.0.0"}}
+    end text
+    give send-message with session, (request-json with session.request-id, "initialize", init)
+end paragraph
+
+public connect-mcp receives manager as Mcp-stdio, configs as array of Mcp-catalog-row, identifier as text returns Result of text, text begin paragraph
+    value selected is accepted-config with configs, identifier
+    when not (selected.is-some with nothing) then give Result.Error holding "Enable a saved local MCP server before connecting." end when
+    value config is selected.unwrap with nothing
+    variable active as number is 0
+    variable retained as array of Mcp-session is []
+    repeat for each session in manager.sessions
+        when session.job is greater than 0 then
+            set active to active plus 1
+            when session.identifier equals identifier then
+                when session.fingerprint equals config.fingerprint and session.phase does not equal "closing" then give Result.Ok holding "true" end when
+                give Result.Error holding "The previous MCP server session is closing."
+            end when
+        end when
+        when session.identifier does not equal identifier and
+            ((the length of retained) is less than maximum-held or session.job is greater than 0) then append session to retained end when
+    end repeat
+    when active is at least maximum-active then give Result.Error holding "Disconnect one local MCP server before connecting another." end when
+
+    value directory as Result of RootedDirectory, text is when config.directory.is-some with nothing
+        give (Result.Ok holding (config.directory.unwrap with nothing))
+        otherwise give (nil.std.io::inspect-rooted-directory with manager.home) end when
+    when directory.is-error with nothing then give Result.Error holding "The local MCP working directory is unavailable." end when
+    value opened is launch-mcp-session with manager, config, (directory.unwrap with nothing), session-ms
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    value session is opened.unwrap with nothing
+    append session to retained
+    set manager.sessions to retained
+    when not (mcp-initialize with session) then
+        evaluate close-session with session, "The local MCP server did not accept initialization."
+        give Result.Error holding session.complaint
+    end when
+    give Result.Ok holding "true"
+end paragraph
+
+launch-mcp-session receives manager as Mcp-stdio, config as Mcp-catalog-row, work-directory as RootedDirectory,
+    lifetime as number returns Result of Mcp-session, text begin paragraph
+    value raw-command is mcp-text with config.definition, "command"
+    value executable is path-tool with manager.path, raw-command
+    when executable equals "" then give Result.Error holding "The saved MCP server executable could not be found." end when
+    value arguments is config-strings with config.definition, "args", 256
+    when arguments.is-error with nothing then give Result.Error holding (arguments.unwrap-error with nothing) end when
+    value disabled is config-strings with config.definition, "disabledTools", maximum-tools
+    when disabled.is-error with nothing then give Result.Error holding (disabled.unwrap-error with nothing) end when
+    value environment is config-environment with manager, config.definition, work-directory.path
+    when environment.is-error with nothing then give Result.Error holding (environment.unwrap-error with nothing) end when
+    !!! Isolated calls use the conversation workspace, so check the plugin folder separately.
+    when config.directory.is-some with nothing and not (plugin-launch-current with (config.directory.unwrap with nothing), executable) then
+        give Result.Error holding "The reviewed plugin folder or executable path changed."
+    end when
+    value opened is nil.std.process::start_duplex_environment_verified with work-directory.path, work-directory.identity, executable,
+        (arguments.unwrap with nothing), (environment.unwrap with nothing), lifetime, 4194304
+    when opened.is-error with nothing then give Result.Error holding "The saved local MCP server could not start." end when
+    give Result.Ok holding (build Mcp-session with identifier being config.identifier, fingerprint being config.fingerprint, launch-fingerprint being config.launch-fingerprint,
+        job being (opened.unwrap with nothing), phase being "initializing", deadline being ((monotonic-now with nothing) plus operation-ms),
+        stdout-offset being 0, stderr-offset being 0, input-buffer being "", request-id being 1, capability-tools being no,
+        server-info being "null", publish-info being "null", published-tools being "[]", disabled being (disabled.unwrap with nothing),
+        published-catalog being [], receiving-tools being [], receiving-bytes being 0, cursors being [], complaint being "", completion being Option.None)
+end paragraph
+
+request-tools receives session as Mcp-session, cursor as text returns boolean begin paragraph
+    set session.request-id to session.request-id plus 1
+    value params is when cursor equals "" give "{}" otherwise give ("{" plus (json-field with "cursor", (json-text with cursor)) plus "}") end when
+    give send-message with session, (request-json with session.request-id, "tools/list", params)
+end paragraph
+
+publish-tool-policy receives session as Mcp-session returns nothing begin paragraph
+    variable rows as array of text is []
+    repeat for each tool in session.published-catalog
+        value enabled is when text-in with session.disabled, tool.name give "false" otherwise give "true" end when
+        append (tool.row plus "," plus (json-field with "enabled", enabled) plus "}") to rows
+    end repeat
+    set session.published-tools to "[" plus (nil.std.text::join with (nil.std.collections::vec-from with rows), ",") plus "]"
+end paragraph
+
+catalog-ready receives session as Mcp-session returns nothing begin paragraph
+    set session.publish-info to session.server-info
+    set session.published-catalog to session.receiving-tools
+    evaluate publish-tool-policy with session
+    set session.receiving-tools to []
+    set session.cursors to []
+    set session.phase to "ready"
+    set session.deadline to 0
+end paragraph
+
+begin-list receives session as Mcp-session returns nothing begin paragraph
+    set session.receiving-tools to []
+    set session.receiving-bytes to 0
+    set session.cursors to []
+    when not session.capability-tools then
+        evaluate catalog-ready with session
+    otherwise
+        set session.phase to "listing"
+        set session.deadline to (monotonic-now with nothing) plus operation-ms
+        when not (request-tools with session, "") then evaluate close-session with session, "The local MCP server did not accept its tool list request." end when
+    end when
+end paragraph
+
+public disconnect-mcp receives manager as Mcp-stdio, identifier as text returns Result of text, text begin paragraph
+    value known is tracked-session with manager, identifier
+    when known.is-some with nothing then
+        value session is known.unwrap with nothing
+        when session.phase does not equal "closing" then evaluate close-session with session, "" end when
+    end when
+    give Result.Ok holding "true"
+end paragraph
+
+public refresh-mcp receives manager as Mcp-stdio, configs as array of Mcp-catalog-row, identifier as text returns Result of text, text begin paragraph
+    value known is tracked-session with manager, identifier
+    value admitted is accepted-config with configs, identifier
+    when not (known.is-some with nothing) or not (admitted.is-some with nothing) then
+        give Result.Error holding "Connect the local MCP server before refreshing."
+    end when
+    value held is known.unwrap with nothing
+    value config is admitted.unwrap with nothing
+    when held.job is less than 1 or held.fingerprint does not equal config.fingerprint or held.phase does not equal "ready" then
+        give Result.Error holding "The local MCP connection is not ready."
+    end when
+    evaluate begin-list with held
+    give Result.Ok holding "true"
+end paragraph
+
+parse-initialization receives session as Mcp-session, result as `Value` returns nothing begin paragraph
+    value version is mcp-text with result, "protocolVersion"
+    value capabilities is member-of with result, "capabilities"
+    value server is member-of with result, "serverInfo"
+    value name is mcp-text with server, "name"
+    value server-version is mcp-text with server, "version"
+    when not (text-in with ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"], version) or
+        (shape-of with capabilities) does not equal "object" or name equals "" or server-version equals ""
+        or (the length of name) is greater than 256 or (the length of server-version) is greater than 128 then
+        evaluate close-session with session, "The local MCP server returned an unsupported initialization response."
+        give nothing
+    end when
+    set session.server-info to "{" plus (json-field with "name", (json-text with name)) plus ","
+        plus (json-field with "version", (json-text with server-version)) plus "}"
+    set session.capability-tools to (shape-of with (member-of with capabilities, "tools")) equals "object"
+    value notice is begin text
+    {"jsonrpc":"2.0","method":"notifications/initialized"}
+    end text
+    when not (send-message with session, notice) then
+        evaluate close-session with session, "The local MCP server closed during initialization."
+        give nothing
+    end when
+    evaluate begin-list with session
+end paragraph
+
+valid-tool-name receives name as text returns boolean begin paragraph
+    give ((nil.std.text::full-match with tool-name-pattern, name).unwrap-or with Option.None).is-some with nothing
+end paragraph
+
+tool-named receives tools as array of Mcp-tool, name as text returns boolean begin paragraph
+    repeat for each tool in tools
+        when tool.name equals name then give yes end when
+    end repeat
+    give no
+end paragraph
+
+function-route receives server as text, name as text returns text begin paragraph
+    value combined is server plus "__" plus name
+    value width is when (the length of combined) is greater than 64 give 64 otherwise give (the length of combined) end when
+    variable route as text is ""
+    repeat for index from 0 to width
+        value octet is nil.std.text::byte-at with combined, index
+        when (octet is at least 65 and octet is at most 90) or (octet is at least 97 and octet is at most 122) or
+            (octet is at least 48 and octet is at most 57) or octet equals 95 or octet equals 45 then
+            set route to route plus (nil.std.text::substring with combined, index, 1)
+        otherwise
+            set route to route plus "_"
+        end when
+    end repeat
+    give route
+end paragraph
+
+configurations-for receives state-root as text, managed as array of text returns Result of array of Mcp-catalog-row, text begin paragraph
+    give when (the length of managed) equals 0 give (read-mcp-catalog-configs with state-root)
+        otherwise give (read-mcp-discovery-configs with state-root, managed) end when
+end paragraph
+
+public admit-connected-mcp-tools receives manager as Mcp-stdio, state-root as text returns array of Mcp-admission begin paragraph
+    variable managed as array of text is []
+    repeat for each session in manager.sessions
+        when session.publish-info does not equal "null" and (managed-mcp-id with session.identifier) then
+            append session.identifier to managed
+        end when
+    end repeat
+    value loaded is configurations-for with state-root, managed
+    when loaded.is-error with nothing then give [] end when
+    value configs is loaded.unwrap with nothing
+    variable admitted as array of Mcp-admission is []
+    variable routes as array of text is []
+    variable total as number is 0
+    repeat for each session in manager.sessions
+        when session.publish-info equals "null" then continue repeating end when
+        value candidate is accepted-config with configs, session.identifier
+        when not (candidate.is-some with nothing) then continue repeating end when
+        value config is candidate.unwrap with nothing
+        when config.fingerprint does not equal session.fingerprint then continue repeating end when
+        repeat for each tool in session.published-catalog
+            when text-in with session.disabled, tool.name then continue repeating end when
+            value route is function-route with config.identifier, tool.name
+            when text-in with routes, route then continue repeating end when
+            value description is when tool.description equals "" give tool.name otherwise give tool.description end when
+            value definition is "{" plus (json-field with "type", (json-text with "function")) plus ","
+                plus (json-field with "function", ("{" plus (json-field with "name", (json-text with route)) plus ","
+                    plus (json-field with "description", (json-text with description)) plus ","
+                    plus (json-field with "parameters", tool.schema) plus "}")) plus "}"
+            when total plus (the length of definition) is greater than 65536 or (the length of admitted) is at least 32 then give admitted end when
+            set total to total plus (the length of definition)
+            append route to routes
+            append (build Mcp-admission with route being route, server being config.identifier, server-name being config.name,
+                name being tool.name, fingerprint being config.fingerprint, discovery-job being session.job,
+                tool-row being tool.row, definition being definition) to admitted
+        end repeat
+    end repeat
+    give admitted
+end paragraph
+
+public admits-mcp-tool-preference receives manager as Mcp-stdio, config as Mcp-catalog-row, name as text returns boolean begin paragraph
+    value selected is tracked-session with manager, config.identifier
+    when not (selected.is-some with nothing) then give no end when
+    value session is selected.unwrap with nothing
+    give (session.phase equals "ready" or session.phase equals "listing") and config.fingerprint equals session.fingerprint
+        and (tool-named with session.published-catalog, name)
+end paragraph
+
+tool-entry receives session as Mcp-session, tool as `Value` returns boolean begin paragraph
+    value name is mcp-text with tool, "name"
+    value description is mcp-text with tool, "description"
+    value schema is member-of with tool, "inputSchema"
+    when not (valid-tool-name with name) or (tool-named with session.receiving-tools, name)
+        or (the length of session.receiving-tools) is at least maximum-tools
+        or (the length of description) is greater than 4096 or (the length of schema.encoded) is greater than 32768
+        or (shape-of with schema) does not equal "object" or (mcp-text with schema, "type") does not equal "object" then give no end when
+    value annotations is advertised-tool-annotations with tool
+    value row is "{" plus (json-field with "name", (json-text with name)) plus ","
+        plus (json-field with "description", (json-text with description)) plus ","
+        plus (json-field with "inputSchema", schema.encoded)
+        plus (when annotations equals "" give "" otherwise give ("," plus (json-field with "annotations", annotations)) end when)
+    value charge is (the length of row) plus 20
+    when session.receiving-bytes plus charge is greater than catalog-bytes then give no end when
+    set session.receiving-bytes to session.receiving-bytes plus charge
+    append (build Mcp-tool with name being name, row being row, description being description, schema being schema.encoded) to session.receiving-tools
+    give yes
+end paragraph
+
+parse-tool-page receives session as Mcp-session, result as `Value` returns nothing begin paragraph
+    value found is array-items with (member-of with result, "tools"), maximum-tools
+    when found.is-error with nothing or (found.unwrap with nothing).total-length is greater than maximum-tools then
+        evaluate close-session with session, "The local MCP tool list is invalid or too large."
+        give nothing
+    end when
+    value page is found.unwrap with nothing
+    repeat for offset from 0 to page.total-length
+        when not (tool-entry with session, ((page.get with offset).unwrap with nothing)) then
+            evaluate close-session with session, "The local MCP tool list contains invalid or duplicate entries."
+            give nothing
+        end when
+    end repeat
+    value cursor-node is member-of with result, "nextCursor"
+    when (shape-of with cursor-node) equals "null" then
+        evaluate catalog-ready with session
+        give nothing
+    end when
+    value cursor is text-value with cursor-node
+    value next is cursor.unwrap-or with ""
+    when cursor.is-error with nothing or (the length of next) is greater than 1024 or next equals ""
+        or (text-in with session.cursors, next) or (the length of session.cursors) is at least maximum-pages minus 1 then
+        evaluate close-session with session, "The local MCP tool catalog exceeded its pagination limits."
+        give nothing
+    end when
+    append next to session.cursors
+    when not (request-tools with session, next) then
+        evaluate close-session with session, "The local MCP server stopped accepting tool list requests."
+    end when
+end paragraph
+
+handle-server-request receives session as Mcp-session, method as text, id as `Value` returns nothing begin paragraph
+    value shape is shape-of with id
+    when shape equals "null" then
+        when method equals "notifications/tools/list_changed" and session.phase equals "ready" then
+            evaluate begin-list with session
+        end when
+        give nothing
+    end when
+    when (the length of id.encoded) is greater than 256 or
+        (shape does not equal "text" and (as-i64 with id).is-error with nothing) then
+        evaluate close-session with session, "The local MCP server sent an invalid request identifier."
+        give nothing
+    end when
+    value unsupported is begin text
+    {"code":-32601,"message":"Method not found"}
+    end text
+    value detail is when method equals "ping" give (json-field with "result", "{}")
+        otherwise give (json-field with "error", unsupported) end when
+    value response is "{" plus (json-field with "jsonrpc", (json-text with "2.0")) plus ","
+        plus (json-field with "id", id.encoded) plus "," plus detail plus "}"
+    when not (send-message with session, response) then
+        evaluate close-session with session, "The local MCP server stopped accepting protocol messages."
+    end when
+end paragraph
+
+parse-call-result receives session as Mcp-session, result as `Value` returns nothing begin paragraph
+    value blocks is array-items with (member-of with result, "content"), 64
+    when blocks.is-error with nothing or (blocks.unwrap with nothing).total-length is greater than 64 then
+        evaluate close-session with session, "The local MCP tool returned an invalid or oversized result."
+        give nothing
+    end when
+    value content is blocks.unwrap with nothing
+    variable chunks as array of text is []
+    variable total as number is 0
+    repeat for index from 0 to content.total-length
+        value block is (content.get with index).unwrap with nothing
+        value kind is mcp-text with block, "type"
+        value chunk is consider kind
+            when "text" give (mcp-text with block, "text")
+            when "image" give "[image content]"
+            when "audio" give "[audio content]"
+            when "resource" give "[resource content]"
+            when "resource_link" give "[resource link]"
+            otherwise give "[unknown content]"
+        end consider
+        set total to total plus (the length of chunk) plus 1
+        when total is greater than 65536 then
+            evaluate close-session with session, "The local MCP tool returned an oversized result."
+            give nothing
+        end when
+        append chunk to chunks
+    end repeat
+    value output is nil.std.text::join with (nil.std.collections::vec-from with chunks), newline
+    value failed is (bool-value with (member-of with result, "isError")).unwrap-or with no
+    set session.completion to when failed give (Option.Some holding (Result.Error holding
+        (when output equals "" give "The local MCP tool reported an error." otherwise give output end when)))
+        otherwise give (Option.Some holding (Result.Ok holding output)) end when
+    evaluate close-session with session, ""
+end paragraph
+
+parse-rpc-line receives session as Mcp-session, line as text returns nothing begin paragraph
+    when (the length of line) is greater than line-bytes or (nil.std.text::contains with line, "�") then
+        evaluate close-session with session, "The local MCP server sent oversized or invalid UTF-8 protocol output."
+        give nothing
+    end when
+    value decoded is from-json-bounded with line, line-bytes
+    when decoded.is-error with nothing then
+        evaluate close-session with session, "The local MCP server sent invalid JSON-RPC output."
+        give nothing
+    end when
+    value message is decoded.unwrap with nothing
+    when (mcp-text with message, "jsonrpc") does not equal "2.0" then
+        evaluate close-session with session, "The local MCP server sent an unsupported JSON-RPC message."
+        give nothing
+    end when
+    value method is mcp-text with message, "method"
+    value id is member-of with message, "id"
+    value result is member-of with message, "result"
+    value failure is member-of with message, "error"
+    when method does not equal "" then
+        when (shape-of with result) does not equal "null" or (shape-of with failure) does not equal "null" then
+            evaluate close-session with session, "The local MCP server sent an ambiguous JSON-RPC message."
+            give nothing
+        end when
+        evaluate handle-server-request with session, method, id
+        give nothing
+    end when
+    when session.phase equals "ready" or ((as-i64 with id).unwrap-or with 0) does not equal session.request-id or
+        (shape-of with failure) does not equal "null" or (shape-of with result) does not equal "object" then
+        evaluate close-session with session, "The local MCP server rejected a request or returned an unexpected response."
+        give nothing
+    end when
+    when session.phase equals "initializing" then
+        evaluate parse-initialization with session, result
+    otherwise when session.phase equals "invoking" then
+        evaluate parse-call-result with session, result
+    otherwise
+        evaluate parse-tool-page with session, result
+    end when
+end paragraph
+
+consume-output receives session as Mcp-session, stamp as number returns nothing begin paragraph
+    when session.phase does not equal "ready" and stamp is at least session.deadline then
+        evaluate close-session with session, "The local MCP server did not respond in time."
+        give nothing
+    end when
+    value captured is nil.std.process::read_output with session.job, session.stdout-offset, session.stderr-offset, 32768
+    when captured.is-error with nothing then
+        evaluate close-session with session, "The local MCP server output is unavailable."
+        give nothing
+    end when
+    value output is captured.unwrap with nothing
+    set session.stdout-offset to output.stdout-next
+    set session.stderr-offset to output.stderr-next
+    set session.input-buffer to session.input-buffer plus output.stdout
+    repeat for message-number from 0 to 32
+        value split is nil.std.text::index_of with session.input-buffer, newline
+        when split is less than 0 then stop repeating end when
+        value line is nil.std.text::substring with session.input-buffer, 0, split
+        set session.input-buffer to nil.std.text::substring with session.input-buffer, (split plus 1),
+            ((the length of session.input-buffer) minus split minus 1)
+        evaluate parse-rpc-line with session, line
+        when session.phase equals "closing" then give nothing end when
+    end repeat
+    when (the length of session.input-buffer) is greater than line-bytes then
+        evaluate close-session with session, "The local MCP server output exceeded its framing limit."
+        give nothing
+    end when
+    when output.finished and output.drained and session.input-buffer equals "" then
+        evaluate close-session with session, "The local MCP server disconnected."
+        give nothing
+    end when
+    when output.finished and output.drained and
+        not (nil.std.text::contains with session.input-buffer, newline) then
+        evaluate close-session with session, "The local MCP server closed on an incomplete message."
+    end when
+end paragraph
+
+public validate-mcp-sessions receives manager as Mcp-stdio, configs as Result of array of Mcp-catalog-row, text returns nothing begin paragraph
+    value available is configs.unwrap-or with []
+    repeat for each session in manager.sessions
+        when session.phase equals "closing" or session.phase equals "closed" then continue repeating end when
+        value candidate is accepted-config with available, session.identifier
+        when not (candidate.is-some with nothing) then
+            evaluate close-session with session, "The saved MCP configuration changed."
+            continue repeating
+        end when
+        value config is candidate.unwrap with nothing
+        when config.fingerprint equals session.fingerprint then continue repeating end when
+        when config.launch-fingerprint does not equal session.launch-fingerprint then
+            evaluate close-session with session, "The saved MCP launch configuration changed."
+            continue repeating
+        end when
+        value disabled is config-strings with config.definition, "disabledTools", maximum-tools
+        when disabled.is-error with nothing then
+            evaluate close-session with session, "The saved MCP tool preferences are invalid."
+            continue repeating
+        end when
+        set session.fingerprint to config.fingerprint
+        set session.disabled to disabled.unwrap with nothing
+        evaluate publish-tool-policy with session
+    end repeat
+end paragraph
+
+admission-config receives manager as Mcp-stdio, configs as array of Mcp-catalog-row, admitted as Mcp-admission returns Option of Mcp-catalog-row begin paragraph
+    value discovery is tracked-session with manager, admitted.server
+    when not (discovery.is-some with nothing) then give Option.None end when
+    value connected is discovery.unwrap with nothing
+    when connected.publish-info equals "null" or connected.fingerprint does not equal admitted.fingerprint or
+        ((managed-mcp-id with admitted.server) and connected.job does not equal admitted.discovery-job) or
+        (text-in with connected.disabled, admitted.name) then give Option.None end when
+    value found is accepted-config with configs, admitted.server
+    when not (found.is-some with nothing) or (found.unwrap with nothing).fingerprint does not equal admitted.fingerprint then give Option.None end when
+    repeat for each tool in connected.published-catalog
+        when tool.name equals admitted.name and tool.row equals admitted.tool-row then give found end when
+    end repeat
+    give Option.None
+end paragraph
+
+current-invocation-config receives manager as Mcp-stdio, state-root as text, admitted as Mcp-admission returns Option of Mcp-catalog-row begin paragraph
+    value managed as array of text is when managed-mcp-id with admitted.server give [admitted.server] otherwise give [] end when
+    value configs is configurations-for with state-root, managed
+    give admission-config with manager, (configs.unwrap-or with []), admitted
+end paragraph
+
+public mcp-admission-current receives manager as Mcp-stdio, state-root as text, admitted as Mcp-admission returns boolean begin paragraph
+    give (current-invocation-config with manager, state-root, admitted).is-some with nothing
+end paragraph
+
+!!! Keep a continuing model request tied to its original discovery connection.
+public recheck-managed-mcp-admissions receives manager as Mcp-stdio, state-root as text,
+    admitted as array of Mcp-admission returns array of Mcp-admission begin paragraph
+    variable managed as array of text is []
+    repeat for each plan in admitted
+        when (managed-mcp-id with plan.server) and not (text-in with managed, plan.server) then append plan.server to managed end when
+    end repeat
+    when (the length of managed) equals 0 then give admitted end when
+    value configs is (configurations-for with state-root, managed).unwrap-or with []
+    variable current as array of Mcp-admission is []
+    repeat for each plan in admitted
+        when not (managed-mcp-id with plan.server) or (admission-config with manager, configs, plan).is-some with nothing then append plan to current end when
+    end repeat
+    give current
+end paragraph
+
+public start-mcp-invocation receives manager as Mcp-stdio, state-root as text, path as text, identity as text, admitted as Mcp-admission,
+    arguments as `Value` returns Result of Mcp-invocation, text begin paragraph
+    when manager.invoking then give Result.Error holding "Another local MCP tool call is still running." end when
+    when (shape-of with arguments) does not equal "object" or (the length of arguments.encoded) is greater than 32768 then
+        give Result.Error holding "The local MCP tool arguments must be a bounded JSON object."
+    end when
+    value verified is nil.std.io::inspect-rooted-directory with path
+    when verified.is-error with nothing then give Result.Error holding "The confirmed workspace is unavailable." end when
+    value workspace is verified.unwrap with nothing
+    when workspace.path does not equal path or workspace.identity does not equal identity then
+        give Result.Error holding "The confirmed workspace changed during this turn."
+    end when
+    value config is current-invocation-config with manager, state-root, admitted
+    when not (config.is-some with nothing) then give Result.Error holding changed-config end when
+    value opened is launch-mcp-session with manager, (config.unwrap with nothing), workspace, 350000
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    value session is opened.unwrap with nothing
+    set manager.invoking to yes
+    value invocation is build Mcp-invocation with session being session, admission being admitted, arguments being arguments.encoded,
+        next-config-check being 0, retired being no
+    when not (mcp-initialize with session) then
+        evaluate cancel-mcp-invocation with manager, invocation
+        give Result.Error holding "The local MCP server did not accept initialization."
+    end when
+    give Result.Ok holding invocation
+end paragraph
+
+public cancel-mcp-invocation receives manager as Mcp-stdio, invocation as Mcp-invocation returns nothing begin paragraph
+    when not invocation.retired then
+        set invocation.retired to yes
+        set manager.invoking to no
+        value session is invocation.session
+        when session.job is greater than 0 then
+            when session.phase does not equal "closing" then
+                evaluate close-session with session, ""
+                evaluate nil.std.process::cancel with session.job
+            end when
+            append session to manager.retiring
+        end when
+    end when
+end paragraph
+
+match-invocation-tool receives invocation as Mcp-invocation returns boolean begin paragraph
+    when text-in with invocation.session.disabled, invocation.admission.name then give no end when
+    repeat for each tool in invocation.session.published-catalog
+        when tool.name equals invocation.admission.name then give tool.row equals invocation.admission.tool-row end when
+    end repeat
+    give no
+end paragraph
+
+public poll-mcp-invocation receives manager as Mcp-stdio, state-root as text, invocation as Mcp-invocation returns Option of Result of text, text begin paragraph
+    when invocation.retired then give Option.Some holding (Result.Error holding "The local MCP tool call expired.") end when
+    value session is invocation.session
+    value stamp is monotonic-now with nothing
+    when stamp is at least invocation.next-config-check or session.phase equals "ready" or session.completion.is-some with nothing then
+        set invocation.next-config-check to stamp plus 500
+        value config is current-invocation-config with manager, state-root, invocation.admission
+        when not (config.is-some with nothing) then
+            evaluate cancel-mcp-invocation with manager, invocation
+            give Option.Some holding (Result.Error holding changed-config)
+        end when
+    end when
+    when session.phase equals "closing" then
+        value completed is session.completion.unwrap-or with (Result.Error holding session.complaint)
+        evaluate cancel-mcp-invocation with manager, invocation
+        give Option.Some holding completed
+    end when
+    when session.phase equals "ready" then
+        when not (match-invocation-tool with invocation) then
+            evaluate cancel-mcp-invocation with manager, invocation
+            give Option.Some holding (Result.Error holding "The local MCP server no longer exposes the reviewed tool definition.")
+        end when
+        set session.request-id to session.request-id plus 1
+        set session.phase to "invoking"
+        set session.deadline to stamp plus 300000
+        value params is "{" plus (json-field with "name", (json-text with invocation.admission.name)) plus ","
+            plus (json-field with "arguments", invocation.arguments) plus "}"
+        when not (send-message with session, (request-json with session.request-id, "tools/call", params)) then
+            evaluate cancel-mcp-invocation with manager, invocation
+            give Option.Some holding (Result.Error holding "The local MCP tool server did not accept the call.")
+        end when
+    end when
+    evaluate consume-output with session, stamp
+    give Option.None
+end paragraph
+
+poll-closing-session receives session as Mcp-session, stamp as number returns nothing begin paragraph
+    when stamp is at least session.deadline then evaluate nil.std.process::cancel with session.job end when
+    value result is nil.std.process::poll with session.job
+    when (result.is-error with nothing) or ((result.unwrap with nothing).is-some with nothing) then
+        set session.job to 0
+        set session.phase to "closed"
+    end when
+end paragraph
+
+public advance-mcp-stdio receives manager as Mcp-stdio, state-root as text returns nothing begin paragraph
+    variable active is no
+    variable managed as array of text is []
+    repeat for each session in manager.sessions
+        when session.job is greater than 0 and session.phase does not equal "closing" then
+            set active to yes
+            when managed-mcp-id with session.identifier then append session.identifier to managed end when
+        end when
+    end repeat
+    value stamp is monotonic-now with nothing
+    when active and stamp is at least manager.check-after then
+        set manager.check-after to stamp plus 1000
+        evaluate validate-mcp-sessions with manager, (configurations-for with state-root, managed)
+    end when
+    repeat for each session in manager.sessions
+        when session.job is less than 1 then continue repeating end when
+        when session.phase does not equal "closing" then
+            evaluate consume-output with session, stamp
+            continue repeating
+        end when
+        evaluate poll-closing-session with session, stamp
+    end repeat
+    variable retiring as array of Mcp-session is []
+    repeat for each session in manager.retiring
+        evaluate poll-closing-session with session, stamp
+        when session.job is greater than 0 then append session to retiring end when
+    end repeat
+    set manager.retiring to retiring
+end paragraph
+
+public mcp-stdio-statuses receives manager as Mcp-stdio returns array of Mcp-status begin paragraph
+    variable statuses as array of Mcp-status is []
+    repeat for each session in manager.sessions
+        value available is session.publish-info does not equal "null"
+        append (build Mcp-status with identifier being session.identifier, connected being available,
+            connecting being (not available and (session.phase equals "initializing" or session.phase equals "listing")),
+            error-message being session.complaint, server-info being session.publish-info, tools being session.published-tools) to statuses
+    end repeat
+    give statuses
+end paragraph
+
+public stop-mcp-stdio receives manager as Mcp-stdio returns nothing begin paragraph
+    repeat for each session in manager.sessions
+        when session.job is greater than 0 then evaluate nil.std.process::cancel with session.job end when
+    end repeat
+    repeat for each session in manager.retiring
+        evaluate nil.std.process::cancel with session.job
+    end repeat
+end paragraph

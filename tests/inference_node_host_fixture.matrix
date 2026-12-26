@@ -1,0 +1,138 @@
+book antimatter.tests.inference_node_host_fixture
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read arg from nil.std.system
+read nil.std.io
+read nil.std.text
+read nil.std.datetime.std_time
+read everything from nilweb.server.engine
+read everything from nilweb.http.request
+read everything from nilweb.http.response
+read everything from antimatter.node_host
+read Catalog-downloads, make-catalog-downloads from antimatter.catalog_downloads
+read Catalog-transfer-plan, Catalog-transfer-file from antimatter.catalog_transfer_plan
+read Catalog-download, make-catalog-download from antimatter.catalog_download_records
+read make-vitals from antimatter.vitals
+read make-node-reports, read-node-reports from antimatter.node_reports
+read member-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+
+constant inventory-scope as text is begin text
+    ["inventory"]
+end text
+
+constant synthetic-vitals as text is begin text
+    {"at":1700000000123,"host":{"name":"fixture-private-host","release":"fixture-private-kernel","uptimeSeconds":3607.5},
+     "cpu":{"model":"fixture-private-cpu","perCore":[0.0],"cores":8,"usage":0.375},"memory":{"used":1342177280,"total":4294967296},
+     "gpus":[{"name":"Fixture accelerator","usage":0.25,"memoryUsed":2147483648,"memoryTotal":8589934592,"celsius":49.0,"watts":72.5,"serial":"fixture-private-serial"},
+      {"name":"Unknown gauge","usage":2.0,"memoryUsed":17,"memoryTotal":8,"celsius":-1.0,"watts":null}],
+     "network":[{"name":"fixture-private-interface","rx":256,"tx":96},{"name":"fixture-private-interface-2","rx":64,"tx":32}],
+     "mounts":[{"mount":"/fixture-private-mount","device":"/fixture-private-device","total":8000,"used":2048},{"total":1,"used":6}],
+     "processes":[{"name":"fixture-private-process","command":"fixture-private-command"}],"app":{"path":"/fixture-private-profile"}}
+end text
+
+constant owner as text is "ffffffffffffffffffffffffffffffffffffffffffffffff"
+
+fixture-downloads receives profile as text, wall as number returns Catalog-downloads begin paragraph
+    value downloads is make-catalog-downloads with profile
+    value root is (nil.std.io::inspect_rooted_directory with profile).unwrap with nothing
+    value input is nil.std.text::to-bytes with "fixture model bytes"
+    value digest is (nil.std.io::sha256_hex with input).unwrap with nothing
+    value source is build Catalog-transfer-file with path being "synthetic.gguf", size being (the length of input), sha256 being digest
+    value plan is build Catalog-transfer-plan with repo being "fixture/model", revision being "",
+        variant being "fixture", label being "Owned synthetic checkpoint", quantization being "", role being "model",
+        requires-account being no, files being [source], size being (the length of input)
+    value saved is (make-catalog-download with plan, root, wall).unwrap with nothing
+    value path is saved.id plus "/synthetic.gguf"
+    value written is nil.std.io::create_verified_rooted_file with root.path, root.identity, path, input, yes
+    when written.is-error with nothing then say "The private fixture could not create its owned checkpoint." give downloads end when
+    set saved.state to "ready"
+    set saved.done-files to 1
+    append saved to downloads.jobs
+    value absent is (make-catalog-download with plan, root, wall).unwrap with nothing
+    set absent.state to "ready"
+    set absent.done-files to 1
+    append absent to downloads.jobs
+    give downloads
+end paragraph
+
+respond receives control as engine, delivery as pumped, request as http-request, encoded as text returns nothing begin paragraph
+    evaluate reply with control, delivery.handle, (render-response with (make-response with 200, "application/json", encoded), request.verb), no
+end paragraph
+
+main returns override integer begin paragraph
+    value profile is arg with 0
+    value node-port is nil.std.core::parse_i64 with (arg with 1)
+    value control-port is nil.std.core::parse_i64 with (arg with 2)
+    value wall is nil.std.datetime::now with nothing
+    value fixture is make-node-host with profile, "0.55-fixture", yes
+    value downloads is fixture-downloads with profile, wall
+    value reports is make-node-reports with profile, no
+    value sampler is make-vitals with profile
+    set sampler.snapshot to synthetic-vitals
+    set sampler.nvidia.absent to yes
+    set sampler.hardware.measured-at to 1
+    value settings is ("{" plus (json-field with "enabled", "true") plus "," plus (json-field with "address", (json-text with "127.0.0.1"))
+        plus "," plus (json-field with "port", (node-port becomes text)) plus "}")
+    value started is configure-node-host with fixture, ((from-json with settings).unwrap with nothing), (nil.std.datetime::monotonic_milliseconds with nothing)
+    when started.is-error with nothing then give 2 end when
+    value control is start-engine with "127.0.0.1", control-port, 4
+    when not control.live then give 3 end when
+    variable offset as number is 0
+    repeat forever
+        value present is (nil.std.datetime::monotonic_milliseconds with nothing) plus offset
+        value wall-now is nil.std.datetime::now with nothing
+        set sampler.sampled to nil.std.datetime::monotonic_milliseconds with nothing
+        set sampler.hardware.observed to sampler.sampled
+        evaluate advance-node-host with fixture, owner, (Option.Some holding sampler), downloads, wall-now, present
+        value delivery is pump with control, 5
+        when not delivery.found then continue repeating end when
+        value request is parse-request with delivery.request
+        consider request.target
+            when "/status" then evaluate respond with control, delivery, request, (node-host-status with fixture)
+            when "/cluster" then begin block
+                value snapshot is read-node-reports with reports, (Option.Some holding sampler), wall-now, present
+                evaluate respond with control, delivery, request, (snapshot.unwrap with nothing)
+            end block
+            when "/cluster-unavailable" then begin block
+                set sampler.snapshot to "fixture-private-invalid-sample"
+                value snapshot is read-node-reports with reports, (Option.Some holding sampler), wall-now, present
+                set sampler.snapshot to synthetic-vitals
+                evaluate respond with control, delivery, request, (snapshot.unwrap with nothing)
+            end block
+            when "/roster" then begin block
+                value roster is read-node-reports with reports, Option.None, wall-now, present
+                evaluate respond with control, delivery, request, (roster.unwrap with nothing)
+            end block
+            when "/offer" then begin block
+                value scopes is when request.body equals "" give inventory-scope otherwise give request.body end when
+                value started is create-node-offer with fixture, owner, ((from-json with scopes).unwrap with nothing), wall-now, present
+                when started.is-error with nothing then
+                    evaluate respond with control, delivery, request, "null"
+                otherwise
+                    value metadata is (from-json with (started.unwrap with nothing)).unwrap with nothing
+                    value id is (text-value with (member-of with metadata, "id")).unwrap with nothing
+                    value code is owned-node-offer-code with fixture, owner, id, present
+                    evaluate respond with control, delivery, request, ("{" plus (json-field with "offer", metadata.encoded) plus "," plus
+                        (json-field with "code", (json-text with code)) plus "}")
+                end when
+            end block
+            when "/revoke" then begin block
+                value id is (text-value with ((from-json with request.body).unwrap with nothing)).unwrap with nothing
+                value result is revoke-node-host-controller with fixture, id, wall-now
+                evaluate respond with control, delivery, request, (result.unwrap-or with "null")
+            end block
+            when "/expire" then begin block
+                set offset to 120001
+                evaluate respond with control, delivery, request, "true"
+            end block
+            otherwise begin block
+                evaluate close-node-host with fixture
+                evaluate stop-engine with control
+                give 0
+            end block
+        end consider
+    end repeat
+    give 0
+end paragraph

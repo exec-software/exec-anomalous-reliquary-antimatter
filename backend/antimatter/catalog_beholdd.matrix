@@ -1,0 +1,126 @@
+book antimatter.catalog_beholdd
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read Beholdd-service, beholdd-catalog-offered, beholdd-served-models, retry-beholdd-catalog from antimatter.beholdd
+read Beholdd-overlay-candidate, Beholdd-served-entry, beholdd-overlay-eligible from antimatter.beholdd_overlay
+read Catalog-download from antimatter.catalog_download_records
+read Catalog-downloads from antimatter.catalog_downloads
+read catalog-root-available from antimatter.catalog_transfer_storage
+read source-at-origin from antimatter.inference_servers
+read Managed-model-facts from antimatter.local_provider
+read member-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+
+model-candidate receives job as Catalog-download returns Option of Beholdd-overlay-candidate begin paragraph
+    when job.state does not equal "ready" or job.plan.role does not equal "model" or not job.metadata-checked
+        or (job.facts.is-none with nothing) or not (catalog-root-available with job.root) then give Option.None end when
+    value facts is job.facts.unwrap with nothing
+    value checkpoint is job.plan.files at 0
+    value encoding as Option of number is when facts.file-type is at least 0 give (Option.Some holding facts.file-type) otherwise give Option.None end when
+    give Option.Some holding (build Beholdd-overlay-candidate with download-id being job.id, root being job.root,
+        relative-file being (job.id plus "/" plus checkpoint.path), repo being job.plan.repo, quantization being job.plan.quantization,
+        label being job.plan.label, architecture being facts.architecture, file-type being encoding)
+end paragraph
+
+public catalog-beholdd-candidates receives downloads as Catalog-downloads returns array of Beholdd-overlay-candidate begin paragraph
+    variable candidates as array of Beholdd-overlay-candidate is []
+    when downloads.storage-error does not equal "" or (downloads.storage.is-error with nothing) then give candidates end when
+    repeat for each job in downloads.jobs
+        value candidate is model-candidate with job
+        when candidate.is-some with nothing then append (candidate.unwrap with nothing) to candidates end when
+    end repeat
+    give candidates
+end paragraph
+
+public catalog-beholdd-model-facts receives downloads as Catalog-downloads, service as Beholdd-service returns array of Managed-model-facts begin paragraph
+    variable result as array of Managed-model-facts is []
+    repeat for each model in (beholdd-served-models with service)
+        repeat for each job in downloads.jobs
+            when job.id does not equal model.download-id or (model-candidate with job).is-none with nothing then continue repeating end when
+            value facts is job.facts.unwrap with nothing
+            append (build Managed-model-facts with id being model.model-id, architecture being facts.architecture,
+                quantization being job.plan.quantization, trained-context being facts.context-length) to result
+            stop repeating
+        end repeat
+    end repeat
+    give result
+end paragraph
+
+member-text receives node as `Value`, key as text returns text begin paragraph
+    give (text-value with (member-of with node, key)).unwrap-or with ""
+end paragraph
+
+source-lists-model receives source as `Value`, id as text returns boolean begin paragraph
+    value available is array-items with (member-of with source, "models"), 512
+    when available.is-error with nothing then give no end when
+    value models is available.unwrap with nothing
+    repeat for index from 0 to (models.length with nothing)
+        value model is (models.get with index).unwrap with nothing
+        when (member-text with model, "id") equals id then give yes end when
+    end repeat
+    give no
+end paragraph
+
+served-model-id receives served as array of Beholdd-served-entry, identity as text returns text begin paragraph
+    repeat for each model in served
+        when model.download-id equals identity then give model.model-id end when
+    end repeat
+    give ""
+end paragraph
+
+registration-json receives source as `Value`, job as Catalog-download, model-id as text, status as text, detail as text returns text begin paragraph
+    value id is member-text with source, "id"
+    value name is member-text with source, "name"
+    give "[{" plus (json-field with "target", (json-text with "bundled")) plus ","
+        plus (json-field with "sourceId", (when id equals "" give "null" otherwise give (json-text with id) end when)) plus ","
+        plus (json-field with "sourceName", (json-text with (when name equals "" give "Beholdd" otherwise give name end when))) plus ","
+        plus (json-field with "status", (json-text with status)) plus ","
+        plus (json-field with "modelId", (when model-id equals "" give "null" otherwise give (json-text with model-id) end when))
+        plus "," plus (json-field with "detail", (when detail equals "" give "null" otherwise give (json-text with detail) end when))
+        plus "," plus (json-field with "at", (job.finished becomes text)) plus "}]"
+end paragraph
+
+public refresh-catalog-beholdd-links receives downloads as Catalog-downloads, state-root as text, origin as text,
+    service as Beholdd-service returns nothing begin paragraph
+    value served is beholdd-served-models with service
+    value pending is (null-value with nothing).unwrap with nothing
+    value source is when (the length of served) is greater than 0 give (source-at-origin with state-root, origin) otherwise give pending end when
+    repeat for each job in downloads.jobs
+        set job.registrations to "[]"
+        value possible is model-candidate with job
+        when possible.is-none with nothing then continue repeating end when
+        value candidate is possible.unwrap with nothing
+        when not (beholdd-overlay-eligible with candidate) then
+            set job.registrations to registration-json with pending, job, "", "unsupported", "This checkpoint requires a compatible inference engine."
+            continue repeating
+        end when
+        value model-id is served-model-id with served, job.id
+        when model-id does not equal "" then
+            value linked is source-lists-model with source, model-id
+            set job.registrations to registration-json with source, job, model-id, (when linked give "registered" otherwise give "pending" end when),
+                (when linked give "" otherwise give "Refresh the local Beholdd source to discover the model." end when)
+            continue repeating
+        end when
+        when service.ownership equals "app" and service.ready and service.reload-after equals 0 and (beholdd-catalog-offered with service, job.id) then
+            set job.registrations to registration-json with pending, job, "", "failed", "Check the Beholdd log for the missing model."
+            continue repeating
+        end when
+        value detail is when service.ownership equals "app" give "Waiting for managed Beholdd to load the model."
+            otherwise give "The model will load the next time you start managed Beholdd." end when
+        set job.registrations to registration-json with pending, job, "", "pending", detail
+    end repeat
+end paragraph
+
+public retry-catalog-beholdd receives downloads as Catalog-downloads, service as Beholdd-service, identity as text returns Result of boolean, text begin paragraph
+    repeat for each job in downloads.jobs
+        when job.id does not equal identity then continue repeating end when
+        value candidate is model-candidate with job
+        when candidate.is-none with nothing or not (beholdd-overlay-eligible with (candidate.unwrap with nothing)) then
+            give Result.Error holding "This download is unavailable for managed Beholdd."
+        end when
+        when (served-model-id with (beholdd-served-models with service), identity) equals "" then evaluate retry-beholdd-catalog with service end when
+        give Result.Ok holding yes
+    end repeat
+    give Result.Error holding "Choose an existing model download."
+end paragraph

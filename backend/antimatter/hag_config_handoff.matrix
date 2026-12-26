@@ -1,0 +1,244 @@
+book antimatter.hag_config_handoff
+
+read everything from nil.std.core
+read RootedDirectory from nil.std.io
+read nil.std.io
+read nil.std.text
+read Hag-checkpoint-check, hag-checkpoint-current, hag-preview-config, cancel-hag-checkpoint-check from antimatter.hag_checkpoint
+read Hag-transient-plan, Hag-transient-supervisor, hag-worker-config-relative, hag-worker-config-limit, make-hag-transient-supervisor,
+    begin-hag-transient, hag-transient-state, advance-hag-transient, request-hag-transient-stop from antimatter.hag_transient
+read Hag-host-sources, Hag-quiet-window, begin-hag-quiet-window, advance-hag-quiet, recheck-hag-startup-pressure, hag-quiet-error,
+    sample-hag-host-pressure, check-hag-host-pressure, hag-active-sample-ms, valid-hag-pressure-clock, hag-pressure-clock-error
+    from antimatter.hag_host_pressure
+
+constant admission-changed as text is "The verified HAG checkpoint, render device or startup configuration changed."
+constant config-refused as text is "The HAG startup configuration could not be prepared safely."
+constant cleanup-refused as text is "The HAG startup configuration changed before cleanup."
+
+!!! This qualification is supplied by the native host after hardware,
+!!! runtime and service authorization. Renderer arguments cannot create it.
+public Hag-startup-qualification begin record
+    field payload as RootedDirectory
+    field cgroups as RootedDirectory
+    field host as Hag-host-sources
+    field manager as text
+    field controller as text
+    field executable-bytes as number
+    field executable-sha as text
+    field device as text
+    field port as number
+    field runtime-seconds as number
+end record
+
+Hag-config-receipt begin record
+    field profile as RootedDirectory
+    field sha as text
+    field revision as text
+    field created as boolean
+end record
+
+public Hag-config-handoff begin record
+    field supervisor as Hag-transient-supervisor
+    field qualification as Hag-startup-qualification
+    field checkpoint as Hag-checkpoint-check
+    field config as Hag-config-receipt
+    field quiet as Hag-quiet-window
+    field last-tick as number
+    field check-active-at as number
+    field active as boolean
+    field manager-held as boolean
+    field stopping as boolean
+    field error as text
+    field released as boolean
+end record
+
+public checked-hag-config receives check as Hag-checkpoint-check, device as text, encoded as text returns Result of text, text begin paragraph
+    when device does not equal check.device or not (hag-checkpoint-current with check)
+        or encoded does not equal (hag-preview-config with check.model, check.device) then give Result.Error holding admission-changed end when
+    give Result.Ok holding encoded
+end paragraph
+
+capture-hag-config receives profile as RootedDirectory, encoded as text returns Result of Hag-config-receipt, text begin paragraph
+    value content is nil.std.text::to-bytes with encoded
+    value sha is nil.std.io::sha256_hex with content
+    when sha.is-error with nothing then give Result.Error holding config-refused end when
+    value verified-sha is sha.unwrap with nothing
+    value kind is nil.std.io::probe-verified-rooted-path with profile.path, profile.identity, hag-worker-config-relative
+    when kind.is-error with nothing then give Result.Error holding config-refused end when
+    when (kind.unwrap with nothing) equals "missing" then
+        value absence is nil.std.io::capture-owned-rooted-missing-revision with profile.path, profile.identity, hag-worker-config-relative
+        when absence.is-error with nothing then give Result.Error holding config-refused end when
+        value written is nil.std.io::create-versioned-owned-rooted-file with profile.path, profile.identity, hag-worker-config-relative,
+            (absence.unwrap with nothing), content, hag-worker-config-limit
+        when written.is-error with nothing then give Result.Error holding config-refused end when
+        give Result.Ok holding (build Hag-config-receipt with profile being profile, sha being verified-sha, revision being (written.unwrap with nothing), created being yes)
+    end when
+    when (kind.unwrap with nothing) does not equal "file" then give Result.Error holding config-refused end when
+    value snapshot is nil.std.io::read-versioned-rooted-snapshot with profile.path, profile.identity, hag-worker-config-relative, hag-worker-config-limit
+    when snapshot.is-error with nothing or (snapshot.unwrap with nothing).sha256 does not equal verified-sha
+        or not ((nil.std.io::is-private-regular-file with (profile.path plus "/" plus hag-worker-config-relative)).unwrap-or with no) then
+        give Result.Error holding config-refused
+    end when
+    give Result.Ok holding (build Hag-config-receipt with profile being profile, sha being verified-sha,
+        revision being (snapshot.unwrap with nothing).revision, created being no)
+end paragraph
+
+hag-config-current receives receipt as Hag-config-receipt returns boolean begin paragraph
+    value root is receipt.profile
+    value snapshot is nil.std.io::read-versioned-rooted-snapshot with root.path, root.identity, hag-worker-config-relative, hag-worker-config-limit
+    give snapshot.is-ok with nothing and (snapshot.unwrap with nothing).sha256 equals receipt.sha
+        and (snapshot.unwrap with nothing).revision equals receipt.revision
+end paragraph
+
+release-hag-config receives receipt as Hag-config-receipt returns boolean begin paragraph
+    when not receipt.created then give yes end when
+    value root is receipt.profile
+    value removed is nil.std.io::unlink-versioned-owned-rooted-file with root.path, root.identity, hag-worker-config-relative,
+        receipt.sha, receipt.revision, hag-worker-config-limit
+    give removed.is-ok with nothing
+end paragraph
+
+!!! Only a qualified caller may stage a config. It must observe the render
+!!! device again before starting the supervisor with the published revision.
+public prepare-qualified-hag-handoff receives check as Hag-checkpoint-check, encoded as text, live-device as text, qualified as Hag-startup-qualification,
+    present as number returns Result of Hag-config-handoff, text begin paragraph
+    when qualified.device does not equal live-device then give Result.Error holding admission-changed end when
+    value readable is checked-hag-config with check, live-device, encoded
+    when readable.is-error with nothing then give Result.Error holding (readable.unwrap-error with nothing) end when
+    value quiet is begin-hag-quiet-window with present
+    when quiet.is-error with nothing then give Result.Error holding (quiet.unwrap-error with nothing) end when
+    value staged is capture-hag-config with check.profile, (readable.unwrap with nothing)
+    when staged.is-error with nothing then give Result.Error holding (staged.unwrap-error with nothing) end when
+    give Result.Ok holding (build Hag-config-handoff with supervisor being (make-hag-transient-supervisor with nothing),
+        qualification being qualified, checkpoint being check, config being (staged.unwrap with nothing), quiet being (quiet.unwrap with nothing),
+        last-tick being present, check-active-at being 0, active being no, manager-held being no, stopping being no, error being "", released being no)
+end paragraph
+
+release-hag-handoff receives handoff as Hag-config-handoff returns nothing begin paragraph
+    when handoff.released or handoff.manager-held then give nothing end when
+    when not (release-hag-config with handoff.config) then set handoff.error to cleanup-refused end when
+    evaluate cancel-hag-checkpoint-check with handoff.checkpoint
+    set handoff.active to no
+    set handoff.released to yes
+end paragraph
+
+public hag-handoff-current receives handoff as Hag-config-handoff, live-device as text returns boolean begin paragraph
+    give live-device equals handoff.qualification.device and live-device equals handoff.checkpoint.device
+        and (hag-checkpoint-current with handoff.checkpoint) and (hag-config-current with handoff.config)
+end paragraph
+
+!!! Only the verified manager lifecycle calls this after terminal evidence.
+public retire-hag-manager-handoff receives handoff as Hag-config-handoff returns nothing begin paragraph
+    when not handoff.manager-held then give nothing end when
+    set handoff.manager-held to no
+    evaluate release-hag-handoff with handoff
+end paragraph
+
+handoff-plan receives handoff as Hag-config-handoff returns Hag-transient-plan begin paragraph
+    value qualified is handoff.qualification
+    value config is handoff.config
+    give build Hag-transient-plan with profile being config.profile, payload being qualified.payload, cgroups being qualified.cgroups,
+        proc-root being qualified.host.proc-root, manager being qualified.manager, controller being qualified.controller,
+        executable-bytes being qualified.executable-bytes, executable-sha being qualified.executable-sha, config-sha being config.sha,
+        config-revision being config.revision, port being qualified.port, runtime-seconds being qualified.runtime-seconds
+end paragraph
+
+!!! Read-only recheck for the alternate manager transport. A caller still
+!!! owns the pending handoff and its cleanup until unit retirement is known.
+public review-hag-handoff-launch receives handoff as Hag-config-handoff, live-device as text, present as number
+    returns Result of Hag-transient-plan, text begin paragraph
+    value state is hag-transient-state with handoff.supervisor
+    when handoff.released or handoff.stopping or state.phase does not equal "idle"
+        or not (hag-handoff-current with handoff, live-device) then give Result.Error holding admission-changed end when
+    value pressure is recheck-hag-startup-pressure with handoff.quiet, handoff.qualification.host, present
+    when pressure.is-error with nothing then give Result.Error holding (pressure.unwrap-error with nothing) end when
+    give Result.Ok holding (handoff-plan with handoff)
+end paragraph
+
+public begin-qualified-hag-handoff receives handoff as Hag-config-handoff, live-device as text, present as number returns Result of boolean, text begin paragraph
+    value state is hag-transient-state with handoff.supervisor
+    when handoff.released or handoff.manager-held or handoff.stopping or state.phase does not equal "idle" then
+        give Result.Error holding "The HAG config handoff is no longer pending."
+    end when
+    when not (hag-handoff-current with handoff, live-device) then
+        set handoff.error to admission-changed
+        evaluate release-hag-handoff with handoff
+        give Result.Error holding handoff.error
+    end when
+    when handoff.quiet.phase equals "waiting" then give Result.Error holding hag-quiet-error end when
+    value qualified is handoff.qualification
+    value pressure is recheck-hag-startup-pressure with handoff.quiet, qualified.host, present
+    when pressure.is-error with nothing then
+        set handoff.error to pressure.unwrap-error with nothing
+        evaluate release-hag-handoff with handoff
+        give Result.Error holding handoff.error
+    end when
+    set handoff.last-tick to present
+    value plan is handoff-plan with handoff
+    value started is begin-hag-transient with handoff.supervisor, plan
+    when started.is-error with nothing then
+        set handoff.error to started.unwrap-error with nothing
+        evaluate release-hag-handoff with handoff
+        give Result.Error holding handoff.error
+    end when
+    give started
+end paragraph
+
+public cancel-hag-handoff receives handoff as Hag-config-handoff returns nothing begin paragraph
+    set handoff.stopping to yes
+    set handoff.active to no
+    when handoff.manager-held then give nothing end when
+    value state is hag-transient-state with handoff.supervisor
+    when state.phase equals "idle" then evaluate release-hag-handoff with handoff give nothing end when
+    evaluate request-hag-transient-stop with handoff.supervisor
+end paragraph
+
+public hag-handoff-active receives handoff as Hag-config-handoff returns boolean begin paragraph
+    value worker is hag-transient-state with handoff.supervisor
+    give handoff.active and not handoff.stopping and not worker.stopping and not handoff.released and handoff.error equals ""
+        and (worker.phase equals "owned" or worker.phase equals "verify-owned")
+end paragraph
+
+sample-active-host receives handoff as Hag-config-handoff, present as number returns nothing begin paragraph
+    value sample is sample-hag-host-pressure with handoff.qualification.host
+    value pressure is when sample.is-ok with nothing give (check-hag-host-pressure with (sample.unwrap with nothing), no)
+        otherwise give (Result.Error holding (sample.unwrap-error with nothing)) end when
+    when pressure.is-error with nothing then
+        set handoff.error to pressure.unwrap-error with nothing
+        evaluate cancel-hag-handoff with handoff
+        give nothing
+    end when
+    set handoff.active to yes
+    set handoff.check-active-at to present plus hag-active-sample-ms
+end paragraph
+
+public advance-hag-handoff receives handoff as Hag-config-handoff, live-device as text, present as number returns nothing begin paragraph
+    when handoff.released or handoff.manager-held then give nothing end when
+    value before is hag-transient-state with handoff.supervisor
+    when before.phase equals "uncertain" then set handoff.active to no give nothing end when
+    when not handoff.stopping then
+        when present is less than handoff.last-tick or not (valid-hag-pressure-clock with present) then
+            set handoff.error to hag-pressure-clock-error
+        otherwise when not (hag-handoff-current with handoff, live-device) then
+            set handoff.error to admission-changed
+        end when
+        when handoff.error does not equal "" then evaluate cancel-hag-handoff with handoff end when
+    end when
+    when handoff.released then give nothing end when
+    set handoff.last-tick to present
+    when before.phase equals "idle" then
+        evaluate advance-hag-quiet with handoff.quiet, handoff.qualification.host, present
+        when handoff.quiet.phase equals "refused" then
+            set handoff.error to handoff.quiet.error
+            evaluate release-hag-handoff with handoff
+        end when
+        give nothing
+    end when
+    evaluate advance-hag-transient with handoff.supervisor
+    value state is hag-transient-state with handoff.supervisor
+    when state.phase equals "owned" and not handoff.stopping and not state.stopping and present is at least handoff.check-active-at then
+        evaluate sample-active-host with handoff, present
+    end when
+    when state.phase equals "uncertain" then set handoff.active to no end when
+    when state.phase equals "retired" or state.phase equals "failed" then evaluate release-hag-handoff with handoff end when
+end paragraph

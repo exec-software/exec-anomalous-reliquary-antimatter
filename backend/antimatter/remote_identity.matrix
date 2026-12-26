@@ -1,0 +1,392 @@
+book antimatter.remote_identity
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read RootedDirectory from nil.std.io
+read nil.std.io
+read nil.std.datetime.std_time
+read nil.std.net.tls_identity
+read nil.std.security.keyring
+read nil.std.security.random
+read nil.std.text
+read private-profile-directory from antimatter.remote_settings
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+
+constant identity-file as text is "tls.json"
+constant identity-limit as number is 32768
+constant keyring-application as text is "exec-antimatter-next"
+constant storage-kind as text is "secret-service"
+constant keyring-timeout as number is 5500
+constant receipt-lifetime as number is 60000
+constant keyring-error as text is "Unlock the system keyring to prepare the Remote certificate."
+constant metadata-error as text is "The saved Remote certificate could not be verified."
+constant certificate-error as text is "The Remote certificate and its system keyring entry could not be verified."
+constant publish-error as text is "The Remote certificate changed or could not be saved."
+constant id-pattern is (nil.std.text::compile-pattern with "[a-f0-9]{32}").unwrap with nothing
+
+Remote-certificate begin record
+    field id as text
+    field created-at as number
+    field pem as text
+    field pin as text
+    field checksum as text
+end record
+
+Certificate-scope begin record
+    field directory as text
+    field display-name as text
+    field account-kind as text
+end record
+
+Remote-identity-operation begin record
+    field receipt as text
+    field scope as Certificate-scope
+    field profile as RootedDirectory
+    field root as RootedDirectory
+    field phase as text
+    field ticket as number
+    field deadline as number
+    field certificate as Remote-certificate
+    field complaint as text
+    field listener-request as boolean
+    field listener-key as text
+end record
+
+public Remote-identity-service begin record
+    field keyring-enabled as boolean
+    field scope as Certificate-scope
+    field operation as Option of Remote-identity-operation
+end record
+
+!!! Private backend receipt for the rooted certificate and matching key already verified.
+public Verified-remote-identity begin record
+    field root as RootedDirectory
+    field host-id as text
+    field name as text
+    field created-at as number
+    field certificate-pin as text
+    field checksum as text
+end record
+
+public Remote-listener-identity begin record
+    field verified as Verified-remote-identity
+    field certificate-pem as text
+    field private-key-pem as text
+end record
+
+public make-remote-identity-service receives keyring-enabled as boolean returns Remote-identity-service begin paragraph
+    value scope is build Certificate-scope with directory being "remote", display-name being "Antimatter Remote", account-kind being "remote-tls"
+    give build Remote-identity-service with keyring-enabled being keyring-enabled, scope being scope, operation being Option.None
+end paragraph
+
+public make-node-identity-service receives keyring-enabled as boolean returns Remote-identity-service begin paragraph
+    value scope is build Certificate-scope with directory being "node-agent", display-name being "Antimatter Inference Node",
+        account-kind being "inference-node-tls"
+    give build Remote-identity-service with keyring-enabled being keyring-enabled, scope being scope, operation being Option.None
+end paragraph
+
+public remote-identity-active receives service as Remote-identity-service returns boolean begin paragraph
+    give (service.operation.is-some with nothing) and (service.operation.unwrap with nothing).phase does not equal "done"
+end paragraph
+
+absent-certificate returns Result of Remote-certificate, text begin paragraph
+    give Result.Ok holding (build Remote-certificate with id being "", created-at being 0, pem being "", pin being "", checksum being "")
+end paragraph
+
+private-certificate receives root as RootedDirectory, display-name as text returns Result of Remote-certificate, text begin paragraph
+    when root.identity equals "" then give absent-certificate with nothing end when
+    value entry is (nil.std.io::probe_verified_rooted_path with root.path, root.identity, identity-file).unwrap-or with ""
+    when entry equals "missing" then give absent-certificate with nothing end when
+    when entry does not equal "file" then give Result.Error holding metadata-error end when
+    value loaded is nil.std.io::read_verified_rooted_snapshot_with_permissions with root.path, root.identity, identity-file, identity-limit
+    when loaded.is-error with nothing then give Result.Error holding metadata-error end when
+    value snapshot is loaded.unwrap with nothing
+    when (snapshot.permissions does not equal 384 and snapshot.permissions does not equal 256) or
+        not (nil.std.text::is_valid_utf8 with snapshot.content, no) then give Result.Error holding metadata-error end when
+    value opened is from-json-bounded with (nil.std.text::from_bytes with snapshot.content), identity-limit
+    when opened.is-error with nothing then give Result.Error holding metadata-error end when
+    value document is opened.unwrap with nothing
+    value version is (as-i64 with (member-of with document, "version")).unwrap-or with 0
+    value kind is (text-value with (member-of with document, "keyStorage")).unwrap-or with ""
+    value id is (text-value with (member-of with document, "hostId")).unwrap-or with ""
+    value name is (text-value with (member-of with document, "name")).unwrap-or with ""
+    value created is (as-i64 with (member-of with document, "createdAt")).unwrap-or with -1
+    value certificate is (text-value with (member-of with document, "cert")).unwrap-or with ""
+    value pin is (text-value with (member-of with document, "certificatePin")).unwrap-or with ""
+    when (shape-of with document) does not equal "object" or ((nil.std.nildata::size with document).unwrap-or with 0) does not equal 7
+        or version does not equal 1 or kind does not equal storage-kind or name does not equal display-name or created is less than 0
+        or created is greater than 8640000000000000 or
+        not (((nil.std.text::full-match with id-pattern, id).unwrap-or with Option.None).is-some with nothing) then
+        give Result.Error holding metadata-error
+    end when
+    value observed-pin is nil.std.net::tls_certificate_pin with certificate
+    when observed-pin.is-error with nothing or pin does not equal (observed-pin.unwrap-or with "") then
+        give Result.Error holding metadata-error
+    end when
+    give Result.Ok holding (build Remote-certificate with id being id, created-at being created,
+        pem being certificate, pin being pin, checksum being snapshot.sha256)
+end paragraph
+
+public-certificate receives certificate as Remote-certificate, display-name as text returns text begin paragraph
+    give "{" plus (json-field with "hostId", (json-text with certificate.id)) plus ","
+        plus (json-field with "name", (json-text with display-name)) plus ","
+        plus (json-field with "createdAt", (certificate.created-at becomes text)) plus ","
+        plus (json-field with "certificatePin", (json-text with certificate.pin)) plus "}"
+end paragraph
+
+keyring-account receives root as RootedDirectory, kind as text, id as text returns Result of text, text begin paragraph
+    value scope is nil.std.io::sha256_hex with (nil.std.text::to_bytes with (root.path plus ":" plus root.identity))
+    when scope.is-error with nothing then give Result.Error holding certificate-error end when
+    give Result.Ok holding (kind plus ":" plus (scope.unwrap with nothing) plus ":" plus id)
+end paragraph
+
+await-keyring receives operation as Remote-identity-operation, ticket as number, phase as text, present as number returns nothing begin paragraph
+    set operation.ticket to ticket
+    set operation.phase to phase
+    set operation.deadline to present plus keyring-timeout
+end paragraph
+
+finish-identity receives operation as Remote-identity-operation, complaint as text, present as number returns nothing begin paragraph
+    set operation.ticket to 0
+    set operation.phase to "done"
+    set operation.complaint to complaint
+    set operation.deadline to present plus receipt-lifetime
+end paragraph
+
+public prepare-remote-identity receives service as Remote-identity-service, state-root as text, present as number
+    returns Result of text, text begin paragraph
+    value prepared is begin-remote-identity with service, state-root, present, no
+    when prepared.is-error with nothing then give prepared end when
+    give Result.Ok holding ("{" plus (json-field with "receipt", (json-text with (prepared.unwrap with nothing))) plus "}")
+end paragraph
+
+public prepare-remote-listener-identity receives service as Remote-identity-service, state-root as text, present as number
+    returns Result of text, text begin paragraph
+    give begin-remote-identity with service, state-root, present, yes
+end paragraph
+
+begin-remote-identity receives service as Remote-identity-service, state-root as text, present as number, listener-request as boolean
+    returns Result of text, text begin paragraph
+    when not service.keyring-enabled then give Result.Error holding keyring-error end when
+    when remote-identity-active with service then
+        give Result.Error holding "Remote certificate preparation is already in progress."
+    end when
+    value pinned is nil.std.io::inspect_rooted_directory with state-root
+    when pinned.is-error with nothing then give Result.Error holding metadata-error end when
+    value profile is pinned.unwrap with nothing
+    value scope is service.scope
+    value opened is private-profile-directory with profile, scope.directory, no, metadata-error
+    when opened.is-error with nothing then give Result.Error holding metadata-error end when
+    value root is opened.unwrap with nothing
+    value loaded is private-certificate with root, scope.display-name
+    when loaded.is-error with nothing then give Result.Error holding metadata-error end when
+    value minted is nil.std.security::random_hex with 16
+    when minted.is-error with nothing then give Result.Error holding certificate-error end when
+    value receipt is minted.unwrap with nothing
+    value started is nil.std.security::keyring_available_begin with nothing
+    when started.is-error with nothing then give Result.Error holding keyring-error end when
+    set service.operation to Option.Some holding (build Remote-identity-operation with receipt being receipt, scope being scope,
+        profile being profile, root being root, phase being "available", ticket being (started.unwrap with nothing), deadline being (present plus keyring-timeout),
+        certificate being (loaded.unwrap with nothing), complaint being "", listener-request being listener-request, listener-key being "")
+    give Result.Ok holding receipt
+end paragraph
+
+generate-remote-certificate receives operation as Remote-identity-operation, present as number returns nothing begin paragraph
+    value minted is nil.std.security::random_hex with 16
+    value generated is nil.std.net::make_self_signed_server_identity with operation.scope.display-name, 3653
+    when minted.is-error with nothing or generated.is-error with nothing then
+        evaluate finish-identity with operation, certificate-error, present
+        give nothing
+    end when
+    value id is minted.unwrap with nothing
+    value account is keyring-account with operation.root, operation.scope.account-kind, id
+    when account.is-error with nothing then
+        evaluate finish-identity with operation, certificate-error, present
+        give nothing
+    end when
+    value identity is generated.unwrap with nothing
+    value started is nil.std.security::keyring_store_begin with keyring-application, (account.unwrap with nothing), identity.private-key-pem
+    when started.is-error with nothing then
+        evaluate finish-identity with operation, keyring-error, present
+        give nothing
+    end when
+    set operation.certificate to build Remote-certificate with id being id,
+        created-at being (nil.std.datetime::now with nothing), pem being identity.certificate-pem, pin being identity.certificate-pin, checksum being ""
+    evaluate await-keyring with operation, (started.unwrap with nothing), "storing", present
+end paragraph
+
+lookup-remote-key receives operation as Remote-identity-operation, present as number returns nothing begin paragraph
+    value certificate is operation.certificate
+    value account is keyring-account with operation.root, operation.scope.account-kind, certificate.id
+    when account.is-error with nothing then
+        evaluate finish-identity with operation, certificate-error, present
+        give nothing
+    end when
+    value started is nil.std.security::keyring_lookup_begin with keyring-application, (account.unwrap with nothing)
+    when started.is-error with nothing then
+        evaluate finish-identity with operation, keyring-error, present
+        give nothing
+    end when
+    evaluate await-keyring with operation, (started.unwrap with nothing), "verifying", present
+end paragraph
+
+same-certificate receives root as RootedDirectory, display-name as text, checksum as text returns boolean begin paragraph
+    value observed is private-certificate with root, display-name
+    when observed.is-error with nothing then give no end when
+    value current is observed.unwrap with nothing
+    give current.id does not equal "" and current.checksum equals checksum
+end paragraph
+
+public remote-identity-current receives identity as Verified-remote-identity returns boolean begin paragraph
+    value checked is private-certificate with identity.root, identity.name
+    when checked.is-error with nothing then give no end when
+    value certificate is checked.unwrap with nothing
+    give certificate.id equals identity.host-id and certificate.pin equals identity.certificate-pin
+        and identity.checksum does not equal "" and certificate.checksum equals identity.checksum
+end paragraph
+
+public remote-identity-from-receipt receives service as Remote-identity-service, receipt as text, present as number
+    returns Result of Verified-remote-identity, text begin paragraph
+    when service.operation.is-none with nothing then give Result.Error holding metadata-error end when
+    value operation is service.operation.unwrap with nothing
+    when operation.receipt does not equal receipt or operation.phase does not equal "done" or operation.complaint does not equal ""
+        or present is at least operation.deadline then give Result.Error holding metadata-error end when
+    value certificate is operation.certificate
+    value identity is build Verified-remote-identity with root being operation.root, host-id being certificate.id,
+        name being operation.scope.display-name, created-at being certificate.created-at, certificate-pin being certificate.pin, checksum being certificate.checksum
+    when not (remote-identity-current with identity) then give Result.Error holding metadata-error end when
+    give Result.Ok holding identity
+end paragraph
+
+!!! Consumed by the host controller. Ordinary renderer preparation never retains a key.
+public take-remote-listener-identity receives service as Remote-identity-service, receipt as text, present as number
+    returns Result of Remote-listener-identity, text begin paragraph
+    value admitted is remote-identity-from-receipt with service, receipt, present
+    when admitted.is-error with nothing then give Result.Error holding metadata-error end when
+    value operation is service.operation.unwrap with nothing
+    when not operation.listener-request or operation.listener-key equals "" then give Result.Error holding metadata-error end when
+    value private-key is operation.listener-key
+    set operation.listener-key to ""
+    give Result.Ok holding (build Remote-listener-identity with verified being (admitted.unwrap with nothing),
+        certificate-pem being operation.certificate.pem, private-key-pem being private-key)
+end paragraph
+
+publish-remote-certificate receives operation as Remote-identity-operation, certificate as Remote-certificate
+    returns Result of text, text begin paragraph
+    value document is "{" plus (json-field with "version", "1") plus ","
+        plus (json-field with "keyStorage", (json-text with storage-kind)) plus ","
+        plus (json-field with "hostId", (json-text with certificate.id)) plus ","
+        plus (json-field with "name", (json-text with operation.scope.display-name)) plus ","
+        plus (json-field with "createdAt", (certificate.created-at becomes text)) plus ","
+        plus (json-field with "cert", (json-text with certificate.pem)) plus ","
+        plus (json-field with "certificatePin", (json-text with certificate.pin)) plus "}"
+    value content is nil.std.text::to_bytes with document
+    value digest is nil.std.io::sha256_hex with content
+    when digest.is-error with nothing then give Result.Error holding publish-error end when
+    value root is operation.root
+    value saved is nil.std.io::create_verified_rooted_file with root.path, root.identity, identity-file, content, no
+    when saved.is-error with nothing then give Result.Error holding publish-error end when
+    when not (same-certificate with root, operation.scope.display-name, (digest.unwrap with nothing)) then give Result.Error holding publish-error end when
+    give digest
+end paragraph
+
+check-remote-key receives operation as Remote-identity-operation, secret as text, present as number returns nothing begin paragraph
+    value certificate is operation.certificate
+    value verified is nil.std.net::validated_tls_server_pin with certificate.pem, secret
+    when (verified.unwrap-or with "") does not equal certificate.pin then
+        evaluate finish-identity with operation, certificate-error, present
+        give nothing
+    end when
+    when certificate.checksum equals "" then
+        !!! A unique keyring entry can survive an interrupted create. Never publish before proving its key.
+        value stored is publish-remote-certificate with operation, certificate
+        when stored.is-error with nothing then
+            evaluate finish-identity with operation, publish-error, present
+            give nothing
+        end when
+        set certificate.checksum to stored.unwrap with nothing
+    otherwise when not (same-certificate with operation.root, operation.scope.display-name, certificate.checksum) then
+        evaluate finish-identity with operation, publish-error, present
+        give nothing
+    end when
+    when operation.listener-request then set operation.listener-key to secret end when
+    evaluate finish-identity with operation, "", present
+end paragraph
+
+public advance-remote-identity receives service as Remote-identity-service, present as number returns nothing begin paragraph
+    when service.operation.is-none with nothing then give nothing end when
+    value operation is service.operation.unwrap with nothing
+    when operation.phase equals "done" then
+        when present is at least operation.deadline then set service.operation to Option.None end when
+        give nothing
+    end when
+    value polled is nil.std.security::keyring_poll with operation.ticket
+    when polled.is-error with nothing then
+        evaluate finish-identity with operation, keyring-error, present
+        give nothing
+    end when
+    value reply is polled.unwrap with nothing
+    when reply.status equals "pending" then
+        when present is at least operation.deadline then
+            evaluate nil.std.security::keyring_cancel with operation.ticket
+            evaluate finish-identity with operation, keyring-error, present
+        end when
+        give nothing
+    end when
+    when reply.status does not equal "ready" then
+        evaluate finish-identity with operation, (when reply.status equals "missing" give certificate-error otherwise give keyring-error end when), present
+        give nothing
+    end when
+    consider operation.phase
+        when "available" then begin block
+            when operation.certificate.id does not equal "" then
+                evaluate lookup-remote-key with operation, present
+                give nothing
+            end when
+            when operation.root.identity equals "" then
+                value opened is private-profile-directory with operation.profile, operation.scope.directory, yes, metadata-error
+                when opened.is-error with nothing then
+                    evaluate finish-identity with operation, publish-error, present
+                    give nothing
+                end when
+                set operation.root to opened.unwrap with nothing
+            end when
+            value current is private-certificate with operation.root, operation.scope.display-name
+            when current.is-error with nothing then
+                evaluate finish-identity with operation, metadata-error, present
+                give nothing
+            end when
+            when (current.unwrap with nothing).id does not equal "" then
+                evaluate finish-identity with operation, publish-error, present
+                give nothing
+            end when
+            evaluate generate-remote-certificate with operation, present
+        end block
+        when "storing" then evaluate lookup-remote-key with operation, present
+        when "verifying" then evaluate check-remote-key with operation, reply.secret, present
+        otherwise begin block end block
+    end consider
+end paragraph
+
+public poll-remote-identity receives service as Remote-identity-service, receipt as text returns Result of text, text begin paragraph
+    when service.operation.is-none with nothing then give Result.Error holding "Unknown Remote certificate request." end when
+    value operation is service.operation.unwrap with nothing
+    when receipt does not equal operation.receipt then give Result.Error holding "Unknown Remote certificate request." end when
+    when operation.phase does not equal "done" then
+        give Result.Ok holding ("{" plus (json-field with "pending", "true") plus "}")
+    end when
+    when operation.complaint does not equal "" then give Result.Error holding operation.complaint end when
+    value certificate is operation.certificate
+    when not (same-certificate with operation.root, operation.scope.display-name, certificate.checksum) then give Result.Error holding publish-error end when
+    give Result.Ok holding ("{" plus (json-field with "pending", "false") plus ","
+        plus (json-field with "identity", (public-certificate with certificate, operation.scope.display-name)) plus "}")
+end paragraph
+
+public close-remote-identity receives service as Remote-identity-service returns nothing begin paragraph
+    when service.operation.is-none with nothing then give nothing end when
+    value operation is service.operation.unwrap with nothing
+    when operation.ticket does not equal 0 then evaluate nil.std.security::keyring_cancel with operation.ticket end when
+    set operation.listener-key to ""
+    set service.operation to Option.None
+end paragraph

@@ -1,0 +1,188 @@
+book antimatter.window_exchange
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read random-hex from nil.std.security
+read nil.std.datetime
+read nil.std.text
+read read-state, read-bounded-state, store-state from antimatter.state
+read member-of from antimatter.preferences
+
+constant browser-window-state as text is begin text
+    {"customChrome":false,"maximized":false,"fullscreen":false,"alwaysOnTop":false,"platform":"linux"}
+end text
+
+constant renderer-retirement-file as text is "renderer-retired"
+constant native-authority-pattern is (nil.std.text::compile-pattern with "[0-9a-f]{48}").unwrap with nothing
+public constant pairing-window-file as text is "remote-pairing-window"
+
+public Window-command begin record
+    field id as text
+    field action as text
+    field desired as boolean
+    field deadline as number
+end record
+
+public Window-reply begin record
+    field id as text
+    field failure as text
+    field state as `Value`
+end record
+
+public Renderer-retirement begin record
+    field owner as text
+    field pairing-owner as text
+end record
+
+member-text receives node as `Value`, key as text returns text begin paragraph
+    give (text-value with (member-of with node, key)).unwrap-or with ""
+end paragraph
+
+public window-state-json receives chrome as boolean, minimized as boolean, maximized as boolean,
+    fullscreen as boolean, atop as boolean, supports-atop as boolean returns text begin paragraph
+    value base is "{" plus (field-json with "platform", (quote plus "linux" plus quote))
+        plus "," plus (field-json with "customChrome", (flag with chrome)) plus "," plus (field-json with "minimized", (flag with minimized))
+        plus "," plus (field-json with "maximized", (flag with maximized)) plus "," plus (field-json with "fullscreen", (flag with fullscreen))
+        plus "," plus (field-json with "alwaysOnTop", (flag with atop))
+    value actions is "[" plus quote plus "minimize" plus quote plus "," plus quote plus "toggle-maximize" plus quote plus
+        "," plus quote plus "toggle-fullscreen" plus quote plus "," plus quote plus "close" plus quote
+    value extra is when supports-atop give ("," plus quote plus "toggle-always-on-top" plus quote) otherwise give "" end when
+    give base plus "," plus (field-json with "windowActions", (actions plus extra plus "]")) plus "}"
+end paragraph
+
+field-json receives key as text, payload as text returns text begin paragraph
+    give quote plus key plus quote plus ":" plus payload
+end paragraph
+
+flag receives enabled as boolean returns text begin paragraph
+    give when enabled give "true" otherwise give "false" end when
+end paragraph
+
+public initialize-window-authority receives exchange as text returns Result of text, text begin paragraph
+    value token is random-hex with 24
+    when token.is-error with nothing then give token end when
+    value saved is store-state with exchange, "window-authority", (token.unwrap with nothing)
+    when saved.is-error with nothing then give nil.std.core::Result.Error holding (saved.unwrap-error with nothing) end when
+    give token
+end paragraph
+
+public window-authorized receives exchange as text, token as text returns boolean begin paragraph
+    when exchange equals "" or (nil.std.text::length with token) does not equal 48 then give no end when
+    value stored is read-bounded-state with exchange, "window-authority", "", 48
+    give stored.is-ok with nothing and (stored.unwrap with nothing) equals token and (retired-window-renderer with exchange).owner does not equal token
+end paragraph
+
+valid-native-authority receives token as text returns boolean begin paragraph
+    give ((nil.std.text::full-match with native-authority-pattern, token).unwrap-or with Option.None).is-some with nothing
+end paragraph
+
+public retired-window-renderer receives exchange as text returns Renderer-retirement begin paragraph
+    value none is build Renderer-retirement with owner being "", pairing-owner being ""
+    when exchange equals "" then give none end when
+    value stored is (read-bounded-state with exchange, renderer-retirement-file, "", 97).unwrap-or with ""
+    value width is the length of stored
+    when (width does not equal 49 and width does not equal 97) or (nil.std.text::byte-at with stored, 48) does not equal 10 then give none end when
+    value owner is nil.std.text::substring with stored, 0, 48
+    value pairing is nil.std.text::substring with stored, 49, (width minus 49)
+    when not (valid-native-authority with owner) or (pairing does not equal "" and not (valid-native-authority with pairing)) then give none end when
+    give build Renderer-retirement with owner being owner, pairing-owner being pairing
+end paragraph
+
+!!! Publish before rotating the authority. The service can still retire this
+!!! renderer after the next native window has installed a fresh authority.
+public mark-window-renderer-retired receives exchange as text, token as text returns Result of boolean, text begin paragraph
+    when exchange equals "" or not (valid-native-authority with token) then
+        give Result.Ok holding no
+    end when
+    value stored is read-bounded-state with exchange, "window-authority", "", 48
+    when stored.is-error with nothing then give Result.Error holding (stored.unwrap-error with nothing) end when
+    when (stored.unwrap with nothing) does not equal token then give Result.Ok holding no end when
+    when (retired-window-renderer with exchange).owner equals token then give Result.Ok holding yes end when
+    value pairing is (read-bounded-state with exchange, pairing-window-file, "", 48).unwrap-or with ""
+    value lease is when valid-native-authority with pairing give pairing otherwise give "" end when
+    give store-state with exchange, renderer-retirement-file, (token plus newline plus lease)
+end paragraph
+
+public observed-window-state receives exchange as text returns text begin paragraph
+    when exchange equals "" then give browser-window-state end when
+    give (read-state with exchange, "window-state", browser-window-state).unwrap-or with browser-window-state
+end paragraph
+
+public publish-window-state receives exchange as text, state as text returns Result of boolean, text begin paragraph
+    give store-state with exchange, "window-state", state
+end paragraph
+
+public request-window-presentation receives exchange as text, authority as text, deadline as number returns Result of boolean, text begin paragraph
+    value marker is random-hex with 16
+    when marker.is-error with nothing then give nil.std.core::Result.Error holding (marker.unwrap-error with nothing) end when
+    value request is "{" plus (field-json with "id", (quote plus (marker.unwrap with nothing) plus quote))
+        plus "," plus (field-json with "authority", (quote plus authority plus quote))
+        plus "," plus (field-json with "deadline", (deadline becomes text)) plus "}"
+    give store-state with exchange, "window-present", request
+end paragraph
+
+public window-presentation-marker receives exchange as text, authority as text, present as number returns text begin paragraph
+    value payload is (read-state with exchange, "window-present", "{}").unwrap-or with "{}"
+    value decoded is from-json with payload
+    when decoded.is-error with nothing then give "" end when
+    value request is decoded.unwrap with nothing
+    value deadline is (as-i64 with (member-of with request, "deadline")).unwrap-or with 0
+    when deadline is at most present or (member-text with request, "authority") does not equal authority then give "" end when
+    give member-text with request, "id"
+end paragraph
+
+public action-supported receives state as `Value`, action as text returns boolean begin paragraph
+    value actions is member-of with state, "windowActions"
+    value count is (size with actions).unwrap-or with 0
+    repeat for index from 0 to count
+        value item is (array-get with actions, index).unwrap-or with Option.None
+        when item.is-some with nothing and ((text-value with (item.unwrap with nothing)).unwrap-or with "") equals action then give yes end when
+    end repeat
+    give no
+end paragraph
+
+public issue-window-command receives exchange as text, action as text, desired as boolean,
+    deadline as number returns Result of text, text begin paragraph
+    value token is random-hex with 24
+    when token.is-error with nothing then give token end when
+    value id is token.unwrap with nothing
+    value command is "{" plus (field-json with "id", (quote plus id plus quote))
+        plus "," plus (field-json with "action", (quote plus action plus quote)) plus "," plus (field-json with "desired", (flag with desired))
+        plus "," plus (field-json with "deadline", (deadline becomes text)) plus "}"
+    value written is store-state with exchange, "window-request", command
+    when written.is-error with nothing then give nil.std.core::Result.Error holding (written.unwrap-error with nothing) end when
+    give token
+end paragraph
+
+public read-window-command receives exchange as text returns Window-command begin paragraph
+    value payload is (read-state with exchange, "window-request", "{}").unwrap-or with "{}"
+    value node is (from-json with payload).unwrap-or with ((new-object with nothing).unwrap with nothing)
+    value desired is (bool-value with (member-of with node, "desired")).unwrap-or with no
+    value deadline is (as-i64 with (member-of with node, "deadline")).unwrap-or with 0
+    give build Window-command with id being (member-text with node, "id"), action being (member-text with node, "action"),
+        desired being desired, deadline being deadline
+end paragraph
+
+public publish-window-reply receives exchange as text, id as text, state as text, failure as text returns Result of boolean, text begin paragraph
+    value id-json is (string-value with id).unwrap with nothing
+    value error-json is (string-value with failure).unwrap with nothing
+    give store-state with exchange, "window-reply", ("{" plus (field-json with "id", id-json.encoded)
+        plus "," plus (field-json with "state", state) plus "," plus (field-json with "error", error-json.encoded) plus "}")
+end paragraph
+
+public read-window-reply receives exchange as text returns Window-reply begin paragraph
+    value payload is (read-state with exchange, "window-reply", "{}").unwrap-or with "{}"
+    value node is (from-json with payload).unwrap-or with ((new-object with nothing).unwrap with nothing)
+    give build Window-reply with id being (member-text with node, "id"), failure being (member-text with node, "error"),
+        state being (member-of with node, "state")
+end paragraph
+
+public publish-window-preference receives exchange as text, atop as boolean returns Result of boolean, text begin paragraph
+    value marker is random-hex with 16
+    when marker.is-error with nothing then give nil.std.core::Result.Error holding (marker.unwrap-error with nothing) end when
+    give store-state with exchange, "window-preference", ((flag with atop) plus ":" plus (marker.unwrap with nothing))
+end paragraph
+
+public read-window-preference receives exchange as text returns text begin paragraph
+    give (read-state with exchange, "window-preference", "").unwrap-or with ""
+end paragraph

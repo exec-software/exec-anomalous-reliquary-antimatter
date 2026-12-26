@@ -1,0 +1,221 @@
+book antimatter.connection_messages
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read nil.std.security
+read nil.std.text
+read mail-html-text from nilweb.mail.mime
+read member-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read connection-member, connection-array-json, connection-text from antimatter.connection_store
+
+constant reply-limit as number is 2097152
+constant unsupported-page as text is "The provider returned an invalid message or folder page."
+
+public Connection-projection begin record
+    field items as array of text
+    field messages as array of text
+    field cursor as text
+end record
+
+Mail-bodies begin record
+    field plain as array of text
+    field markup as array of text
+    field parts as number
+    field bytes as number
+end record
+
+text-field receives node as `Value`, key as text, maximum as number returns text begin paragraph
+    give nil.std.text::prefix-utf16 with (connection-member with node, key), maximum
+end paragraph
+
+text-pair receives key as text, content as text returns text begin paragraph
+    give json-field with key, (json-text with content)
+end paragraph
+
+public connection-base64url-decode receives input as text returns text begin paragraph
+    when (the length of input) is greater than 131072 then give "" end when
+    value renamed is nil.std.text::replace with (nil.std.text::replace with input, "-", "+"), "_", "/"
+    value width is the length of renamed
+    value missing is (4 minus (width remainder 4)) remainder 4
+    value filled is renamed plus (nil.std.text::repeat with "=", missing)
+    value bytes is nil.std.security::decode-base64-bytes with filled
+    when bytes.is-error with nothing then give "" end when
+    give (nil.std.text::decode-utf8 with (bytes.unwrap with nothing), no).unwrap-or with ""
+end paragraph
+
+public connection-base64url receives input as text returns text begin paragraph
+    value encoded is (nil.std.security::encode-base64-bytes with (nil.std.text::to-bytes with input)).unwrap-or with ""
+    value unpadded is nil.std.text::replace with encoded, "=", ""
+    give nil.std.text::replace with (nil.std.text::replace with unpadded, "+", "-"), "/", "_"
+end paragraph
+
+public connection-gmail-header receives message as `Value`, key as text returns text begin paragraph
+    value payload is member-of with message, "payload"
+    value headers is array-items-bounded with (member-of with payload, "headers"), 100, reply-limit
+    when headers.is-error with nothing then give "" end when
+    value rows is headers.unwrap with nothing
+    repeat for index from 0 to (rows.length with nothing)
+        value row is (rows.get with index).unwrap with nothing
+        when (nil.std.text::to-lower with (connection-member with row, "name")) equals key then give text-field with row, "value", 65536 end when
+    end repeat
+    give ""
+end paragraph
+
+collect-mail-body receives state as Mail-bodies, part as `Value`, depth as number returns nothing begin paragraph
+    when depth is greater than 10 or state.parts is at least 100 or state.bytes is at least 131072 then give nothing end when
+    set state.parts to state.parts plus 1
+    value encoding is connection-member with part, "mimeType"
+    when (encoding equals "text/plain" or encoding equals "text/html") and (connection-member with part, "filename") equals "" then
+        value content is connection-base64url-decode with (connection-member with (member-of with part, "body"), "data")
+        value capped is nil.std.text::prefix-utf16 with content, (131072 minus state.bytes)
+        set state.bytes to state.bytes plus (the length of capped)
+        when encoding equals "text/plain" and capped does not equal "" then append capped to state.plain end when
+        when encoding equals "text/html" and capped does not equal "" then append (mail-html-text with capped) to state.markup end when
+    end when
+    value entries is array-items-bounded with (member-of with part, "parts"), 100, reply-limit
+    when entries.is-error with nothing then give nothing end when
+    value rows is entries.unwrap with nothing
+    repeat for index from 0 to (rows.length with nothing)
+        evaluate collect-mail-body with state, ((rows.get with index).unwrap with nothing), (depth plus 1)
+    end repeat
+end paragraph
+
+gmail-content receives message as `Value` returns text begin paragraph
+    value bodies is build Mail-bodies with plain being [], markup being [], parts being 0, bytes being 0
+    evaluate collect-mail-body with bodies, (member-of with message, "payload"), 0
+    value preferred is when (the length of bodies.plain) is greater than 0 give bodies.plain otherwise give bodies.markup end when
+    give nil.std.text::prefix-utf16 with (nil.std.text::join with (nil.std.collections::vec-from with preferred), newline), 65536
+end paragraph
+
+public connection-message-json receives id as text, sender as text, subject as text, content as text, date as text, reply as text returns text begin paragraph
+    give "{" plus (text-pair with "id", id) plus "," plus (text-pair with "from", sender) plus "," plus (text-pair with "subject", subject)
+        plus "," plus (text-pair with "text", content) plus "," plus (text-pair with "date", date)
+        plus "," plus (text-pair with "replyTo", reply) plus "}"
+end paragraph
+
+public connection-project-gmail-message receives message as `Value`, full as boolean returns text begin paragraph
+    value id is text-field with message, "id", 1024
+    value content is when full give (gmail-content with message) otherwise give (text-field with message, "snippet", 65536) end when
+    give connection-message-json with id, (connection-gmail-header with message, "from"), (connection-gmail-header with message, "subject"),
+        content, (connection-gmail-header with message, "date"), id
+end paragraph
+
+message-json receives provider as text, message as `Value` returns text begin paragraph
+    when provider equals "discord" then
+        value id is text-field with message, "id", 100
+        value author is member-of with message, "author"
+        value nickname is text-field with author, "global_name", 65536
+        value sender is when nickname equals "" give (text-field with author, "username", 65536) otherwise give nickname end when
+        give connection-message-json with id, sender, "", (text-field with message, "content", 65536), (text-field with message, "timestamp", 65536), id
+    end when
+    when provider equals "slack" then
+        value id is text-field with message, "ts", 100
+        value author is text-field with message, "user", 65536
+        value sender is when author equals "" give (text-field with message, "bot_id", 65536) otherwise give author end when
+        value thread is text-field with message, "thread_ts", 100
+        value reply is when thread equals "" give id otherwise give thread end when
+        value parts is nil.std.text::split with id, "."
+        value seconds is (Convert.try-to-i64 with ((parts.get with 0).unwrap-or with "")).unwrap-or with 0
+        value decimals is (parts.get with 1).unwrap-or with ""
+        value fraction is nil.std.text::substring with (decimals plus "000"), 0, 3
+        value milliseconds is (Convert.try-to-i64 with fraction).unwrap-or with 0
+        value date is when seconds is greater than 0 and seconds is at most 8640000000
+            give ((nil.std.datetime::format-utc-iso8601 with ((seconds times 1000) plus milliseconds)).unwrap-or with "") otherwise give "" end when
+        give connection-message-json with id, sender, "", (text-field with message, "text", 65536), date, reply
+    end when
+    value id is text-field with message, "id", 1024
+    value sender is member-of with message, "from"
+    value address is text-field with (member-of with sender, "emailAddress"), "address", 65536
+    value label is when address equals "" give (text-field with (member-of with sender, "user"), "displayName", 65536) otherwise give address end when
+    value body is member-of with message, "body"
+    value raw is text-field with body, "content", 65536
+    value content is when raw equals "" give (text-field with message, "bodyPreview", 65536)
+        otherwise when (nil.std.text::to-lower with (connection-member with body, "contentType")) equals "html" give (mail-html-text with raw)
+        otherwise give raw end when
+    value received is text-field with message, "receivedDateTime", 65536
+    value date is when received equals "" give (text-field with message, "createdDateTime", 65536) otherwise give received end when
+    give connection-message-json with id, label, (text-field with message, "subject", 65536), content, date, id
+end paragraph
+
+folder-json receives provider as text, item as `Value` returns text begin paragraph
+    value id is text-field with item, "id", 1024
+    value name is text-field with item, "name", 65536
+    value label is when name does not equal "" give name
+        otherwise when provider equals "slack" give (text-field with item, "user", 65536)
+        otherwise give (text-field with item, "displayName", 65536) end when
+    value topic is when label equals "" give (text-field with item, "topic", 65536) otherwise give label end when
+    value chat-type is text-field with item, "chatType", 50
+    value teams-label is (when chat-type equals "" give "Chat" otherwise give chat-type end when) plus " · " plus id
+    value title is when topic does not equal "" give topic otherwise when provider equals "teams" give teams-label otherwise give id end when
+    give "{" plus (text-pair with "id", id) plus "," plus (text-pair with "name", title) plus "}"
+end paragraph
+
+public connection-pages-json receives items as array of text, cursor as text returns text begin paragraph
+    value tail is when cursor equals "" give "" otherwise give ("," plus (text-pair with "cursor", cursor)) end when
+    give "{" plus (json-field with "items", (connection-array-json with items)) plus tail plus "}"
+end paragraph
+
+public connection-project-page receives provider as text, operation as text, body as `Value` returns Result of Connection-projection, text begin paragraph
+    value key is consider provider
+        when "gmail" give (when operation equals "folders" give "labels" otherwise give "messages" end when)
+        when "slack" give (when operation equals "folders" give "channels" otherwise give "messages" end when)
+        otherwise give "value"
+    end consider
+    value payload is when provider equals "discord" give body otherwise give (member-of with body, key) end when
+    value maximum is when provider equals "gmail" and operation equals "messages" give 25 otherwise give 100 end when
+    value batch is array-items-bounded with payload, maximum, reply-limit
+    when batch.is-error with nothing and not (provider equals "gmail" and operation equals "messages") then
+        give Result.Error holding unsupported-page
+    end when
+    variable items as array of text is []
+    variable messages as array of text is []
+    variable cursor as text is consider provider
+        when "gmail" give (text-field with body, "nextPageToken", 1024)
+        when "slack" give (text-field with (member-of with body, "response_metadata"), "next_cursor", 1024)
+        when "discord" give ""
+        otherwise give (text-field with body, "@odata.nextLink", 8192)
+    end consider
+    when batch.is-ok with nothing then
+        value rows is batch.unwrap with nothing
+        repeat for index from 0 to (rows.length with nothing)
+            value row is (rows.get with index).unwrap with nothing
+            when operation equals "folders" then
+                when provider equals "discord" then
+                    value kind is (as-i64 with (member-of with row, "type")).unwrap-or with -1
+                    when kind does not equal 0 and kind does not equal 5 and kind does not equal 11 and kind does not equal 12 then continue repeating end when
+                end when
+                append (folder-json with provider, row) to items
+            otherwise when provider equals "gmail" then
+                value id is text-field with row, "id", 1024
+                when not (connection-text with id, 1024, no) then give Result.Error holding unsupported-page end when
+                append id to messages
+            otherwise
+                append (message-json with provider, row) to items
+                when provider equals "discord" and (rows.length with nothing) equals 50 and index equals 49 then
+                    set cursor to text-field with row, "id", 100
+                end when
+            end when
+        end repeat
+    end when
+    give Result.Ok holding (build Connection-projection with items being items, messages being messages, cursor being cursor)
+end paragraph
+
+public connection-project-message receives provider as text, id as text, body as `Value` returns Result of text, text begin paragraph
+    when provider equals "gmail" then give Result.Ok holding (connection-project-gmail-message with body, yes) end when
+    when provider does not equal "slack" then give Result.Ok holding (message-json with provider, body) end when
+    value batch is array-items-bounded with (member-of with body, "messages"), 15, reply-limit
+    when batch.is-error with nothing then give Result.Error holding unsupported-page end when
+    value rows is batch.unwrap with nothing
+    variable lines as array of text is []
+    repeat for index from 0 to (rows.length with nothing)
+        value row is (rows.get with index).unwrap with nothing
+        append ((text-field with row, "user", 1024) plus ": " plus (text-field with row, "text", 65000)) to lines
+    end repeat
+    value content is nil.std.text::prefix-utf16 with (nil.std.text::join with (nil.std.collections::vec-from with lines), (newline plus newline)), 65000
+    value tail is when ((bool-value with (member-of with body, "has_more")).unwrap-or with no)
+        or (connection-member with (member-of with body, "response_metadata"), "next_cursor") does not equal ""
+        give (newline plus newline plus "[More replies are available in Slack.]") otherwise give "" end when
+    give Result.Ok holding (connection-message-json with id, "Thread", "", (content plus tail), "", id)
+end paragraph

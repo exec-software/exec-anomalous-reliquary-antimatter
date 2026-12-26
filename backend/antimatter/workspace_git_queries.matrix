@@ -1,0 +1,295 @@
+book antimatter.workspace_git_queries
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.io
+read nil.std.process.process
+read nil.std.text
+read member-of, shape-of from antimatter.preferences
+read Confirmed-root, relative-to-root from antimatter.workspace
+read require-editor-root from antimatter.thread_workspace
+read Recovery-request-witness, recovery-request-current from antimatter.recovery_exchange
+read Workspace-git-layout, verified-workspace-git-layout, verified-granted-git-layout, same-workspace-git-layout from antimatter.workspace_git_layout
+read Folder-tool-scope, live-folder-tool-scope, folder-git-layout-allowed from antimatter.chat_folder_tool_scope
+read find-workspace-git, start-workspace-git, start-workspace-git-snapshot from antimatter.workspace_git_process
+read Git-query-snapshot, make-git-query-snapshot, close-git-query-snapshot, write-git-query-config from antimatter.workspace_git_snapshot
+
+constant config-keys as text is "^(core[.](filemode|ignorecase|symlinks|trustctime|autocrlf|eol)|extensions[.](objectformat|refstorage)|branch[.].*[.](remote|merge)|remote[.].*[.]fetch)$"
+
+public Workspace-git-job begin record
+    field handle as number
+    field workspace as Confirmed-root
+    field repository as Workspace-git-layout
+    field arguments as text
+    field name as text
+    field git as text
+    field awaiting-config as boolean
+    field inspected as boolean
+    field snapshot as Option of Git-query-snapshot
+    field command as array of text
+    field session-folder as Option of Folder-tool-scope
+end record
+
+git-path receives arguments as `Value` returns text begin paragraph
+    give (text-value with (member-of with arguments, "path")).unwrap-or with ""
+end paragraph
+
+public workspace-git-tool receives name as text returns boolean begin paragraph
+    give name equals "git_log" or name equals "git_status" or name equals "git_diff"
+end paragraph
+
+public workspace-git-arguments receives name as text, raw as text returns Result of `Value`, text begin paragraph
+    value decoded is from-json-bounded with raw, 8192
+    when decoded.is-error with nothing or (shape-of with (decoded.unwrap with nothing)) does not equal "object" then
+        give Result.Error holding "Git needs a complete JSON argument object."
+    end when
+    value arguments is decoded.unwrap with nothing
+    value count is (nil.std.nildata::size with arguments).unwrap with nothing
+    when name equals "git_status" then
+        when count does not equal 0 then give Result.Error holding "Git status does not accept arguments." end when
+        give decoded
+    end when
+    value accepted is when name equals "git_log" give "Git history accepts an optional path and commit limit."
+        otherwise give "Git diff accepts an optional path and staged selection." end when
+    when count is greater than 2 then give Result.Error holding accepted end when
+    repeat for index from 0 to count
+        value key is ((object-key with arguments, index).unwrap with nothing).unwrap with nothing
+        value item is member-of with arguments, key
+        when key equals "path" then
+            value path is text-value with item
+            when path.is-error with nothing or (the length of (path.unwrap with nothing)) is greater than 4096 then
+                give Result.Error holding "Use a workspace path of up to 4096 bytes."
+            end when
+        otherwise when name equals "git_log" and key equals "limit" then
+            when ((as-i64 with item).unwrap-or with 0) is less than 1 then
+                give Result.Error holding "The number of commits must be a positive integer."
+            end when
+        otherwise when name equals "git_diff" and key equals "staged" then
+            value staged is (text-value with item).unwrap-or with ""
+            when (bool-value with item).is-error with nothing and staged does not equal "true" and staged does not equal "false" then
+                give Result.Error holding "Git diff staged must be true or false."
+            end when
+        otherwise
+            give Result.Error holding accepted
+        end when
+    end repeat
+    give decoded
+end paragraph
+
+history-arguments receives arguments as `Value`, path as text returns array of text begin paragraph
+    value requested is (as-i64 with (member-of with arguments, "limit")).unwrap-or with 20
+    value limit is when requested is greater than 200 give 200 otherwise give requested end when
+    variable command as array of text is ["log", "--no-color", "--no-ext-diff", "--no-textconv", "--no-show-signature", "--no-notes",
+        "--no-use-mailmap", "--no-decorate", "--encoding=UTF-8", "-" plus (limit becomes text), "--pretty=format:%h %ad %an — %s", "--date=short"]
+    when path does not equal "" then
+        append "--" to command
+        append path to command
+    end when
+    give command
+end paragraph
+
+public begin-workspace-git receives state-root as text, thread as text, root as Confirmed-root, name as text, arguments as `Value`
+    returns Result of Workspace-git-job, text begin paragraph
+    value current is require-editor-root with state-root, root.root, thread, root.identity
+    when current.is-error with nothing then give Result.Error holding "This conversation's confirmed workspace changed." end when
+    give begin-rooted-workspace-git with state-root, root, name, arguments, Option.None
+end paragraph
+
+public begin-recovery-workspace-git receives state-root as text, witness as Recovery-request-witness, name as text, arguments as `Value`
+    returns Result of Workspace-git-job, text begin paragraph
+    when not (recovery-request-current with witness) then give Result.Error holding "The Recovery workspace changed or was revoked." end when
+    when nil.std.text::starts_with with (git-path with arguments), "/" then give Result.Error holding "Use a relative Git path in Recovery." end when
+    give begin-rooted-workspace-git with state-root, witness.root, name, arguments, Option.None
+end paragraph
+
+public begin-granted-workspace-git receives state-root as text, scope as Folder-tool-scope, name as text, arguments as `Value`
+    returns Result of Workspace-git-job, text begin paragraph
+    when not (live-folder-tool-scope with scope) then give Result.Error holding "The allowed Git folder changed." end when
+    give begin-rooted-workspace-git with state-root, scope.location, name, arguments, (Option.Some holding scope)
+end paragraph
+
+begin-rooted-workspace-git receives state-root as text, root as Confirmed-root, name as text, arguments as `Value`, scope as Option of Folder-tool-scope
+    returns Result of Workspace-git-job, text begin paragraph
+    value selected is git-path with arguments
+    value relative is relative-to-root with root.root, (when selected equals "." give "" otherwise give selected end when), yes
+    when relative.is-error with nothing then give Result.Error holding (relative.unwrap-error with nothing) end when
+    value checked is git-layout-for-scope with root, scope
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    value repository is checked.unwrap with nothing
+    value git is find-workspace-git with nothing
+    value path is relative.unwrap with nothing
+    when name does not equal "git_log" or repository.linked then
+        give begin-git-snapshot-query with state-root, root, repository, git, name, arguments, path, scope
+    end when
+    variable command as array of text is ["--git-dir=.", "--work-tree=..", "--literal-pathspecs"]
+    value local-path is when path equals "" give "" otherwise give ("../" plus path) end when
+    repeat for each token in (history-arguments with arguments, local-path)
+        append token to command
+    end repeat
+    value process is start-workspace-git with repository.admin, git, command, "", 15000, 262144
+    when process.is-error with nothing then give Result.Error holding (process.unwrap-error with nothing) end when
+    give Result.Ok holding (build Workspace-git-job with handle being (process.unwrap with nothing), workspace being root,
+        repository being repository, arguments being arguments.encoded, name being name, git being git,
+        awaiting-config being no, inspected being no, snapshot being Option.None, command being [], session-folder being scope)
+end paragraph
+
+git-layout-for-scope receives root as Confirmed-root, scope as Option of Folder-tool-scope returns Result of Workspace-git-layout, text begin paragraph
+    when scope.is-none with nothing then give verified-workspace-git-layout with root end when
+    value granted is scope.unwrap with nothing
+    value found is verified-granted-git-layout with root, granted.folder.root
+    when found.is-ok with nothing and not (folder-git-layout-allowed with granted, (found.unwrap with nothing)) then
+        give Result.Error holding "The repository metadata is outside the allowed folder."
+    end when
+    give found
+end paragraph
+
+begin-git-snapshot-query receives state-root as text, workspace as Confirmed-root, repository as Workspace-git-layout, git as text,
+    name as text, arguments as `Value`, path as text, scope as Option of Folder-tool-scope returns Result of Workspace-git-job, text begin paragraph
+    when git equals "" then give Result.Error holding "Git is unavailable." end when
+    value working is name does not equal "git_log"
+    value created is make-git-query-snapshot with state-root, repository, working
+    value output-limit is when working give 8388608 otherwise give 262144 end when
+    when created.is-error with nothing then give Result.Error holding (created.unwrap-error with nothing) end when
+    value snapshot is created.unwrap with nothing
+    value git-dir is "--git-dir=" plus snapshot.directory.path
+    variable command as array of text is [git-dir, "--work-tree=.", "--literal-pathspecs", "-c", "core.attributesFile=/dev/null",
+        "-c", "status.submoduleSummary=false"]
+    when name equals "git_status" then
+        repeat for each token in ["status", "--short", "--branch", "--ignore-submodules=all"]
+            append token to command
+        end repeat
+    otherwise when name equals "git_diff" then
+        repeat for each token in ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--stat", "--patch"]
+            append token to command
+        end repeat
+        value wanted is member-of with arguments, "staged"
+        when ((bool-value with wanted).unwrap-or with no) or ((text-value with wanted).unwrap-or with "") equals "true" then append "--staged" to command end when
+        when path does not equal "" then
+            append "--" to command
+            append path to command
+        end when
+    otherwise
+        repeat for each token in (history-arguments with arguments, path)
+            append token to command
+        end repeat
+    end when
+    value configure is snapshot.config-source does not equal ""
+    when not configure and not (write-git-query-config with snapshot, repository.common, "") then
+        evaluate close-git-query-snapshot with snapshot
+        give Result.Error holding "Could not prepare a read-only Git configuration."
+    end when
+    value process is when configure give (start-workspace-git with workspace, git,
+        [git-dir, "config", "--file", "-", "--no-includes", "--null", "--get-regexp", config-keys], snapshot.config-source, 4000, 1048576)
+        otherwise give (start-workspace-git-snapshot with workspace, repository.objects, git, command, 15000, output-limit) end when
+    set snapshot.config-source to ""
+    when process.is-error with nothing then
+        evaluate close-git-query-snapshot with snapshot
+        give Result.Error holding (process.unwrap-error with nothing)
+    end when
+    give Result.Ok holding (build Workspace-git-job with handle being (process.unwrap with nothing), workspace being workspace,
+        repository being repository, arguments being arguments.encoded, name being name, git being git,
+        awaiting-config being configure, inspected being no, snapshot being (Option.Some holding snapshot), command being command, session-folder being scope)
+end paragraph
+
+close-workspace-git receives job as Workspace-git-job returns nothing begin paragraph
+    when job.snapshot.is-some with nothing then evaluate close-git-query-snapshot with (job.snapshot.unwrap with nothing) end when
+end paragraph
+
+public cancel-workspace-git receives job as Workspace-git-job returns nothing begin paragraph
+    evaluate nil.std.process::cancel with job.handle
+end paragraph
+
+public reap-workspace-git receives job as Workspace-git-job returns boolean begin paragraph
+    value result is nil.std.process::poll with job.handle
+    value complete is result.is-error with nothing or (result.unwrap with nothing).is-some with nothing
+    when complete then evaluate close-workspace-git with job end when
+    give complete
+end paragraph
+
+finish-workspace-git receives job as Workspace-git-job, result as Result of text, text returns Option of Result of text, text begin paragraph
+    evaluate close-workspace-git with job
+    give Option.Some holding result
+end paragraph
+
+public poll-workspace-git receives job as Workspace-git-job, state-root as text, thread as text returns Option of Result of text, text begin paragraph
+    give poll-rooted-workspace-git with job, state-root, thread, Option.None
+end paragraph
+
+public poll-recovery-workspace-git receives job as Workspace-git-job, witness as Recovery-request-witness
+    returns Option of Result of text, text begin paragraph
+    give poll-rooted-workspace-git with job, "", "", (Option.Some holding witness)
+end paragraph
+
+workspace-git-authorized receives root as Confirmed-root, state-root as text, thread as text, recovery as Option of Recovery-request-witness
+    returns boolean begin paragraph
+    when recovery.is-some with nothing then
+        value witness is recovery.unwrap with nothing
+        give root.root equals witness.root.root and root.identity equals witness.root.identity and (recovery-request-current with witness)
+    end when
+    give (require-editor-root with state-root, root.root, thread, root.identity).is-ok with nothing
+end paragraph
+
+public revoke-granted-workspace-git receives job as Workspace-git-job returns Option of Result of text, text begin paragraph
+    evaluate cancel-workspace-git with job
+    when not (reap-workspace-git with job) then give Option.None end when
+    give Option.Some holding (Result.Error holding "The allowed Git folder changed or its grant expired.")
+end paragraph
+
+poll-rooted-workspace-git receives job as Workspace-git-job, state-root as text, thread as text, recovery as Option of Recovery-request-witness
+    returns Option of Result of text, text begin paragraph
+    when job.session-folder.is-some with nothing and not (live-folder-tool-scope with (job.session-folder.unwrap with nothing)) then
+        give revoke-granted-workspace-git with job
+    end when
+    value polled is nil.std.process::poll with job.handle
+    when polled.is-error with nothing then
+        give finish-workspace-git with job, (Result.Error holding (when job.name equals "git_log" give "Could not read Git history."
+            otherwise give "Could not read Git for that workspace." end when))
+    end when
+    value pending is polled.unwrap with nothing
+    when pending.is-none with nothing then give Option.None end when
+    value authorized is job.session-folder.is-some with nothing or (workspace-git-authorized with job.workspace, state-root, thread, recovery)
+    value repository is git-layout-for-scope with job.workspace, job.session-folder
+    when not authorized or repository.is-error with nothing
+        or not (same-workspace-git-layout with job.repository, (repository.unwrap with nothing)) then
+        value error is when recovery.is-some with nothing give "The Recovery workspace changed or was revoked."
+            otherwise give "This conversation's confirmed workspace changed." end when
+        give finish-workspace-git with job, (Result.Error holding error)
+    end when
+    value result is pending.unwrap with nothing
+    when result.timed_out or result.cancelled or result.output_limited then
+        give finish-workspace-git with job, (Result.Error holding (when job.name equals "git_log" give "Git history exceeded the available time or output limit."
+            otherwise give "Git exceeded the available time or output limit." end when))
+    end when
+    set job.inspected to not job.awaiting-config and result.signal equals 0
+    when result.exit_code does not equal 0 and not (job.awaiting-config and result.exit_code equals 1) then
+        give finish-workspace-git with job, (Result.Error holding (when job.name equals "git_log" give "Could not read Git history for that workspace."
+            otherwise give "Could not read Git changes for that workspace." end when))
+    end when
+    when job.awaiting-config then
+        value snapshot is job.snapshot.unwrap with nothing
+        when not (write-git-query-config with snapshot, job.repository.common, result.stdout) then
+            give finish-workspace-git with job, (Result.Error holding "Could not prepare a read-only Git configuration.")
+        end when
+        when job.session-folder.is-some with nothing and not (live-folder-tool-scope with (job.session-folder.unwrap with nothing)) then
+            give finish-workspace-git with job, (Result.Error holding "The allowed Git folder changed or its grant expired.")
+        end when
+        when recovery.is-some with nothing and not (workspace-git-authorized with job.workspace, state-root, thread, recovery) then
+            give finish-workspace-git with job, (Result.Error holding "The Recovery workspace changed or was revoked.")
+        end when
+        value output-limit is when job.name equals "git_log" give 262144 otherwise give 8388608 end when
+        value started is start-workspace-git-snapshot with job.workspace, job.repository.objects, job.git, job.command, 15000, output-limit
+        when started.is-error with nothing then give finish-workspace-git with job, (Result.Error holding (started.unwrap-error with nothing)) end when
+        set job.handle to started.unwrap with nothing
+        set job.awaiting-config to no
+        give Option.None
+    end when
+    value output is nil.std.text::trim with result.stdout
+    when not (nil.std.text::is_valid_utf8 with (nil.std.text::to_bytes with output), no) then
+        give finish-workspace-git with job, (Result.Error holding (when job.name equals "git_log" give "Git history did not return UTF-8 text."
+            otherwise give "Git did not return UTF-8 text." end when))
+    end when
+    value rendered is when output equals "" give "(no output)" otherwise give (nil.std.text::excerpt with output, 0, 0, 24000) end when
+    value public-output is when job.name equals "git_status" give ("branch: " plus (job.snapshot.unwrap with nothing).branch plus newline plus newline plus rendered)
+        otherwise give rendered end when
+    give finish-workspace-git with job, (Result.Ok holding public-output)
+end paragraph

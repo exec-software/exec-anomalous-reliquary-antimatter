@@ -1,0 +1,640 @@
+book antimatter.orchestrator_template
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.text
+read member-of, shape-of from antimatter.preferences
+
+Workflow-binding begin record
+    field name as text
+    field content as `Value`
+end record
+
+constant max-tags as number is 1024
+constant max-depth as number is 24
+constant max-expression as number is 4096
+constant max-output-bytes as number is 262144
+constant max-render-steps as number is 32768
+constant name-pattern is (nil.std.text::compile-pattern with "[A-Za-z_][A-Za-z0-9_]*").unwrap with nothing
+constant number-pattern is (nil.std.text::compile-pattern with "-?[0-9]+([.][0-9]+)?").unwrap with nothing
+
+Template-token begin record
+    field kind as text
+    field source as text
+    field alias as text
+    field following as number
+    field ending as number
+end record
+
+Template-block begin record
+    field kind as text
+    field alias as text
+    field item-type as text
+    field has-else as boolean
+    field opening as number
+    field branch as number
+end record
+
+pattern-matches receives wanted as Pattern, source as text returns boolean begin paragraph
+    give ((nil.std.text::full-match with wanted, source).unwrap-or with Option.None).is-some with nothing
+end paragraph
+
+workflow-numeric-literal receives source as text returns Result of `Value`, text begin paragraph
+    value signed is nil.std.text::starts-with with source, "-"
+    value digits is when signed give (nil.std.text::remove-prefix with source, "-") otherwise give source end when
+    value decimal-point is nil.std.text::index-of with digits, "."
+    value integer-length is when decimal-point is less than 0 give (the length of digits) otherwise give decimal-point end when
+    variable start is 0
+    repeat while start is less than (integer-length minus 1) and (nil.std.text::byte-at with digits, start) equals 48
+        set start to start plus 1
+    end repeat
+    variable end-position is the length of digits
+    when decimal-point is at least 0 then
+        repeat while end-position is greater than (decimal-point plus 1) and (nil.std.text::byte-at with digits, (end-position minus 1)) equals 48
+            set end-position to end-position minus 1
+        end repeat
+        when end-position equals (decimal-point plus 1) then set end-position to decimal-point end when
+    end when
+    value magnitude is nil.std.text::substring with digits, start, (end-position minus start)
+    value prefix is when signed and magnitude does not equal "0" give "-" otherwise give "" end when
+    give from-json with (prefix plus magnitude)
+end paragraph
+
+literal-or-reference receives expression as text, scope as array of Workflow-binding returns Result of `Value`, text begin paragraph
+    value source is trimmed with expression
+    value null-node is (null-value with nothing).unwrap with nothing
+    when source equals "nil" or source equals "null" then give Result.Ok holding null-node end when
+    value initial is nil.std.text::byte-at with source, 0
+    when initial equals 34 or source equals "true" or source equals "false" then give from-json with source end when
+    when pattern-matches with number-pattern, source then give workflow-numeric-literal with source end when
+    when initial equals 39 then
+        value escaped is nil.std.text::from-byte with 92
+        value apostrophe is nil.std.text::from-byte with 39
+        value interior is nil.std.text::substring with source, 1, ((the length of source) minus 2)
+        give string-value with (nil.std.text::replace with (nil.std.text::replace with interior, (escaped plus apostrophe), apostrophe),
+            (escaped plus escaped), escaped)
+    end when
+    value parts is nil.std.text::split with source, "."
+    value first is (parts.get with 0).unwrap-or with ""
+    variable selected as Option of `Value` is Option.None
+    variable offset is the length of scope
+    repeat while offset is greater than 0
+        set offset to offset minus 1
+        value binding is scope at offset
+        when binding.name equals first then
+            set selected to Option.Some holding binding.content
+            stop repeating
+        end when
+    end repeat
+    when selected.is-none with nothing then give Result.Error holding "Unknown workflow prompt variable." end when
+    variable held is selected.unwrap with nothing
+    repeat for index from 1 to (parts.length with nothing)
+        value name is (parts.get with index).unwrap with nothing
+        when not ((object-has with held, name).unwrap-or with no) then give Result.Error holding "Unknown workflow prompt variable." end when
+        set held to member-of with held, name
+    end repeat
+    give Result.Ok holding held
+end paragraph
+
+workflow-truth receives item as `Value` returns boolean begin paragraph
+    give (shape-of with item) does not equal "null" and (bool-value with item).unwrap-or with yes
+end paragraph
+
+workflow-coercion receives item as `Value` returns text begin paragraph
+    value kind is shape-of with item
+    when kind equals "null" then give "" end when
+    when kind equals "object" then give "[object Object]" end when
+    when kind equals "array" then give workflow-list with item, "," end when
+    give (text-value with item).unwrap-or with item.encoded
+end paragraph
+
+workflow-list receives item as `Value`, separator as text returns text begin paragraph
+    value content is array-items with item, 1024
+    when content.is-error with nothing then give "" end when
+    value entries is content.unwrap with nothing
+    variable pieces as array of text is []
+    repeat for index from 0 to (entries.length with nothing)
+        append (workflow-coercion with ((entries.get with index).unwrap with nothing)) to pieces
+    end repeat
+    give nil.std.text::join with (nil.std.collections::vec-from with pieces), separator
+end paragraph
+
+workflow-printable receives item as `Value` returns text begin paragraph
+    value kind is shape-of with item
+    when kind equals "object" then give item.encoded end when
+    when kind equals "array" then give workflow-list with item, ", " end when
+    give workflow-coercion with item
+end paragraph
+
+workflow-filter receives item as `Value`, name as text, parameter as `Value` returns Result of `Value`, text begin paragraph
+    value plain is workflow-coercion with item
+    value kind is shape-of with item
+    value null-parameter is (shape-of with parameter) equals "null"
+    when name equals "default" then
+        when (workflow-truth with item) and (kind does not equal "text" or plain does not equal "") then give Result.Ok holding item end when
+        give when null-parameter give (string-value with "") otherwise give (Result.Ok holding parameter) end when
+    end when
+    when name equals "join" then
+        when kind does not equal "array" then give Result.Error holding "The workflow join filter needs an array." end when
+        value separator is when null-parameter give " " otherwise give (workflow-coercion with parameter) end when
+        give string-value with (workflow-list with item, separator)
+    end when
+    when name equals "downcase" then give string-value with (nil.std.text::lowercase-unicode with plain) end when
+    when name equals "upcase" then give string-value with (nil.std.text::to-upper with plain) end when
+    when name equals "strip" then give string-value with (nil.std.text::trim with plain) end when
+    when name equals "json" then give string-value with item.encoded end when
+    when name equals "size" then
+        value amount is when kind equals "text" give (nil.std.text::utf16-length with plain)
+            otherwise give (when kind equals "array" or kind equals "object" give ((size with item).unwrap-or with 0) otherwise give 0 end when) end when
+        give integer-value with (amount becomes text)
+    end when
+    when name equals "escape" then
+        value escaped-ampersand is nil.std.text::replace with plain, "&", "&amp;"
+        value escaped-open is nil.std.text::replace with escaped-ampersand, "<", "&lt;"
+        value escaped-close is nil.std.text::replace with escaped-open, ">", "&gt;"
+        value escaped-quote is nil.std.text::replace with escaped-close, (nil.std.text::from-byte with 34), "&quot;"
+        give string-value with (nil.std.text::replace with escaped-quote, (nil.std.text::from-byte with 39), "&#39;")
+    end when
+    give Result.Error holding "Unknown workflow prompt filter."
+end paragraph
+
+workflow-expression receives source as text, scope as array of Workflow-binding returns Result of `Value`, text begin paragraph
+    variable split is find-unquoted with source, "|", 0
+    value operand is when split is less than 0 give source otherwise give (before-part with source, split) end when
+    variable result is literal-or-reference with operand, scope
+    when result.is-error with nothing or split is less than 0 then give result end when
+    variable remaining is after-part with source, (split plus 1)
+    repeat for index from 0 to 32
+        set split to find-unquoted with remaining, "|", 0
+        value segment is when split is less than 0 give remaining otherwise give (before-part with remaining, split) end when
+        value colon is find-unquoted with segment, ":", 0
+        value name is nil.std.text::to-lower with (when colon is less than 0 give segment otherwise give (before-part with segment, colon) end when)
+        variable parameter is (null-value with nothing).unwrap with nothing
+        when colon is at least 0 then
+            variable arguments is after-part with segment, (colon plus 1)
+            variable supplied as boolean is no
+            repeat for item from 0 to 32
+                value comma is find-unquoted with arguments, ",", 0
+                value expression is when comma is less than 0 give arguments otherwise give (before-part with arguments, comma) end when
+                when expression does not equal "" then
+                    value parsed is literal-or-reference with expression, scope
+                    when parsed.is-error with nothing then give parsed end when
+                    when not supplied then
+                        set parameter to parsed.unwrap with nothing
+                        set supplied to yes
+                    end when
+                end when
+                when comma is less than 0 then stop repeating end when
+                set arguments to after-part with arguments, (comma plus 1)
+            end repeat
+        end when
+        set result to workflow-filter with (result.unwrap with nothing), name, parameter
+        when result.is-error with nothing or split is less than 0 then give result end when
+        set remaining to after-part with remaining, (split plus 1)
+    end repeat
+    give Result.Error holding "A workflow prompt expression has too many filters."
+end paragraph
+
+trimmed receives source as text returns text begin paragraph
+    give nil.std.text::trim with source
+end paragraph
+
+find-unquoted receives source as text, needle as text, start as number returns number begin paragraph
+    variable delimiter as number is 0
+    variable escaped as boolean is no
+    repeat for index from start to (the length of source)
+        value next is nil.std.text::byte_at with source, index
+        when escaped then
+            set escaped to no
+        otherwise when delimiter does not equal 0 then
+            when next equals delimiter then set delimiter to 0
+            otherwise when next equals 92 then set escaped to yes end when
+        otherwise when (nil.std.text::substring with source, index, (the length of needle)) equals needle then
+            give index
+        otherwise when next equals 34 or next equals 39 then
+            set delimiter to next
+        end when
+    end repeat
+    give when delimiter equals 0 give -1 otherwise give -2 end when
+end paragraph
+
+before-part receives source as text, offset as number returns text begin paragraph
+    give trimmed with (nil.std.text::substring with source, 0, offset)
+end paragraph
+
+after-part receives source as text, offset as number returns text begin paragraph
+    give trimmed with (nil.std.text::substring with source, offset, ((the length of source) minus offset))
+end paragraph
+
+first-space receives source as text returns number begin paragraph
+    repeat for index from 0 to (the length of source)
+        value octet is nil.std.text::byte_at with source, index
+        when octet equals 32 or octet equals 9 or octet equals 10 or octet equals 13 then give index end when
+    end repeat
+    give -1
+end paragraph
+
+value-problem receives raw as text, blocks as array of Template-block, depth as number returns text begin paragraph
+    value source is trimmed with raw
+    when source equals "" then give "An expression in the workflow prompt is empty." end when
+    when source equals "nil" or source equals "null" or source equals "true" or source equals "false" or
+        (pattern-matches with number-pattern, source) then give "" end when
+    value first is nil.std.text::byte_at with source, 0
+    when first equals 34 then
+        value parsed is from-json with source
+        when parsed.is-ok with nothing and ((kind with (parsed.unwrap with nothing)).unwrap-or with "") equals "text" then give "" end when
+        give "A quoted string in the workflow prompt is invalid."
+    end when
+    when first equals 39 then
+        when (the length of source) is at least 2 and (nil.std.text::byte_at with source, ((the length of source) minus 1)) equals 39 and
+            (find-unquoted with source, "\n", 0) does not equal -2 then give "" end when
+        give "A quoted string in the workflow prompt is invalid."
+    end when
+    value dot is nil.std.text::index_of with source, "."
+    value leading is when dot is less than 0 give source otherwise give (nil.std.text::substring with source, 0, dot) end when
+    value member is when dot is less than 0 give "" otherwise
+        give (nil.std.text::substring with source, (dot plus 1), ((the length of source) minus dot minus 1)) end when
+    when dot is at least 0 and member equals "" then give "Unknown workflow prompt variable." end when
+    variable index is depth
+    repeat while index is greater than 0
+        set index to index minus 1
+        value block is blocks at index
+        when block.kind equals "for" and leading equals block.alias then
+            when member equals "" or (block.item-type equals "blocker" and (member equals "id" or member equals "identifier" or member equals "state")) then give "" end when
+            give "Unknown workflow prompt variable."
+        end when
+    end repeat
+    when source equals "attempt" or source equals "issue" then give "" end when
+    when leading equals "issue" then
+        repeat for each allowed in ["id", "identifier", "title", "description", "priority", "state", "branchName", "url", "labels", "blockedBy"]
+            when member equals allowed then give "" end when
+        end repeat
+    end when
+    give "Unknown workflow prompt variable."
+end paragraph
+
+arguments-problem receives raw as text, blocks as array of Template-block, depth as number returns text begin paragraph
+    variable source is raw
+    repeat for argument from 0 to 32
+        value comma is find-unquoted with source, ",", 0
+        when comma equals -2 then give "A quoted string in the workflow prompt is unclosed." end when
+        value operand is when comma is less than 0 give source otherwise give (before-part with source, comma) end when
+        when operand does not equal "" then
+            value problem is value-problem with operand, blocks, depth
+            when problem does not equal "" then give problem end when
+        end when
+        when comma is less than 0 then give "" end when
+        set source to after-part with source, (comma plus 1)
+    end repeat
+    give "A workflow prompt filter has too many arguments."
+end paragraph
+
+expression-problem receives raw as text, blocks as array of Template-block, depth as number returns text begin paragraph
+    value expression is trimmed with raw
+    when (the length of expression) is greater than max-expression then give "An expression in the workflow prompt is too long." end when
+    variable pipe is find-unquoted with expression, "|", 0
+    when pipe equals -2 then give "A quoted string in the workflow prompt is unclosed." end when
+    value operand is when pipe is less than 0 give expression otherwise give (before-part with expression, pipe) end when
+    value invalid is value-problem with operand, blocks, depth
+    when invalid does not equal "" or pipe is less than 0 then give invalid end when
+    variable tail is after-part with expression, (pipe plus 1)
+    repeat for filter from 0 to 32
+        set pipe to find-unquoted with tail, "|", 0
+        when pipe equals -2 then give "A quoted string in the workflow prompt is unclosed." end when
+        value segment is when pipe is less than 0 give tail otherwise give (before-part with tail, pipe) end when
+        value colon is find-unquoted with segment, ":", 0
+        value name is nil.std.text::to_lower with (when colon is less than 0 give segment otherwise give (before-part with segment, colon) end when)
+        when name does not equal "default" and name does not equal "join" and name does not equal "downcase" and
+            name does not equal "upcase" and name does not equal "strip" and name does not equal "size" and
+            name does not equal "json" and name does not equal "escape" then give "Unknown workflow prompt filter." end when
+        when colon is at least 0 then
+            value problem is arguments-problem with (after-part with segment, (colon plus 1)), blocks, depth
+            when problem does not equal "" then give problem end when
+        end when
+        when pipe is less than 0 then give "" end when
+        set tail to after-part with tail, (pipe plus 1)
+    end repeat
+    give "A workflow prompt expression has too many filters."
+end paragraph
+
+condition-problem receives source as text, blocks as array of Template-block, depth as number, remaining as number returns text begin paragraph
+    when remaining equals 0 then give "The workflow prompt condition is too complex." end when
+    repeat for each operator in [" or ", " and ", " contains ", " >= ", " <= ", " == ", " != ", " > ", " < "]
+        value position is find-unquoted with source, operator, 0
+        when position is less than 0 then continue repeating end when
+        value left is before-part with source, position
+        value right is after-part with source, (position plus (the length of operator))
+        value logical is operator equals " or " or operator equals " and "
+        value invalid is when logical give (condition-problem with left, blocks, depth, (remaining minus 1))
+            otherwise give (expression-problem with left, blocks, depth) end when
+        when invalid does not equal "" then give invalid end when
+        give when logical give (condition-problem with right, blocks, depth, (remaining minus 1))
+            otherwise give (expression-problem with right, blocks, depth) end when
+    end repeat
+    give expression-problem with source, blocks, depth
+end paragraph
+
+earliest receives first as number, next as number returns number begin paragraph
+    give when first is less than 0 or (next is at least 0 and next is less than first) give next otherwise give first end when
+end paragraph
+
+make-template-token receives kind as text, source as text, alias as text returns Template-token begin paragraph
+    give build Template-token with kind being kind, source being source, alias being alias, following being -1, ending being -1
+end paragraph
+
+compile-workflow-prompt receives template as text returns Result of array of Template-token, text begin paragraph
+    variable cursor as number is 0
+    variable depth as number is 0
+    variable blocks as array of Template-block is []
+    variable tokens as array of Template-token is []
+    repeat for token from 0 to max-tags
+        value opening is nil.std.text::index_of_from with template, "{{", cursor
+        value tag is nil.std.text::index_of_from with template, "{%", cursor
+        value start is earliest with opening, tag
+        value stray is earliest with (nil.std.text::index_of_from with template, "}}", cursor),
+            (nil.std.text::index_of_from with template, "%}", cursor)
+        when stray is at least 0 and (start is less than 0 or stray is less than start) then
+            give Result.Error holding "Unexpected closing delimiter in the workflow prompt."
+        end when
+        when start is less than 0 then
+            when depth is greater than 0 then give Result.Error holding "An if or for block in the workflow prompt is unclosed." end when
+            when cursor is less than (the length of template) then
+                append (make-template-token with "literal", (nil.std.text::substring with template, cursor, ((the length of template) minus cursor)), "") to tokens
+            end when
+            give Result.Ok holding tokens
+        end when
+        when start is greater than cursor then
+            append (make-template-token with "literal", (nil.std.text::substring with template, cursor, (start minus cursor)), "") to tokens
+        end when
+        value close is when start equals opening give "}}" otherwise give "%}" end when
+        value end-position is nil.std.text::index_of_from with template, close, (start plus 2)
+        when end-position is less than 0 then give Result.Error holding "A workflow prompt delimiter is unclosed." end when
+        value source is trimmed with (nil.std.text::substring with template, (start plus 2), (end-position minus start minus 2))
+        set cursor to end-position plus 2
+        when start equals opening then
+            value problem is expression-problem with source, blocks, depth
+            when problem does not equal "" then give Result.Error holding problem end when
+            append (make-template-token with "output", source, "") to tokens
+            continue repeating
+        end when
+        value space is first-space with source
+        value name is nil.std.text::to_lower with (when space is less than 0 give source otherwise give (before-part with source, space) end when)
+        value rest is when space is less than 0 give "" otherwise give (after-part with source, (space plus 1)) end when
+        when name equals "if" or name equals "for" then
+            when depth is at least max-depth then give Result.Error holding "The workflow prompt has too many nested blocks." end when
+            variable alias as text is ""
+            variable item-type as text is ""
+            variable argument is rest
+            when name equals "if" then
+                value problem is condition-problem with rest, blocks, depth, max-depth
+                when problem does not equal "" then give Result.Error holding problem end when
+            otherwise
+                value separator is first-space with rest
+                when separator is less than 0 then give Result.Error holding "Use a name and collection in a workflow prompt for block." end when
+                set alias to before-part with rest, separator
+                value tail is after-part with rest, (separator plus 1)
+                value collection-start is first-space with tail
+                when collection-start does not equal 2 or (nil.std.text::to_lower with (before-part with tail, 2)) does not equal "in" then
+                    give Result.Error holding "Use a name and collection in a workflow prompt for block."
+                end when
+                value collection is after-part with tail, (collection-start plus 1)
+                set argument to collection
+                when not (pattern-matches with name-pattern, alias) then give Result.Error holding "The workflow prompt loop variable is invalid." end when
+                value problem is value-problem with collection, blocks, depth
+                when problem does not equal "" then give Result.Error holding problem end when
+                set item-type to consider collection
+                    when "issue.labels" give "label"
+                    when "issue.blockedBy" give "blocker"
+                    otherwise give ""
+                end consider
+                when item-type equals "" then give Result.Error holding "The workflow prompt loop needs issue.labels or issue.blockedBy." end when
+            end when
+            value position is the length of tokens
+            value block is build Template-block with kind being name, alias being alias, item-type being item-type, has-else being no, opening being position, branch being position
+            append (make-template-token with name, argument, alias) to tokens
+            when depth equals (the length of blocks) then append block to blocks otherwise set blocks at depth to block end when
+            set depth to depth plus 1
+            continue repeating
+        end when
+        when depth equals 0 then give Result.Error holding "Unexpected workflow prompt tag." end when
+        variable current is blocks at (depth minus 1)
+        when name equals "endif" or name equals "endfor" then
+            when name does not equal "end" plus current.kind or rest does not equal "" then give Result.Error holding "A workflow prompt block has a mismatched end tag." end when
+            value closing is the length of tokens
+            variable opening-token is tokens at current.opening
+            set opening-token.ending to closing
+            set tokens at current.opening to opening-token
+            variable branch-token is tokens at current.branch
+            set branch-token.following to closing
+            set tokens at current.branch to branch-token
+            append (make-template-token with name, "", "") to tokens
+            set depth to depth minus 1
+        otherwise when name equals "else" or name equals "elsif" then
+            when current.kind does not equal "if" or current.has-else then give Result.Error holding "A workflow prompt branch is misplaced." end when
+            when name equals "else" then
+                when rest does not equal "" then give Result.Error holding "A workflow prompt else takes no expression." end when
+                set current.has-else to yes
+            otherwise
+                value problem is condition-problem with rest, blocks, depth, max-depth
+                when problem does not equal "" then give Result.Error holding problem end when
+            end when
+            variable branch-token is tokens at current.branch
+            set branch-token.following to (the length of tokens)
+            set tokens at current.branch to branch-token
+            set current.branch to (the length of tokens)
+            set blocks at (depth minus 1) to current
+            append (make-template-token with name, rest, "") to tokens
+        otherwise
+            give Result.Error holding "Unknown workflow prompt tag."
+        end when
+    end repeat
+    give Result.Error holding "The workflow prompt has too many template expressions."
+end paragraph
+
+public validate-workflow-prompt receives template as text returns Result of boolean, text begin paragraph
+    value compiled is compile-workflow-prompt with template
+    when compiled.is-error with nothing then give Result.Error holding (compiled.unwrap-error with nothing) end when
+    give Result.Ok holding yes
+end paragraph
+
+workflow-number receives item as `Value` returns Option of override double begin paragraph
+    value kind is shape-of with item
+    when kind equals "null" then give Option.Some holding 0.0 end when
+    when kind equals "boolean" then
+        give Option.Some holding (when (bool-value with item).unwrap with nothing give 1.0 otherwise give 0.0 end when)
+    end when
+    when kind equals "object" then give Option.None end when
+    value source is nil.std.text::trim with (workflow-coercion with item)
+    when source equals "" then give Option.Some holding 0.0 end when
+    value converted is Convert.try_to_f64 with source
+    give when converted.is-ok with nothing give (Option.Some holding (converted.unwrap with nothing)) otherwise give Option.None end when
+end paragraph
+
+workflow-equal receives left as `Value`, right as `Value` returns boolean begin paragraph
+    value shape is shape-of with left
+    value other-shape is shape-of with right
+    when shape equals "integer" or shape equals "decimal" then
+        when other-shape does not equal "integer" and other-shape does not equal "decimal" then give no end when
+        value first is workflow-number with left
+        value second is workflow-number with right
+        give first.is-some with nothing and second.is-some with nothing and (first.unwrap with nothing) equals (second.unwrap with nothing)
+    end when
+    when shape does not equal other-shape or shape equals "array" or shape equals "object" then give no end when
+    give (workflow-coercion with left) equals (workflow-coercion with right)
+end paragraph
+
+compare-values receives left as `Value`, right as `Value`, operator as text, same-source as boolean returns Result of boolean, text begin paragraph
+    value kind is shape-of with left
+    when operator equals " contains " then
+        when kind does not equal "array" then give Result.Ok holding (nil.std.text::contains with (workflow-coercion with left), (workflow-coercion with right)) end when
+        value entries is array-items with left, 1024
+        when entries.is-error with nothing then give Result.Error holding "A workflow issue contains too many values." end when
+        value items is entries.unwrap with nothing
+        when items.total-length is greater than 1024 then give Result.Error holding "A workflow issue contains too many values." end when
+        repeat for index from 0 to (items.length with nothing)
+            when workflow-equal with ((items.get with index).unwrap with nothing), right then give Result.Ok holding yes end when
+        end repeat
+        give Result.Ok holding no
+    end when
+    when operator equals " == " or operator equals " != " then
+        value equal is (workflow-equal with left, right) or (same-source and (kind equals "array" or kind equals "object"))
+        give Result.Ok holding (when operator equals " == " give equal otherwise give not equal end when)
+    end when
+    value first is workflow-number with left
+    value second is workflow-number with right
+    when first.is-none with nothing or second.is-none with nothing then give Result.Ok holding no end when
+    value a is first.unwrap with nothing
+    value b is second.unwrap with nothing
+    give Result.Ok holding (consider operator
+        when " >= " give a is at least b
+        when " <= " give a is at most b
+        when " > " give a is greater than b
+        otherwise give a is less than b
+    end consider)
+end paragraph
+
+workflow-condition receives source as text, scope as array of Workflow-binding returns Result of boolean, text begin paragraph
+    repeat for each operator in [" or ", " and ", " contains ", " >= ", " <= ", " == ", " != ", " > ", " < "]
+        value position is find-unquoted with source, operator, 0
+        when position is less than 0 then continue repeating end when
+        value before is before-part with source, position
+        value after is after-part with source, (position plus (the length of operator))
+        when operator equals " or " or operator equals " and " then
+            value left is workflow-condition with before, scope
+            when left.is-error with nothing then give left end when
+            value right is workflow-condition with after, scope
+            when right.is-error with nothing then give right end when
+            value a is left.unwrap with nothing
+            value b is right.unwrap with nothing
+            give Result.Ok holding (when operator equals " or " give a or b otherwise give a and b end when)
+        end when
+        value left is workflow-expression with before, scope
+        when left.is-error with nothing then give Result.Error holding (left.unwrap-error with nothing) end when
+        value right is workflow-expression with after, scope
+        when right.is-error with nothing then give Result.Error holding (right.unwrap-error with nothing) end when
+        give compare-values with (left.unwrap with nothing), (right.unwrap with nothing), operator, (before equals after)
+    end repeat
+    value evaluated is workflow-expression with source, scope
+    when evaluated.is-error with nothing then give Result.Error holding (evaluated.unwrap-error with nothing) end when
+    give Result.Ok holding (workflow-truth with (evaluated.unwrap with nothing))
+end paragraph
+
+Workflow-rendered begin record
+    field content as text
+    field remaining-steps as number
+end record
+
+render-workflow-range receives tokens as array of Template-token, start as number, limit as number, scope as array of Workflow-binding,
+    step-budget as number, byte-budget as number returns Result of Workflow-rendered, text begin paragraph
+    variable cursor is start
+    variable steps is step-budget
+    variable bytes-left is byte-budget
+    variable pieces as array of text is []
+    repeat while cursor is less than limit
+        when steps is at most 0 then give Result.Error holding "The rendered workflow prompt has too many operations." end when
+        set steps to steps minus 1
+        value token is tokens at cursor
+        variable part is ""
+        when token.kind equals "literal" then
+            set part to token.source
+        otherwise when token.kind equals "output" then
+            value evaluated is workflow-expression with token.source, scope
+            when evaluated.is-error with nothing then give Result.Error holding (evaluated.unwrap-error with nothing) end when
+            set part to workflow-printable with (evaluated.unwrap with nothing)
+        otherwise when token.kind equals "if" then
+            variable branch-index is cursor
+            repeat while branch-index is less than token.ending
+                when steps is at most 0 then give Result.Error holding "The rendered workflow prompt has too many operations." end when
+                set steps to steps minus 1
+                value branch is tokens at branch-index
+                value selected as Result of boolean, text is when branch.kind equals "else" give (Result.Ok holding yes) otherwise give (workflow-condition with branch.source, scope) end when
+                when selected.is-error with nothing then give Result.Error holding (selected.unwrap-error with nothing) end when
+                when selected.unwrap with nothing then
+                    value rendered is render-workflow-range with tokens, (branch-index plus 1), branch.following, scope, steps, bytes-left
+                    when rendered.is-error with nothing then give rendered end when
+                    value body is rendered.unwrap with nothing
+                    set steps to body.remaining-steps
+                    set part to body.content
+                    stop repeating
+                end when
+                set branch-index to branch.following
+            end repeat
+            set cursor to token.ending
+        otherwise when token.kind equals "for" then
+            value collection is workflow-expression with token.source, scope
+            when collection.is-error with nothing then give Result.Error holding (collection.unwrap-error with nothing) end when
+            value elements is array-items with (collection.unwrap with nothing), 1024
+            when elements.is-error with nothing then give Result.Error holding "A workflow prompt loop requires an issue collection of up to 1,024 items." end when
+            value items is elements.unwrap with nothing
+            when items.total-length is greater than 1024 then give Result.Error holding "A workflow issue contains too many values." end when
+            repeat for index from 0 to (items.length with nothing)
+                when steps is at most 0 then give Result.Error holding "The rendered workflow prompt has too many operations." end when
+                variable child-scope is scope
+                append (build Workflow-binding with name being token.alias, content being ((items.get with index).unwrap with nothing)) to child-scope
+                value rendered is render-workflow-range with tokens, (cursor plus 1), token.ending, child-scope, (steps minus 1), bytes-left
+                when rendered.is-error with nothing then give rendered end when
+                value body is rendered.unwrap with nothing
+                set steps to body.remaining-steps
+                set bytes-left to bytes-left minus (the length of body.content)
+                append body.content to pieces
+            end repeat
+            set cursor to token.ending
+        end when
+        set bytes-left to bytes-left minus (the length of part)
+        when bytes-left is less than 0 then give Result.Error holding "The rendered workflow prompt exceeds 256 KiB." end when
+        when part does not equal "" then append part to pieces end when
+        set cursor to cursor plus 1
+    end repeat
+    value content is nil.std.text::join with (nil.std.collections::vec-from with pieces), ""
+    give Result.Ok holding (build Workflow-rendered with content being content, remaining-steps being steps)
+end paragraph
+
+public workflow-template-issue receives issue as `Value` returns Result of `Value`, text begin paragraph
+    value empty is (string-value with "").unwrap with nothing
+    value normalized is new-object with nothing
+    when normalized.is-error with nothing then give normalized end when
+    variable document is normalized.unwrap with nothing
+    repeat for each key in ["id", "identifier", "title", "description", "priority", "state", "branchName", "url", "labels", "blockedBy"]
+        variable field-value is member-of with issue, key
+        when (key equals "description" or key equals "branchName" or key equals "url") and (shape-of with field-value) equals "null" then
+            set field-value to empty
+        end when
+        value next is object-set with document, key, field-value
+        when next.is-error with nothing then give next end when
+        set document to next.unwrap with nothing
+    end repeat
+    give Result.Ok holding document
+end paragraph
+
+public render-workflow-prompt receives template as text, issue as `Value`, retry-number as Option of number returns Result of text, text begin paragraph
+    value compiled is compile-workflow-prompt with template
+    when compiled.is-error with nothing then give Result.Error holding (compiled.unwrap-error with nothing) end when
+    value attempt-value is when retry-number.is-some with nothing give ((integer-value with ((retry-number.unwrap with nothing) becomes text)).unwrap with nothing)
+        otherwise give ((null-value with nothing).unwrap with nothing) end when
+    value scope is [(build Workflow-binding with name being "issue", content being issue),
+        (build Workflow-binding with name being "attempt", content being attempt-value)]
+    value tokens is compiled.unwrap with nothing
+    value rendered is render-workflow-range with tokens, 0, (the length of tokens), scope, max-render-steps, max-output-bytes
+    when rendered.is-error with nothing then give Result.Error holding (rendered.unwrap-error with nothing) end when
+    give Result.Ok holding (rendered.unwrap with nothing).content
+end paragraph

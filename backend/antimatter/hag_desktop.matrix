@@ -1,0 +1,221 @@
+book antimatter.hag_desktop
+
+read everything from nil.std.core
+read nil.std.datetime
+read Hag-preview-preflight, Hag-preview-resources, begin-hag-preview-preflight, verify-hag-preview-admission,
+    hag-saved-enabled, hag-current-render from antimatter.hag_preview
+read advance-hag-checkpoint-witness, cancel-hag-checkpoint-check from antimatter.hag_checkpoint
+read Hag-config-handoff, prepare-qualified-hag-handoff, advance-hag-handoff, cancel-hag-handoff from antimatter.hag_config_handoff
+read Hag-manager-supervisor, begin-hag-manager-supervisor, advance-hag-manager-supervisor, hag-manager-supervisor-state,
+    request-hag-manager-stop from antimatter.hag_manager_supervisor
+read Hag-owner-receipt from antimatter.hag_transient
+read Hag-readiness, begin-hag-readiness, advance-hag-readiness, cancel-hag-readiness, hag-current-listener from antimatter.hag_readiness
+read sample-hag-host-pressure, check-hag-host-pressure, hag-active-sample-ms from antimatter.hag_host_pressure
+read Provider-target from antimatter.local_provider
+
+constant changed as text is "The qualified HAG device or checkpoint changed."
+constant retired-unsafe as text is "The owned HAG worker's retirement could not be verified."
+
+public Hag-ready-chat begin record
+    field owner as Hag-owner-receipt
+    field target as Provider-target
+end record
+
+public Hag-desktop begin record
+    field profile as text
+    field bundle as text
+    field preflight as Option of Hag-preview-preflight
+    field resources as Option of Hag-preview-resources
+    field handoff as Option of Hag-config-handoff
+    field supervisor as Option of Hag-manager-supervisor
+    field metadata as Option of Hag-readiness
+    field ready as Option of Hag-ready-chat
+    field phase as text
+    field error as text
+    field sample-at as number
+end record
+
+public make-hag-desktop receives profile as text, bundle as text returns Hag-desktop begin paragraph
+    give build Hag-desktop with profile being profile, bundle being bundle, preflight being Option.None,
+        resources being Option.None, handoff being Option.None, supervisor being Option.None, metadata being Option.None,
+        ready being Option.None, phase being "stopped", error being "", sample-at being 0
+end paragraph
+
+public hag-desktop-pending receives desktop as Hag-desktop returns boolean begin paragraph
+    give desktop.phase equals "starting" or desktop.phase equals "stopping"
+end paragraph
+
+public hag-desktop-occupied receives desktop as Hag-desktop returns boolean begin paragraph
+    give (hag-desktop-pending with desktop) or desktop.supervisor.is-some with nothing
+end paragraph
+
+public hag-start-needs-origin receives desktop as Hag-desktop returns boolean begin paragraph
+    give desktop.handoff.is-some with nothing and desktop.supervisor.is-none with nothing
+        and (desktop.handoff.unwrap with nothing).quiet.phase equals "ready"
+end paragraph
+
+public hag-desktop-ready receives desktop as Hag-desktop returns Option of Hag-ready-chat begin paragraph
+    when desktop.phase does not equal "ready" or desktop.ready.is-none with nothing then give Option.None end when
+    value ready is desktop.ready.unwrap with nothing
+    value owned-state is hag-manager-supervisor-state with (desktop.supervisor.unwrap with nothing)
+    when owned-state.receipt.is-none with nothing or (owned-state.receipt.unwrap with nothing).invocation does not equal ready.owner.invocation
+        or not (hag-current-listener with ready.owner, ready.target.port) then give Option.None end when
+    give desktop.ready
+end paragraph
+
+public begin-hag-desktop-start receives desktop as Hag-desktop returns Result of boolean, text begin paragraph
+    when not (hag-saved-enabled with desktop.profile) then give Result.Error holding "Enable the experimental HAG backend in Settings first." end when
+    when desktop.phase equals "error" then give Result.Error holding desktop.error end when
+    when desktop.phase equals "ready" or desktop.phase equals "starting" then give Result.Ok holding yes end when
+    when hag-desktop-occupied with desktop then give Result.Error holding "Wait for the existing HAG worker to retire." end when
+    value opened is begin-hag-preview-preflight with desktop.profile, desktop.bundle
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    set desktop.preflight to Option.Some holding (opened.unwrap with nothing)
+    set desktop.phase to "starting"
+    set desktop.error to ""
+    give Result.Ok holding yes
+end paragraph
+
+public stop-hag-desktop receives desktop as Hag-desktop, stamp as number returns nothing begin paragraph
+    set desktop.ready to Option.None
+    when desktop.preflight.is-some with nothing then
+        evaluate cancel-hag-checkpoint-check with (desktop.preflight.unwrap with nothing).checkpoint
+        set desktop.preflight to Option.None
+    end when
+    when desktop.metadata.is-some with nothing then
+        evaluate cancel-hag-readiness with (desktop.metadata.unwrap with nothing)
+        set desktop.metadata to Option.None
+    end when
+    when desktop.supervisor.is-some with nothing then
+        value service is desktop.supervisor.unwrap with nothing
+        when (hag-manager-supervisor-state with service).phase equals "uncertain" then
+            set desktop.phase to "error"
+            give nothing
+        end when
+        set desktop.phase to "stopping"
+        evaluate request-hag-manager-stop with service, stamp
+        give nothing
+    end when
+    when desktop.handoff.is-some with nothing then evaluate cancel-hag-handoff with (desktop.handoff.unwrap with nothing) end when
+    set desktop.handoff to Option.None
+    set desktop.resources to Option.None
+    set desktop.phase to when desktop.error equals "" give "stopped" otherwise give "error" end when
+end paragraph
+
+public clear-hag-desktop-error receives desktop as Hag-desktop returns nothing begin paragraph
+    when desktop.supervisor.is-some with nothing then give nothing end when
+    set desktop.error to ""
+    when desktop.phase equals "error" then set desktop.phase to "stopped" end when
+end paragraph
+
+hag-desktop-failed receives desktop as Hag-desktop, reason as text, stamp as number returns nothing begin paragraph
+    set desktop.error to reason
+    evaluate stop-hag-desktop with desktop, stamp
+end paragraph
+
+advance-hag-start-checkpoint receives desktop as Hag-desktop, stamp as number returns nothing begin paragraph
+    value request is desktop.preflight.unwrap with nothing
+    value check is advance-hag-checkpoint-witness with request.checkpoint
+    when check.is-none with nothing then give nothing end when
+    value reviewed is verify-hag-preview-admission with desktop.bundle, request, (check.unwrap with nothing)
+    when reviewed.is-error with nothing then
+        evaluate hag-desktop-failed with desktop, (reviewed.unwrap-error with nothing), stamp
+        give nothing
+    end when
+    value admitted is reviewed.unwrap with nothing
+    value live is admitted.resources.device
+    value staged is prepare-qualified-hag-handoff with admitted.checkpoint, admitted.config, live.path, admitted.startup, stamp
+    when staged.is-error with nothing then
+        evaluate hag-desktop-failed with desktop, (staged.unwrap-error with nothing), stamp
+        give nothing
+    end when
+    set desktop.preflight to Option.None
+    set desktop.handoff to Option.Some holding (staged.unwrap with nothing)
+    set desktop.resources to Option.Some holding admitted.resources
+end paragraph
+
+advance-hag-start-quiet receives desktop as Hag-desktop, resources as Hag-preview-resources, stamp as number returns nothing begin paragraph
+    value handoff is desktop.handoff.unwrap with nothing
+    value live is hag-current-render with resources.device
+    value ready is handoff.quiet.phase equals "ready"
+    evaluate advance-hag-handoff with handoff, live.path, stamp
+    when handoff.error does not equal "" or handoff.released then
+        evaluate hag-desktop-failed with desktop, (when handoff.error equals "" give changed otherwise give handoff.error end when), stamp
+        give nothing
+    end when
+    when not ready or handoff.quiet.phase does not equal "ready" then give nothing end when
+    value opened is begin-hag-manager-supervisor with handoff, resources.device, live, resources.manager, stamp
+    when opened.is-error with nothing then
+        evaluate hag-desktop-failed with desktop, (opened.unwrap-error with nothing), stamp
+        give nothing
+    end when
+    set desktop.supervisor to Option.Some holding (opened.unwrap with nothing)
+end paragraph
+
+check-running-hag-pressure receives desktop as Hag-desktop, resources as Hag-preview-resources, stamp as number returns boolean begin paragraph
+    when stamp is less than desktop.sample-at then give yes end when
+    when not (hag-saved-enabled with desktop.profile) then
+        evaluate stop-hag-desktop with desktop, stamp
+        give no
+    end when
+    value readout is sample-hag-host-pressure with resources.host
+    value pressure is when readout.is-ok with nothing give (check-hag-host-pressure with (readout.unwrap with nothing), no)
+        otherwise give (Result.Error holding (readout.unwrap-error with nothing)) end when
+    when pressure.is-error with nothing then
+        evaluate hag-desktop-failed with desktop, (pressure.unwrap-error with nothing), stamp
+        give no
+    end when
+    set desktop.sample-at to stamp plus hag-active-sample-ms
+    give yes
+end paragraph
+
+advance-hag-start-metadata receives desktop as Hag-desktop, owner as Hag-owner-receipt, stamp as number returns nothing begin paragraph
+    when desktop.metadata.is-none with nothing then
+        value opened is begin-hag-readiness with owner, (desktop.handoff.unwrap with nothing).qualification.port, yes
+        when opened.is-error with nothing then
+            evaluate hag-desktop-failed with desktop, (opened.unwrap-error with nothing), stamp
+            give nothing
+        end when
+        set desktop.metadata to Option.Some holding (opened.unwrap with nothing)
+    end when
+    value polled is advance-hag-readiness with (desktop.metadata.unwrap with nothing)
+    when polled.problem does not equal "" then
+        evaluate hag-desktop-failed with desktop, polled.problem, stamp
+        give nothing
+    end when
+    value ready is polled.endpoint
+    when ready.is-none with nothing then give nothing end when
+    set desktop.ready to Option.Some holding (build Hag-ready-chat with owner being owner, target being (ready.unwrap with nothing))
+    set desktop.metadata to Option.None
+    set desktop.phase to "ready"
+end paragraph
+
+public advance-hag-desktop receives desktop as Hag-desktop, stamp as number returns nothing begin paragraph
+    when desktop.preflight.is-some with nothing then evaluate advance-hag-start-checkpoint with desktop, stamp give nothing end when
+    when desktop.resources.is-none with nothing then give nothing end when
+    value resources is desktop.resources.unwrap with nothing
+    when desktop.supervisor.is-none with nothing then evaluate advance-hag-start-quiet with desktop, resources, stamp give nothing end when
+    value supervisor is desktop.supervisor.unwrap with nothing
+    value live is hag-current-render with resources.device
+    when live.path equals "" and desktop.phase does not equal "stopping" then evaluate hag-desktop-failed with desktop, changed, stamp end when
+    evaluate advance-hag-manager-supervisor with supervisor, live, stamp
+    value observed is hag-manager-supervisor-state with supervisor
+    when observed.phase equals "uncertain" then
+        evaluate hag-desktop-failed with desktop, (when observed.error equals "" give retired-unsafe otherwise give observed.error end when), stamp
+        give nothing
+    end when
+    when observed.phase equals "retired" or observed.phase equals "failed" then
+        set desktop.supervisor to Option.None
+        set desktop.error to when desktop.error equals "" give observed.error otherwise give desktop.error end when
+        evaluate stop-hag-desktop with desktop, stamp
+        give nothing
+    end when
+    when observed.stopping then
+        set desktop.ready to Option.None
+        set desktop.phase to "stopping"
+        give nothing
+    end when
+    when observed.receipt.is-none with nothing then give nothing end when
+    when not (check-running-hag-pressure with desktop, resources, stamp) then give nothing end when
+    when desktop.phase equals "starting" then evaluate advance-hag-start-metadata with desktop, (observed.receipt.unwrap with nothing), stamp end when
+end paragraph

@@ -1,0 +1,173 @@
+book antimatter.hag_manager_call
+
+read everything from nil.std.core
+read nil.std.net.socket
+read nil.std.net.dbus
+read nil.std.text
+read Hag-user-manager-receipt from antimatter.hag_session
+
+constant endpoint as text is "systemd/private"
+constant unavailable as text is "The verified HAG user manager did not complete the request."
+constant clock-limit as number is 9007199254740991
+
+public Hag-manager-call begin record
+    field stream as number
+    field pipe as number
+    field started as number
+    field deadline as number
+    field serial as number
+    field phase as text
+    field request as text
+    field needs-pipe as boolean
+    field outgoing as text
+    field sent as number
+    field delivered as boolean
+    field incoming as text
+    field expected-bytes as number
+    field outcome as Option of Result of DbusMethodReply, text
+end record
+
+public begin-hag-manager-call receives proof as Hag-user-manager-receipt, request as text, needs-pipe as boolean, present as number, timeout as number
+    returns Result of Hag-manager-call, text begin paragraph
+    when timeout is less than 1 or timeout is greater than 25000 or present is less than 0 or present is greater than (clock-limit minus timeout) then
+        give Result.Error holding unavailable
+    end when
+    value auth is dbus-external-request with proof.endpoint.uid
+    when auth.is-error with nothing then give Result.Error holding (auth.unwrap-error with nothing) end when
+    value runtime is proof.runtime
+    value stream is nil.std.net::connect-verified-unix-peer with runtime.path, runtime.identity, endpoint, proof.endpoint
+    when stream.is-error with nothing then give Result.Error holding unavailable end when
+    give Result.Ok holding (build Hag-manager-call with stream being (stream.unwrap with nothing), pipe being 0,
+        started being present, deadline being (present plus timeout), serial being 1, phase being "send-auth", request being request, needs-pipe being needs-pipe,
+        outgoing being (auth.unwrap with nothing), sent being 0, delivered being no, incoming being "",
+        expected-bytes being dbus-external-reply-bytes, outcome being Option.None)
+end paragraph
+
+public close-hag-manager-call receives call as Hag-manager-call returns nothing begin paragraph
+    when call.stream equals 0 then give nothing end when
+    evaluate nil.std.net::close with call.stream
+    set call.stream to 0
+end paragraph
+
+public fail-hag-manager-call receives call as Hag-manager-call, reason as text returns nothing begin paragraph
+    evaluate close-hag-manager-call with call
+    set call.outcome to Option.Some holding (Result.Error holding reason)
+end paragraph
+
+queue-output receives call as Hag-manager-call, phase as text, data as text returns nothing begin paragraph
+    set call.phase to phase
+    set call.outgoing to data
+    set call.sent to 0
+    set call.incoming to ""
+end paragraph
+
+public continue-hag-manager-call receives call as Hag-manager-call, request as text, present as number, timeout as number returns boolean begin paragraph
+    when call.stream equals 0 or call.outcome.is-none with nothing or (call.outcome.unwrap with nothing).is-error with nothing
+        or timeout is less than 1 or timeout is greater than 25000 or present is less than call.started or present is greater than (clock-limit minus timeout) then
+        give no
+    end when
+    value header is dbus-frame-header with request
+    when header.is-error with nothing or (header.unwrap with nothing).serial does not equal (call.serial plus 1)
+        or (header.unwrap with nothing).message-type does not equal 1 or (header.unwrap with nothing).frame-bytes does not equal (the length of request) then
+        give no
+    end when
+    set call.started to present
+    set call.deadline to present plus timeout
+    set call.serial to call.serial plus 1
+    set call.needs-pipe to no
+    set call.delivered to no
+    set call.expected-bytes to dbus-fixed-header-bytes
+    set call.outcome to Option.None
+    evaluate queue-output with call, "send-request", request
+    give yes
+end paragraph
+
+queue-begin receives call as Hag-manager-call returns nothing begin paragraph
+    evaluate queue-output with call, "send-begin", ("BEGIN" plus (nil.std.text::from-byte with 13) plus newline)
+end paragraph
+
+send-output receives call as Hag-manager-call returns nothing begin paragraph
+    value sent is when call.phase equals "send-request" and call.needs-pipe and call.pipe is greater than 0 and call.sent equals 0
+        give (nil.std.net::send-with-output-pipe with call.stream, call.pipe, call.outgoing)
+        otherwise give (nil.std.net::send-some with call.stream, call.outgoing, call.sent) end when
+    when sent.is-error with nothing or (sent.unwrap with nothing) equals 0 then
+        evaluate fail-hag-manager-call with call, unavailable
+        give nothing
+    end when
+    when (sent.unwrap with nothing) is less than 0 then give nothing end when
+    when call.phase equals "send-request" then set call.delivered to yes end when
+    set call.sent to call.sent plus (sent.unwrap with nothing)
+    when call.sent does not equal (the length of call.outgoing) then give nothing end when
+    when call.phase equals "send-begin" then
+        evaluate queue-output with call, "send-request", call.request
+        give nothing
+    end when
+    set call.phase to when call.phase equals "send-auth" give "auth-reply"
+        otherwise when call.phase equals "send-fd" give "fd-reply" otherwise give "method-reply" end when
+    set call.outgoing to ""
+end paragraph
+
+advance-authentication receives call as Hag-manager-call returns nothing begin paragraph
+    value accepted is dbus-external-reply with call.incoming
+    when accepted.is-error with nothing then evaluate fail-hag-manager-call with call, (accepted.unwrap-error with nothing) give nothing end when
+    when (accepted.unwrap with nothing).is-none with nothing then give nothing end when
+    when call.needs-pipe then
+        evaluate queue-output with call, "send-fd", dbus-unix-fd-request
+        set call.expected-bytes to the length of dbus-unix-fd-reply
+    otherwise
+        evaluate queue-begin with call
+        set call.expected-bytes to dbus-fixed-header-bytes
+    end when
+end paragraph
+
+advance-fd-negotiation receives call as Hag-manager-call returns nothing begin paragraph
+    when not (nil.std.text::starts-with with dbus-unix-fd-reply, call.incoming) then
+        evaluate fail-hag-manager-call with call, "The verified HAG manager did not agree to the worker output pipe."
+        give nothing
+    end when
+    when call.incoming does not equal dbus-unix-fd-reply then give nothing end when
+    value pipe is nil.std.net::open-verified-output-pipe with call.stream
+    when pipe.is-error with nothing then
+        evaluate fail-hag-manager-call with call, "The HAG worker output pipe could not be opened."
+        give nothing
+    end when
+    set call.pipe to pipe.unwrap with nothing
+    evaluate queue-begin with call
+    set call.expected-bytes to dbus-fixed-header-bytes
+end paragraph
+
+public advance-hag-manager-call receives call as Hag-manager-call, present as number returns nothing begin paragraph
+    when call.outcome.is-some with nothing then give nothing end when
+    when present is less than call.started or present is at least call.deadline then
+        evaluate fail-hag-manager-call with call, "The verified HAG user manager timed out."
+        give nothing
+    end when
+    when nil.std.text::starts-with with call.phase, "send-" then evaluate send-output with call give nothing end when
+    value taken is nil.std.net::receive with call.stream, (call.expected-bytes minus (the length of call.incoming))
+    when taken.is-error with nothing or (taken.unwrap with nothing) equals 0 then
+        evaluate fail-hag-manager-call with call, unavailable
+        give nothing
+    end when
+    when (taken.unwrap with nothing) is less than 0 then give nothing end when
+    value bytes is nil.std.net::received with nothing
+    when bytes.is-error with nothing then evaluate fail-hag-manager-call with call, unavailable give nothing end when
+    set call.incoming to call.incoming plus (bytes.unwrap with nothing)
+    when call.phase equals "auth-reply" then evaluate advance-authentication with call give nothing end when
+    when call.phase equals "fd-reply" then evaluate advance-fd-negotiation with call give nothing end when
+    when (the length of call.incoming) is less than call.expected-bytes then give nothing end when
+    when call.expected-bytes equals dbus-fixed-header-bytes then
+        value frame is dbus-frame-header with call.incoming
+        when frame.is-error with nothing then
+            evaluate fail-hag-manager-call with call, (frame.unwrap-error with nothing)
+            give nothing
+        end when
+        set call.expected-bytes to (frame.unwrap with nothing).frame-bytes
+        when (the length of call.incoming) is less than call.expected-bytes then give nothing end when
+    end when
+    value reply is dbus-method-reply with call.incoming, call.serial
+    when reply.is-error with nothing then
+        evaluate fail-hag-manager-call with call, (reply.unwrap-error with nothing)
+    otherwise
+        set call.outcome to Option.Some holding reply
+    end when
+end paragraph

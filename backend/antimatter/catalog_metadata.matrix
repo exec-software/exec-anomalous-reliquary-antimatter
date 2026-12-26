@@ -1,0 +1,340 @@
+book antimatter.catalog_metadata
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.collections
+read nil.std.text
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+
+constant repo-form is (nil.std.text::compile-pattern with "[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+").unwrap with nothing
+constant revision-form is (nil.std.text::compile-pattern with "[0-9a-f]{40}").unwrap with nothing
+constant digest-form is (nil.std.text::compile-pattern with "[0-9a-f]{64}").unwrap with nothing
+constant shard-form is (nil.std.text::compile-pattern with "(.+)-([0-9]{5})-of-([0-9]{5})").unwrap with nothing
+constant noncanonical-shard-form is (nil.std.text::compile-pattern with ".+[-_.][0-9]+-of-[0-9]+").unwrap with nothing
+constant quant-form is (nil.std.text::compile-pattern with "(^|[-_.])((UD-)?(I?Q[0-9](_[A-Z0-9]+)*|TQ[0-9]_[0-9]|MXFP4(_MOE)?|B?F(16|32)|FP(8|16)))($|[-_.])").unwrap with nothing
+constant js-limit as number is 9007199254740991
+constant maximum-siblings as number is 1024
+constant ordering-separator as text is (nil.std.text::from-byte with 1)
+
+public catalog-text receives source as text, limit as number returns boolean begin paragraph
+    when (the length of source) is greater than limit or not (nil.std.text::is-valid-utf8 with (nil.std.text::to-bytes with source), no) then give no end when
+    repeat for index from 0 to (the length of source)
+        value octet is nil.std.text::byte-at with source, index
+        when octet is less than 32 or octet equals 127 then give no end when
+    end repeat
+    give yes
+end paragraph
+
+matches-catalog receives source as text, pattern as Pattern returns boolean begin paragraph
+    value checked is nil.std.text::full-match with pattern, source
+    give checked.is-ok with nothing and (checked.unwrap with nothing).is-some with nothing
+end paragraph
+
+public valid-catalog-repo receives source as text returns boolean begin paragraph
+    give (the length of source) is at most 200 and not (nil.std.text::contains with source, "..")
+        and not (nil.std.text::ends-with with source, "/.") and (matches-catalog with source, repo-form)
+end paragraph
+
+public valid-catalog-revision receives source as text returns boolean begin paragraph
+    give (the length of source) equals 40 and (matches-catalog with source, revision-form)
+end paragraph
+
+public valid-catalog-digest receives source as text returns boolean begin paragraph
+    give (the length of source) equals 64 and (matches-catalog with source, digest-form)
+end paragraph
+
+catalog-member receives item as `Value`, key as text, maximum as number returns text begin paragraph
+    value content is (text-value with (member-of with item, key)).unwrap-or with ""
+    give when catalog-text with content, maximum give content otherwise give "" end when
+end paragraph
+
+catalog-number receives item as `Value`, key as text returns number begin paragraph
+    value numeric is (as-i64 with (member-of with item, key)).unwrap-or with -1
+    give when numeric is at least 0 and numeric is at most js-limit give numeric otherwise give minus 1 end when
+end paragraph
+
+count-value receives numeric as number returns text begin paragraph
+    give when numeric is less than 0 give "null" otherwise give (numeric becomes text) end when
+end paragraph
+
+nullable-string receives content as text returns text begin paragraph
+    give when content equals "" give "null" otherwise give (json-text with content) end when
+end paragraph
+
+json-list receives content as array of text returns text begin paragraph
+    give "[" plus (nil.std.text::join with (nil.std.collections::vec-from with content), ",") plus "]"
+end paragraph
+
+catalog-string-list receives item as `Value`, capacity as number, limit as number returns array of text begin paragraph
+    variable projected as array of text is []
+    value available is array-items with item, capacity
+    when available.is-error with nothing then give projected end when
+    value entries is available.unwrap with nothing
+    repeat for index from 0 to (entries.length with nothing)
+        value part is (entries.get with index).unwrap with nothing
+        value value-text is (text-value with part).unwrap-or with ""
+        when value-text does not equal "" and (catalog-text with value-text, limit) then append value-text to projected end when
+    end repeat
+    give projected
+end paragraph
+
+catalog-license receives card as `Value` returns text begin paragraph
+    value license is member-of with card, "license"
+    when (shape-of with license) equals "array" then
+        give nil.std.text::join with (nil.std.collections::vec-from with (catalog-string-list with license, 12, 80)), ", "
+    end when
+    give catalog-member with card, "license", 160
+end paragraph
+
+catalog-gating receives item as `Value` returns text begin paragraph
+    value gating is catalog-member with item, "gated", 6
+    when (bool-value with (member-of with item, "gated")).unwrap-or with no then give json-text with "manual" end when
+    give when gating equals "auto" or gating equals "manual" give (json-text with gating) otherwise give "false" end when
+end paragraph
+
+catalog-privacy receives item as `Value` returns text begin paragraph
+    give when (bool-value with (member-of with item, "private")).unwrap-or with no give "true" otherwise give "false" end when
+end paragraph
+
+catalog-gguf receives item as `Value` returns text begin paragraph
+    value facts is member-of with item, "gguf"
+    when (shape-of with facts) does not equal "object" then give "null" end when
+    give "{" plus (json-field with "architecture", (nullable-string with (catalog-member with facts, "architecture", 96)))
+        plus "," plus (json-field with "contextLength", (count-value with (catalog-number with facts, "context_length")))
+        plus "," plus (json-field with "parameters", (count-value with (catalog-number with facts, "total"))) plus "}"
+end paragraph
+
+catalog-summary receives item as `Value`, repo as text returns text begin paragraph
+    value owner is catalog-member with item, "author", 128
+    value author is when owner equals "" give (nil.std.text::substring with repo, 0, (nil.std.text::index-of with repo, "/")) otherwise give owner end when
+    value downloads is catalog-number with item, "downloads"
+    value likes is catalog-number with item, "likes"
+    variable tags as array of text is []
+    repeat for each tag in (catalog-string-list with (member-of with item, "tags"), 48, 128)
+        append (json-text with tag) to tags
+    end repeat
+    give "{" plus (json-field with "id", (json-text with repo))
+        plus "," plus (json-field with "author", (json-text with author))
+        plus "," plus (json-field with "downloads", (when downloads is less than 0 give "0" otherwise give (downloads becomes text) end when))
+        plus "," plus (json-field with "likes", (when likes is less than 0 give "0" otherwise give (likes becomes text) end when))
+        plus "," plus (json-field with "updatedAt", (nullable-string with (catalog-member with item, "lastModified", 48)))
+        plus "," plus (json-field with "task", (nullable-string with (catalog-member with item, "pipeline_tag", 80)))
+        plus "," plus (json-field with "gated", (catalog-gating with item))
+        plus "," plus (json-field with "private", (catalog-privacy with item))
+        plus "," plus (json-field with "tags", (json-list with tags))
+        plus "," plus (json-field with "gguf", (catalog-gguf with item)) plus "}"
+end paragraph
+
+public project-catalog-search receives root as `Value`, cursor as text, limit as number returns Result of text, text begin paragraph
+    value batch is array-items with root, limit
+    when batch.is-error with nothing then give nil.std.core::Result.Error holding "Hugging Face returned an invalid model list." end when
+    value models is batch.unwrap with nothing
+    variable output as array of text is []
+    variable seen as array of text is []
+    repeat for index from 0 to (models.length with nothing)
+        value item is (models.get with index).unwrap with nothing
+        value modern is catalog-member with item, "id", 200
+        value repo is when modern equals "" give (catalog-member with item, "modelId", 200) otherwise give modern end when
+        when not (valid-catalog-repo with repo) then continue repeating end when
+        value normalized is nil.std.text::to-lower with repo
+        variable duplicate as boolean is no
+        repeat for each previous in seen
+            when normalized equals previous then set duplicate to yes stop repeating end when
+        end repeat
+        when duplicate then continue repeating end when
+        append normalized to seen
+        append (catalog-summary with item, repo) to output
+    end repeat
+    give nil.std.core::Result.Ok holding ("{" plus (json-field with "models", (json-list with output))
+        plus "," plus (json-field with "nextCursor", (nullable-string with cursor)) plus "}")
+end paragraph
+
+Catalog-file begin record
+    field path as text
+    field group as text
+    field stem as text
+    field position as number
+    field total as number
+    field bytes as number
+    field digest as text
+end record
+
+public valid-catalog-file receives path as text returns boolean begin paragraph
+    when path equals "" or not (catalog-text with path, 512) or (nil.std.text::contains with path, (nil.std.text::from-byte with 92)) then give no end when
+    value parts is nil.std.text::split with path, "/"
+    repeat for index from 0 to (parts.length with nothing)
+        value segment is (parts.get with index).unwrap with nothing
+        when segment equals "" or segment equals "." or segment equals ".." then give no end when
+    end repeat
+    give yes
+end paragraph
+
+variant-file receives sibling as `Value`, path as text returns Catalog-file begin paragraph
+    value directory-width is (nil.std.text::last-index-of with path, "/") plus 1
+    value stem is nil.std.text::substring with path, directory-width, ((the length of path) minus directory-width minus 5)
+    value lfs is member-of with sibling, "lfs"
+    value lfs-size is catalog-number with lfs, "size"
+    value reported-size is when lfs-size is less than 0 give (catalog-number with sibling, "size") otherwise give lfs-size end when
+    value measured as number is when reported-size is less than 0 give 0 otherwise give reported-size end when
+    value hash is nil.std.text::to-lower with (catalog-member with lfs, "sha256", 64)
+    value digest is when valid-catalog-digest with hash give hash otherwise give "" end when
+    value divided is (nil.std.text::full-match with shard-form, stem).unwrap-or with nil.std.core::Option.None
+    when divided.is-none with nothing then
+        give build Catalog-file with path being path, group being path, stem being stem, position being 1, total being 1,
+            bytes being measured, digest being digest
+    end when
+    value match is divided.unwrap with nothing
+    value base is (nil.std.text::capture-index with match, 1).unwrap with nothing
+    value position is (Convert.try_to_i64 with ((nil.std.text::capture-index with match, 2).unwrap with nothing)).unwrap-or with 0
+    value total is (Convert.try_to_i64 with ((nil.std.text::capture-index with match, 3).unwrap with nothing)).unwrap-or with 0
+    value group is (nil.std.text::substring with path, 0, directory-width) plus base
+    give build Catalog-file with path being path, group being group, stem being base, position being position, total being total,
+        bytes being measured, digest being digest
+end paragraph
+
+!!! Installed download manifests are independently parsed from durable
+!!! records. Check the account's ordered paths against the catalog layout
+!!! before a consumer treats the first path as a complete model.
+public complete-catalog-model-shards receives paths as array of text returns boolean begin paragraph
+    value count is the length of paths
+    when count is less than 1 then give no end when
+    value empty is (null-value with nothing).unwrap with nothing
+    variable group as text is ""
+    repeat for index from 0 to count
+        value path is paths at index
+        when not (valid-catalog-file with path) or not (nil.std.text::ends-with with (nil.std.text::to-lower with path), ".gguf") then give no end when
+        value member is variant-file with empty, path
+        when member.group equals path then
+            value split-name is (nil.std.text::full-match with noncanonical-shard-form, (nil.std.text::to-lower with member.stem)).unwrap-or with Option.None
+            when split-name.is-some with nothing then give no end when
+        end when
+        when index equals 0 then set group to member.group end when
+        when member.group does not equal group or member.position does not equal (index plus 1) or member.total does not equal count then give no end when
+    end repeat
+    give yes
+end paragraph
+
+quantization receives stem as text returns text begin paragraph
+    value source is nil.std.text::to-upper with stem
+    variable cursor as number is 0
+    variable latest as text is ""
+    repeat while cursor is less than (the length of source)
+        value next is (nil.std.text::search-pattern with quant-form, source, cursor).unwrap-or with nil.std.core::Option.None
+        when next.is-none with nothing then stop repeating end when
+        value match is next.unwrap with nothing
+        set latest to (nil.std.text::capture-index with match, 2).unwrap with nothing
+        set cursor to ((nil.std.text::capture-start with match, 2).unwrap with nothing) plus (the length of latest)
+    end repeat
+    give latest
+end paragraph
+
+file-json receives file as Catalog-file returns text begin paragraph
+    give "{" plus (json-field with "path", (json-text with file.path))
+        plus "," plus (json-field with "size", (file.bytes becomes text))
+        plus "," plus (json-field with "sha256", (nullable-string with file.digest)) plus "}"
+end paragraph
+
+Catalog-variant begin record
+    field order-key as text
+    field encoded as text
+end record
+
+variant-row receives first as Catalog-file, files as array of text, combined as number, ordered as boolean returns Catalog-variant begin paragraph
+    value quant is quantization with first.stem
+    value projector is nil.std.text::contains with (nil.std.text::to-lower with first.stem), "mmproj"
+    value role is when projector give "projector" otherwise give "model" end when
+    value base-label is when quant equals "" give first.stem otherwise give quant end when
+    value label is when projector give (when quant equals "" give "mmproj" otherwise give ("mmproj " plus quant) end when) otherwise give base-label end when
+    value complete is ordered and (the length of files) equals first.total
+    value disk-bytes is combined becomes text
+    value result-json is "{" plus (json-field with "key", (json-text with first.group))
+        plus "," plus (json-field with "label", (json-text with label)) plus "," plus (json-field with "quant", (nullable-string with quant))
+        plus "," plus (json-field with "files", (json-list with files)) plus "," plus (json-field with "bytes", disk-bytes)
+        plus "," plus (json-field with "shards", (first.total becomes text)) plus "," plus (json-field with "role", (json-text with role))
+        plus "," plus (json-field with "complete", (when complete give "true" otherwise give "false" end when))
+        plus "," plus (json-field with "localBytes", "0") plus "}"
+    value key is (when projector give "1" otherwise give "0" end when) plus (nil.std.text::pad-left-char with disk-bytes, 16, "0")
+        plus (nil.std.text::to-lower with label)
+    give build Catalog-variant with order-key being key, encoded being result-json
+end paragraph
+
+variant-list receives files as array of Catalog-file, keys as array of text returns text begin paragraph
+    value file-order is stable-sort-indices-text with keys, no
+    value count is the length of file-order
+    variable cursor as number is 0
+    variable order-keys as array of text is []
+    variable variants as array of text is []
+    repeat while cursor is less than count
+        value first is files at (file-order at cursor)
+        variable group as array of text is []
+        variable combined as number is 0
+        variable ordered as boolean is yes
+        variable previous as text is ""
+        repeat while cursor is less than count
+            value file is files at (file-order at cursor)
+            when file.group does not equal first.group then stop repeating end when
+            set cursor to cursor plus 1
+            when file.path equals previous then
+                set ordered to no
+                continue repeating
+            end when
+            set previous to file.path
+            append (file-json with file) to group
+            when file.position does not equal (the length of group) or file.total does not equal first.total then set ordered to no end when
+            set combined to when combined is greater than (js-limit minus file.bytes) give js-limit otherwise give (combined plus file.bytes) end when
+        end repeat
+        value variant is variant-row with first, group, combined, ordered
+        append variant.order-key to order-keys
+        append variant.encoded to variants
+    end repeat
+    variable ordered-variants as array of text is []
+    repeat for each index in (stable-sort-indices-text with order-keys, no)
+        append (variants at index) to ordered-variants
+    end repeat
+    give json-list with ordered-variants
+end paragraph
+
+public project-catalog-detail receives root as `Value`, requested as text returns Result of text, text begin paragraph
+    value revision is catalog-member with root, "sha", 40
+    value canonical is catalog-member with root, "id", 200
+    value repo is when canonical equals "" give requested otherwise give canonical end when
+    when not (valid-catalog-revision with revision) or not (valid-catalog-repo with repo)
+        or (nil.std.text::to-lower with repo) does not equal (nil.std.text::to-lower with requested) then
+        give nil.std.core::Result.Error holding "Hugging Face did not return the requested model revision."
+    end when
+    value siblings is member-of with root, "siblings"
+    value available is array-items with siblings, maximum-siblings
+    variable files as array of Catalog-file is []
+    variable order-keys as array of text is []
+    variable other as number is 0
+    when available.is-ok with nothing then
+        value entries is available.unwrap with nothing
+        when entries.total-length is greater than maximum-siblings then
+            give nil.std.core::Result.Error holding "This repository has too many files to browse."
+        end when
+        repeat for index from 0 to (entries.length with nothing)
+            value sibling is (entries.get with index).unwrap with nothing
+            value path is catalog-member with sibling, "rfilename", 512
+            when not (valid-catalog-file with path) then continue repeating end when
+            when (nil.std.text::ends-with with (nil.std.text::to-lower with path), ".gguf") then
+                value file is variant-file with sibling, path
+                append file to files
+                append (file.group plus ordering-separator
+                    plus (nil.std.text::pad-left-char with (file.position becomes text), 5, "0") plus ordering-separator plus file.path) to order-keys
+            otherwise
+                set other to other plus 1
+            end when
+        end repeat
+    end when
+    give nil.std.core::Result.Ok holding ("{" plus (json-field with "id", (json-text with repo))
+        plus "," plus (json-field with "revision", (json-text with revision))
+        plus "," plus (json-field with "gated", (catalog-gating with root))
+        plus "," plus (json-field with "private", (catalog-privacy with root))
+        plus "," plus (json-field with "task", (nullable-string with (catalog-member with root, "pipeline_tag", 80)))
+        plus "," plus (json-field with "license", (nullable-string with (catalog-license with (member-of with root, "cardData"))))
+        plus "," plus (json-field with "updatedAt", (nullable-string with (catalog-member with root, "lastModified", 48)))
+        plus "," plus (json-field with "gguf", (catalog-gguf with root))
+        plus "," plus (json-field with "variants", (variant-list with files, order-keys))
+        plus "," plus (json-field with "otherFiles", (other becomes text)) plus "}")
+end paragraph

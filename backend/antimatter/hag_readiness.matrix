@@ -1,0 +1,141 @@
+book antimatter.hag_readiness
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read nil.std.net.socket
+read nil.std.process
+read nil.std.text
+read Hag-owner-receipt, same-hag-worker-process from antimatter.hag_transient
+read native-beholdd-capability from antimatter.beholdd_native_capability
+read hag-model-id, hag-source-id from antimatter.hag_chat_policy
+read Provider-target from antimatter.local_provider
+read Local-exchange, open-exchange, poll-exchange, close-exchange from antimatter.local_exchange
+read member-of from antimatter.preferences
+read field-value from nilweb.http.headers
+
+public constant hag-preview-port as number is 6769
+constant metadata-limit as number is 65536
+constant metadata-timeout as number is 1500
+constant owner-changed as text is "The owned HAG listener changed before it could be verified."
+constant metadata-error as text is "The owned HAG runtime did not return bounded JSON."
+constant capability-error as text is "The owned HAG runtime did not report a native HAG backend and unload support."
+constant catalog-error as text is "The owned HAG runtime did not report the required model and execution limit."
+
+constant source-fields as text is begin text
+{"id":"bundled-hag-experimental","name":"Beholdd HAG (experimental)","kind":"beholdd","protocol":"openai-chat","supportsStreaming":true,"models":[{"id":"qwen3-0.6b-hag-16k","name":"Qwen3 0.6B · HAG experimental","architecture":"qwen3","quantization":"Q8_0","contextWindow":16384,"maxEvaluatedTokens":16384,"deployment":"local"}]}
+end text
+
+public Hag-readiness begin record
+    field owner as Hag-owner-receipt
+    field endpoint as Provider-target
+    field exchange as Option of Local-exchange
+    field path as text
+    field body as text
+    field require-cold as boolean
+    field connected as boolean
+    field deadline as number
+end record
+
+public Hag-readiness-result begin record
+    field endpoint as Option of Provider-target
+    field problem as text
+end record
+
+public hag-source-metadata receives port as number returns `Value` begin paragraph
+    value base is "http://127.0.0.1:" plus (port becomes text) plus "/v1"
+    give (object-set with ((from-json with source-fields).unwrap with nothing), "baseUrl", ((string-value with base).unwrap with nothing)).unwrap with nothing
+end paragraph
+
+hag-loopback-target receives port as number returns Provider-target begin paragraph
+    value source is hag-source-metadata with port
+    give build Provider-target with scheme being "http", secure being no, host being "127.0.0.1", port being port,
+        base-path being "/v1", base-url being ((text-value with (member-of with source, "baseUrl")).unwrap with nothing),
+        protocol being "openai-chat", provider-id being hag-source-id, source-snapshot being source.encoded,
+        workload-choice being "", credential being "", credential-revision being 0, credential-ref being ""
+end paragraph
+
+public hag-current-listener receives owner as Hag-owner-receipt, port as number returns boolean begin paragraph
+    value witnessed is nil.std.process::inspect-owned-ipv4-loopback-listener with owner.pid, port
+    give witnessed.is-ok with nothing and (same-hag-worker-process with owner.process, (witnessed.unwrap with nothing))
+end paragraph
+
+open-hag-metadata receives endpoint as Provider-target, suffix as text returns Result of Local-exchange, text begin paragraph
+    give open-exchange with endpoint, "GET", suffix, [], "", "", metadata-timeout, metadata-limit
+end paragraph
+
+public begin-hag-readiness receives owner as Hag-owner-receipt, port as number, require-cold as boolean
+    returns Result of Hag-readiness, text begin paragraph
+    when not (hag-current-listener with owner, port) then give Result.Error holding owner-changed end when
+    value endpoint is hag-loopback-target with port
+    value opened is open-hag-metadata with endpoint, "/beholdd/info"
+    when opened.is-error with nothing then give Result.Error holding metadata-error end when
+    give Result.Ok holding (build Hag-readiness with owner being owner, endpoint being endpoint, path being "/beholdd/info",
+        exchange being (Option.Some holding (opened.unwrap with nothing)), body being "", require-cold being require-cold,
+        connected being no, deadline being ((nil.std.datetime::monotonic-milliseconds with nothing) plus (2 times metadata-timeout)))
+end paragraph
+
+public cancel-hag-readiness receives job as Hag-readiness returns nothing begin paragraph
+    when job.exchange.is-some with nothing then evaluate close-exchange with (job.exchange.unwrap with nothing) end when
+    set job.exchange to Option.None
+    set job.body to ""
+end paragraph
+
+hag-readiness-failed receives job as Hag-readiness, reason as text returns Hag-readiness-result begin paragraph
+    evaluate cancel-hag-readiness with job
+    give build Hag-readiness-result with endpoint being Option.None, problem being reason
+end paragraph
+
+read-hag-catalog receives document as `Value`, require-cold as boolean returns boolean begin paragraph
+    value decoded is array-items with (member-of with document, "data"), 1
+    when decoded.is-error with nothing or (decoded.unwrap with nothing).total-length does not equal 1 then give no end when
+    value row is ((decoded.unwrap with nothing).get with 0).unwrap with nothing
+    value id is (text-value with (member-of with row, "id")).unwrap-or with ""
+    value ceiling is (as-i64 with (member-of with (member-of with row, "execution_limits"), "max_evaluated_tokens")).unwrap-or with 0
+    give id equals hag-model-id and ceiling equals 16384 and
+        (not require-cold or not ((bool-value with (member-of with row, "loaded")).unwrap-or with yes))
+end paragraph
+
+public advance-hag-readiness receives job as Hag-readiness returns Hag-readiness-result begin paragraph
+    value waiting is build Hag-readiness-result with endpoint being Option.None, problem being ""
+    when job.exchange.is-none with nothing then give hag-readiness-failed with job, metadata-error end when
+    when (nil.std.datetime::monotonic-milliseconds with nothing) is at least job.deadline then give hag-readiness-failed with job, metadata-error end when
+    value exchange is job.exchange.unwrap with nothing
+    when not job.connected then
+        value connected is nil.std.net::poll_connect with exchange.upstream.handle
+        when connected.is-error with nothing then give hag-readiness-failed with job, metadata-error end when
+        when (connected.unwrap with nothing) equals 0 then give waiting end when
+        !!! The metadata GET is still unsent when the connected socket is first observed.
+        when not (hag-current-listener with job.owner, job.endpoint.port) then give hag-readiness-failed with job, owner-changed end when
+        set job.connected to yes
+    end when
+    value polled is poll-exchange with exchange
+    when polled.is-error with nothing then give hag-readiness-failed with job, metadata-error end when
+    value packet is polled.unwrap with nothing
+    when packet.head-ready then
+        value mime is nil.std.text::to-lower with (field-value with packet.fields, "Content-Type")
+        when packet.status does not equal 200 or (mime does not equal "application/json" and
+            not (nil.std.text::starts-with with mime, "application/json;")) then give hag-readiness-failed with job, metadata-error end when
+    end when
+    set job.body to job.body plus packet.body
+    when not packet.complete then give waiting end when
+    when not (hag-current-listener with job.owner, job.endpoint.port) then give hag-readiness-failed with job, owner-changed end when
+    value parsed is from-json-bounded with job.body, metadata-limit
+    when parsed.is-error with nothing then give hag-readiness-failed with job, metadata-error end when
+    value document is parsed.unwrap with nothing
+    evaluate cancel-hag-readiness with job
+    when job.path equals "/models" then
+        when not (read-hag-catalog with document, job.require-cold) then give hag-readiness-failed with job, catalog-error end when
+        give build Hag-readiness-result with endpoint being (Option.Some holding job.endpoint), problem being ""
+    end when
+    value capability is native-beholdd-capability with document
+    when capability.is-error with nothing then give hag-readiness-failed with job, capability-error end when
+    value supported is capability.unwrap with nothing
+    when not supported.hag or not supported.unload then give hag-readiness-failed with job, capability-error end when
+    value opened is open-hag-metadata with job.endpoint, "/models"
+    when opened.is-error with nothing then give Result.Error holding metadata-error end when
+    set job.exchange to Option.Some holding (opened.unwrap with nothing)
+    set job.path to "/models"
+    set job.connected to no
+    give waiting
+end paragraph

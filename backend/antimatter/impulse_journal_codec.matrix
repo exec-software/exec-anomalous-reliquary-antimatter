@@ -1,0 +1,274 @@
+book antimatter.impulse_journal_codec
+
+read everything from nil.std.core
+read nil.std.core.sorting_indices
+read everything from nil.std.nildata
+read nil.std.collections
+read nil.std.math
+read nil.std.text
+read ui-trim from antimatter.desktop_preferences
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read everything from antimatter.impulse_journal
+
+public constant impulse-journal-byte-limit as number is 16777216
+constant maximum-legacy-rows as number is 4096
+constant maximum-legacy-fields as number is 64
+constant maximum-count as number is 9007199254740991
+
+scalar receives document as `Value`, key as text returns text begin paragraph
+    give (text-value with (member-of with document, key)).unwrap-or with ""
+end paragraph
+
+numeric-value receives input as `Value` returns Option of floating begin paragraph
+    value shape is shape-of with input
+    when shape equals "null" then give Option.Some holding 0.0 end when
+    when shape equals "boolean" then give Option.Some holding (when (bool-value with input).unwrap-or with no give 1.0 otherwise give 0.0 end when) end when
+    value encoded is (numeric-text with input).unwrap-or with (ui-trim with ((text-value with input).unwrap-or with ""))
+    when encoded equals "" then
+        give when shape equals "text" give (Option.Some holding 0.0) otherwise give Option.None end when
+    end when
+    value measured is Convert.try-to-f64 with encoded
+    when measured.is-error with nothing or not (nil.std.math::is-finite with (measured.unwrap with nothing)) then give Option.None end when
+    give Option.Some holding (measured.unwrap with nothing)
+end paragraph
+
+numeric-member receives document as `Value`, key as text returns Option of floating begin paragraph
+    value found is (object-get with document, key).unwrap-or with Option.None
+    when found.is-none with nothing then give Option.None end when
+    give numeric-value with (found.unwrap with nothing)
+end paragraph
+
+decode-date receives document as `Value`, key as text, fallback as number returns number begin paragraph
+    value found is (numeric-member with document, key).unwrap-or with 0.0
+    when found is at least 1.0 and found is at most (impulse-maximum-date becomes floating) then give found becomes number end when
+    give fallback
+end paragraph
+
+decode-count receives document as `Value`, key as text, limit as number returns Option of number begin paragraph
+    value parsed is numeric-member with document, key
+    when parsed.is-none with nothing then give Option.None end when
+    value found is parsed.unwrap with nothing
+    value bounded is nil.std.math::min with (limit becomes floating), (nil.std.math::max with 0.0, found)
+    give Option.Some holding (bounded becomes number)
+end paragraph
+
+decode-drives receives document as `Value`, now-ms as number returns array of Impulse-journal-drive begin paragraph
+    value parsed is array-items-bounded with document, maximum-legacy-rows, impulse-journal-byte-limit
+    variable drives as array of Impulse-journal-drive is []
+    when parsed.is-ok with nothing then
+        value items is parsed.unwrap with nothing
+        repeat for index from 0 to (items.length with nothing)
+            value row is (items.get with index).unwrap with nothing
+            value id is scalar with row, "id"
+            when id equals "" then continue repeating end when
+            value level is (numeric-member with row, "level").unwrap-or with 0.0
+            append (build Impulse-journal-drive with id being id, level being level,
+                updated-at being (decode-date with row, "updatedAt", now-ms)) to drives
+        end repeat
+    end when
+    give normalize-impulse-journal-drives with drives, now-ms
+end paragraph
+
+decode-concerns receives document as `Value`, now-ms as number returns array of Impulse-journal-concern begin paragraph
+    value parsed is array-items-bounded with document, maximum-legacy-rows, impulse-journal-byte-limit
+    when parsed.is-error with nothing then give [] end when
+    value items is parsed.unwrap with nothing
+    variable concerns as array of Impulse-journal-concern is []
+    repeat for index from 0 to (items.length with nothing)
+        value row is (items.get with index).unwrap with nothing
+        value summary is impulse-journal-text with (scalar with row, "text"), 300
+        when summary equals "" then continue repeating end when
+        value id is impulse-journal-id with (scalar with row, "id"), ("legacy-concern-" plus ((index plus 1) becomes text))
+        value weight is impulse-journal-weight with ((numeric-member with row, "weight").unwrap-or with 0.5), 0.5
+        value visits is (decode-count with row, "visits", 9999).unwrap-or with 0
+        append (build Impulse-journal-concern with id being id, summary being summary, weight being weight,
+            created-at being (decode-date with row, "createdAt", now-ms), updated-at being (decode-date with row, "updatedAt", now-ms),
+            visits being visits, origin being (impulse-journal-origin with (scalar with row, "origin"))) to concerns
+        when (the length of concerns) equals impulse-concern-limit then stop repeating end when
+    end repeat
+    give concerns
+end paragraph
+
+decode-signals receives document as `Value` returns array of Impulse-logged-signal begin paragraph
+    value parsed is array-items-bounded with document, impulse-logged-signal-limit, impulse-journal-byte-limit
+    when parsed.is-error with nothing then give [] end when
+    value items is parsed.unwrap with nothing
+    variable signals as array of Impulse-logged-signal is []
+    repeat for index from 0 to (items.length with nothing)
+        value row is (items.get with index).unwrap with nothing
+        append (build Impulse-logged-signal with key being (scalar with row, "key"), summary being (scalar with row, "summary"),
+            weight being ((numeric-member with row, "weight").unwrap-or with 0.0)) to signals
+    end repeat
+    give signals
+end paragraph
+
+optional-text receives document as `Value`, key as text returns Option of text begin paragraph
+    value found is text-value with (member-of with document, key)
+    give when found.is-ok with nothing give (Option.Some holding (found.unwrap with nothing)) otherwise give Option.None end when
+end paragraph
+
+decode-memory receives document as `Value` returns Option of Impulse-memory-reference begin paragraph
+    when (shape-of with document) does not equal "object" then give Option.None end when
+    give Option.Some holding (build Impulse-memory-reference with store being (scalar with document, "store"), row-ref being (scalar with document, "ref"))
+end paragraph
+
+decode-decision receives row as `Value`, index as number returns Result of Impulse-journal-decision, text begin paragraph
+    value timestamp is decode-date with row, "at", 0
+    value action is scalar with row, "action"
+    when not (valid-impulse-journal-date with timestamp) or not (valid-impulse-journal-action with action) then
+        give Result.Error holding "Invalid older Impulse decision."
+    end when
+    value candidate is build Impulse-journal-decision with id being (scalar with row, "id"), timestamp being timestamp,
+        signals being (decode-signals with (member-of with row, "impulses")), drives being (decode-drives with (member-of with row, "drives"), timestamp),
+        deliberated being ((bool-value with (member-of with row, "deliberated")).unwrap-or with no),
+        action being action, intended being (optional-text with row, "intended"), reason being (scalar with row, "reason"),
+        task-id being (optional-text with row, "taskId"), tokens being (decode-count with row, "tokens", maximum-count),
+        memory being (decode-memory with (member-of with row, "memory"))
+    give normalize-impulse-journal-decision with candidate, ("legacy-decision-" plus ((index plus 1) becomes text))
+end paragraph
+
+decode-decisions receives document as `Value` returns array of Impulse-journal-decision begin paragraph
+    value parsed is array-items-bounded with document, maximum-legacy-rows, impulse-journal-byte-limit
+    when parsed.is-error with nothing then give [] end when
+    value items is parsed.unwrap with nothing
+    variable decisions as array of Impulse-journal-decision is []
+    variable timestamps as array of floating is []
+    repeat for index from 0 to (items.length with nothing)
+        value checked is decode-decision with ((items.get with index).unwrap with nothing), index
+        when checked.is-error with nothing then continue repeating end when
+        value decision is checked.unwrap with nothing
+        append decision to decisions
+        append (decision.timestamp becomes floating) to timestamps
+        when (the length of decisions) equals impulse-decision-limit then stop repeating end when
+    end repeat
+    variable ordered as array of Impulse-journal-decision is []
+    repeat for each offset in (stable-sort-indices-f64 with timestamps, yes)
+        append (decisions at offset) to ordered
+    end repeat
+    give ordered
+end paragraph
+
+!!! A writer must distinguish an empty compatible state from a file it should
+!!! preserve. Read-only callers may still choose to start from rest.
+public decode-compatible-impulse-journal receives source as text, now-ms as number returns Result of Impulse-journal, text begin paragraph
+    value opened is json-object-fields with source, impulse-journal-byte-limit, maximum-legacy-fields
+    value incompatible is "The saved Impulse journal could not be reopened safely."
+    when opened.is-error with nothing then give Result.Error holding incompatible end when
+    value fields is opened.unwrap with nothing
+    variable correct-version as boolean is no
+    variable drives-json as text is "[]"
+    variable concerns-json as text is "[]"
+    variable decisions-json as text is "[]"
+    variable contact-json as text is "null"
+    repeat for index from 0 to (fields.length with nothing)
+        value row is (fields.get with index).unwrap with nothing
+        when row.name equals "version" then
+            set correct-version to row.kind equals "number" and ((Convert.try-to-f64 with row.contents).unwrap-or with 0.0) equals 1.0
+        otherwise when row.name equals "drives" and row.kind equals "array" then set drives-json to row.contents
+        otherwise when row.name equals "concerns" and row.kind equals "array" then set concerns-json to row.contents
+        otherwise when row.name equals "journal" and row.kind equals "array" then set decisions-json to row.contents
+        otherwise when row.name equals "lastContactAt" then set contact-json to row.contents
+        otherwise when row.name equals "drives" or row.name equals "concerns" or row.name equals "journal" then
+            give Result.Error holding incompatible
+        end when
+    end repeat
+    when not correct-version then give Result.Error holding incompatible end when
+    value drives-data is from-json-bounded with drives-json, impulse-journal-byte-limit
+    value concerns-data is from-json-bounded with concerns-json, impulse-journal-byte-limit
+    value decisions-data is from-json-bounded with decisions-json, impulse-journal-byte-limit
+    when drives-data.is-error with nothing or concerns-data.is-error with nothing or decisions-data.is-error with nothing then give Result.Error holding incompatible end when
+    value proposed is (Convert.try-to-f64 with (ui-trim with contact-json)).unwrap-or with (when contact-json equals "true" give 1.0 otherwise give 0.0 end when)
+    variable contact as Option of number is Option.None
+    when proposed is at least 1.0 and proposed is at most (impulse-maximum-date becomes floating) then
+        set contact to Option.Some holding (proposed becomes number)
+    end when
+    give Result.Ok holding (build Impulse-journal with drives being (decode-drives with (drives-data.unwrap with nothing), now-ms),
+        concerns being (decode-concerns with (concerns-data.unwrap with nothing), now-ms),
+        decisions being (decode-decisions with (decisions-data.unwrap with nothing)), contact-at being contact)
+end paragraph
+
+public decode-impulse-journal receives source as text, now-ms as number returns Impulse-journal begin paragraph
+    give (decode-compatible-impulse-journal with source, now-ms).unwrap-or with (make-impulse-journal with now-ms)
+end paragraph
+
+join-json receives values as array of text returns text begin paragraph
+    give "[" plus (nil.std.text::join with (nil.std.collections::vec-from with values), ",") plus "]"
+end paragraph
+
+encode-drives receives drives as array of Impulse-journal-drive returns text begin paragraph
+    variable values as array of text is []
+    repeat for each drive in drives
+        append ("{" plus (json-field with "id", (json-text with drive.id)) plus ","
+            plus (json-field with "level", (Convert.f64-to-text with drive.level)) plus ","
+            plus (json-field with "updatedAt", (drive.updated-at becomes text)) plus "}") to values
+    end repeat
+    give join-json with values
+end paragraph
+
+encode-concerns receives concerns as array of Impulse-journal-concern returns text begin paragraph
+    variable values as array of text is []
+    repeat for each concern in concerns
+        append ("{" plus (json-field with "id", (json-text with concern.id)) plus ","
+            plus (json-field with "text", (json-text with concern.summary)) plus ","
+            plus (json-field with "weight", (Convert.f64-to-text with concern.weight)) plus ","
+            plus (json-field with "createdAt", (concern.created-at becomes text)) plus ","
+            plus (json-field with "updatedAt", (concern.updated-at becomes text)) plus ","
+            plus (json-field with "visits", (concern.visits becomes text)) plus ","
+            plus (json-field with "origin", (json-text with concern.origin)) plus "}") to values
+    end repeat
+    give join-json with values
+end paragraph
+
+encode-signals receives signals as array of Impulse-logged-signal returns text begin paragraph
+    variable values as array of text is []
+    repeat for each signal in signals
+        append ("{" plus (json-field with "key", (json-text with signal.key)) plus ","
+            plus (json-field with "summary", (json-text with signal.summary)) plus ","
+            plus (json-field with "weight", (Convert.f64-to-text with signal.weight)) plus "}") to values
+    end repeat
+    give join-json with values
+end paragraph
+
+encode-memory receives memory as Option of Impulse-memory-reference returns text begin paragraph
+    when memory.is-none with nothing then give "null" end when
+    value saved is memory.unwrap with nothing
+    give "{" plus (json-field with "store", (json-text with saved.store)) plus ","
+        plus (json-field with "ref", (json-text with saved.row-ref)) plus "}"
+end paragraph
+
+encode-optional-text receives key as text, input as Option of text returns text begin paragraph
+    when input.is-none with nothing then give "" end when
+    give "," plus (json-field with key, (json-text with (input.unwrap with nothing)))
+end paragraph
+
+encode-decision receives decision as Impulse-journal-decision returns text begin paragraph
+    value tokens is when decision.tokens.is-none with nothing give "" otherwise give ("," plus (json-field with "tokens", ((decision.tokens.unwrap with nothing) becomes text))) end when
+    give "{" plus (json-field with "id", (json-text with decision.id)) plus ","
+        plus (json-field with "at", (decision.timestamp becomes text)) plus ","
+        plus (json-field with "impulses", (encode-signals with decision.signals)) plus ","
+        plus (json-field with "drives", (encode-drives with decision.drives)) plus ","
+        plus (json-field with "deliberated", (when decision.deliberated give "true" otherwise give "false" end when)) plus ","
+        plus (json-field with "action", (json-text with decision.action)) plus ","
+        plus (json-field with "reason", (json-text with decision.reason)) plus ","
+        plus (json-field with "memory", (encode-memory with decision.memory))
+        plus (encode-optional-text with "intended", decision.intended) plus (encode-optional-text with "taskId", decision.task-id) plus tokens plus "}"
+end paragraph
+
+public encode-impulse-journal receives journal as Impulse-journal returns Result of text, text begin paragraph
+    when (the length of journal.decisions) is greater than impulse-decision-limit or (the length of journal.concerns) is greater than impulse-concern-limit then
+        give Result.Error holding "Impulse journal exceeds its state limits."
+    end when
+    variable decisions as array of text is []
+    repeat for each decision in journal.decisions
+        append (encode-decision with decision) to decisions
+    end repeat
+    value contact is when journal.contact-at.is-none with nothing give "null" otherwise give ((journal.contact-at.unwrap with nothing) becomes text) end when
+    value output is "{" plus (json-field with "version", "1") plus ","
+        plus (json-field with "drives", (encode-drives with journal.drives)) plus ","
+        plus (json-field with "concerns", (encode-concerns with journal.concerns)) plus ","
+        plus (json-field with "journal", (join-json with decisions)) plus ","
+        plus (json-field with "lastContactAt", contact) plus "}"
+    when (the length of output) is greater than impulse-journal-byte-limit then give Result.Error holding "Impulse journal exceeds its byte limit." end when
+    give Result.Ok holding output
+end paragraph

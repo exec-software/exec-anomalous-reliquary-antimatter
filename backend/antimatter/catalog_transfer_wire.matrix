@@ -1,0 +1,129 @@
+book antimatter.catalog_transfer_wire
+
+read everything from nil.std.core
+read nil.std.text
+read start-https-client from nilweb.http.client
+read make-streaming-response-decoder from nilweb.http.response_framing
+read read-byte-content-range from nilweb.http.content_range
+read header-field, no-headers, add-field, field-values from nilweb.http.headers
+read bounded-size, trim-ows from nilweb.http.framing
+read encode-component from nilweb.http.uri
+read after-first, before-first, same-folded from nilweb.text.scan
+read Local-exchange from antimatter.local_exchange
+read Catalog-origin from antimatter.catalog_browser
+
+public constant maximum-catalog-file as number is 1099511627776
+constant transfer-timeout-ms as number is 21600000
+
+public Catalog-transfer-target begin record
+    field host as text
+    field port as number
+    field path as text
+end record
+
+public resolve-catalog-file receives origin as Catalog-origin, repo as text, revision as text, path as text returns Catalog-transfer-target begin paragraph
+    !!! Repository, revision and file paths were validated from catalog metadata.
+    value segments is nil.std.text::split with path, "/"
+    variable target is "/" plus repo plus "/resolve/" plus revision
+    repeat for index from 0 to (segments.length with nothing)
+        set target to target plus "/" plus (encode-component with (segments.get with index).unwrap with nothing)
+    end repeat
+    give build Catalog-transfer-target with host being origin.host, port being origin.port, path being target
+end paragraph
+
+public catalog-transfer-fields receives origin as Catalog-origin, target as Catalog-transfer-target, offset as number, token as text
+    returns array of header-field begin paragraph
+    variable fields is no-headers with nothing
+    when offset is greater than 0 then
+        set fields to add-field with fields, "Range", "bytes=" plus (offset becomes text) plus "-"
+    end when
+    when token does not equal "" and target.host equals origin.host and target.port equals origin.port then
+        set fields to add-field with fields, "Authorization", "Bearer " plus token
+    end when
+    give fields
+end paragraph
+
+public open-catalog-transfer receives origin as Catalog-origin, target as Catalog-transfer-target, offset as number, size as number, token as text
+    returns Result of Local-exchange, text begin paragraph
+    when size is less than 1 or size is greater than maximum-catalog-file or offset is less than 0 or offset is at least size then
+        give Result.Error holding "The model download has an invalid file size or resume offset."
+    end when
+    value fields is catalog-transfer-fields with origin, target, offset, token
+    value opened is start-https-client with target.host, target.port, "GET", target.path, fields, "", origin.trust-file, transfer-timeout-ms
+    when opened.is-error with nothing then give Result.Error holding "Could not connect to the model download server." end when
+    give Result.Ok holding (build Local-exchange with upstream being (opened.unwrap with nothing),
+        decoder being (make-streaming-response-decoder with size))
+end paragraph
+
+catalog-cdn receives host as text returns boolean begin paragraph
+    give host equals "cdn-lfs.hf.co" or host equals "cdn-lfs-us-1.hf.co" or host equals "cdn-lfs-eu-1.hf.co"
+        or host equals "cas-bridge.xethub.hf.co"
+end paragraph
+
+public catalog-transfer-redirect receives origin as Catalog-origin, current as Catalog-transfer-target, fields as array of header-field
+    returns Result of Catalog-transfer-target, text begin paragraph
+    value refusal is "The model download returned an unrecognized redirect."
+    value locations is field-values with fields, "Location"
+    when (the length of locations) does not equal 1 then give Result.Error holding refusal end when
+    value url is trim-ows with locations at 0
+    when (the length of url) is greater than 4096 or (nil.std.text::contains with url, "#") then give Result.Error holding refusal end when
+    when (nil.std.text::starts-with with url, "/") and not (nil.std.text::starts-with with url, "//") then
+        give Result.Ok holding (build Catalog-transfer-target with host being current.host, port being current.port, path being url)
+    end when
+    when not (nil.std.text::starts-with with url, "https://") then give Result.Error holding refusal end when
+    value remainder-url is after-first with url, "https://"
+    value separator is nil.std.text::index-of with remainder-url, "/"
+    when separator is less than 1 then give Result.Error holding refusal end when
+    value authority is nil.std.text::to-lower with (before-first with remainder-url, "/")
+    value expected is when origin.port equals 443 give origin.host otherwise give (origin.host plus ":" plus (origin.port becomes text)) end when
+    value on-origin is authority equals expected
+    !!! The private test endpoint can only redirect within itself.
+    when not on-origin and (origin.host does not equal "huggingface.co" or not (catalog-cdn with authority)) then
+        give Result.Error holding refusal
+    end when
+    value path is nil.std.text::substring with remainder-url, separator, (the length of remainder-url) minus separator
+    value host is when on-origin give origin.host otherwise give authority end when
+    value port is when on-origin give origin.port otherwise give 443 end when
+    give Result.Ok holding (build Catalog-transfer-target with host being host, port being port, path being path)
+end paragraph
+
+public catalog-redirect-status receives status as number returns boolean begin paragraph
+    give status equals 301 or status equals 302 or status equals 303 or status equals 307 or status equals 308
+end paragraph
+
+length-agrees receives fields as array of header-field, expected as number returns boolean begin paragraph
+    value lengths is field-values with fields, "Content-Length"
+    when (the length of lengths) equals 0 then give yes end when
+    when (the length of lengths) does not equal 1 then give no end when
+    value amount is bounded-size with (trim-ows with lengths at 0), 10, expected
+    give amount.valid and not amount.oversized and amount.amount equals expected
+end paragraph
+
+!!! Report the agreed first byte. A full 200 explicitly restarts from zero.
+!!! The file writer must enforce the returned offset and verify the final size and digest.
+public validate-catalog-transfer-head receives status as number, fields as array of header-field, offset as number, size as number
+    returns Result of number, text begin paragraph
+    when status does not equal 200 and status does not equal 206 then
+        give Result.Error holding ("Model download returned HTTP " plus (status becomes text) plus ".")
+    end when
+    value encodings is field-values with fields, "Content-Encoding"
+    when (the length of encodings) is greater than 1
+        or ((the length of encodings) equals 1 and not (same-folded with (trim-ows with encodings at 0), "identity")) then
+        give Result.Error holding "The model download used an unexpected content encoding."
+    end when
+    when status equals 200 then
+        when (the length of (field-values with fields, "Content-Range")) does not equal 0 or not (length-agrees with fields, size) then
+            give Result.Error holding "The full model download did not match its listed size."
+        end when
+        give Result.Ok holding 0
+    end when
+    value checked is read-byte-content-range with fields
+    when checked.is-error with nothing then give Result.Error holding "The server did not confirm the requested model byte range." end when
+    value interval is checked.unwrap with nothing
+    when not interval.satisfied or not interval.length-known or interval.first-byte does not equal offset
+        or interval.last-byte does not equal (size minus 1) or interval.complete-length does not equal size
+        or not (length-agrees with fields, (size minus offset)) then
+        give Result.Error holding "The server did not confirm the requested model byte range."
+    end when
+    give Result.Ok holding offset
+end paragraph

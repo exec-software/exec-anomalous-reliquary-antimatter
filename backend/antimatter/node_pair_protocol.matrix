@@ -1,0 +1,197 @@
+book antimatter.node_pair_protocol
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.text
+read parse-parameters, parameter-value from nilweb.http.uri
+read split-on from nilweb.text.scan
+read json-field, json-text from antimatter.projects
+read member-of from antimatter.preferences
+read parse-inference-node-key from antimatter.inference_node_address
+
+constant code-prefix as text is "ANTIMATTER-NODE-V1?"
+constant malformed as text is "That is not an Antimatter node pairing code. Copy it again from the other box."
+constant id-pattern is (nil.std.text::compile-pattern with "[A-Za-z0-9_-]{22}").unwrap with nothing
+constant secret-pattern is (nil.std.text::compile-pattern with "[A-Za-z0-9_-]{43}").unwrap with nothing
+constant pin-pattern is (nil.std.text::compile-pattern with "sha256/[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=").unwrap with nothing
+constant expires-pattern is (nil.std.text::compile-pattern with "[0-9]{1,16}").unwrap with nothing
+
+public Node-endpoint begin record
+    field url as text
+    field key as text
+    field host as text
+    field port as number
+end record
+
+public Node-offer begin record
+    field endpoint as Node-endpoint
+    field node-id as text
+    field offer-id as text
+    field secret as text
+    field pin as text
+    field expires as number
+    field scopes as array of text
+end record
+
+public Node-grant begin record
+    field name as text
+    field scopes as array of text
+    field credential as text
+end record
+
+public valid-node-id receives identifier as text returns boolean begin paragraph
+    give ((nil.std.text::full-match with id-pattern, identifier).unwrap-or with Option.None).is-some with nothing
+end paragraph
+
+public valid-node-pin receives pin as text returns boolean begin paragraph
+    give ((nil.std.text::full-match with pin-pattern, pin).unwrap-or with Option.None).is-some with nothing
+end paragraph
+
+public valid-node-bearer receives credential as text returns boolean begin paragraph
+    when (the length of credential) does not equal 66 or (nil.std.text::byte-at with credential, 22) does not equal 46 then give no end when
+    value id is nil.std.text::substring with credential, 0, 22
+    value tail is nil.std.text::substring with credential, 23, 43
+    give (valid-node-id with id) and (((nil.std.text::full-match with secret-pattern, tail).unwrap-or with Option.None).is-some with nothing)
+end paragraph
+
+public parse-node-endpoint receives url as text returns Result of Node-endpoint, text begin paragraph
+    when not (nil.std.text::starts-with with url, "https://") then give Result.Error holding malformed end when
+    value key is nil.std.text::remove-prefix with url, "https://"
+    value parsed is parse-inference-node-key with key
+    when parsed.is-none with nothing then give Result.Error holding malformed end when
+    value address is parsed.unwrap with nothing
+    !!! The v55 pairing client treats an explicit HTTPS default port as absent.
+    when address.port equals 443 then give Result.Error holding malformed end when
+    give Result.Ok holding (build Node-endpoint with url being url, key being key, host being address.host, port being address.port)
+end paragraph
+
+public checked-node-scopes receives scopes as array of text returns Result of array of text, text begin paragraph
+    value trouble is "That pairing asks for something this node cannot grant."
+    when (the length of scopes) equals 0 or (the length of scopes) is greater than 8 then give Result.Error holding trouble end when
+    variable unique as array of text is []
+    repeat for each scope in scopes
+        when scope does not equal "inventory" and scope does not equal "vitals" and scope does not equal "manage-engines"
+            and scope does not equal "interrupt-engines" and scope does not equal "manage-vulkan" then
+            give Result.Error holding trouble
+        end when
+        when not (contains-text with unique, scope) then append scope to unique end when
+    end repeat
+    when (contains-text with unique, "interrupt-engines") and not (contains-text with unique, "manage-engines") then
+        give Result.Error holding trouble
+    end when
+    give Result.Ok holding unique
+end paragraph
+
+contains-text receives values as array of text, wanted as text returns boolean begin paragraph
+    repeat for each entry in values
+        when entry equals wanted then give yes end when
+    end repeat
+    give no
+end paragraph
+
+public has-node-scope receives scopes as array of text, wanted as text returns boolean begin paragraph
+    give contains-text with scopes, wanted
+end paragraph
+
+public read-node-scopes receives input as `Value` returns Result of array of text, text begin paragraph
+    value found is array-items with input, 8
+    when found.is-error with nothing then give checked-node-scopes with [] end when
+    value items is found.unwrap with nothing
+    when items.total-length is greater than 8 then give checked-node-scopes with [] end when
+    variable scopes as array of text is []
+    repeat for index from 0 to (items.length with nothing)
+        append ((text-value with ((items.get with index).unwrap with nothing)).unwrap-or with "") to scopes
+    end repeat
+    give checked-node-scopes with scopes
+end paragraph
+
+public node-scopes-json receives scopes as array of text returns text begin paragraph
+    variable encoded as array of text is []
+    repeat for each scope in scopes
+        append (json-text with scope) to encoded
+    end repeat
+    give "[" plus (nil.std.text::join with (nil.std.collections::vec-from with encoded), ",") plus "]"
+end paragraph
+
+public parse-node-offer receives source as text, wall as number returns Result of Node-offer, text begin paragraph
+    when (the length of source) is greater than 8192 then give Result.Error holding malformed end when
+    value code is nil.std.text::trim with source
+    when (the length of code) is greater than 4096 or not (nil.std.text::starts-with with code, code-prefix) then give Result.Error holding malformed end when
+    value query is nil.std.text::remove-prefix with code, code-prefix
+    value entries is split-on with query, "&"
+    value fields is parse-parameters with query
+    value count is the length of fields
+    when count does not equal (the length of entries) or count is less than 6 or count is greater than 7 then give Result.Error holding malformed end when
+    variable seen as array of text is []
+    repeat for each parameter in fields
+        value name is parameter.name
+        when not (contains-text with ["endpoint", "node", "offer", "secret", "pin", "expires", "scopes"], name)
+            or (contains-text with seen, name) then give Result.Error holding malformed end when
+        append name to seen
+    end repeat
+    value endpoint is parse-node-endpoint with (parameter-value with fields, "endpoint")
+    value node is parameter-value with fields, "node"
+    value offer is parameter-value with fields, "offer"
+    value secret is parameter-value with fields, "secret"
+    value pin is parameter-value with fields, "pin"
+    value expiration is parameter-value with fields, "expires"
+    when endpoint.is-error with nothing or not (valid-node-id with node) or not (valid-node-id with offer)
+        or not (((nil.std.text::full-match with secret-pattern, secret).unwrap-or with Option.None).is-some with nothing)
+        or not (valid-node-pin with pin)
+        or not (((nil.std.text::full-match with expires-pattern, expiration).unwrap-or with Option.None).is-some with nothing) then
+        give Result.Error holding malformed
+    end when
+    value expires is nil.std.core::parse_i64 with expiration
+    when expires is greater than 8640000000000000 then give Result.Error holding malformed end when
+    when expires is at most wall then give Result.Error holding "That pairing code has expired. Create a new one on the other box." end when
+    value scopes is when contains-text with seen, "scopes" then
+        give (checked-node-scopes with (split-on with (parameter-value with fields, "scopes"), ","))
+        otherwise give (checked-node-scopes with ["inventory"]) end when
+    when scopes.is-error with nothing then give Result.Error holding (scopes.unwrap-error with nothing) end when
+    give Result.Ok holding (build Node-offer with endpoint being (endpoint.unwrap with nothing), node-id being node,
+        offer-id being offer, secret being secret, pin being pin, expires being expires, scopes being (scopes.unwrap with nothing))
+end paragraph
+
+node-member receives input as `Value`, name as text returns text begin paragraph
+    give (text-value with (member-of with input, name)).unwrap-or with ""
+end paragraph
+
+public node-pair-request receives offer as Node-offer, name as text, version as text returns text begin paragraph
+    give "{" plus (json-field with "offerId", (json-text with offer.offer-id)) plus ","
+        plus (json-field with "secret", (json-text with offer.secret)) plus ","
+        plus (json-field with "controllerName", (json-text with name)) plus ","
+        plus (json-field with "clientVersion", (json-text with version)) plus ","
+        plus (json-field with "scopes", (node-scopes-json with offer.scopes)) plus "}"
+end paragraph
+
+public read-node-grant receives offer as Node-offer, encoded as text returns Result of Node-grant, text begin paragraph
+    value incomplete is "That box answered the pairing with something incomplete."
+    value parsed is from-json-bounded with encoded, 262144
+    when parsed.is-error with nothing then give Result.Error holding incomplete end when
+    value answer is parsed.unwrap with nothing
+    when (node-member with answer, "protocol") does not equal "antimatter-node-1" then give Result.Error holding incomplete end when
+    value node is member-of with answer, "node"
+    value controller is member-of with answer, "controller"
+    value node-id is node-member with node, "id"
+    value controller-id is node-member with controller, "id"
+    value credential is node-member with answer, "credential"
+    value prefix is controller-id plus "."
+    value tail is nil.std.text::remove-prefix with credential, prefix
+    when not (valid-node-id with node-id) or not (valid-node-bearer with credential)
+        or not (nil.std.text::starts-with with credential, prefix) then
+        give Result.Error holding incomplete
+    end when
+    when node-id does not equal offer.node-id then give Result.Error holding "That pairing code belongs to a different box than the one that answered." end when
+    value granted is read-node-scopes with (member-of with controller, "scopes")
+    when granted.is-error with nothing then give Result.Error holding incomplete end when
+    value scopes is granted.unwrap with nothing
+    repeat for each scope in scopes
+        when not (contains-text with offer.scopes, scope) then give Result.Error holding "That node returned permissions beyond this pairing offer." end when
+    end repeat
+    value supplied is nil.std.text::trim with (node-member with node, "name")
+    value safe is (the length of supplied) is at most 80 and supplied does not equal ""
+        and not (nil.std.text::contains with supplied, credential) and not (nil.std.text::contains with supplied, tail)
+        and not (nil.std.text::contains with supplied, offer.secret)
+    give Result.Ok holding (build Node-grant with name being (when safe give supplied otherwise give "an unnamed box" end when),
+        scopes being scopes, credential being credential)
+end paragraph

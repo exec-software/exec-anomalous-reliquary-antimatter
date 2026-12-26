@@ -1,0 +1,181 @@
+book antimatter.prompt_reinterpret
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.text
+read everything from nilweb.http.headers
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read string-member, encode-chat-request-with-settings, decode-chat-packet, decode-anthropic-packet, decode-responses-packet from antimatter.chat_protocol
+read thinking-source-kind from antimatter.chat_thinking
+read execution-problem from antimatter.chat_context
+read request-workload from antimatter.model_workloads
+read Provider-target, Provider-session, provider-chat-target from antimatter.local_provider
+read Local-exchange, open-exchange, poll-exchange, close-exchange from antimatter.local_exchange
+
+constant input-limit as number is 65536
+constant output-limit as number is 524288
+constant deadline-ms as number is 300000
+constant unicode-marker as text is (nil.std.text::from_byte with 239) plus (nil.std.text::from_byte with 187) plus (nil.std.text::from_byte with 191)
+constant line-break as text is nil.std.text::from_byte with 10
+constant open-fence is (nil.std.text::compile_pattern with "```[A-Za-z0-9_-]*").unwrap with nothing
+constant empty-prompt as text is "The model returned an empty prompt. Try again or choose another model."
+
+public Reinterpret-job begin record
+    field exchange as Local-exchange
+    field downstream as number
+    field keep-alive as boolean
+    field protocol as text
+    field base-url as text
+    field interrupted as boolean
+    field status as number
+    field response-body as text
+end record
+
+constant rewrite-instructions as text is begin text
+    You rewrite a rough request into one complete, self-contained prompt for an autonomous coding agent working inside Antimatter, on the user's own machine.
+
+    Return only the rewritten prompt as Markdown. No preamble, no explanation, and no surrounding code fence.
+
+    Substance:
+    - Keep every concrete detail from the input: names, paths, files, versions, APIs, commands, data, examples, constraints, acceptance criteria, and the user's intent.
+    - Never invent a path, API, library, or requirement that is not implied by the input. If a decision cannot be inferred, state a short assumption inside the prompt instead of asking the person.
+    - Preserve every {{field}} placeholder exactly as written. Do not fill one in, rename it, or wrap it differently.
+    - Rewrite vague wording into checkable requirements, but do not change the job. If the input is already clear, improve its structure and leave its substance alone.
+    - Write for an agent that can inspect and change the workspace, run commands and tests, use a browser, and show images. It should not hand back work it can do itself.
+
+    Shape:
+    Use short Markdown headings, only the ones the job needs, chosen from:
+    ## Goal
+    ## Context
+    ## Requirements
+    ## Constraints
+    ## Plan
+    ## Verification
+    ## Deliverables
+
+    Workflow:
+    The prompt must tell the agent to:
+    1. Inspect the workspace first — read and search the relevant files, check git status/diff, and follow the project's existing conventions.
+    2. Make the smallest coherent set of edits that satisfies the request.
+    3. Run the relevant tests, build, typecheck, or linter. Fix what fails and report the exact commands and results.
+    4. For anything visual, launch or preview it, take a screenshot, and inspect the image. Iterate until it looks right rather than assuming it does.
+    5. For a web page or service, use the preview and browser tools to open and read it, and web search or fetch when available.
+    6. For artwork or generated imagery, use the image generation tool when available, then preview the result.
+    7. Use ask_user only when a decision genuinely belongs to the person. Otherwise take the obvious next step.
+
+    Antimatter tools worth naming when they fit the task, and only then: read_file, list_directory, find_files, search_text, write_file, edit_file, run_command, launch_program, preview_image, preview_url, preview_read, preview_capture, screenshot, look_at_image, image_generate, web_search, web_fetch, start_agent.
+
+    Accuracy:
+    - Do not claim a command, test, or build passed unless it was run and its output read.
+    - Do not add fake transcripts, tool calls, or code that the request does not need.
+    - The agent sees this prompt and the workspace, not the conversation that produced it. Make the prompt stand on its own.
+end text
+
+trimmed-field receives input as `Value`, key as text returns text begin paragraph
+    give nil.std.text::trim with (string-member with input, key)
+end paragraph
+
+request-body receives prompt as text, model as text, protocol as text, reply-cap as number, source-kind as text returns Result of text, text begin paragraph
+    value system-message is "{" plus (json-field with "role", (json-text with "system"))
+        plus "," plus (json-field with "content", (json-text with rewrite-instructions)) plus "}"
+    value user-message is "{" plus (json-field with "role", (json-text with "user"))
+        plus "," plus (json-field with "content", (json-text with prompt)) plus "}"
+    value messages is "[" plus system-message plus "," plus user-message plus "]"
+    value draft is from-json with ("{" plus (json-field with "temperature", "0.2")
+        plus "," plus (json-field with "messages", messages) plus "}")
+    when draft.is-error with nothing then give Result.Error holding "Antimatter could not prepare this prompt." end when
+    value encoded is encode-chat-request-with-settings with (draft.unwrap with nothing), model, protocol, "", reply-cap, source-kind, "default"
+    when encoded.is-error with nothing then give encoded end when
+    value wire is from-json with (encoded.unwrap with nothing)
+    when wire.is-error with nothing then give Result.Error holding "Antimatter could not prepare this model request." end when
+    value non-streaming is object-set with (wire.unwrap with nothing), "stream", ((boolean-value with no).unwrap with nothing)
+    when non-streaming.is-error with nothing then give Result.Error holding "Antimatter could not prepare this model request." end when
+    give to-json with (non-streaming.unwrap with nothing)
+end paragraph
+
+start-rewrite receives endpoint as Provider-target, body as text, trust-file as text, downstream as number, keep-alive as boolean
+    returns Result of Reinterpret-job, text begin paragraph
+    value problem is execution-problem with endpoint.protocol, endpoint.source-snapshot, body
+    when problem does not equal "" then give Result.Error holding problem end when
+    value suffix is consider endpoint.protocol
+        when "openai-responses" give "/responses"
+        when "anthropic-messages" give "/messages"
+        otherwise give "/chat/completions"
+    end consider
+    value fields is add-field with (add-field with (no-headers with nothing), "Content-Type", "application/json"), "Accept", "application/json"
+    value opened is open-exchange with endpoint, "POST", suffix, fields, body, trust-file, deadline-ms, output-limit
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    give Result.Ok holding (build Reinterpret-job with exchange being (opened.unwrap with nothing), downstream being downstream,
+        keep-alive being keep-alive, protocol being endpoint.protocol, base-url being endpoint.base-url,
+        interrupted being no, status being 0, response-body being "")
+end paragraph
+
+public reinterpret-prompt receives input as `Value`, providers as Provider-session, state-root as text, trust-file as text,
+    downstream as number, keep-alive as boolean returns Result of Reinterpret-job, text begin paragraph
+    when (shape-of with input) does not equal "object" then give Result.Error holding "Choose a prompt and a model first." end when
+    value prompt is trimmed-field with input, "text"
+    when prompt equals "" then give Result.Error holding "The prompt is missing." end when
+    when (nil.std.text::length with prompt) is greater than input-limit then
+        give Result.Error holding "That prompt is larger than 64 KiB and cannot be reinterpreted."
+    end when
+    value source is trimmed-field with input, "providerId"
+    when source equals "" then give Result.Error holding "The model source is missing." end when
+    value selected is trimmed-field with input, "modelId"
+    when selected equals "" then give Result.Error holding "The model is missing." end when
+    value target is provider-chat-target with providers, state-root, source, selected
+    when target.is-error with nothing then give Result.Error holding (target.unwrap-error with nothing) end when
+    value endpoint is target.unwrap with nothing
+    value snapshot is (from-json with endpoint.source-snapshot).unwrap with nothing
+    value profile is request-workload with state-root, source, selected, snapshot, ""
+    value requested is request-body with prompt, selected, endpoint.protocol, profile.reply-cap, (thinking-source-kind with snapshot)
+    when requested.is-error with nothing then give Result.Error holding (requested.unwrap-error with nothing) end when
+    give start-rewrite with endpoint, (requested.unwrap with nothing), trust-file, downstream, keep-alive
+end paragraph
+
+clean-reply receives raw as text returns text begin paragraph
+    value direct is nil.std.text::trim with (nil.std.text::remove_prefix with raw, unicode-marker)
+    value width is nil.std.text::length with direct
+    when width is less than 8 or not (nil.std.text::ends_with with direct, (line-break plus "```")) then give direct end when
+    value opening-boundary is nil.std.text::index_of with direct, line-break
+    when opening-boundary is less than 3 or opening-boundary is at least (width minus 4) then give direct end when
+    value opening is nil.std.text::trim_end with (nil.std.text::substring with direct, 0, opening-boundary)
+    value matched is (nil.std.text::full_match with open-fence, opening).unwrap-or with Option.None
+    when matched.is-none with nothing then give direct end when
+    give nil.std.text::trim with (nil.std.text::substring with direct, opening-boundary plus 1, (width minus opening-boundary minus 5))
+end paragraph
+
+rewrite-result receives job as Reinterpret-job returns Result of text, text begin paragraph
+    when job.status is less than 200 or job.status is at least 300 then
+        give Result.Error holding "The inference source could not reinterpret this prompt."
+    end when
+    value decoded is consider job.protocol
+        when "openai-responses" give (decode-responses-packet with job.response-body, no, no)
+        when "anthropic-messages" give (decode-anthropic-packet with job.response-body, no, no)
+        otherwise give (decode-chat-packet with job.response-body, no)
+    end consider
+    when decoded.is-error with nothing then give Result.Error holding (decoded.unwrap-error with nothing) end when
+    value rewritten is clean-reply with (decoded.unwrap with nothing).content
+    when rewritten equals "" then give Result.Error holding empty-prompt end when
+    give Result.Ok holding ("{" plus (json-field with "text", (json-text with rewritten)) plus "}")
+end paragraph
+
+public interrupt-reinterpret receives job as Reinterpret-job returns nothing begin paragraph
+    set job.interrupted to yes
+    evaluate close-exchange with job.exchange
+end paragraph
+
+public advance-reinterpret receives job as Reinterpret-job returns Option of Result of text, text begin paragraph
+    when job.interrupted then give Option.Some holding (Result.Error holding "The inference server was stopped or restarted.") end when
+    value polled is poll-exchange with job.exchange
+    when polled.is-error with nothing then give Option.Some holding (Result.Error holding (polled.unwrap-error with nothing)) end when
+    value batch is polled.unwrap with nothing
+    when batch.head-ready then set job.status to batch.status end when
+    set job.response-body to job.response-body plus batch.body
+    when not batch.complete then give Option.None end when
+    give Option.Some holding (rewrite-result with job)
+end paragraph
+
+public stop-reinterpret receives job as Reinterpret-job returns nothing begin paragraph
+    evaluate close-exchange with job.exchange
+end paragraph

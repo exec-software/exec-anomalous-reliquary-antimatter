@@ -1,0 +1,366 @@
+book antimatter.node_host_trust
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.io
+read nil.std.text
+read nil.std.security.keyring
+read nil.std.security.mac
+read Verified-remote-identity, remote-identity-current from antimatter.remote_identity
+read load-remote-file from antimatter.remote_settings
+read random-remote-token from antimatter.remote_pairing_offers
+read valid-node-id, valid-node-bearer, node-scopes-json, read-node-scopes, has-node-scope from antimatter.node_pair_protocol
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read node-keyring-application from antimatter.node_controller_store
+
+constant name as text is "trust.json"
+constant maximum-file as number is 131072
+constant maximum-active as number is 32
+constant maximum-rows as number is 256
+constant date-limit as number is 8640000000000000
+constant keyring-timeout as number is 5500
+constant touch-period as number is 60000
+constant stored-error as text is "The saved inference node trust records could not be verified."
+constant save-error as text is "The inference node trust records changed or could not be saved."
+constant key-error as text is "Unlock the system keyring to use inference node credentials."
+public constant node-controller-limit as text is "This node has reached its trusted-controller limit."
+constant digest-pattern is (nil.std.text::compile-pattern with "[a-f0-9]{64}").unwrap with nothing
+constant empty-trust as text is begin text
+    {"version":1}
+end text
+
+Node-controller-entry begin record
+    field id as text
+    field name as text
+    field client-version as text
+    field created as number
+    field seen as number
+    field revoked as number
+    field scopes as array of text
+    field hash as text
+end record
+
+public Node-trust begin record
+    field identity as Verified-remote-identity
+    field node-id as text
+    field node-name as text
+    field created as number
+    field rows as array of Node-controller-entry
+    field checksum as text
+    field phase as text
+    field error as text
+    field ticket as number
+    field deadline as number
+    field key as text
+end record
+
+public Node-issued-controller begin record
+    field node as text
+    field controller as text
+    field credential as text
+end record
+
+read-string receives row as `Value`, key as text returns text begin paragraph
+    give (text-value with (member-of with row, key)).unwrap-or with ""
+end paragraph
+
+read-date receives row as `Value`, key as text, nullable as boolean returns number begin paragraph
+    value item is member-of with row, key
+    when nullable and (shape-of with item) equals "null" then give 0 end when
+    value parsed is (as-i64 with item).unwrap-or with minus 1
+    give when parsed is greater than 0 and parsed is at most date-limit give parsed otherwise give minus 1 end when
+end paragraph
+
+public valid-node-host-label receives value-text as text, limit as number returns boolean begin paragraph
+    when value-text equals "" or (the length of value-text) is greater than limit or value-text does not equal (nil.std.text::trim with value-text) then
+        give no
+    end when
+    repeat for index from 0 to (the length of value-text)
+        value octet is nil.std.text::byte-at with value-text, index
+        when octet is less than 32 or octet equals 127 then give no end when
+    end repeat
+    give yes
+end paragraph
+
+nullable-date receives stamp as number returns text begin paragraph
+    give when stamp equals 0 give "null" otherwise give (stamp becomes text) end when
+end paragraph
+
+entry-json receives entry as Node-controller-entry, private-row as boolean returns text begin paragraph
+    value secret is when private-row give ("," plus (json-field with "tokenHash", (json-text with entry.hash))) otherwise give "" end when
+    give "{" plus (json-field with "id", (json-text with entry.id)) plus ","
+        plus (json-field with "name", (json-text with entry.name)) plus ","
+        plus (json-field with "clientVersion", (json-text with entry.client-version)) plus ","
+        plus (json-field with "createdAt", (entry.created becomes text)) plus ","
+        plus (json-field with "lastSeenAt", (nullable-date with entry.seen)) plus ","
+        plus (json-field with "revokedAt", (nullable-date with entry.revoked)) plus ","
+        plus (json-field with "scopes", (node-scopes-json with entry.scopes)) plus secret plus "}"
+end paragraph
+
+controllers-json receives rows as array of Node-controller-entry, private-rows as boolean returns text begin paragraph
+    variable entries as array of text is []
+    repeat for each row in rows
+        append (entry-json with row, private-rows) to entries
+    end repeat
+    give "[" plus (nil.std.text::join with (nil.std.collections::vec-from with entries), ",") plus "]"
+end paragraph
+
+public node-host-controllers receives store as Node-trust returns text begin paragraph
+    when not (node-trust-current with store) then give "[]" end when
+    give controllers-json with store.rows, no
+end paragraph
+
+node-public-id receives store as Node-trust returns text begin paragraph
+    give "{" plus (json-field with "id", (json-text with store.node-id)) plus ","
+        plus (json-field with "name", (json-text with store.node-name)) plus "}"
+end paragraph
+
+record-fields receives store as Node-trust, rows as array of Node-controller-entry returns text begin paragraph
+    give (json-field with "version", "1") plus "," plus (json-field with "identity", (json-text with store.identity.host-id)) plus ","
+        plus (json-field with "nodeId", (json-text with store.node-id)) plus ","
+        plus (json-field with "name", (json-text with store.node-name)) plus ","
+        plus (json-field with "createdAt", (store.created becomes text)) plus ","
+        plus (json-field with "controllers", (controllers-json with rows, yes))
+end paragraph
+
+document-message receives fields as text returns text begin paragraph
+    give "antimatter-inference-node-trust-v1" plus newline plus fields
+end paragraph
+
+token-message receives id as text, secret as text returns text begin paragraph
+    give "antimatter-inference-node-controller-v1" plus newline plus id plus newline plus secret
+end paragraph
+
+store-rows receives store as Node-trust, rows as array of Node-controller-entry returns boolean begin paragraph
+    when not (remote-identity-current with store.identity) then give no end when
+    value fields is record-fields with store, rows
+    value tag is nil.std.security::hmac_sha256_hex with store.key, (document-message with fields)
+    when tag.is-error with nothing then give no end when
+    value document is "{" plus fields plus "," plus (json-field with "storeMac", (json-text with (tag.unwrap with nothing))) plus "}"
+    value data is nil.std.text::to-bytes with document
+    value checksum is (nil.std.io::sha256_hex with data).unwrap-or with ""
+    value root is store.identity.root
+    when checksum equals "" or (the length of data) is greater than maximum-file then give no end when
+    value saved is when store.checksum equals ""
+        give ((nil.std.io::create_verified_rooted_file with root.path, root.identity, name, data, no).is-ok with nothing)
+        otherwise give ((nil.std.io::replace_verified_rooted_snapshot with root.path, root.identity, name, store.checksum, data, maximum-file).is-ok with nothing)
+    end when
+    when not saved then give no end when
+    set store.checksum to checksum
+    set store.rows to rows
+    give yes
+end paragraph
+
+read-entry receives document as `Value` returns Result of Node-controller-entry, text begin paragraph
+    value id is read-string with document, "id"
+    value controller is read-string with document, "name"
+    value client is read-string with document, "clientVersion"
+    value created is read-date with document, "createdAt", no
+    value seen is read-date with document, "lastSeenAt", yes
+    value revoked is read-date with document, "revokedAt", yes
+    value hash is read-string with document, "tokenHash"
+    value scopes is read-node-scopes with (member-of with document, "scopes")
+    when not (valid-node-id with id) or not (valid-node-host-label with controller, 80) or not (valid-node-host-label with client, 40)
+        or created is less than 1 or seen is less than 0 or revoked is less than 0 or scopes.is-error with nothing
+        or ((nil.std.nildata::size with document).unwrap-or with 0) does not equal 8
+        or not (((nil.std.text::full-match with digest-pattern, hash).unwrap-or with Option.None).is-some with nothing) then
+        give Result.Error holding stored-error
+    end when
+    value values is scopes.unwrap with nothing
+    give Result.Ok holding (build Node-controller-entry with id being id, name being controller, client-version being client,
+        created being created, seen being seen, revoked being revoked, scopes being values, hash being hash)
+end paragraph
+
+restore-trust receives store as Node-trust, document as `Value`, checksum as text returns boolean begin paragraph
+    value node-id is read-string with document, "nodeId"
+    value node-name is read-string with document, "name"
+    value id is read-string with document, "identity"
+    value created is read-date with document, "createdAt", no
+    value tag is read-string with document, "storeMac"
+    value values is array-items with (member-of with document, "controllers"), maximum-rows
+    when id does not equal store.identity.host-id or not (valid-node-id with node-id) or not (valid-node-host-label with node-name, 80)
+        or created is less than 1 or values.is-error with nothing or ((nil.std.nildata::size with document).unwrap-or with 0) does not equal 7 then
+        give no
+    end when
+    value loaded is values.unwrap with nothing
+    when loaded.total-length is greater than maximum-rows then give no end when
+    variable rows as array of Node-controller-entry is []
+    repeat for index from 0 to (loaded.length with nothing)
+        value opened is read-entry with ((loaded.get with index).unwrap with nothing)
+        when opened.is-error with nothing then give no end when
+        value controller is opened.unwrap with nothing
+        repeat for each known in rows
+            when known.id equals controller.id then give no end when
+        end repeat
+        append controller to rows
+    end repeat
+    set store.node-name to node-name
+    set store.node-id to node-id
+    set store.created to created
+    value signed is record-fields with store, rows
+    when not ((nil.std.security::matches_hmac_sha256_hex with store.key, (document-message with signed), tag).unwrap-or with no) then give no end when
+    set store.checksum to checksum
+    set store.rows to rows
+    give yes
+end paragraph
+
+trust-account receives identity as Verified-remote-identity returns text begin paragraph
+    value root is identity.root
+    value digest is (nil.std.io::sha256_hex with (nil.std.text::to-bytes with (root.path plus ":" plus root.identity))).unwrap-or with ""
+    when digest equals "" then give "" end when
+    give "inference-node-trust:" plus digest plus ":" plus identity.host-id
+end paragraph
+
+public begin-node-trust receives identity as Verified-remote-identity, node-name as text, present as number
+    returns Result of Node-trust, text begin paragraph
+    value account is trust-account with identity
+    when account equals "" or not (remote-identity-current with identity) then give Result.Error holding stored-error end when
+    value lookup is nil.std.security::keyring_lookup_begin with node-keyring-application, account
+    when lookup.is-error with nothing then give Result.Error holding key-error end when
+    give Result.Ok holding (build Node-trust with identity being identity, node-id being "", node-name being node-name, created being 0,
+        rows being [], checksum being "", phase being "lookup", error being "", ticket being (lookup.unwrap with nothing),
+        deadline being (present plus keyring-timeout), key being "")
+end paragraph
+
+public close-node-trust receives store as Node-trust returns nothing begin paragraph
+    when store.ticket does not equal 0 then evaluate nil.std.security::keyring_cancel with store.ticket end when
+    set store.ticket to 0
+    set store.key to ""
+    set store.phase to "closed"
+end paragraph
+
+fail-trust receives store as Node-trust, problem as text returns nothing begin paragraph
+    evaluate close-node-trust with store
+    set store.error to problem
+end paragraph
+
+next-keyring-phase receives store as Node-trust, ticket as Result of number, text, phase as text, present as number returns nothing begin paragraph
+    when ticket.is-error with nothing then evaluate fail-trust with store, key-error give nothing end when
+    set store.ticket to ticket.unwrap with nothing
+    set store.phase to phase
+    set store.deadline to present plus keyring-timeout
+end paragraph
+
+public advance-node-trust receives store as Node-trust, wall as number, present as number returns nothing begin paragraph
+    when store.ticket equals 0 then give nothing end when
+    value polled is nil.std.security::keyring_poll with store.ticket
+    when polled.is-error with nothing then evaluate fail-trust with store, key-error give nothing end when
+    value reply is polled.unwrap with nothing
+    when reply.status equals "pending" then
+        when present is at least store.deadline then evaluate fail-trust with store, key-error end when
+        give nothing
+    end when
+    set store.ticket to 0
+    value account is trust-account with store.identity
+    when store.phase equals "creating" then
+        when reply.status does not equal "ready" then evaluate fail-trust with store, key-error give nothing end when
+        evaluate next-keyring-phase with store, (nil.std.security::keyring_lookup_begin with node-keyring-application, account), "lookup", present
+        give nothing
+    end when
+    value loaded is load-remote-file with store.identity.root, name, empty-trust, maximum-file, stored-error
+    when loaded.is-error with nothing then evaluate fail-trust with store, stored-error give nothing end when
+    value existing is loaded.unwrap with nothing
+    when reply.status equals "missing" and existing.checksum equals "" then
+        value key is (random-remote-token with 32).unwrap-or with ""
+        when key equals "" then evaluate fail-trust with store, key-error give nothing end when
+        evaluate next-keyring-phase with store, (nil.std.security::keyring_store_begin with node-keyring-application, account, key), "creating", present
+        give nothing
+    end when
+    when reply.status does not equal "ready" or (the length of reply.secret) does not equal 43 then
+        evaluate fail-trust with store, key-error
+        give nothing
+    end when
+    set store.key to reply.secret
+    when existing.checksum equals "" then
+        set store.node-id to (random-remote-token with 16).unwrap-or with ""
+        set store.created to wall
+        when store.node-id equals "" or not (store-rows with store, []) then evaluate fail-trust with store, save-error give nothing end when
+    otherwise when not (restore-trust with store, existing.document, existing.checksum) then
+        evaluate fail-trust with store, stored-error
+        give nothing
+    end when
+    set store.phase to "ready"
+end paragraph
+
+public node-trust-current receives store as Node-trust returns boolean begin paragraph
+    when store.phase does not equal "ready" or not (remote-identity-current with store.identity) then give no end when
+    value root is store.identity.root
+    value seen is nil.std.io::read_verified_rooted_snapshot_with_permissions with root.path, root.identity, name, maximum-file
+    when seen.is-error with nothing then give no end when
+    value snapshot is seen.unwrap with nothing
+    give (snapshot.permissions equals 384 or snapshot.permissions equals 256) and snapshot.sha256 equals store.checksum
+end paragraph
+
+public issue-node-controller receives store as Node-trust, name as text, client as text, scopes as array of text, wall as number
+    returns Result of Node-issued-controller, text begin paragraph
+    when not (node-trust-current with store) then give Result.Error holding stored-error end when
+    value id is (random-remote-token with 16).unwrap-or with ""
+    value secret is (random-remote-token with 32).unwrap-or with ""
+    when id equals "" or secret equals "" then give Result.Error holding key-error end when
+    variable active as number is 0
+    repeat for each controller in store.rows
+        when controller.id equals id then give Result.Error holding save-error end when
+        when controller.revoked equals 0 then set active to active plus 1 end when
+    end repeat
+    when active is at least maximum-active or (the length of store.rows) is at least maximum-rows then
+        give Result.Error holding node-controller-limit
+    end when
+    value mac is nil.std.security::hmac_sha256_hex with store.key, (token-message with id, secret)
+    when mac.is-error with nothing then give Result.Error holding key-error end when
+    value entry is build Node-controller-entry with id being id, name being name, client-version being client,
+        created being wall, seen being wall, revoked being 0, scopes being scopes, hash being (mac.unwrap with nothing)
+    variable rows as array of Node-controller-entry is store.rows
+    append entry to rows
+    when not (store-rows with store, rows) then give Result.Error holding save-error end when
+    give Result.Ok holding (build Node-issued-controller with node being (node-public-id with store),
+        controller being (entry-json with entry, no), credential being (id plus "." plus secret))
+end paragraph
+
+public authorize-node-controller receives store as Node-trust, authorization as text, scope as text, wall as number returns number begin paragraph
+    when not (nil.std.text::starts-with with authorization, "Bearer ") then give 401 end when
+    value bearer is nil.std.text::remove-prefix with authorization, "Bearer "
+    when not (valid-node-bearer with bearer) or not (node-trust-current with store) then give 401 end when
+    value id is nil.std.text::substring with bearer, 0, 22
+    value secret is nil.std.text::substring with bearer, 23, 43
+    repeat for each row in store.rows
+        when row.id does not equal id then continue repeating end when
+        when row.revoked does not equal 0 or not ((nil.std.security::matches_hmac_sha256_hex with store.key,
+            (token-message with id, secret), row.hash).unwrap-or with no) then give 401 end when
+        when not (has-node-scope with row.scopes, scope) then give 403 end when
+        when wall minus row.seen is at least touch-period then
+            value old is row.seen
+            set row.seen to wall
+            when not (store-rows with store, store.rows) then set row.seen to old give 401 end when
+        end when
+        give 200
+    end repeat
+    give 401
+end paragraph
+
+public node-authorized-controller-id receives authorization as text returns text begin paragraph
+    give nil.std.text::substring with authorization, 7, 22
+end paragraph
+
+public node-controller-scopes-current receives store as Node-trust, id as text returns array of text begin paragraph
+    when not (node-trust-current with store) then give [] end when
+    repeat for each row in store.rows
+        when row.id equals id and row.revoked equals 0 then give row.scopes end when
+    end repeat
+    give []
+end paragraph
+
+public revoke-node-controller receives store as Node-trust, id as text, wall as number returns Result of boolean, text begin paragraph
+    when not (valid-node-id with id) or not (node-trust-current with store) then give Result.Error holding stored-error end when
+    repeat for each controller in store.rows
+        when controller.id does not equal id then continue repeating end when
+        when controller.revoked does not equal 0 then give Result.Ok holding no end when
+        set controller.revoked to wall
+        when not (store-rows with store, store.rows) then
+            set controller.revoked to 0
+            give Result.Error holding save-error
+        end when
+        give Result.Ok holding yes
+    end repeat
+    give Result.Ok holding no
+end paragraph

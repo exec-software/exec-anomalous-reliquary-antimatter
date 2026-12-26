@@ -1,0 +1,703 @@
+book antimatter.sidebar
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read read-bounded-state, store-state from antimatter.state
+read new-uuid from antimatter.identifiers
+read json-field from antimatter.projects
+read read-conversation-state from antimatter.threads
+read chat-member, chat-json-items from antimatter.chat_json
+read sha256-hex from nil.std.io
+read to-bytes from nil.std.text
+read byte-at, trim from nil.std.text
+
+constant sidebar-byte-limit as number is 1048576
+constant import-pending-file as text is "sidebar-import-pending.json"
+
+constant default-sidebar as text is begin text
+    {"version":1,"revision":0,"projects":[{"id":"inbox","name":"Inbox","description":"","parentId":null},{"id":"projects","name":"Projects","description":"","parentId":null},{"id":"research","name":"Research","description":"","parentId":null}],"threadProjects":{},"projectRedirects":{},"importedInRecent":[],"orders":{},"collapsed":{}}
+end text
+
+member receives node as `Value`, key as text returns `Value` begin paragraph
+    value found is object-get with node, key
+    when found.is-ok with nothing then
+        consider found.unwrap with nothing
+            when Option.Some holding item then give item
+            otherwise begin block end block
+        end consider
+    end when
+    give (null-value with nothing).unwrap with nothing
+end paragraph
+
+shape-is receives node as `Value`, expected as text returns boolean begin paragraph
+    value shape is kind with node
+    give (shape.is-ok with nothing) and ((shape.unwrap with nothing) equals expected)
+end paragraph
+
+valid-id receives node as `Value` returns Result of text, text begin paragraph
+    value decoded is text-value with node
+    when decoded.is-error with nothing then give Result.Error holding "Invalid sidebar identifier." end when
+    value input is decoded.unwrap with nothing
+    when input equals "__proto__" or input equals "prototype" or input equals "constructor" or input equals "" then
+        give Result.Error holding "Invalid sidebar identifier."
+    end when
+    value amount is the length of input
+    variable characters as number is 0
+    repeat for offset from 0 to amount
+        value octet is byte-at with input, offset
+        when octet is less than 32 then give Result.Error holding "Invalid sidebar identifier." end when
+        when octet is less than 128 or octet is at least 192 then
+            set characters to characters plus 1
+            when octet is at least 240 then set characters to characters plus 1 end when
+        end when
+    end repeat
+    when characters is greater than 180 then give Result.Error holding "Invalid sidebar identifier." end when
+    give decoded
+end paragraph
+
+project-text receives node as `Value`, maximum as number, required as boolean returns Result of `Value`, text begin paragraph
+    value decoded is text-value with node
+    when decoded.is-error with nothing then give Result.Error holding "Invalid project text." end when
+    value input is decoded.unwrap with nothing
+    value amount is the length of input
+    variable characters as number is 0
+    repeat for offset from 0 to amount
+        value octet is byte-at with input, offset
+        when octet is less than 32 and octet does not equal 9 and octet does not equal 10 and octet does not equal 13 then
+            give Result.Error holding "Invalid project text."
+        end when
+        when octet is less than 128 or octet is at least 192 then
+            set characters to characters plus 1
+            when octet is at least 240 then set characters to characters plus 1 end when
+        end when
+    end repeat
+    when characters is greater than maximum then give Result.Error holding "Invalid project text." end when
+    value normalized is trim with input
+    when required and normalized equals "" then give Result.Error holding "Enter a project name." end when
+    give string-value with normalized
+end paragraph
+
+required-member receives node as `Value`, key as text returns Result of `Value`, text begin paragraph
+    value found is object-get with node, key
+    when found.is-ok with nothing then
+        consider found.unwrap with nothing
+            when Option.Some holding item then give Result.Ok holding item
+            otherwise begin block end block
+        end consider
+    end when
+    give Result.Error holding ("Missing sidebar field: " plus key plus ".")
+end paragraph
+
+Project-entry begin record
+    field identifier as text
+    field parent-id as text
+    field node as `Value`
+end record
+
+project-index receives projects as array of Project-entry, identifier as text returns number begin paragraph
+    repeat for offset from 0 to (the length of projects)
+        value current is projects at offset
+        when current.identifier equals identifier then give offset end when
+    end repeat
+    give minus 1
+end paragraph
+
+read-projects receives nodes as `Value` returns Result of array of Project-entry, text begin paragraph
+    when not (shape-is with nodes, "array") then give Result.Error holding "Invalid project list." end when
+    value count is (size with nodes).unwrap with nothing
+    when count is greater than 512 then give Result.Error holding "The project limit has been reached." end when
+    variable projects as array of Project-entry is []
+    repeat for offset from 0 to count
+        value node is ((array-get with nodes, offset).unwrap with nothing).unwrap with nothing
+        value id is valid-id with (member with node, "id")
+        when id.is-error with nothing then give Result.Error holding (id.unwrap-error with nothing) end when
+        value identifier is id.unwrap with nothing
+        when identifier equals "@all" or identifier equals "@ungrouped" or (project-index with projects, identifier) is at least 0 then
+            give Result.Error holding "Invalid project list."
+        end when
+        value parent-field is required-member with node, "parentId"
+        when parent-field.is-error with nothing then give Result.Error holding "Invalid project parent." end when
+        value parent-node is parent-field.unwrap with nothing
+        variable parent-id as text is ""
+        when not (shape-is with parent-node, "null") then
+            value parent-text is valid-id with parent-node
+            when parent-text.is-error with nothing then give Result.Error holding "Invalid project parent." end when
+            set parent-id to parent-text.unwrap with nothing
+        end when
+        when (project-text with (member with node, "name"), 120, yes).is-error with nothing or
+            (project-text with (member with node, "description"), 500, no).is-error with nothing then
+            give Result.Error holding "Invalid stored project text."
+        end when
+        append (build Project-entry with identifier being identifier, parent-id being parent-id, node being node) to projects
+    end repeat
+    repeat for each project in projects
+        variable parent-id as text is project.parent-id
+        variable links as number is 0
+        repeat while parent-id does not equal ""
+            value offset is project-index with projects, parent-id
+            when offset is less than 0 or parent-id equals project.identifier or links is at least count then
+                give Result.Error holding "Project groups cannot contain cycles."
+            end when
+            value ancestor is projects at offset
+            set parent-id to ancestor.parent-id
+            set links to links plus 1
+        end repeat
+    end repeat
+    give Result.Ok holding projects
+end paragraph
+
+valid-project-target receives projects as array of Project-entry, parent-node as `Value` returns Result of text, text begin paragraph
+    when shape-is with parent-node, "null" then give Result.Ok holding "" end when
+    value identifier is valid-id with parent-node
+    when identifier.is-error with nothing then give identifier end when
+    when (project-index with projects, (identifier.unwrap with nothing)) is less than 0 then
+        give Result.Error holding "The selected project no longer exists."
+    end when
+    give identifier
+end paragraph
+
+project-identifier returns Result of `Value`, text begin paragraph
+    value identifier is new-uuid with nothing
+    when identifier.is-error with nothing then give Result.Error holding (identifier.unwrap-error with nothing) end when
+    give string-value with (identifier.unwrap with nothing)
+end paragraph
+
+project-value receives identifier as `Value`, name as `Value`, description as `Value`, parent-node as `Value` returns `Value` begin paragraph
+    value empty is (new-object with nothing).unwrap with nothing
+    value with-id is (object-set with empty, "id", identifier).unwrap with nothing
+    value with-name is (object-set with with-id, "name", name).unwrap with nothing
+    value with-description is (object-set with with-name, "description", description).unwrap with nothing
+    give (object-set with with-description, "parentId", parent-node).unwrap with nothing
+end paragraph
+
+change-project receives document as `Value`, action as `Value`, operation as text, projects as array of Project-entry returns Result of `Value`, text begin paragraph
+    value catalog is member with document, "projects"
+    value creating is operation equals "create-project"
+    when creating and (the length of projects) is at least 512 then give Result.Error holding "The project limit has been reached." end when
+    value name is project-text with (member with action, "name"), 120, yes
+    when name.is-error with nothing then give name end when
+    variable description-node is member with action, "description"
+    when creating and not ((object-has with action, "description").unwrap with nothing) then
+        set description-node to (string-value with "").unwrap with nothing
+    end when
+    value description is project-text with description-node, 500, no
+    when description.is-error with nothing then give description end when
+    variable parent-node is member with action, "parentId"
+    when not creating and not ((object-has with action, "parentId").unwrap with nothing) then
+        give Result.Error holding "Invalid project parent."
+    end when
+    value parent-selection is valid-project-target with projects, parent-node
+    when parent-selection.is-error with nothing then give Result.Error holding (parent-selection.unwrap-error with nothing) end when
+    when creating then
+        value generated is project-identifier with nothing
+        when generated.is-error with nothing then give generated end when
+        value item is project-value with (generated.unwrap with nothing), (name.unwrap with nothing), (description.unwrap with nothing), parent-node
+        value added is array-append with catalog, item
+        when added.is-error with nothing then give added end when
+        give object-set with document, "projects", (added.unwrap with nothing)
+    end when
+    value identifier-node is member with action, "id"
+    value validated is valid-id with identifier-node
+    when validated.is-error with nothing then give Result.Error holding (validated.unwrap-error with nothing) end when
+    value identifier is validated.unwrap with nothing
+    value offset is project-index with projects, identifier
+    when offset is less than 0 then give Result.Error holding "The selected project no longer exists." end when
+    variable ancestor-id is parent-selection.unwrap with nothing
+    repeat while ancestor-id does not equal ""
+        when ancestor-id equals identifier then give Result.Error holding "A project cannot be moved inside itself." end when
+        value ancestor-offset is project-index with projects, ancestor-id
+        value ancestor is projects at ancestor-offset
+        set ancestor-id to ancestor.parent-id
+    end repeat
+    value item is project-value with identifier-node, (name.unwrap with nothing), (description.unwrap with nothing), parent-node
+    value changed is array-set with catalog, offset, item
+    when changed.is-error with nothing then give changed end when
+    give object-set with document, "projects", (changed.unwrap with nothing)
+end paragraph
+
+redirect-mappings receives mapping as `Value`, deleted as `Value`, replacement as `Value` returns Result of `Value`, text begin paragraph
+    variable updated is mapping
+    value count is (size with mapping).unwrap with nothing
+    repeat for offset from 0 to count
+        value key-choice is object-key with mapping, offset
+        when key-choice.is-error with nothing then give Result.Error holding (key-choice.unwrap-error with nothing) end when
+        value key is (key-choice.unwrap with nothing).unwrap with nothing
+        value target is member with mapping, key
+        when target.encoded equals deleted.encoded then
+            value changed is object-set with updated, key, replacement
+            when changed.is-error with nothing then give changed end when
+            set updated to changed.unwrap with nothing
+        end when
+    end repeat
+    give Result.Ok holding updated
+end paragraph
+
+delete-project receives document as `Value`, action as `Value`, projects as array of Project-entry returns Result of `Value`, text begin paragraph
+    value deleted is member with action, "id"
+    value validated is valid-id with deleted
+    when validated.is-error with nothing then give Result.Error holding (validated.unwrap-error with nothing) end when
+    value identifier is validated.unwrap with nothing
+    value offset is project-index with projects, identifier
+    when offset is less than 0 then give Result.Error holding "The selected project no longer exists." end when
+    value selected is projects at offset
+    value replacement is member with selected.node, "parentId"
+    variable catalog is (new-array with nothing).unwrap with nothing
+    repeat for each entry in projects
+        when entry.identifier does not equal identifier then
+            variable node is entry.node
+            when entry.parent-id equals identifier then
+                value moved is object-set with node, "parentId", replacement
+                when moved.is-error with nothing then give moved end when
+                set node to moved.unwrap with nothing
+            end when
+            value added is array-append with catalog, node
+            when added.is-error with nothing then give added end when
+            set catalog to added.unwrap with nothing
+        end when
+    end repeat
+    value thread-destinations is redirect-mappings with (member with document, "threadProjects"), deleted, replacement
+    when thread-destinations.is-error with nothing then give thread-destinations end when
+    value earlier-redirects is redirect-mappings with (member with document, "projectRedirects"), deleted, replacement
+    when earlier-redirects.is-error with nothing then give earlier-redirects end when
+    value redirects is object-set with (earlier-redirects.unwrap with nothing), identifier, replacement
+    when redirects.is-error with nothing then give redirects end when
+    value section is "project:" plus identifier
+    value orders is object-remove with (member with document, "orders"), section
+    when orders.is-error with nothing then give orders end when
+    value collapsed is object-remove with (member with document, "collapsed"), section
+    when collapsed.is-error with nothing then give collapsed end when
+    value with-projects is object-set with document, "projects", catalog
+    when with-projects.is-error with nothing then give with-projects end when
+    value with-destinations is object-set with (with-projects.unwrap with nothing), "threadProjects", (thread-destinations.unwrap with nothing)
+    when with-destinations.is-error with nothing then give with-destinations end when
+    value with-redirects is object-set with (with-destinations.unwrap with nothing), "projectRedirects", (redirects.unwrap with nothing)
+    when with-redirects.is-error with nothing then give with-redirects end when
+    value with-orders is object-set with (with-redirects.unwrap with nothing), "orders", (orders.unwrap with nothing)
+    when with-orders.is-error with nothing then give with-orders end when
+    give object-set with (with-orders.unwrap with nothing), "collapsed", (collapsed.unwrap with nothing)
+end paragraph
+
+set-map-member receives document as `Value`, field-name as text, identifier as text, entry as `Value` returns Result of `Value`, text begin paragraph
+    value updated is object-set with (member with document, field-name), identifier, entry
+    when updated.is-error with nothing then give updated end when
+    give object-set with document, field-name, (updated.unwrap with nothing)
+end paragraph
+
+unique-ids receives nodes as `Value` returns Result of array of text, text begin paragraph
+    when not (shape-is with nodes, "array") then give Result.Error holding "Invalid sidebar order." end when
+    variable previous as array of text is []
+    value count is (size with nodes).unwrap with nothing
+    repeat for offset from 0 to count
+        value item is ((array-get with nodes, offset).unwrap with nothing).unwrap with nothing
+        value decoded is valid-id with item
+        when decoded.is-error with nothing then give Result.Error holding (decoded.unwrap-error with nothing) end when
+        value identifier is decoded.unwrap with nothing
+        repeat for each other in previous
+            when identifier equals other then give Result.Error holding "Sidebar order contains duplicate items." end when
+        end repeat
+        append identifier to previous
+    end repeat
+    give Result.Ok holding previous
+end paragraph
+
+select-import-location receives document as `Value`, action as `Value`, identifier as text returns Result of `Value`, text begin paragraph
+    value destination is bool-value with (member with action, "recent")
+    when destination.is-error with nothing then give Result.Error holding "Invalid imported chat destination." end when
+    value current is member with document, "importedInRecent"
+    value ids is unique-ids with current
+    when ids.is-error with nothing then give Result.Error holding (ids.unwrap-error with nothing) end when
+    value incoming is ids.unwrap with nothing
+    variable updated is (new-array with nothing).unwrap with nothing
+    repeat for each prior in incoming
+        when prior does not equal identifier then
+            value appended is array-append with updated, ((string-value with prior).unwrap with nothing)
+            when appended.is-error with nothing then give appended end when
+            set updated to appended.unwrap with nothing
+        end when
+    end repeat
+    when destination.unwrap with nothing then
+        value appended is array-append with updated, ((string-value with identifier).unwrap with nothing)
+        when appended.is-error with nothing then give appended end when
+        set updated to appended.unwrap with nothing
+    end when
+    give object-set with document, "importedInRecent", updated
+end paragraph
+
+apply-action receives document as `Value`, action as `Value`, projects as array of Project-entry returns Result of `Value`, text begin paragraph
+    value decoded is text-value with (member with action, "kind")
+    when decoded.is-error with nothing then give Result.Error holding "Unknown sidebar action." end when
+    value operation is decoded.unwrap with nothing
+    consider operation
+        when "create-project" then give change-project with document, action, operation, projects
+        when "update-project" then give change-project with document, action, operation, projects
+        when "delete-project" then give delete-project with document, action, projects
+        when "move-thread" then begin block
+            value identifier is valid-id with (member with action, "threadId")
+            when identifier.is-error with nothing then give Result.Error holding (identifier.unwrap-error with nothing) end when
+            value selected is required-member with action, "projectId"
+            when selected.is-error with nothing then give selected end when
+            value destination is selected.unwrap with nothing
+            value valid is valid-project-target with projects, destination
+            when valid.is-error with nothing then give Result.Error holding (valid.unwrap-error with nothing) end when
+            give set-map-member with document, "threadProjects", (identifier.unwrap with nothing), destination
+        end block
+        when "import-location" then begin block
+            value identifier is valid-id with (member with action, "threadId")
+            when identifier.is-error with nothing then give Result.Error holding (identifier.unwrap-error with nothing) end when
+            give select-import-location with document, action, (identifier.unwrap with nothing)
+        end block
+        when "reorder" then begin block
+            value section is valid-id with (member with action, "section")
+            when section.is-error with nothing then give Result.Error holding (section.unwrap-error with nothing) end when
+            value order is member with action, "ids"
+            value valid is unique-ids with order
+            when valid.is-error with nothing then give Result.Error holding (valid.unwrap-error with nothing) end when
+            give set-map-member with document, "orders", (section.unwrap with nothing), order
+        end block
+        when "collapse" then begin block
+            value section is valid-id with (member with action, "section")
+            when section.is-error with nothing then give Result.Error holding (section.unwrap-error with nothing) end when
+            value collapsed is member with action, "collapsed"
+            when not (shape-is with collapsed, "boolean") then give Result.Error holding "Invalid section state." end when
+            give set-map-member with document, "collapsed", (section.unwrap with nothing), collapsed
+        end block
+        otherwise give Result.Error holding "Unknown sidebar action."
+    end consider
+end paragraph
+
+decode-sidebar receives source as text returns Result of `Value`, text begin paragraph
+    value parsed is from-json with source
+    when parsed.is-error with nothing then give Result.Error holding "Sidebar data cannot be read." end when
+    value node is parsed.unwrap with nothing
+    value version is as-i64 with (member with node, "version")
+    value revision is as-i64 with (member with node, "revision")
+    when version.is-error with nothing or (version.unwrap with nothing) does not equal 1 or revision.is-error with nothing or
+        (revision.unwrap with nothing) is less than 0 or (revision.unwrap with nothing) is greater than 9007199254740991 then
+        give Result.Error holding "Unsupported sidebar data."
+    end when
+    when not (shape-is with (member with node, "projects"), "array") or not (shape-is with (member with node, "threadProjects"), "object") or
+        not (shape-is with (member with node, "projectRedirects"), "object") or not (shape-is with (member with node, "importedInRecent"), "array") or
+        not (shape-is with (member with node, "orders"), "object") or not (shape-is with (member with node, "collapsed"), "object") then
+        give Result.Error holding "Invalid sidebar data."
+    end when
+    give parsed
+end paragraph
+
+sidebar-document receives state-root as text returns Result of `Value`, text begin paragraph
+    value stored is read-bounded-state with state-root, "sidebar.json", default-sidebar, sidebar-byte-limit
+    when stored.is-error with nothing then give Result.Error holding (stored.unwrap-error with nothing) end when
+    give decode-sidebar with (stored.unwrap with nothing)
+end paragraph
+
+public sidebar-read receives state-root as text returns Result of text, text begin paragraph
+    value recovered is finish-sidebar-import with state-root
+    when recovered.is-error with nothing then give Result.Error holding (recovered.unwrap-error with nothing) end when
+    value loaded is sidebar-document with state-root
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    value document is loaded.unwrap with nothing
+    value projects is read-projects with (member with document, "projects")
+    when projects.is-error with nothing then give Result.Error holding (projects.unwrap-error with nothing) end when
+    give to-json with document
+end paragraph
+
+public sidebar-update receives state-root as text, request as `Value` returns Result of text, text begin paragraph
+    value recovered is finish-sidebar-import with state-root
+    when recovered.is-error with nothing then give Result.Error holding (recovered.unwrap-error with nothing) end when
+    value loaded is sidebar-document with state-root
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    value document is loaded.unwrap with nothing
+    value current-revision is (as-i64 with (member with document, "revision")).unwrap with nothing
+    value requested is as-i64 with (member with request, "revision")
+    when requested.is-error with nothing or (requested.unwrap with nothing) does not equal current-revision then
+        give Result.Error holding "Sidebar changed in another window. Refresh and try again."
+    end when
+    when current-revision equals 9007199254740991 then give Result.Error holding "Sidebar revision limit reached." end when
+    value projects is read-projects with (member with document, "projects")
+    when projects.is-error with nothing then give Result.Error holding (projects.unwrap-error with nothing) end when
+    value mutated is apply-action with document, (member with request, "action"), (projects.unwrap with nothing)
+    when mutated.is-error with nothing then give Result.Error holding (mutated.unwrap-error with nothing) end when
+    value revision is (integer-value with ((current-revision plus 1) becomes text)).unwrap with nothing
+    value updated is object-set with (mutated.unwrap with nothing), "revision", revision
+    when updated.is-error with nothing then give Result.Error holding (updated.unwrap-error with nothing) end when
+    value encoded is to-json with (updated.unwrap with nothing)
+    when encoded.is-error with nothing then give encoded end when
+    value written is store-state with state-root, "sidebar.json", (encoded.unwrap with nothing)
+    when written.is-error with nothing then give Result.Error holding (written.unwrap-error with nothing) end when
+    give encoded
+end paragraph
+
+public Sidebar-import-key begin record
+    field source-id as text
+    field target-id as text
+end record
+
+public Sidebar-import-row begin record
+    field source-id as text
+    field target-id as text
+    field fallback-project as text
+end record
+
+public Sidebar-import-plan begin record
+    field revision as number
+    field document as `Value`
+end record
+
+mapped-id receives identifiers as array of Sidebar-import-key, source-id as text returns text begin paragraph
+    repeat for each row in identifiers
+        when row.source-id equals source-id then give row.target-id end when
+    end repeat
+    give ""
+end paragraph
+
+project-id-for-import receives project as Project-entry, parent as `Value`, existing as array of Project-entry
+    returns Result of text, text begin paragraph
+    value source-id is (string-value with project.identifier).unwrap with nothing
+    value name is member with project.node, "name"
+    value description is member with project.node, "description"
+    value candidate is project-value with source-id, name, description, parent
+    value collision is project-index with existing, project.identifier
+    when collision is less than 0 then give Result.Ok holding project.identifier end when
+    value current is (existing at collision).node
+    when (member with current, "name").encoded equals name.encoded and
+        (member with current, "description").encoded equals description.encoded and
+        (member with current, "parentId").encoded equals parent.encoded then
+        give Result.Ok holding project.identifier
+    end when
+    !!! A repeated partial import can find the same copied group after an ID collision.
+    value digest is nil.std.io::sha256-hex with (nil.std.text::to-bytes with candidate.encoded)
+    when digest.is-error with nothing then give digest end when
+    value generated is "v55-" plus (digest.unwrap with nothing)
+    value prior is project-index with existing, generated
+    when prior is less than 0 then give Result.Ok holding generated end when
+    value matched is (existing at prior).node
+    when (member with matched, "name").encoded equals name.encoded and
+        (member with matched, "description").encoded equals description.encoded and
+        (member with matched, "parentId").encoded equals parent.encoded then
+        give Result.Ok holding generated
+    end when
+    give new-uuid with nothing
+end paragraph
+
+public validate-sidebar-import receives source as text returns Result of boolean, text begin paragraph
+    when (the length of source) is greater than sidebar-byte-limit then
+        give Result.Error holding "The Antimatter sidebar file exceeds 1 MiB."
+    end when
+    value parsed is decode-sidebar with source
+    when parsed.is-error with nothing then give Result.Error holding (parsed.unwrap-error with nothing) end when
+    value projects is read-projects with (member with (parsed.unwrap with nothing), "projects")
+    when projects.is-error with nothing then give Result.Error holding (projects.unwrap-error with nothing) end when
+    give Result.Ok holding yes
+end paragraph
+
+source-project receives source as `Value`, projects as array of Project-entry, row as Sidebar-import-row
+    returns Result of text, text begin paragraph
+    value assignments is member with source, "threadProjects"
+    when (object-has with assignments, row.source-id).unwrap with nothing then
+        give valid-project-target with projects, (member with assignments, row.source-id)
+    end when
+    value redirects is member with source, "projectRedirects"
+    when row.fallback-project equals "" then give Result.Ok holding "" end when
+    when (object-has with redirects, row.fallback-project).unwrap with nothing then
+        when (project-index with projects, row.fallback-project) is at least 0 then
+            give Result.Error holding "Invalid removed project."
+        end when
+        give valid-project-target with projects, (member with redirects, row.fallback-project)
+    end when
+    when (project-index with projects, row.fallback-project) is at least 0 then
+        give Result.Ok holding row.fallback-project
+    end when
+    give Result.Ok holding ""
+end paragraph
+
+merge-import-order receives document as `Value`, source as `Value`, section as text, keys as array of Sidebar-import-key
+    returns Result of `Value`, text begin paragraph
+    value orders is member with source, "orders"
+    when not ((object-has with orders, section).unwrap with nothing) then give Result.Ok holding document end when
+    value scanned is array-items with (member with orders, section), 100000
+    when scanned.is-error with nothing then give Result.Error holding "Invalid sidebar order." end when
+    value before is scanned.unwrap with nothing
+    when before.total-length is greater than 100000 then give Result.Error holding "Invalid sidebar order." end when
+    variable added-keys as array of text is []
+    variable merged is member with (member with document, "orders"), section
+    when shape-is with merged, "null" then set merged to (new-array with nothing).unwrap with nothing end when
+    when not (shape-is with merged, "array") then give Result.Error holding "Invalid sidebar order." end when
+    variable changed as boolean is no
+    repeat for offset from 0 to (before.length with nothing)
+        value decoded is valid-id with ((before.get with offset).unwrap with nothing)
+        when decoded.is-error with nothing then give Result.Error holding (decoded.unwrap-error with nothing) end when
+        value remapped is mapped-id with keys, (decoded.unwrap with nothing)
+        when remapped equals "" then continue repeating end when
+        repeat for each previous in added-keys
+            when previous equals remapped then give Result.Error holding "Sidebar order contains duplicate items." end when
+        end repeat
+        append remapped to added-keys
+        value added is array-append with merged, ((string-value with remapped).unwrap with nothing)
+        when added.is-error with nothing then give added end when
+        set merged to added.unwrap with nothing
+        set changed to yes
+    end repeat
+    when changed then give set-map-member with document, "orders", section, merged end when
+    give Result.Ok holding document
+end paragraph
+
+public plan-sidebar-import receives state-root as text, file as text, rows as array of Sidebar-import-row, keys as array of Sidebar-import-key
+    returns Result of Sidebar-import-plan, text begin paragraph
+    value recovered is finish-sidebar-import with state-root
+    when recovered.is-error with nothing then give Result.Error holding (recovered.unwrap-error with nothing) end when
+    value decoded is decode-sidebar with file
+    when decoded.is-error with nothing then give Result.Error holding (decoded.unwrap-error with nothing) end when
+    value source is decoded.unwrap with nothing
+    value loaded is sidebar-document with state-root
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    variable target is loaded.unwrap with nothing
+    value revision is (as-i64 with (member with target, "revision")).unwrap with nothing
+    when revision equals 9007199254740991 then give Result.Error holding "Sidebar revision limit reached." end when
+    value old-projects is read-projects with (member with source, "projects")
+    when old-projects.is-error with nothing then give Result.Error holding (old-projects.unwrap-error with nothing) end when
+    value incoming is old-projects.unwrap with nothing
+    value live-projects is read-projects with (member with target, "projects")
+    when live-projects.is-error with nothing then give Result.Error holding (live-projects.unwrap-error with nothing) end when
+    variable current is live-projects.unwrap with nothing
+    variable pending as array of Project-entry is incoming
+    variable mapping as array of Sidebar-import-key is []
+    variable new-projects as array of Project-entry is []
+    !!! Allocate parents before children, then append rows in the original order.
+    repeat while (the length of pending) is greater than 0
+        variable deferred as array of Project-entry is []
+        repeat for each project in pending
+            value found-parent is mapped-id with mapping, project.parent-id
+            when project.parent-id does not equal "" and found-parent equals "" then
+                append project to deferred
+                continue repeating
+            end when
+            value parent is when found-parent equals "" give ((null-value with nothing).unwrap with nothing)
+                otherwise give ((string-value with found-parent).unwrap with nothing) end when
+            value allocated is project-id-for-import with project, parent, current
+            when allocated.is-error with nothing then give Result.Error holding (allocated.unwrap-error with nothing) end when
+            value identifier is allocated.unwrap with nothing
+            append (build Sidebar-import-key with source-id being project.identifier, target-id being identifier) to mapping
+            when (project-index with current, identifier) is at least 0 then continue repeating end when
+            when (the length of current) is at least 512 then give Result.Error holding "The project limit has been reached." end when
+            value node is project-value with ((string-value with identifier).unwrap with nothing),
+                (member with project.node, "name"), (member with project.node, "description"), parent
+            value added is build Project-entry with identifier being identifier, parent-id being found-parent, node being node
+            append added to current
+            append added to new-projects
+        end repeat
+        set pending to deferred
+    end repeat
+    variable catalog is member with target, "projects"
+    repeat for each project in incoming
+        value identifier is mapped-id with mapping, project.identifier
+        value index is project-index with new-projects, identifier
+        when index is less than 0 then continue repeating end when
+        value entry is new-projects at index
+        value added is array-append with catalog, entry.node
+        when added.is-error with nothing then give Result.Error holding (added.unwrap-error with nothing) end when
+        set catalog to added.unwrap with nothing
+        value collapsed is member with (member with source, "collapsed"), ("project:" plus project.identifier)
+        when not (shape-is with collapsed, "null") then
+            when not (shape-is with collapsed, "boolean") then give Result.Error holding "Invalid section state." end when
+            value collapse is set-map-member with target, "collapsed", ("project:" plus identifier), collapsed
+            when collapse.is-error with nothing then give Result.Error holding (collapse.unwrap-error with nothing) end when
+            set target to collapse.unwrap with nothing
+        end when
+    end repeat
+    value with-projects is object-set with target, "projects", catalog
+    when with-projects.is-error with nothing then give Result.Error holding (with-projects.unwrap-error with nothing) end when
+    set target to with-projects.unwrap with nothing
+    repeat for each row in rows
+        value destination is source-project with source, incoming, row
+        when destination.is-error with nothing then give Result.Error holding (destination.unwrap-error with nothing) end when
+        value identifier is mapped-id with mapping, (destination.unwrap with nothing)
+        value entry is when identifier equals "" give ((null-value with nothing).unwrap with nothing)
+            otherwise give ((string-value with identifier).unwrap with nothing) end when
+        value assigned is set-map-member with target, "threadProjects", row.target-id, entry
+        when assigned.is-error with nothing then give Result.Error holding (assigned.unwrap-error with nothing) end when
+        set target to assigned.unwrap with nothing
+    end repeat
+    repeat for each section in ["pinned", "recent"]
+        value ordered is merge-import-order with target, source, section, keys
+        when ordered.is-error with nothing then give Result.Error holding (ordered.unwrap-error with nothing) end when
+        set target to ordered.unwrap with nothing
+    end repeat
+    repeat for each section in ["projects", "pinned", "recent"]
+        when (object-has with (member with target, "collapsed"), section).unwrap with nothing then continue repeating end when
+        value source-collapse is member with source, "collapsed"
+        when not ((object-has with source-collapse, section).unwrap with nothing) then continue repeating end when
+        value collapsed is member with source-collapse, section
+        when not (shape-is with collapsed, "boolean") then give Result.Error holding "Invalid section state." end when
+        value updated is set-map-member with target, "collapsed", section, collapsed
+        when updated.is-error with nothing then give Result.Error holding (updated.unwrap-error with nothing) end when
+        set target to updated.unwrap with nothing
+    end repeat
+    value next-revision is (integer-value with ((revision plus 1) becomes text)).unwrap with nothing
+    value updated is object-set with target, "revision", next-revision
+    when updated.is-error with nothing then give Result.Error holding (updated.unwrap-error with nothing) end when
+    give Result.Ok holding (build Sidebar-import-plan with revision being (revision plus 1), document being (updated.unwrap with nothing))
+end paragraph
+
+public stage-sidebar-import receives state-root as text, plan as Sidebar-import-plan, ids as text returns Result of boolean, text begin paragraph
+    !!! Journal the group change before the conversation store appends its atomic batch.
+    value journal is "{" plus (json-field with "threadIds", ids) plus "," plus (json-field with "document", plan.document.encoded) plus "}"
+    give store-state with state-root, import-pending-file, journal
+end paragraph
+
+public finish-sidebar-import receives state-root as text returns Result of boolean, text begin paragraph
+    value pending is read-bounded-state with state-root, import-pending-file, "", (sidebar-byte-limit plus 16384)
+    when pending.is-error with nothing then give Result.Error holding (pending.unwrap-error with nothing) end when
+    value journal is pending.unwrap with nothing
+    when journal equals "" then give Result.Ok holding yes end when
+    value fields is json-object-fields with journal, (sidebar-byte-limit plus 16384), 2
+    when fields.is-error with nothing then give Result.Error holding "Pending sidebar import could not be read." end when
+    variable ids as array of text is []
+    variable next as text is ""
+    value entries is fields.unwrap with nothing
+    repeat for index from 0 to (entries.length with nothing)
+        value entry is (entries.get with index).unwrap with nothing
+        when entry.name equals "document" then set next to entry.contents end when
+        when entry.name equals "threadIds" then
+            value parsed is from-json with entry.contents
+            when parsed.is-error with nothing then give Result.Error holding "Pending sidebar import could not be read." end when
+            value inspected is unique-ids with (parsed.unwrap with nothing)
+            when inspected.is-error with nothing then give Result.Error holding (inspected.unwrap-error with nothing) end when
+            set ids to inspected.unwrap with nothing
+        end when
+    end repeat
+    value decoded is decode-sidebar with next
+    when decoded.is-error with nothing or (the length of ids) equals 0 or (the length of ids) is greater than 200 then
+        give Result.Error holding "Pending sidebar import could not be read."
+    end when
+    value plan is decoded.unwrap with nothing
+    value current is sidebar-document with state-root
+    when current.is-error with nothing then give Result.Error holding (current.unwrap-error with nothing) end when
+    value planned-revision is (as-i64 with (member with plan, "revision")).unwrap with nothing
+    value live-revision is (as-i64 with (member with (current.unwrap with nothing), "revision")).unwrap with nothing
+    when planned-revision equals live-revision and plan.encoded equals (current.unwrap with nothing).encoded then
+        give store-state with state-root, import-pending-file, ""
+    end when
+    when planned-revision does not equal (live-revision plus 1) then
+        give Result.Error holding "Sidebar changed before the project groups could be restored."
+    end when
+    value snapshot is read-conversation-state with state-root
+    when snapshot.is-error with nothing then give Result.Error holding (snapshot.unwrap-error with nothing) end when
+    value document is snapshot.unwrap with nothing
+    value members is chat-json-items with (chat-member with document, "threads"), 200
+    when members.is-error with nothing then give Result.Error holding "Pending conversations could not be read." end when
+    value rows is members.unwrap with nothing
+    variable count as number is 0
+    repeat for offset from 0 to (rows.length with nothing)
+        value row is (rows.get with offset).unwrap with nothing
+        value identifier is (text-value with (chat-member with row, "id")).unwrap-or with ""
+        repeat for each id in ids
+            when id equals identifier then set count to count plus 1 end when
+        end repeat
+    end repeat
+    when count equals (the length of ids) then
+        value written is store-state with state-root, "sidebar.json", next
+        when written.is-error with nothing then give written end when
+    otherwise when count is greater than 0 then
+        give Result.Error holding "The pending conversation batch is incomplete."
+    end when
+    give store-state with state-root, import-pending-file, ""
+end paragraph

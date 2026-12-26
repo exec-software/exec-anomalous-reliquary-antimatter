@@ -1,0 +1,161 @@
+book antimatter.runtime_switch_command
+
+read everything from nil.std.core
+read nil.std.collections
+read nil.std.text
+read ordinary-command-word from antimatter.runtime_units
+read allocation-json, Runtime-allocation, runtime-allocation-valid, runtime-fingerprint from antimatter.runtime_profile_store
+
+public Runtime-switch-command begin record
+    field contents as text
+    field contents-sha as text
+    field command-sha as text
+end record
+
+constant invalid-command as text is "The captured llama-server command could not be rendered as a systemd override."
+constant nonce-pattern is (nil.std.text::compile-pattern with "[0-9a-f]{32}").unwrap with nothing
+constant digest-pattern is (nil.std.text::compile-pattern with "[0-9a-f]{64}").unwrap with nothing
+
+public valid-switch-nonce receives token as text returns boolean begin paragraph
+    give ((nil.std.text::full-match with nonce-pattern, token).unwrap-or with Option.None).is-some with nothing
+end paragraph
+
+public valid-switch-digest receives token as text returns boolean begin paragraph
+    give ((nil.std.text::full-match with digest-pattern, token).unwrap-or with Option.None).is-some with nothing
+end paragraph
+
+replace-allocation-option receives args as array of text, long-name as text, short-name as text, amount as number
+    returns Result of array of text, text begin paragraph
+    variable next as array of text is []
+    variable seen as boolean is no
+    variable consume as boolean is no
+    value value-text is amount becomes text
+    repeat for each token in args
+        when consume then
+            value parsed is Convert.try_to_i64 with token
+            when parsed.is-error with nothing then give Result.Error holding invalid-command end when
+            append value-text to next
+            set consume to no
+            continue repeating
+        end when
+        value paired is token equals long-name or token equals short-name
+        value has-long is nil.std.text::starts-with with token, (long-name plus "=")
+        value has-short is nil.std.text::starts-with with token, (short-name plus "=")
+        when paired or has-long or has-short then
+            when seen then give Result.Error holding invalid-command end when
+            set seen to yes
+            when paired then
+                append token to next
+                set consume to yes
+            otherwise
+                value name is when has-long give long-name otherwise give short-name end when
+                value parsed is Convert.try_to_i64 with (nil.std.text::remove-prefix with token, (name plus "="))
+                when parsed.is-error with nothing then give Result.Error holding invalid-command end when
+                append (name plus "=" plus value-text) to next
+            end when
+        otherwise
+            append token to next
+        end when
+    end repeat
+    when consume then give Result.Error holding invalid-command end when
+    when not seen then
+        append long-name to next
+        append value-text to next
+    end when
+    give Result.Ok holding next
+end paragraph
+
+replace-weights-option receives args as array of text, path as text returns Result of array of text, text begin paragraph
+    when path equals "" then give Result.Ok holding args end when
+    when not (nil.std.text::starts-with with path, "/") or not (ordinary-command-word with path)
+        or not (nil.std.text::ends-with with (nil.std.text::to-lower with path), ".gguf") then give Result.Error holding invalid-command end when
+    variable next as array of text is []
+    variable found as boolean is no
+    variable value-follows as boolean is no
+    repeat for each token in args
+        when value-follows then
+            append path to next
+            set value-follows to no
+            continue repeating
+        end when
+        value paired is token equals "--model" or token equals "-m"
+        value long-form is nil.std.text::starts-with with token, "--model="
+        value short-form is nil.std.text::starts-with with token, "-m="
+        when paired or long-form or short-form then
+            when found then give Result.Error holding invalid-command end when
+            set found to yes
+            when paired then
+                append token to next
+                set value-follows to yes
+            otherwise
+                value name is when long-form give "--model=" otherwise give "-m=" end when
+                append (name plus path) to next
+            end when
+        otherwise
+            append token to next
+        end when
+    end repeat
+    when not found or value-follows then give Result.Error holding invalid-command end when
+    give Result.Ok holding next
+end paragraph
+
+systemd-argument receives raw as text returns text begin paragraph
+    value quotation is nil.std.text::from-byte with 34
+    value slash is nil.std.text::from-byte with 92
+    value escaped is nil.std.text::replace with raw, slash, (slash plus slash)
+    value quoted is nil.std.text::replace with escaped, quotation, (slash plus quotation)
+    give quotation plus (nil.std.text::replace with quoted, "%", "%%") plus quotation
+end paragraph
+
+public build-runtime-weighted-switch-command receives arguments as text, executable as text, original-command as text, binding as text,
+    nonce as text, wanted as Runtime-allocation, weights as text returns Result of Runtime-switch-command, text begin paragraph
+    value nul is nil.std.text::from-byte with 0
+    when not (valid-switch-nonce with nonce) or not (valid-switch-digest with binding)
+        or not (runtime-allocation-valid with wanted.context-tokens, wanted.parallel)
+        or not (nil.std.text::starts-with with executable, "/")
+        or not (nil.std.text::ends-with with arguments, nul)
+        or (runtime-fingerprint with arguments) does not equal original-command then
+        give Result.Error holding invalid-command
+    end when
+    value fragments is nil.std.text::split with arguments, nul
+    variable argv as array of text is []
+    repeat for index from 0 to ((fragments.length with nothing) minus 1)
+        value word is (fragments.get with index).unwrap with nothing
+        when word equals "" or word equals "--" then give Result.Error holding invalid-command end when
+        repeat for offset from 0 to (the length of word)
+            value octet is nil.std.text::byte-at with word, offset
+            when octet is at most 32 or octet equals 59 or octet equals 127 then give Result.Error holding invalid-command end when
+        end repeat
+        append word to argv
+    end repeat
+    when (the length of argv) is less than 1 or (argv at 0) does not equal executable then
+        give Result.Error holding invalid-command
+    end when
+    value updated-context is replace-allocation-option with argv, "--ctx-size", "-c", (wanted.context-tokens times wanted.parallel)
+    when updated-context.is-error with nothing then give Result.Error holding invalid-command end when
+    value updated-slots is replace-allocation-option with (updated-context.unwrap with nothing), "--parallel", "-np", wanted.parallel
+    when updated-slots.is-error with nothing then give Result.Error holding invalid-command end when
+    value updated-model is replace-weights-option with (updated-slots.unwrap with nothing), weights
+    when updated-model.is-error with nothing then give Result.Error holding invalid-command end when
+    value next is updated-model.unwrap with nothing
+    variable rendered as array of text is []
+    repeat for each word in next
+        append (systemd-argument with word) to rendered
+    end repeat
+    value contents is "# Managed by Antimatter runtime profiles. Do not edit." plus newline
+        plus "# Transaction: " plus nonce plus newline
+        plus "# Binding: " plus binding plus newline
+        plus "# Settings: " plus (allocation-json with wanted) plus newline
+        plus "[Service]" plus newline plus "ExecStart=" plus newline
+        plus "ExecStart=:" plus (nil.std.text::join with (nil.std.collections::vec-from with rendered), " ") plus newline
+    value serialized is (nil.std.text::join with (nil.std.collections::vec-from with next), nul) plus nul
+    value contents-sha is runtime-fingerprint with contents
+    value command-sha is runtime-fingerprint with serialized
+    when (the length of contents) is greater than 65536 or contents-sha equals "" or command-sha equals "" then give Result.Error holding invalid-command end when
+    give Result.Ok holding (build Runtime-switch-command with contents being contents, contents-sha being contents-sha, command-sha being command-sha)
+end paragraph
+
+public build-runtime-switch-command receives arguments as text, executable as text, original-command as text, binding as text,
+    nonce as text, wanted as Runtime-allocation returns Result of Runtime-switch-command, text begin paragraph
+    give build-runtime-weighted-switch-command with arguments, executable, original-command, binding, nonce, wanted, ""
+end paragraph

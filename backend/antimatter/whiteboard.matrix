@@ -1,0 +1,279 @@
+book antimatter.whiteboard
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read map from nil.std.collections
+read nil.std.datetime
+read nil.std.io
+read nil.std.text
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read read-bounded-state, store-state from antimatter.state
+
+constant settings-file as text is "whiteboard-settings.json"
+constant empty-settings as text is begin text
+    {"enabled":false}
+end text
+constant maximum-board-bytes as number is 786432
+constant maximum-objects as number is 5000
+constant maximum-points as number is 20000
+constant maximum-edits as number is 128
+
+public whiteboard-settings receives state-root as text returns Result of text, text begin paragraph
+    value stored is read-bounded-state with state-root, settings-file, empty-settings, 1024
+    when stored.is-error with nothing then give stored end when
+    value settings is from-json with (stored.unwrap with nothing)
+    when settings.is-ok with nothing then
+        value flag is bool-value with (member-of with (settings.unwrap with nothing), "enabled")
+        when flag.is-ok with nothing then give stored end when
+    end when
+    give nil.std.core::Result.Error holding "The Whiteboard setting could not be read."
+end paragraph
+
+public whiteboard-enable receives state-root as text, input as `Value` returns Result of text, text begin paragraph
+    value enabled is bool-value with input
+    when enabled.is-error with nothing then give nil.std.core::Result.Error holding "Expected a Whiteboard on or off setting." end when
+    value payload is "{" plus (json-field with "enabled", input.encoded) plus "}"
+    value saved is store-state with state-root, settings-file, payload
+    when saved.is-error with nothing then give nil.std.core::Result.Error holding (saved.unwrap-error with nothing) end when
+    give nil.std.core::Result.Ok holding payload
+end paragraph
+
+public whiteboard-enabled receives state-root as text returns boolean begin paragraph
+    value settings is whiteboard-settings with state-root
+    give settings.is-ok with nothing
+        and (bool-value with (member-of with ((from-json with (settings.unwrap with nothing)).unwrap with nothing), "enabled")).unwrap-or with no
+end paragraph
+
+board-file receives thread-id as text returns text begin paragraph
+    give "whiteboard-" plus thread-id plus ".json"
+end paragraph
+
+valid-thread-id receives thread-id as text returns boolean begin paragraph
+    when thread-id equals "" or (the length of thread-id) is greater than 128 then give no end when
+    value pattern is (nil.std.text::compile_pattern with "[A-Za-z0-9][A-Za-z0-9_-]{0,127}").unwrap with nothing
+    value matched is nil.std.text::full_match with pattern, thread-id
+    give (matched.is-ok with nothing) and ((matched.unwrap with nothing).is-some with nothing)
+end paragraph
+
+entry-text receives input as `Value`, key as text, limit as number returns text begin paragraph
+    value raw is (text-value with (member-of with input, key)).unwrap-or with ""
+    give nil.std.text::prefix_utf16 with raw, limit
+end paragraph
+
+coordinate receives input as `Value`, positive as boolean returns text begin paragraph
+    value literal is numeric-text with input
+    when literal.is-error with nothing then give "" end when
+    value raw is literal.unwrap with nothing
+    value decoded is Convert.try_to_f64 with raw
+    when decoded.is-error with nothing then give "" end when
+    value position is decoded.unwrap with nothing
+    when positive and position is at most 0.0 then give "" end when
+    when position is less than minus 1000000.0 then give "-1000000" end when
+    when position is greater than 1000000.0 then give "1000000" end when
+    give raw
+end paragraph
+
+normalized-points receives input as `Value` returns text begin paragraph
+    value decoded is array-items with input, maximum-points
+    when decoded.is-error with nothing then give "" end when
+    value input-points is decoded.unwrap with nothing
+    variable points as text is ""
+    variable second as boolean is no
+    variable first-point as text is ""
+    repeat for offset from 0 to (input-points.length with nothing)
+        value item is (input-points.get with offset).unwrap with nothing
+        value point is coordinate with item, no
+        when point equals "" then continue repeating end when
+        when second then
+            when points does not equal "" then set points to points plus "," end when
+            set points to points plus first-point plus "," plus point
+        otherwise
+            set first-point to point
+        end when
+        set second to not second
+    end repeat
+    when points equals "" then give "" end when
+    give "[" plus points plus "]"
+end paragraph
+
+normalize-object receives input as `Value`, stamp as text returns text begin paragraph
+    value identity is entry-text with input, "id", 128
+    value category is entry-text with input, "kind", 10
+    when identity equals "" or (category does not equal "note" and category does not equal "text" and category does not equal "ink"
+        and category does not equal "image" and category does not equal "comment" and category does not equal "group") then give "" end when
+    value x is coordinate with (member-of with input, "x"), no
+    value y is coordinate with (member-of with input, "y"), no
+    when x equals "" or y equals "" then give "" end when
+    value author is member-of with input, "author"
+    value origin is entry-text with author, "kind", 10
+    value author-kind is when origin equals "model" or origin equals "agent" give origin otherwise give "person" end when
+    value author-name is entry-text with author, "name", 128
+    variable author-json is "{" plus (json-field with "kind", (json-text with author-kind))
+    when author-name does not equal "" then set author-json to author-json plus "," plus (json-field with "name", (json-text with author-name)) end when
+    value created-at is entry-text with input, "at", 64
+    variable object-json is "{" plus (json-field with "id", (json-text with identity)) plus "," plus (json-field with "kind", (json-text with category))
+        plus "," plus (json-field with "x", x) plus "," plus (json-field with "y", y) plus "," plus (json-field with "author", (author-json plus "}"))
+        plus "," plus (json-field with "at", (json-text with (when created-at equals "" give stamp otherwise give created-at end when)))
+    repeat for each key in ["width", "height"]
+        value certain is coordinate with (member-of with input, key), yes
+        when certain does not equal "" then set object-json to object-json plus "," plus (json-field with key, certain) end when
+    end repeat
+    repeat for each key in ["text", "asset", "anchor", "parent", "color", "turn"]
+        value limit is when key equals "text" give 10000 otherwise when key equals "color" give 32 otherwise give 128 end when
+        value field-text is entry-text with input, key, limit
+        when field-text does not equal "" and (key does not equal "parent" or field-text does not equal identity) then
+            set object-json to object-json plus "," plus (json-field with key, (json-text with field-text))
+        end when
+    end repeat
+    value points is normalized-points with (member-of with input, "points")
+    when points does not equal "" then set object-json to object-json plus "," plus (json-field with "points", points) end when
+    give object-json plus "}"
+end paragraph
+
+object-index receives objects as array of `Value`, identity as text returns number begin paragraph
+    repeat for offset from 0 to (the length of objects)
+        value object is objects at offset
+        when (entry-text with object, "id", 128) equals identity then give offset end when
+    end repeat
+    give minus 1
+end paragraph
+
+patch-object receives current as `Value`, patch as `Value`, stamp as text returns `Value` begin paragraph
+    variable next is current
+    repeat for each key in ["x", "y", "width", "height", "text", "points", "asset", "anchor", "parent", "color", "turn"]
+        value found is object-get with patch, key
+        when found.is-error with nothing or (found.unwrap with nothing).is-none with nothing then continue repeating end when
+        value field-node is (found.unwrap with nothing).unwrap with nothing
+        value assigned is object-set with next, key, field-node
+        when assigned.is-error with nothing then give current end when
+        set next to assigned.unwrap with nothing
+    end repeat
+    value normalized is normalize-object with next, stamp
+    when normalized equals "" then give current end when
+    give (from-json with normalized).unwrap-or with current
+end paragraph
+
+clear-orphan-references receives objects as array of `Value` returns array of `Value` begin paragraph
+    variable identities as map of text, boolean is map.new with nothing
+    repeat for each object in objects
+        evaluate identities.insert with (entry-text with object, "id", 128), yes
+    end repeat
+    variable cleared as array of `Value` is []
+    repeat for each object in objects
+        variable adjusted is object
+        repeat for each key in ["parent", "anchor"]
+            value target is entry-text with object, key, 128
+            when target does not equal "" and (identities.get with target).is-none with nothing then
+                set adjusted to (object-remove with adjusted, key).unwrap with nothing
+            end when
+        end repeat
+        append adjusted to cleared
+    end repeat
+    give cleared
+end paragraph
+
+board-json receives thread-id as text, objects as array of `Value`, stamp as text returns text begin paragraph
+    variable pieces as text is ""
+    repeat for each object in objects
+        when pieces does not equal "" then set pieces to pieces plus "," end when
+        set pieces to pieces plus object.encoded
+    end repeat
+    give "{" plus (json-field with "version", "1") plus "," plus (json-field with "threadId", (json-text with thread-id))
+        plus "," plus (json-field with "objects", ("[" plus pieces plus "]"))
+        plus "," plus (json-field with "updatedAt", (json-text with stamp)) plus "}"
+end paragraph
+
+public whiteboard receives state-root as text, requested as text, edits as `Value`, editing as boolean returns Result of text, text begin paragraph
+    value thread-id is nil.std.text::trim with requested
+    when not (valid-thread-id with thread-id) then give nil.std.core::Result.Error holding "Invalid conversation ID for the Whiteboard." end when
+    value settings is whiteboard-settings with state-root
+    when settings.is-error with nothing then give settings end when
+    value flags is (from-json with (settings.unwrap with nothing)).unwrap with nothing
+    when not ((bool-value with (member-of with flags, "enabled")).unwrap-or with no) then
+        give nil.std.core::Result.Error holding "The Whiteboard is disabled."
+    end when
+    value timestamp is now in milliseconds
+    value stamp is (nil.std.datetime::format_utc_iso8601 with timestamp).unwrap with nothing
+    variable objects as array of `Value` is []
+    value blank is board-json with thread-id, objects, stamp
+    value stored is read-bounded-state with state-root, (board-file with thread-id), blank, maximum-board-bytes
+    when stored.is-error with nothing then give stored end when
+    value parsed is from-json with (stored.unwrap with nothing)
+    when parsed.is-error with nothing then
+        when not editing then give nil.std.core::Result.Ok holding blank end when
+        give nil.std.core::Result.Error holding "The stored Whiteboard could not be read."
+    end when
+    value scene is parsed.unwrap with nothing
+    value saved-objects is array-items with (member-of with scene, "objects"), maximum-objects
+    when saved-objects.is-error with nothing then
+        give nil.std.core::Result.Error holding "The stored Whiteboard has an invalid object list."
+    end when
+    value saved-items is saved-objects.unwrap with nothing
+    variable seen as map of text, boolean is map.new with nothing
+    repeat for offset from 0 to (saved-items.length with nothing)
+        value item is (saved-items.get with offset).unwrap with nothing
+        value identity is entry-text with item, "id", 128
+        when identity equals "" or (seen.get with identity).is-some with nothing then continue repeating end when
+        value normalized is normalize-object with item, stamp
+        when normalized does not equal "" then
+            append ((from-json with normalized).unwrap with nothing) to objects
+            evaluate seen.insert with identity, yes
+        end when
+    end repeat
+    set objects to clear-orphan-references with objects
+    value saved-stamp is entry-text with scene, "updatedAt", 64
+    value previous-stamp is when saved-stamp equals "" give stamp otherwise give saved-stamp end when
+    value before is board-json with thread-id, objects, previous-stamp
+    when not editing or (shape-of with edits) does not equal "array" then give nil.std.core::Result.Ok holding before end when
+    value decoded-edits is array-items with edits, maximum-edits
+    when decoded-edits.is-error with nothing then give nil.std.core::Result.Error holding "The Whiteboard edits could not be read." end when
+    value pending-edits is decoded-edits.unwrap with nothing
+    when pending-edits.total-length is greater than maximum-edits then give nil.std.core::Result.Error holding "Too many Whiteboard edits in one request." end when
+    repeat for offset from 0 to (pending-edits.length with nothing)
+        value edit is (pending-edits.get with offset).unwrap with nothing
+        value operation is entry-text with edit, "op", 12
+        when operation equals "add" then
+            value item is member-of with edit, "object"
+            value identity is entry-text with item, "id", 128
+            when (the length of objects) is at least maximum-objects or (object-index with objects, identity) is at least 0 then continue repeating end when
+            value normalized is normalize-object with item, stamp
+            when normalized does not equal "" then append ((from-json with normalized).unwrap with nothing) to objects end when
+            continue repeating
+        end when
+        value identity is entry-text with edit, "id", 128
+        value index is object-index with objects, identity
+        when index is less than 0 then continue repeating end when
+        when operation equals "update" then
+            set objects at index to patch-object with (objects at index), (member-of with edit, "patch"), stamp
+        otherwise when operation equals "remove" then
+            variable remaining as array of `Value` is []
+            repeat for position from 0 to (the length of objects)
+                when position equals index then continue repeating end when
+                variable kept is objects at position
+                repeat for each key in ["parent", "anchor"]
+                    when (entry-text with kept, key, 128) equals identity then
+                        set kept to (object-remove with kept, key).unwrap with nothing
+                    end when
+                end repeat
+                append kept to remaining
+            end repeat
+            set objects to remaining
+        end when
+    end repeat
+    set objects to clear-orphan-references with objects
+    when (board-json with thread-id, objects, previous-stamp) equals before then give nil.std.core::Result.Ok holding before end when
+    value response is board-json with thread-id, objects, stamp
+    when (the length of response) is greater than maximum-board-bytes then give nil.std.core::Result.Error holding "This Whiteboard exceeds its storage limit." end when
+    value written is store-state with state-root, (board-file with thread-id), response
+    when written.is-error with nothing then give nil.std.core::Result.Error holding (written.unwrap-error with nothing) end when
+    give nil.std.core::Result.Ok holding response
+end paragraph
+
+public remove-whiteboard receives state-root as text, thread-id as text returns nothing begin paragraph
+    when not (valid-thread-id with thread-id) then give nothing end when
+    value path is state-root plus "/" plus (board-file with thread-id)
+    when nil.std.io::exists with path then
+        evaluate nil.std.io::delete with path
+    end when
+end paragraph

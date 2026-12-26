@@ -1,0 +1,278 @@
+book antimatter.vitals_processes
+
+read everything from nil.std.core
+read nil.std.datetime
+read nil.std.io
+read nil.std.text
+read json-field, json-text from antimatter.projects
+
+constant sample-interval-ms as number is 2000
+constant maximum-directory-names as number is 8192
+constant maximum-stat-bytes as number is 4096
+constant batch-entries as number is 24
+constant batch-budget-ms as number is 4
+constant top-count as number is 8
+!!! The standalone Linux ELF target is x86-64: user CPU ticks are 100 Hz and base pages are 4096 bytes.
+constant page-bytes as number is 4096
+constant signed-limit as number is 9223372036854775807
+!!! procfs puts a parenthesized command before the state (field 3). Capture fields 14, 15, 22 and 24.
+constant stat-layout as text is "^([1-9][0-9]{0,9}) \(([\s\S]*)\) [A-Za-z](?: -?[0-9]+){10} ([0-9]+) ([0-9]+)(?: -?[0-9]+){6} ([0-9]+) [0-9]+ (-?[0-9]+)(?= |\n|$)"
+
+public Vital-process-time begin record
+    field pid as number
+    field pid-name as text
+    field name as text
+    field ticks as number
+    field start-ticks as number
+    field memory as number
+    field observed-at as number
+end record
+
+public Vital-process-reading begin record
+    field pid as number
+    field name as text
+    field cpu as override double
+    field memory as number
+end record
+
+public Vital-process-sampler begin record
+    field processes as text
+    field app as text
+    field warning as text
+    field pending as boolean
+    field listing as boolean
+    field next-sample-at as number
+    field core-count as number
+    field names as array of text
+    field cursor as number
+    field examined as number
+    field readable as number
+    field previous as array of Vital-process-time
+    field previous-cursor as number
+    field current as array of Vital-process-time
+    field ranked as array of Vital-process-reading
+    field previous-self as Option of Vital-process-time
+end record
+
+public make-vital-process-sampler returns Vital-process-sampler begin paragraph
+    give build Vital-process-sampler with processes being "[]", app being "[]", warning being "",
+        pending being no, listing being no, next-sample-at being 0, core-count being 1,
+        names being [], cursor being 0, examined being 0, readable being 0,
+        previous being [], previous-cursor being 0, current being [],
+        ranked being [], previous-self being Option.None
+end paragraph
+
+process-id receives entry as text returns number begin paragraph
+    when (the length of entry) is greater than 10 then give 0 end when
+    value parsed is (Convert.try_to_i64 with entry).unwrap-or with 0
+    when parsed is greater than 0 and (parsed becomes text) equals entry then give parsed end when
+    give 0
+end paragraph
+
+public parse-vital-process-stat receives line as text, expected-pid as number, observed-at as number returns Option of Vital-process-time begin paragraph
+    value layout is (nil.std.text::compile-pattern with stat-layout).unwrap with nothing
+    value matched is nil.std.text::first-match with layout, line
+    when matched.is-error with nothing then give Option.None end when
+    value match-option is matched.unwrap with nothing
+    when match-option.is-none with nothing then give Option.None end when
+    value fields is match-option.unwrap with nothing
+    value pid-name is (nil.std.text::capture-index with fields, 1).unwrap with nothing
+    value pid is process-id with pid-name
+    when pid equals 0 or (expected-pid is greater than 0 and pid does not equal expected-pid) then give Option.None end when
+    value command-name is (nil.std.text::capture-index with fields, 2).unwrap with nothing
+    value user-ticks is (Convert.try_to_i64 with ((nil.std.text::capture-index with fields, 3).unwrap with nothing)).unwrap-or with minus 1
+    value system-ticks is (Convert.try_to_i64 with ((nil.std.text::capture-index with fields, 4).unwrap with nothing)).unwrap-or with minus 1
+    value start-ticks is (Convert.try_to_i64 with ((nil.std.text::capture-index with fields, 5).unwrap with nothing)).unwrap-or with minus 1
+    value pages is (Convert.try_to_i64 with ((nil.std.text::capture-index with fields, 6).unwrap with nothing)).unwrap-or with 0
+    when user-ticks is less than 0 or system-ticks is less than 0 or start-ticks is less than 0
+        or system-ticks is greater than (signed-limit minus user-ticks) then give Option.None end when
+    value memory is when pages is greater than 0 and pages is at most (signed-limit over page-bytes)
+        give (pages times page-bytes) otherwise give 0 end when
+    give Option.Some holding (build Vital-process-time with pid being pid, pid-name being pid-name,
+        name being command-name,
+        ticks being (user-ticks plus system-ticks), start-ticks being start-ticks,
+        memory being memory, observed-at being observed-at)
+end paragraph
+
+read-process-stat receives path as text, expected-pid as number returns Option of Vital-process-time begin paragraph
+    value contents is nil.std.io::read_regular_stream with path, maximum-stat-bytes
+    when contents.is-error with nothing then give Option.None end when
+    value decoded is nil.std.text::decode-utf8 with (contents.unwrap with nothing), no
+    when decoded.is-error with nothing then give Option.None end when
+    give parse-vital-process-stat with (decoded.unwrap with nothing), expected-pid, (nil.std.datetime::monotonic_milliseconds with nothing)
+end paragraph
+
+public vital-process-delta receives earlier as Vital-process-time, latest as Vital-process-time, core-count as number returns Option of Vital-process-reading begin paragraph
+    value elapsed is latest.observed-at minus earlier.observed-at
+    when earlier.pid does not equal latest.pid or earlier.start-ticks does not equal latest.start-ticks
+        or elapsed is at most 0 or core-count is at most 0 then give Option.None end when
+    value used is when latest.ticks is greater than earlier.ticks give (latest.ticks minus earlier.ticks) otherwise give 0 end when
+    !!! Each tick is ten milliseconds. Machine readings are a fraction of all logical CPUs.
+    value cpu is ((used becomes override double) times 10.0) over ((elapsed becomes override double) times (core-count becomes override double))
+    give Option.Some holding (build Vital-process-reading with pid being latest.pid, name being latest.name,
+        cpu being cpu, memory being latest.memory)
+end paragraph
+
+higher-reading receives first as Vital-process-reading, second as Vital-process-reading returns boolean begin paragraph
+    when first.cpu does not equal second.cpu then give first.cpu is greater than second.cpu end when
+    when first.memory does not equal second.memory then give first.memory is greater than second.memory end when
+    give first.pid is less than second.pid
+end paragraph
+
+public retain-vital-process receives ranked as array of Vital-process-reading, reading as Vital-process-reading returns array of Vital-process-reading begin paragraph
+    !!! Resolve ties at the same precision the JSON snapshot publishes.
+    value reported-cpu is (Convert.try_to_f64 with (reading.cpu becomes text)).unwrap-or with reading.cpu
+    value candidate is build Vital-process-reading with pid being reading.pid, name being reading.name,
+        cpu being reported-cpu, memory being reading.memory
+    value count is the length of ranked
+    when count equals top-count and not (higher-reading with candidate, (ranked at (count minus 1))) then give ranked end when
+    variable next as array of Vital-process-reading is []
+    variable inserted as boolean is no
+    repeat for each current in ranked
+        when not inserted and (higher-reading with candidate, current) then
+            append candidate to next
+            set inserted to yes
+        end when
+        when (the length of next) equals top-count then give next end when
+        append current to next
+    end repeat
+    when not inserted and (the length of next) is less than top-count then append candidate to next end when
+    give next
+end paragraph
+
+reading-json receives reading as Vital-process-reading, label-key as text returns text begin paragraph
+    give "{" plus (json-field with "pid", (reading.pid becomes text))
+        plus "," plus (json-field with label-key, (json-text with reading.name))
+        plus "," plus (json-field with "cpu", (reading.cpu becomes text))
+        plus "," plus (json-field with "memory", (reading.memory becomes text)) plus "}"
+end paragraph
+
+public vital-processes-json receives ranked as array of Vital-process-reading returns text begin paragraph
+    variable entries as text is ""
+    repeat for each reading in ranked
+        when entries does not equal "" then set entries to entries plus "," end when
+        set entries to entries plus (reading-json with reading, "name")
+    end repeat
+    give "[" plus entries plus "]"
+end paragraph
+
+sample-self receives sampler as Vital-process-sampler returns nothing begin paragraph
+    value observed is read-process-stat with "/proc/self/stat", 0
+    when observed.is-none with nothing then
+        set sampler.app to "[]"
+        set sampler.previous-self to Option.None
+        give nothing
+    end when
+    value current is observed.unwrap with nothing
+    variable cpu as override double is 0.0
+    when sampler.previous-self.is-some with nothing then
+        value difference is vital-process-delta with (sampler.previous-self.unwrap with nothing), current, sampler.core-count
+        when difference.is-some with nothing then set cpu to (difference.unwrap with nothing).cpu end when
+    end when
+    value reading is build Vital-process-reading with pid being current.pid, name being "NIL server", cpu being cpu, memory being current.memory
+    set sampler.app to "[" plus (reading-json with reading, "type") plus "]"
+    set sampler.previous-self to observed
+end paragraph
+
+public request-vital-process-sample receives sampler as Vital-process-sampler, core-count as number returns nothing begin paragraph
+    when sampler.pending then give nothing end when
+    value present is nil.std.datetime::monotonic_milliseconds with nothing
+    when present is less than sampler.next-sample-at then give nothing end when
+    set sampler.core-count to core-count
+    set sampler.next-sample-at to present plus sample-interval-ms
+    set sampler.pending to yes
+    set sampler.listing to yes
+end paragraph
+
+public vital-process-sampling receives sampler as Vital-process-sampler returns boolean begin paragraph
+    give sampler.pending
+end paragraph
+
+begin-process-sample receives sampler as Vital-process-sampler returns nothing begin paragraph
+    evaluate sample-self with sampler
+    value listed is nil.std.io::directory_names with "/proc", maximum-directory-names
+    set sampler.listing to no
+    when listed.is-error with nothing then
+        set sampler.warning to "The Linux process directory is unavailable or exceeds the sampling limit."
+        set sampler.processes to "[]"
+        set sampler.previous to []
+        set sampler.pending to no
+        give nothing
+    end when
+    set sampler.names to listed.unwrap with nothing
+    set sampler.cursor to 0
+    set sampler.examined to 0
+    set sampler.readable to 0
+    set sampler.previous-cursor to 0
+    set sampler.current to []
+    set sampler.ranked to []
+end paragraph
+
+finish-process-sample receives sampler as Vital-process-sampler returns nothing begin paragraph
+    set sampler.warning to when sampler.readable equals 0 give "Linux process statistics are unavailable." otherwise give "" end when
+    set sampler.processes to vital-processes-json with sampler.ranked
+    set sampler.previous to sampler.current
+    set sampler.current to []
+    set sampler.names to []
+    set sampler.ranked to []
+    set sampler.pending to no
+end paragraph
+
+advance-previous-cursor receives sampler as Vital-process-sampler, entry as text returns nothing begin paragraph
+    !!! Names arrive sorted. Most entries match the next retained row. Binary search
+    !!! past departed processes so a large change cannot monopolize one slice.
+    value count is the length of sampler.previous
+    when sampler.previous-cursor is at least count then give nothing end when
+    when (sampler.previous at sampler.previous-cursor).pid-name is at least entry then give nothing end when
+    variable lower as number is sampler.previous-cursor plus 1
+    variable upper as number is count
+    repeat while lower is less than upper
+        value middle is lower plus ((upper minus lower) over 2)
+        when (sampler.previous at middle).pid-name is less than entry then
+            set lower to middle plus 1
+        otherwise
+            set upper to middle
+        end when
+    end repeat
+    set sampler.previous-cursor to lower
+end paragraph
+
+record-process receives sampler as Vital-process-sampler, entry as text returns nothing begin paragraph
+    value pid is process-id with entry
+    when pid equals 0 then give nothing end when
+    set sampler.examined to sampler.examined plus 1
+    value sampled is read-process-stat with ("/proc/" plus entry plus "/stat"), pid
+    when sampled.is-none with nothing then give nothing end when
+    value current is sampled.unwrap with nothing
+    set sampler.readable to sampler.readable plus 1
+    append current to sampler.current
+    evaluate advance-previous-cursor with sampler, entry
+    when sampler.previous-cursor is at least (the length of sampler.previous) then give nothing end when
+    value earlier is sampler.previous at sampler.previous-cursor
+    when earlier.pid does not equal pid then give nothing end when
+    set sampler.previous-cursor to sampler.previous-cursor plus 1
+    value change is vital-process-delta with earlier, current, sampler.core-count
+    when change.is-some with nothing then
+        set sampler.ranked to retain-vital-process with sampler.ranked, (change.unwrap with nothing)
+    end when
+end paragraph
+
+public advance-vital-process-sample receives sampler as Vital-process-sampler returns nothing begin paragraph
+    when not sampler.pending then give nothing end when
+    when sampler.listing then
+        evaluate begin-process-sample with sampler
+        give nothing
+    end when
+    value deadline is (nil.std.datetime::monotonic_milliseconds with nothing) plus batch-budget-ms
+    value available is the length of sampler.names
+    repeat for index from 0 to batch-entries
+        when sampler.cursor is at least available then
+            evaluate finish-process-sample with sampler
+            give nothing
+        end when
+        value entry is sampler.names at sampler.cursor
+        set sampler.cursor to sampler.cursor plus 1
+        evaluate record-process with sampler, entry
+        when (nil.std.datetime::monotonic_milliseconds with nothing) is at least deadline then give nothing end when
+    end repeat
+end paragraph

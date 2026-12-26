@@ -1,0 +1,155 @@
+book antimatter.catalog_locations
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read RootedDirectory from nil.std.io
+read nil.std.io
+read nil.std.text
+read Confirmed-root from antimatter.workspace
+read member-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read read-state, store-state, state-bytes from antimatter.state
+read catalog-root-available, valid-catalog-root-identity, storage-error from antimatter.catalog_transfer_storage
+
+constant child-name as text is "Antimatter Models"
+constant settings-file as text is "model-download-location"
+constant invalid-settings as text is "The saved model download location settings are invalid."
+
+Catalog-location begin record
+    field parent as Confirmed-root
+    field root as RootedDirectory
+end record
+
+public Catalog-locations begin record
+    field active as Option of Catalog-location
+    field error as text
+end record
+
+root-path receives parent as text returns text begin paragraph
+    give (when parent equals "/" give "/" otherwise give (parent plus "/") end when) plus child-name
+end paragraph
+
+valid-parent-path receives path as text returns boolean begin paragraph
+    when (the length of (root-path with path)) is greater than 4096 or not (nil.std.text::starts-with with path, "/") then give no end when
+    repeat for offset from 0 to (nil.std.text::length with path)
+        value octet is nil.std.text::byte-at with path, offset
+        when octet is less than 32 or octet equals 127 then give no end when
+    end repeat
+    give yes
+end paragraph
+
+unreadable-location receives problem as text returns Catalog-locations begin paragraph
+    give build Catalog-locations with active being Option.None, error being problem
+end paragraph
+
+load-location receives state-root as text, filename as text returns Catalog-locations begin paragraph
+    value stored is read-state with state-root, filename, "null"
+    when stored.is-error with nothing then give unreadable-location with (stored.unwrap-error with nothing) end when
+    when (stored.unwrap with nothing) equals "null" then give build Catalog-locations with active being Option.None, error being "" end when
+    value decoded is from-json with (stored.unwrap with nothing)
+    when decoded.is-error with nothing then give unreadable-location with invalid-settings end when
+    value node is decoded.unwrap with nothing
+    value version is (as-i64 with (member-of with node, "version")).unwrap-or with 0
+    value path is (text-value with (member-of with node, "parent")).unwrap-or with ""
+    value parent-id is (text-value with (member-of with node, "parentIdentity")).unwrap-or with ""
+    value root-id is (text-value with (member-of with node, "identity")).unwrap-or with ""
+    when version does not equal 1 or not (valid-parent-path with path) or not (valid-catalog-root-identity with parent-id)
+        or not (valid-catalog-root-identity with root-id) then
+        give unreadable-location with invalid-settings
+    end when
+    value location is build Catalog-location with parent being (build Confirmed-root with root being path, identity being parent-id),
+        root being (build RootedDirectory with path being (root-path with path), identity being root-id)
+    give build Catalog-locations with active being (Option.Some holding location), error being ""
+end paragraph
+
+public load-catalog-locations receives state-root as text returns Catalog-locations begin paragraph
+    give load-location with state-root, settings-file
+end paragraph
+
+location-record receives location as Catalog-location returns text begin paragraph
+    give "{" plus (json-field with "version", "1") plus "," plus (json-field with "parent", (json-text with location.parent.root))
+        plus "," plus (json-field with "parentIdentity", (json-text with location.parent.identity))
+        plus "," plus (json-field with "identity", (json-text with location.root.identity)) plus "}"
+end paragraph
+
+location-available receives location as Catalog-location returns boolean begin paragraph
+    value parent is nil.std.io::inspect-rooted-directory with location.parent.root
+    give (parent.is-ok with nothing) and (parent.unwrap with nothing).path equals location.parent.root
+        and (parent.unwrap with nothing).identity equals location.parent.identity and (catalog-root-available with location.root)
+end paragraph
+
+admit-location receives state-root as text, parent as Confirmed-root returns Result of Catalog-location, text begin paragraph
+    value digest is nil.std.io::sha256-hex with (state-bytes with parent.root)
+    when digest.is-error with nothing then give Result.Error holding (digest.unwrap-error with nothing) end when
+    value filename is settings-file plus "-" plus (digest.unwrap with nothing)
+    value saved is load-location with state-root, filename
+    when saved.error does not equal "" then give Result.Error holding saved.error end when
+    value prior is saved.active
+    when prior.is-some with nothing then
+        value location is prior.unwrap with nothing
+        when location.parent.root does not equal parent.root or location.parent.identity does not equal parent.identity or not (location-available with location) then
+            give Result.Error holding "The previous Antimatter Models folder at this location changed. Choose a different folder."
+        end when
+        give Result.Ok holding location
+    end when
+    value checked is nil.std.io::probe-verified-rooted-path with parent.root, parent.identity, child-name
+    when checked.is-error with nothing or (checked.unwrap with nothing) does not equal "missing" then
+        give Result.Error holding "This folder already contains an Antimatter Models entry or is unavailable. Choose a different folder."
+    end when
+    value created is nil.std.io::create-verified-rooted-private-directory with parent.root, parent.identity, child-name
+    when created.is-error with nothing then give Result.Error holding (created.unwrap-error with nothing) end when
+    value location is build Catalog-location with parent being parent, root being (created.unwrap with nothing)
+    value recorded is store-state with state-root, filename, (location-record with location)
+    when recorded.is-error with nothing then give Result.Error holding (recorded.unwrap-error with nothing) end when
+    give Result.Ok holding location
+end paragraph
+
+public configure-catalog-location receives settings as Catalog-locations, state-root as text, parent as Confirmed-root
+    returns Result of boolean, text begin paragraph
+    when settings.error does not equal "" then give Result.Error holding settings.error end when
+    when not (valid-parent-path with parent.root) then give Result.Error holding "Choose a shorter local folder path without control characters." end when
+    value admitted is admit-location with state-root, parent
+    when admitted.is-error with nothing then give Result.Error holding (admitted.unwrap-error with nothing) end when
+    value location is admitted.unwrap with nothing
+    value saved is store-state with state-root, settings-file, (location-record with location)
+    when saved.is-ok with nothing then set settings.active to Option.Some holding location end when
+    give saved
+end paragraph
+
+public reset-catalog-location receives settings as Catalog-locations, state-root as text returns Result of boolean, text begin paragraph
+    when settings.error does not equal "" then give Result.Error holding settings.error end when
+    when settings.active.is-none with nothing then give Result.Ok holding yes end when
+    value saved is store-state with state-root, settings-file, "null"
+    when saved.is-ok with nothing then set settings.active to Option.None end when
+    give saved
+end paragraph
+
+public catalog-destination receives settings as Catalog-locations, default-root as Result of RootedDirectory, text
+    returns Result of RootedDirectory, text begin paragraph
+    when settings.error does not equal "" then give Result.Error holding settings.error end when
+    when settings.active.is-none with nothing then
+        when default-root.is-error with nothing or not (catalog-root-available with (default-root.unwrap with nothing)) then
+            give Result.Error holding storage-error
+        end when
+        give default-root
+    end when
+    value location is settings.active.unwrap with nothing
+    when not (location-available with location) then give Result.Error holding storage-error end when
+    give Result.Ok holding location.root
+end paragraph
+
+public catalog-location-json receives settings as Catalog-locations, default-root as Result of RootedDirectory, text returns text begin paragraph
+    value default-path is when default-root.is-ok with nothing give (default-root.unwrap with nothing).path otherwise give "" end when
+    value at-default is settings.active.is-none with nothing
+    value path is when at-default give default-path otherwise give (settings.active.unwrap with nothing).root.path end when
+    value destination is catalog-destination with settings, default-root
+    variable free as text is "null"
+    when destination.is-ok with nothing then
+        value space is nil.std.io::filesystem-space with path
+        when space.is-ok with nothing then set free to (space.unwrap with nothing).available_bytes becomes text end when
+    end when
+    value error is when destination.is-error with nothing give (json-text with (destination.unwrap-error with nothing)) otherwise give "null" end when
+    give "{" plus (json-field with "path", (json-text with path)) plus "," plus (json-field with "defaultPath", (json-text with default-path))
+        plus "," plus (json-field with "isDefault", (when at-default give "true" otherwise give "false" end when))
+        plus "," plus (json-field with "freeBytes", free) plus "," plus (json-field with "error", error) plus "}"
+end paragraph

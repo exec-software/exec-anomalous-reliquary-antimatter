@@ -1,0 +1,148 @@
+book antimatter.hag_chat_policy
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.text
+read nil.std.collections
+read json-field, json-text from antimatter.projects
+read everything from antimatter.chat_json
+read tool-fields-allowed from antimatter.preferences
+
+public constant hag-source-id as text is "bundled-hag-experimental"
+public constant hag-model-id as text is "qwen3-0.6b-hag-16k"
+public constant hag-chat-unavailable as text is "Experimental HAG is available only in a supported desktop Chat preview."
+constant hag-system as text is "You are a text-only experimental assistant. Answer briefly. No tools or project access are available. /no_think"
+constant hag-text-only as text is "Experimental HAG supports bounded text-only chat with its Qwen3 0.6B model. Tools, project context, and agent tasks are not enabled."
+constant hag-incompatible-history as text is "This conversation contains files, tool history, or custom instructions. Start a new short text chat for experimental HAG. Your existing conversation is unchanged."
+constant hag-over-budget as text is "This conversation exceeds the experimental HAG text-preview budget. Start a new short chat or choose your previous model. No history was dropped."
+public constant hag-evaluated-limit as number is 1024
+constant reply-limit as number is 64
+constant turn-overhead as number is 64
+constant message-overhead as number is 32
+constant maximum-messages as number is 30
+
+text-field receives document as `Value`, key as text returns text begin paragraph
+    give (chat-json-text with (chat-member with document, key)).unwrap-or with ""
+end paragraph
+
+utf8-size receives input as text returns number begin paragraph
+    give the length of (nil.std.text::to-bytes with input)
+end paragraph
+
+empty-optional-list receives document as `Value`, key as text returns boolean begin paragraph
+    when (chat-shape with document) equals "null" then give yes end when
+    value present is chat-json-has with document, key
+    when not (present.unwrap-or with yes) then give yes end when
+    value item is chat-member with document, key
+    give (chat-shape with item) equals "array" and ((chat-json-size with item).unwrap-or with minus 1) equals 0
+end paragraph
+
+plain-message receives document as `Value` returns boolean begin paragraph
+    when (chat-shape with document) does not equal "object" then give no end when
+    value role is text-field with document, "role"
+    value call-ref is chat-member with document, "toolCallId"
+    give role does not equal "tool" and (role does not equal "system" or (text-field with document, "content") equals hag-system)
+        and ((chat-shape with call-ref) equals "null" or ((chat-json-text with call-ref).unwrap-or with "invalid") equals "")
+        and (empty-optional-list with document, "toolCalls")
+        and (empty-optional-list with document, "attachments")
+        and (empty-optional-list with (chat-member with document, "meta"), "tools")
+end paragraph
+
+!!! Match the pinned v55 preview's fixed instructions, full visible-history
+!!! admission, and conservative UTF-8 byte budget before source preparation.
+public hag-chat-problem receives request as `Value`, thread as `Value` returns text begin paragraph
+    value history is chat-json-items with (chat-member with thread, "messages"), maximum-messages
+    when history.is-error with nothing then give hag-incompatible-history end when
+    value saved is history.unwrap with nothing
+    repeat for index from 0 to (saved.length with nothing)
+        when not (plain-message with ((saved.get with index).unwrap with nothing)) then give hag-incompatible-history end when
+    end repeat
+    when saved.total-length is greater than maximum-messages then give hag-over-budget end when
+
+    value explicit-tokens is (chat-json-has with request, "maxTokens").unwrap-or with yes
+    value tokens is when explicit-tokens give ((as-i64 with (chat-member with request, "maxTokens")).unwrap-or with 0)
+        otherwise give reply-limit end when
+    value temperature is chat-member with request, "temperature"
+    value zero-temperature is not ((chat-json-has with request, "temperature").unwrap-or with yes)
+        or ((as-i64 with temperature).unwrap-or with minus 1) equals 0
+    when (text-field with request, "model") does not equal hag-model-id
+        or ((bool-value with (chat-member with request, "useTools")).unwrap-or with yes)
+        or not (empty-optional-list with request, "tools")
+        or not zero-temperature
+        or tokens is less than 1 or tokens is greater than reply-limit then give hag-text-only end when
+    value requested is chat-json-items with (chat-member with request, "messages"), maximum-messages
+    when requested.is-error with nothing then give hag-text-only end when
+    value messages is requested.unwrap with nothing
+    when messages.total-length is less than 1 then give hag-text-only end when
+    when messages.total-length is greater than maximum-messages then give hag-over-budget end when
+    !!! The renderer normally leaves system instructions and the reply cap to us.
+    variable estimate as number is turn-overhead plus tokens minus 1 plus message-overhead plus (utf8-size with hag-system)
+    repeat for index from 0 to (messages.length with nothing)
+        value message is (messages.get with index).unwrap with nothing
+        value role is text-field with message, "role"
+        value content is chat-json-text with (chat-member with message, "content")
+        when content.is-error with nothing or not (plain-message with message)
+            or not (tool-fields-allowed with message, ["id", "role", "content", "userOrigin", "toolCalls", "toolCallId", "name"]) then give hag-text-only end when
+        when (chat-json-has with message, "userOrigin").unwrap-or with no then
+            value origin is text-field with message, "userOrigin"
+            when origin does not equal "human" and origin does not equal "runtime" then give hag-text-only end when
+        end when
+        when role equals "system" and index equals 0 then continue repeating end when
+        when role does not equal "user" and role does not equal "assistant" then give hag-text-only end when
+        set estimate to estimate plus message-overhead plus (utf8-size with (content.unwrap with nothing))
+        when estimate is greater than hag-evaluated-limit then give hag-over-budget end when
+    end repeat
+    give ""
+end paragraph
+
+hag-wire-message receives role as text, content as text returns text begin paragraph
+    give "{" plus (json-field with "role", (json-text with role)) plus "," plus (json-field with "content", (json-text with content)) plus "}"
+end paragraph
+
+!!! Nothing from ordinary workload preferences, Memory, standing workspace
+!!! instructions, visible tools, or context compaction enters this wire body.
+public hag-chat-wire receives request as `Value`, thread as `Value` returns Result of text, text begin paragraph
+    value problem is hag-chat-problem with request, thread
+    when problem does not equal "" then give Result.Error holding problem end when
+    value rows is (chat-json-items with (chat-member with request, "messages"), maximum-messages).unwrap with nothing
+    variable conversation as array of text is [(hag-wire-message with "system", hag-system)]
+    repeat for index from 0 to (rows.length with nothing)
+        value row is (rows.get with index).unwrap with nothing
+        value role is text-field with row, "role"
+        when role equals "system" then continue repeating end when
+        append (hag-wire-message with role, (text-field with row, "content")) to conversation
+    end repeat
+    value reply-tokens is (as-i64 with (chat-member with request, "maxTokens")).unwrap-or with reply-limit
+    give Result.Ok holding ("{" plus (json-field with "model", (json-text with hag-model-id)) plus ","
+        plus (json-field with "messages", ("[" plus (nil.std.text::join with (nil.std.collections::vec-from with conversation), ",") plus "]")) plus ","
+        plus (json-field with "max_tokens", (reply-tokens becomes text)) plus "," plus (json-field with "temperature", "0") plus ","
+        plus (json-field with "stream", "true") plus "}")
+end paragraph
+
+public hag-chat-wire-problem receives body as text returns text begin paragraph
+    value parsed is chat-json-parse with body
+    when parsed.is-error with nothing then give hag-text-only end when
+    value packet is parsed.unwrap with nothing
+    value tokens is (as-i64 with (chat-member with packet, "max_tokens")).unwrap-or with 0
+    value messages is chat-json-items with (chat-member with packet, "messages"), maximum-messages
+    when (text-field with packet, "model") does not equal hag-model-id or messages.is-error with nothing
+        or tokens is less than 1 or tokens is greater than reply-limit
+        or ((as-i64 with (chat-member with packet, "temperature")).unwrap-or with -1) does not equal 0
+        or not (empty-optional-list with packet, "tools") then give hag-text-only end when
+    value rows is messages.unwrap with nothing
+    when rows.total-length is greater than maximum-messages then give hag-over-budget end when
+    variable estimate as number is turn-overhead plus tokens minus 1
+    repeat for index from 0 to (rows.length with nothing)
+        value row is (rows.get with index).unwrap with nothing
+        value role is text-field with row, "role"
+        value content is chat-json-text with (chat-member with row, "content")
+        when content.is-error with nothing then give hag-text-only end when
+        when index equals 0 then
+            when role does not equal "system" or (content.unwrap with nothing) does not equal hag-system then give hag-text-only end when
+        otherwise when role does not equal "assistant" and role does not equal "user" then give hag-text-only
+        end when
+        set estimate to estimate plus message-overhead plus (utf8-size with (content.unwrap with nothing))
+        when estimate is greater than hag-evaluated-limit then give hag-over-budget end when
+    end repeat
+    give when rows.total-length is less than 2 give hag-text-only otherwise give "" end when
+end paragraph

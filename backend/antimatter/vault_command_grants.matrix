@@ -1,0 +1,229 @@
+book antimatter.vault_command_grants
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime.std_time
+read nil.std.io
+read nil.std.security
+read nil.std.text
+read member-of, shape-of from antimatter.preferences
+read Vault-settings from antimatter.vault_settings
+read everything from antimatter.vault_store
+read json-field, json-text from antimatter.projects
+
+constant lease-ms as number is 300000
+constant lookup-ms as number is 5000
+constant uses-limit as number is 10
+constant grant-limit-per-turn as number is 8
+constant maximum-retained as number is 32
+
+public constant vault-use-tool as text is "vault_use"
+public constant vault-use-definition as text is begin text
+{"type":"function","function":{"name":"vault_use","description":"Request approval to use a saved Vault credential in a command in the current conversation. It makes the environment variable available to commands that name it.","parameters":{"type":"object","properties":{"tag":{"type":"string","description":"Saved Vault credential tag."},"purpose":{"type":"string","description":"What the credential will be used for."}},"required":["tag","purpose"],"additionalProperties":false}}}
+end text
+
+public Vault-grant-intent begin record
+    field tag as text
+    field purpose as text
+    field display as text
+end record
+
+public Vault-grant-lookup begin record
+    field ticket as number
+    field turn as text
+    field state-root as text
+    field root-identity as text
+    field tag as text
+    field key-reference as text
+    field deadline as number
+end record
+
+Vault-command-grant begin record
+    field turn as text
+    field state-root as text
+    field root-identity as text
+    field tag as text
+    field key-reference as text
+    field variable-name as text
+    field secret as text
+    field expires as number
+    field uses as number
+    field reference-pattern as Pattern
+end record
+
+public Vault-command-grants begin record
+    field items as array of Vault-command-grant
+end record
+
+public make-vault-command-grants returns Vault-command-grants begin paragraph
+    give build Vault-command-grants with items being []
+end paragraph
+
+public parse-vault-grant receives json as text returns Result of Vault-grant-intent, text begin paragraph
+    value opened is from-json-bounded with json, 4096
+    when opened.is-error with nothing then give Result.Error holding "Name the Vault credential tag and its purpose." end when
+    value body is opened.unwrap with nothing
+    value tag is vault-tag with (vault-field with body, "tag")
+    value purpose is nil.std.text::trim with (vault-field with body, "purpose")
+    when (shape-of with body) does not equal "object" or ((nil.std.nildata::size with body).unwrap-or with 0) does not equal 2
+        or tag equals "" or purpose equals "" or (nil.std.text::utf16_length with purpose) is greater than 300 then
+        give Result.Error holding "Name the Vault credential tag and give a purpose of up to 300 characters."
+    end when
+    value display is "{" plus (json-field with "tag", (json-text with tag)) plus "," plus (json-field with "purpose", (json-text with purpose)) plus "}"
+    give Result.Ok holding (build Vault-grant-intent with tag being tag, purpose being purpose, display being display)
+end paragraph
+
+grant-store receives settings as Vault-settings, state-root as text returns Result of Vault-registry, text begin paragraph
+    when not settings.available then give Result.Error holding "The desktop Vault keyring is unavailable." end when
+    value root is nil.std.io::inspect-rooted-directory with state-root
+    when root.is-error with nothing then give Result.Error holding "The private Vault registry is unavailable." end when
+    value opened is open-vault-registry with (root.unwrap with nothing)
+    when opened.is-error with nothing then give opened end when
+    when not (opened.unwrap with nothing).enabled then give Result.Error holding "The Vault is turned off for Chat." end when
+    give opened
+end paragraph
+
+public vault-command-revision receives settings as Vault-settings, state-root as text returns text begin paragraph
+    value current is grant-store with settings, state-root
+    when current.is-error with nothing then give "" end when
+    give (current.unwrap with nothing).revision
+end paragraph
+
+entry-current receives store as Vault-registry, root-identity as text, tag as text, key-reference as text returns boolean begin paragraph
+    when store.root.identity does not equal root-identity then give no end when
+    value index is vault-index with store, tag
+    give index is at least 0 and (store.entries at index).key-reference equals key-reference
+end paragraph
+
+public begin-approved-vault-lookup receives settings as Vault-settings, state-root as text, turn as text,
+    request as Vault-grant-intent returns Result of Vault-grant-lookup, text begin paragraph
+    value opened is grant-store with settings, state-root
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    value registry is opened.unwrap with nothing
+    value index is vault-index with registry, request.tag
+    when index is less than 0 then give Result.Error holding "That Vault credential is unavailable." end when
+    value entry is registry.entries at index
+    value account is vault-account with registry.root, entry.key-reference
+    when account equals "" then give Result.Error holding "The Vault could not identify that credential in the keyring." end when
+    value found is nil.std.security::keyring_lookup_begin with vault-application, account
+    when found.is-error with nothing then give Result.Error holding "The Vault could not open the credential in the keyring." end when
+    give Result.Ok holding (build Vault-grant-lookup with ticket being (found.unwrap with nothing), turn being turn,
+        state-root being state-root, root-identity being registry.root.identity, tag being entry.tag, key-reference being entry.key-reference,
+        deadline being ((nil.std.datetime::monotonic_milliseconds with nothing) plus lookup-ms))
+end paragraph
+
+public cancel-vault-lookup receives lookup as Vault-grant-lookup returns nothing begin paragraph
+    when lookup.ticket is greater than 0 then
+        evaluate nil.std.security::keyring_cancel with lookup.ticket
+        set lookup.ticket to 0
+    end when
+end paragraph
+
+public release-vault-turn receives grants as Vault-command-grants, turn as text returns nothing begin paragraph
+    variable retained as array of Vault-command-grant is []
+    repeat for each grant in grants.items
+        when grant.turn equals turn then
+            set grant.secret to ""
+        otherwise
+            append grant to retained
+        end when
+    end repeat
+    set grants.items to retained
+end paragraph
+
+public refresh-vault-command-grants receives grants as Vault-command-grants, settings as Vault-settings, state-root as text returns nothing begin paragraph
+    when (the length of grants.items) equals 0 then give nothing end when
+    value current is grant-store with settings, state-root
+    value stamp is nil.std.datetime::monotonic_milliseconds with nothing
+    variable retained as array of Vault-command-grant is []
+    repeat for each grant in grants.items
+        when grant.state-root equals state-root and grant.expires is greater than stamp and current.is-ok with nothing and
+            (entry-current with (current.unwrap with nothing), grant.root-identity, grant.tag, grant.key-reference) then
+            append grant to retained
+        otherwise
+            set grant.secret to ""
+        end when
+    end repeat
+    set grants.items to retained
+end paragraph
+
+add-vault-grant receives grants as Vault-command-grants, lookup as Vault-grant-lookup, secret as text returns Result of text, text begin paragraph
+    when secret equals "" then give Result.Error holding "The Vault credential is unavailable." end when
+    value variable-name is vault-env-name with lookup.tag
+    variable same-turn as number is 0
+    variable retained as array of Vault-command-grant is []
+    repeat for each prior in grants.items
+        when prior.turn equals lookup.turn then
+            when prior.tag equals lookup.tag then continue repeating end when
+            when prior.variable-name equals variable-name then give Result.Error holding "Two Vault tags in this turn use the same environment variable." end when
+            set same-turn to same-turn plus 1
+        end when
+        append prior to retained
+    end repeat
+    when same-turn is at least grant-limit-per-turn or (the length of retained) is at least maximum-retained then
+        give Result.Error holding "The Vault credential limit was reached for this turn."
+    end when
+    value references is "[$](?:[{][ " plus tab plus "]*)?" plus variable-name plus "(?:[^A-Za-z0-9_]|$)"
+    value reference-pattern is nil.std.text::compile-pattern with references
+    when reference-pattern.is-error with nothing then give Result.Error holding "The Vault credential could not be granted." end when
+    value stamp is nil.std.datetime::monotonic_milliseconds with nothing
+    repeat for each prior in grants.items
+        when prior.turn equals lookup.turn and prior.tag equals lookup.tag then set prior.secret to "" end when
+    end repeat
+    append (build Vault-command-grant with turn being lookup.turn, state-root being lookup.state-root, root-identity being lookup.root-identity,
+        tag being lookup.tag, key-reference being lookup.key-reference, variable-name being variable-name, secret being secret,
+        expires being (stamp plus lease-ms), uses being 0, reference-pattern being (reference-pattern.unwrap with nothing)) to retained
+    set grants.items to retained
+    give Result.Ok holding ("Approved Vault credential $" plus variable-name plus " is available in this turn for up to ten commands and five minutes.")
+end paragraph
+
+public poll-approved-vault-lookup receives grants as Vault-command-grants, settings as Vault-settings,
+    lookup as Vault-grant-lookup returns Option of Result of text, text begin paragraph
+    when lookup.ticket is less than 1 then give Option.Some holding (Result.Error holding "The Vault authorization expired.") end when
+    value current is grant-store with settings, lookup.state-root
+    value stamp is nil.std.datetime::monotonic_milliseconds with nothing
+    when stamp is at least lookup.deadline or current.is-error with nothing or
+        not (entry-current with (current.unwrap with nothing), lookup.root-identity, lookup.tag, lookup.key-reference) then
+        evaluate cancel-vault-lookup with lookup
+        give Option.Some holding (Result.Error holding "The approved Vault credential is unavailable or changed.")
+    end when
+    value polled is nil.std.security::keyring_poll with lookup.ticket
+    when polled.is-error with nothing then
+        set lookup.ticket to 0
+        give Option.Some holding (Result.Error holding "The Vault could not open the credential.")
+    end when
+    value reply is polled.unwrap with nothing
+    when reply.status equals "pending" then give Option.None end when
+    set lookup.ticket to 0
+    when reply.status does not equal "ready" then give Option.Some holding (Result.Error holding "The Vault could not open the credential.") end when
+    give Option.Some holding (add-vault-grant with grants, lookup, reply.secret)
+end paragraph
+
+public vault-command-environment receives grants as Vault-command-grants, turn as text, command as text returns array of text begin paragraph
+    variable environment as array of text is []
+    value stamp is nil.std.datetime::monotonic_milliseconds with nothing
+    repeat for each grant in grants.items
+        when grant.turn does not equal turn or grant.expires is at most stamp or grant.uses is at least uses-limit then continue repeating end when
+        value referenced is nil.std.text::first-match with grant.reference-pattern, command
+        when (referenced.unwrap-or with Option.None).is-some with nothing then append (grant.variable-name plus "=" plus grant.secret) to environment end when
+    end repeat
+    give environment
+end paragraph
+
+public spend-vault-command-environment receives grants as Vault-command-grants, turn as text, command as text returns nothing begin paragraph
+    value stamp is nil.std.datetime::monotonic_milliseconds with nothing
+    repeat for each grant in grants.items
+        when grant.turn does not equal turn or grant.expires is at most stamp or grant.uses is at least uses-limit then continue repeating end when
+        value referenced is nil.std.text::first-match with grant.reference-pattern, command
+        when (referenced.unwrap-or with Option.None).is-some with nothing then set grant.uses to grant.uses plus 1 end when
+    end repeat
+end paragraph
+
+public redact-vault-text receives grants as Vault-command-grants, source as text returns text begin paragraph
+    variable sanitized is source
+    repeat for each grant in grants.items
+        when grant.secret equals "" then continue repeating end when
+        set sanitized to nil.std.text::replace with sanitized, grant.secret, "[redacted]"
+    end repeat
+    give sanitized
+end paragraph

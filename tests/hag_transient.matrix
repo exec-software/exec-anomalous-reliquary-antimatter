@@ -1,0 +1,187 @@
+book checks.hag_transient
+
+read everything from nil.std.core
+read nil.std.datetime
+read nil.std.io
+read nil.std.system
+read nil.std.threading
+read nil.std.text
+read RootedDirectory from nil.std.io
+read Hag-transient-plan, make-hag-transient-supervisor, begin-hag-transient, hag-transient-state,
+    advance-hag-transient, request-hag-transient-stop from antimatter.hag_transient
+read Hag-startup-qualification, prepare-qualified-hag-handoff, begin-qualified-hag-handoff, advance-hag-handoff, cancel-hag-handoff, hag-handoff-active
+    from antimatter.hag_config_handoff
+read Hag-checkpoint-pins, Hag-checkpoint-check, begin-hag-checkpoint-check, advance-hag-checkpoint-witness, cancel-hag-checkpoint-check
+    from antimatter.hag_checkpoint
+read discover-hag-host-sources from antimatter.hag_host_pressure
+
+setting receives key as text returns text begin paragraph
+    give (nil.std.system::get-environment-variable with key).unwrap with nothing
+end paragraph
+
+replace-fixture receives path as text returns boolean begin paragraph
+    value original is nil.std.io::read-regular-bytes with path, 2097152
+    when original.is-error with nothing then give no end when
+    give (nil.std.io::write_bytes_durable with path, (original.unwrap with nothing), yes).is-ok with nothing
+end paragraph
+
+write-fixture receives file as text, contents as text returns boolean begin paragraph
+    give (nil.std.io::write_bytes_durable with file, (nil.std.text::to-bytes with (contents plus newline)), yes).is-ok with nothing
+end paragraph
+
+check-handoff receives profile as RootedDirectory, payload as RootedDirectory, cgroups as RootedDirectory, proc-root as RootedDirectory,
+    mode as text returns number begin paragraph
+    value device is "/fixture/renderD128"
+    value pins is build Hag-checkpoint-pins with bytes being ((Convert.try-to-i64 with (setting with "HAG_FIXTURE_MODEL_BYTES")).unwrap with nothing),
+        sha256 being (setting with "HAG_FIXTURE_MODEL_SHA")
+    value check is (begin-hag-checkpoint-check with profile, device, pins).unwrap with nothing
+    value token is check.token
+    variable ready as Option of Result of text, text is Option.None
+    repeat for window-number from 0 to 5
+        set ready to advance-hag-checkpoint-witness with check
+        when ready.is-some with nothing then stop repeating end when
+    end repeat
+    when ready.is-none with nothing or (ready.unwrap with nothing).is-error with nothing then give 10 end when
+    value hwmon is (nil.std.io::inspect-rooted-directory with (setting with "HAG_FIXTURE_HWMON")).unwrap with nothing
+    value host is (discover-hag-host-sources with proc-root, (setting with "HAG_FIXTURE_SYSFS")).unwrap with nothing
+    value qualified is build Hag-startup-qualification with payload being payload, cgroups being cgroups, host being host,
+        manager being (setting with "HAG_FIXTURE_MANAGER"), controller being (setting with "HAG_FIXTURE_CONTROLLER"),
+        executable-bytes being ((Convert.try-to-i64 with (setting with "HAG_FIXTURE_BINARY_BYTES")).unwrap with nothing),
+        executable-sha being (setting with "HAG_FIXTURE_BINARY_SHA"), device being device,
+        port being ((Convert.try-to-i64 with (setting with "HAG_FIXTURE_PORT")).unwrap with nothing), runtime-seconds being 30
+    value prepared is prepare-qualified-hag-handoff with check, ((ready.unwrap with nothing).unwrap with nothing), device, qualified, 0
+    when prepared.is-error with nothing then
+        evaluate cancel-hag-checkpoint-check with check
+        say "refused " plus (prepared.unwrap-error with nothing)
+        give 0
+    end when
+    value handoff is prepared.unwrap with nothing
+    when mode equals "handoff-cancel-prepared" then
+        evaluate cancel-hag-handoff with handoff
+        when not handoff.released or (nil.std.io::rooted-file-stage-size with token).is-ok with nothing then give 11 end when
+        say "cancelled before launch"
+        give 0
+    end when
+    when (begin-qualified-hag-handoff with handoff, device, 0).is-ok with nothing or handoff.released then give 18 end when
+    when mode equals "handoff-no-start-sensor" and not (write-fixture with (hwmon.path plus "/temp1_label"), "Tdie") then give 24 end when
+    repeat for tick from 0 to 11
+        evaluate advance-hag-handoff with handoff, device, (tick times 1000)
+    end repeat
+    when mode equals "handoff-low-start" then evaluate advance-hag-handoff with handoff, device, 60000 end when
+    when mode equals "handoff-low-start" or mode equals "handoff-no-start-sensor" then
+        when not handoff.released or handoff.error equals "" or (nil.std.io::rooted-file-stage-size with token).is-ok with nothing then give 19 end when
+        say "refused " plus handoff.error
+        give 0
+    end when
+    when mode equals "handoff-changed-checkpoint" and not (replace-fixture with check.model) then give 12 end when
+    value config is profile.path plus "/hag/config.yaml"
+    when mode equals "handoff-changed-config" and not (replace-fixture with config) then give 13 end when
+    value observed is when mode equals "handoff-changed-device" give "/fixture/renderD129" otherwise give device end when
+    value begun is begin-qualified-hag-handoff with handoff, observed, 10000
+    when begun.is-error with nothing then
+        when not handoff.released or (nil.std.io::rooted-file-stage-size with token).is-ok with nothing then give 14 end when
+        say "refused " plus (begun.unwrap-error with nothing)
+        give 0
+    end when
+    value deadline is (nil.std.datetime::monotonic-milliseconds with nothing) plus 12000
+    variable reported is no
+    variable present is 10000
+    variable edge-sample is 0
+    repeat while (nil.std.datetime::monotonic-milliseconds with nothing) is less than deadline
+        value active-device is when reported and mode equals "handoff-runtime-device" give "/fixture/renderD129" otherwise give device end when
+        evaluate advance-hag-handoff with handoff, active-device, present
+        set present to present plus 250
+        value state is hag-transient-state with handoff.supervisor
+        when mode equals "handoff-active-edge" and edge-sample is greater than 0 and handoff.check-active-at is greater than edge-sample then
+            when not (hag-handoff-active with handoff) then give 20 end when
+            evaluate cancel-hag-handoff with handoff
+            set edge-sample to 0
+        end when
+        when (hag-handoff-active with handoff) and not reported then
+            when handoff.released or not ((nil.std.io::rooted-file-stage-size with token).is-ok with nothing) then give 15 end when
+            say "owned " plus state.unit
+            set reported to yes
+            consider mode
+                when "handoff-runtime-device" then begin block end block
+                when "handoff-active-edge" then begin block
+                    when not (write-fixture with (proc-root.path plus "/meminfo"), "MemAvailable: 4194304 kB")
+                        or not (write-fixture with (hwmon.path plus "/temp1_input"), "89999") then give 21 end when
+                    set edge-sample to handoff.check-active-at
+                end block
+                when "handoff-low-active" then begin block
+                    when not (write-fixture with (proc-root.path plus "/meminfo"), "MemAvailable: 4194303 kB") then give 22 end when
+                end block
+                when "handoff-hot-active" then begin block
+                    when not (write-fixture with (hwmon.path plus "/temp1_input"), "90000") then give 23 end when
+                end block
+                when "handoff-lost-active-sensor" then begin block
+                    when not (write-fixture with (hwmon.path plus "/temp1_label"), "Tdie") then give 24 end when
+                end block
+                otherwise evaluate cancel-hag-handoff with handoff
+            end consider
+        end when
+        when state.phase equals "retired" or state.phase equals "failed" or state.phase equals "uncertain" then
+            value retired is state.phase equals "retired" or state.phase equals "failed"
+            when handoff.released does not equal retired or (nil.std.io::rooted-file-stage-size with token).is-ok with nothing equals retired then give 16 end when
+            say state.phase plus " " plus state.unit
+            when handoff.error does not equal "" then say handoff.error end when
+            give 0
+        end when
+        evaluate nil.std.threading::sleep-ms with 10
+    end repeat
+    give 17
+end paragraph
+
+main returns number begin paragraph
+    value profile is (nil.std.io::inspect-rooted-directory with (setting with "HAG_FIXTURE_PROFILE")).unwrap with nothing
+    value payload is (nil.std.io::inspect-rooted-directory with (setting with "HAG_FIXTURE_PAYLOAD")).unwrap with nothing
+    value cgroups is (nil.std.io::inspect-rooted-directory with (setting with "HAG_FIXTURE_CGROUPS")).unwrap with nothing
+    value proc-root is (nil.std.io::inspect-rooted-directory with (setting with "HAG_FIXTURE_PROC")).unwrap with nothing
+    value mode is setting with "HAG_FIXTURE_MODE"
+    when nil.std.text::starts-with with mode, "handoff-" then give check-handoff with profile, payload, cgroups, proc-root, mode end when
+    value config is (nil.std.io::read-versioned-rooted-snapshot with profile.path, profile.identity, "hag/config.yaml", 65536).unwrap with nothing
+    value plan is build Hag-transient-plan with profile being profile, payload being payload, cgroups being cgroups, proc-root being proc-root,
+        manager being (setting with "HAG_FIXTURE_MANAGER"), controller being (setting with "HAG_FIXTURE_CONTROLLER"),
+        executable-bytes being ((Convert.try-to-i64 with (setting with "HAG_FIXTURE_BINARY_BYTES")).unwrap with nothing),
+        executable-sha being (setting with "HAG_FIXTURE_BINARY_SHA"), config-sha being (setting with "HAG_FIXTURE_CONFIG_SHA"),
+        config-revision being config.revision, port being ((Convert.try-to-i64 with (setting with "HAG_FIXTURE_PORT")).unwrap with nothing),
+        runtime-seconds being 30
+    value worker is make-hag-transient-supervisor with nothing
+    value begun is begin-hag-transient with worker, plan
+    when begun.is-error with nothing then
+        say "refused " plus (begun.unwrap-error with nothing)
+        give 0
+    end when
+    when (begin-hag-transient with worker, plan).is-ok with nothing then give 2 end when
+    when mode equals "cancel-before-ack" then evaluate request-hag-transient-stop with worker end when
+    value deadline is (nil.std.datetime::monotonic-milliseconds with nothing) plus 12000
+    variable reported as boolean is no
+    repeat while (nil.std.datetime::monotonic-milliseconds with nothing) is less than deadline
+        evaluate advance-hag-transient with worker
+        value current is hag-transient-state with worker
+        when current.phase equals "owned" and not reported then
+            when current.receipt.is-none with nothing then give 3 end when
+            value owner is current.receipt.unwrap with nothing
+            when owner.pid is less than 2 or owner.control-group equals "" or owner.group-identity equals "" or owner.process.listener equals ""
+                or (the length of owner.invocation) does not equal 32 or owner.baseline does not equal 1234567 then give 4 end when
+            say "owned " plus owner.unit plus " " plus (owner.pid becomes text)
+            set reported to yes
+            when mode equals "limit-drift" then
+                value marked is nil.std.io::create-verified-rooted-file with profile.path, profile.identity, "worker-observed", [], no
+                when not (marked.unwrap-or with no) then give 25 end when
+            otherwise
+                evaluate request-hag-transient-stop with worker
+                evaluate request-hag-transient-stop with worker
+            end when
+        end when
+        when current.phase equals "retired" or current.phase equals "failed" or current.phase equals "uncertain" then
+            when current.phase equals "retired" and current.receipt.is-some with nothing then give 5 end when
+            when current.phase equals "uncertain" and (begin-hag-transient with worker, plan).is-ok with nothing then give 7 end when
+            say current.phase plus " " plus current.unit
+            when current.error does not equal "" then say current.error end when
+            give 0
+        end when
+        evaluate nil.std.threading::sleep-ms with 10
+    end repeat
+    give 6
+end paragraph

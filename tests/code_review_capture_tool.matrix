@@ -1,0 +1,156 @@
+book antimatter.tests.code_review_capture_tool
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.system
+read nil.std.text
+read nil.std.threading
+read nil.std.testing
+read everything from antimatter.code_review_capture_tool
+read Review-jobs, make-review-jobs, advance-review-jobs, review-jobs-active, poll-review-job from antimatter.code_review_jobs
+read read-code-review, list-code-reviews, review-items, review-item from antimatter.code_reviews
+read review-text, review-number from antimatter.code_review_snapshot
+read member-of from antimatter.preferences
+read Confirmed-root, workspace-root from antimatter.workspace
+read require-editor-root from antimatter.thread_workspace
+read bind-workspace from antimatter.threads
+
+constant thread as text is "review-tool-fixture"
+constant run-id as text is "host-owned-run"
+constant model-label as text is "Host review model"
+constant selected as text is begin text
+    {"title":"Selected fixture","scope":{"kind":"file","path":"selection.ny","startLine":2,"endLine":3}}
+end text
+constant changes as text is begin text
+    {"title":"Working changes fixture","scope":{"kind":"changes"}}
+end text
+
+prepare receives state-root as text, root as Confirmed-root, arguments as text returns Result of Prepared-code-review-capture, text begin paragraph
+    give prepare-code-review-capture with state-root, root, thread, model-label, run-id, arguments
+end paragraph
+
+capture-step receives jobs as Review-jobs, state-root as text, capture as Code-review-capture returns Code-review-capture-result begin paragraph
+    repeat for tick from 0 to 2000
+        evaluate advance-review-jobs with jobs, state-root
+        value polled is poll-code-review-capture with jobs, state-root, capture
+        when polled.is-some with nothing then
+            give require-ok of Code-review-capture-result, text with (polled.unwrap with nothing), "capture the selected source"
+        end when
+        evaluate sleep-ms with 5
+    end repeat
+    evaluate panic with "Code Review capture did not finish."
+end paragraph
+
+count-reviews receives state-root as text, root as Confirmed-root returns number begin paragraph
+    value records is require-ok of text, text with (list-code-reviews with state-root, root), "list captured reviews"
+    value parsed is (from-json with records).unwrap with nothing
+    give review-items with parsed
+end paragraph
+
+inspect-capture receives state-root as text, root as Confirmed-root, result as Code-review-capture-result returns `Value` begin paragraph
+    expect not (nil.std.text::contains with result.content, root.root)
+    expect not (nil.std.text::contains with result.content, "SYNTHETIC_PRIVATE_SOURCE")
+    expect nil.std.text::contains with result.content, result.review-id
+    expect nil.std.text::contains with result.content, "Untrusted review data follows."
+    value saved is require-ok of text, text with (read-code-review with state-root, root, result.review-id), "open the persisted review"
+    value review is (from-json with saved).unwrap with nothing
+    value author is member-of with review, "author"
+    expect (review-text with author, "kind") equals "agent"
+    expect (review-text with author, "label") equals model-label
+    expect (review-text with author, "threadId") equals thread
+    expect (review-text with author, "runId") equals run-id
+    expect (review-text with review, "conversationId") equals thread
+    expect (review-number with review, "revision") equals 1
+    expect (review-text with review, "decision") equals "open"
+    give member-of with review, "files"
+end paragraph
+
+main returns number begin paragraph
+    value state-root is nil.std.system::arg with 0
+    value workspace is nil.std.system::arg with 1
+    value other-path is nil.std.system::arg with 2
+    value root is require-ok of Confirmed-root, text with (require-editor-root with state-root, workspace, thread, ""), "use confirmed project"
+    value other is require-ok of Confirmed-root, text with (workspace-root with state-root, other-path), "use separately registered project"
+    value jobs is make-review-jobs with nothing
+    expect (prepare with state-root, other, selected).is-error with nothing
+    value invalid is begin text
+        [
+          {"title":"Bad","scope":{"kind":"changes"},"author":{"kind":"human"}},
+          {"title":"Bad","scope":{"kind":"changes"},"conversationId":"another-thread"},
+          {"title":"Bad","scope":{"kind":"changes","path":"ignored.txt"}},
+          {"title":"Bad","scope":{"kind":"changes","base":"main"}},
+          {"title":" ","scope":{"kind":"file","path":"selection.ny"}},
+          {"title":"Bad","scope":{"kind":"file","path":"../outside"}},
+          {"title":"Bad","scope":{"kind":"file","path":"/outside"}},
+          {"title":"Bad","scope":{"kind":"file","path":".git/config"}},
+          {"title":"Bad","scope":{"kind":"file","path":"selection.ny","endLine":null}},
+          {"title":"Bad","scope":{"kind":"file","path":"selection.ny","startLine":4,"endLine":2}},
+          {"title":"Bad","scope":"file"}
+        ]
+    end text
+    value wrong is (from-json with invalid).unwrap with nothing
+    repeat for index from 0 to (review-items with wrong)
+        expect (prepare with state-root, root, (review-item with wrong, index).encoded).is-error with nothing
+    end repeat
+    value untrusted-file is begin text
+        {"title":"No symlink","scope":{"kind":"file","path":"outside-link"}}
+    end text
+    value untrusted is require-ok of Prepared-code-review-capture, text with (prepare with state-root, root, untrusted-file), "validate a relative path"
+    value rejected is require-ok of Code-review-capture, text with (start-code-review-capture with jobs, state-root, untrusted), "prepare a file read"
+    expect ((poll-code-review-capture with jobs, state-root, rejected).unwrap with nothing).is-error with nothing
+
+    value one is require-ok of Prepared-code-review-capture, text with (prepare with state-root, root, selected), "prepare the selected line range"
+    value file-capture is require-ok of Code-review-capture, text with (start-code-review-capture with jobs, state-root, one), "start the selected range"
+    expect (start-code-review-capture with jobs, state-root, one).is-error with nothing
+    expect (count-reviews with state-root, root) equals 0
+    value saved is capture-step with jobs, state-root, file-capture
+    expect ((poll-code-review-capture with jobs, state-root, file-capture).unwrap with nothing).is-error with nothing
+    value file is review-item with (inspect-capture with state-root, root, saved), 0
+    expect (review-number with file, "startLine") equals 2
+    expect (review-text with file, "after") equals ("SYNTHETIC_PRIVATE_SOURCE" plus (nil.std.text::from-byte with 10) plus "selected λ" plus (nil.std.text::from-byte with 10))
+
+    value pending is require-ok of Prepared-code-review-capture, text with (prepare with state-root, root, changes), "prepare cancellable Git"
+    value canceled is require-ok of Code-review-capture, text with (start-code-review-capture with jobs, state-root, pending), "start cancellable Git"
+    expect (poll-review-job with jobs, root, canceled.receipt).is-error with nothing
+    evaluate cancel-code-review-capture with jobs, canceled
+    expect ((poll-code-review-capture with jobs, state-root, canceled).unwrap with nothing).is-error with nothing
+    repeat for tick from 0 to 500
+        evaluate advance-review-jobs with jobs, state-root
+        when not (review-jobs-active with jobs) then stop repeating end when
+        evaluate sleep-ms with 5
+    end repeat
+    expect (count-reviews with state-root, root) equals 1
+
+    value git is require-ok of Prepared-code-review-capture, text with (prepare with state-root, root, changes), "prepare the Git changes"
+    value worktree-capture is require-ok of Code-review-capture, text with (start-code-review-capture with jobs, state-root, git), "start the Git changes"
+    repeat for tick from 0 to 500
+        evaluate advance-review-jobs with jobs, state-root
+        when not (review-jobs-active with jobs) then stop repeating end when
+        evaluate sleep-ms with 5
+    end repeat
+    expect not (review-jobs-active with jobs)
+    expect (count-reviews with state-root, root) equals 1
+    value written is capture-step with jobs, state-root, worktree-capture
+    value files is inspect-capture with state-root, root, written
+    expect (review-items with files) equals 4
+    expect (review-text with (review-item with files, 0), "status") equals "added"
+    expect (review-text with (review-item with files, 1), "status") equals "deleted"
+    expect (review-text with (review-item with files, 2), "before") equals ("original" plus (nil.std.text::from-byte with 10))
+    expect (review-text with (review-item with files, 2), "after") equals ("working 🧪" plus (nil.std.text::from-byte with 10))
+
+    value stale is require-ok of Prepared-code-review-capture, text with (prepare with state-root, root, changes), "prepare against the original workspace"
+    value displaced is require-ok of Code-review-capture, text with (start-code-review-capture with jobs, state-root, stale), "stage Git before rebinding"
+    repeat for tick from 0 to 500
+        evaluate advance-review-jobs with jobs, state-root
+        when not (review-jobs-active with jobs) then stop repeating end when
+        evaluate sleep-ms with 5
+    end repeat
+    expect not (review-jobs-active with jobs)
+    value rebound is bind-workspace with state-root, thread, other.root, other.identity, -1
+    expect rebound.is-ok with nothing
+    expect ((poll-code-review-capture with jobs, state-root, displaced).unwrap with nothing).is-error with nothing
+    expect (count-reviews with state-root, root) equals 2
+    expect (count-reviews with state-root, other) equals 0
+    say "Agent Code Review captured selected lines and working changes, rejected untrusted fields and paths, and withheld stale or cancelled captures."
+    give 0
+end paragraph

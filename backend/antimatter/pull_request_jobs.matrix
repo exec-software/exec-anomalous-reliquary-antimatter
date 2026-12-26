@@ -1,0 +1,317 @@
+book antimatter.pull_request_jobs
+
+read everything from nil.std.core
+read nil.std.datetime
+read nil.std.process.process
+read ProcessResult from nil.std.process
+read nil.std.text
+read random-hex from nil.std.security
+read require-editor-root from antimatter.thread_workspace
+read path-tool from antimatter.native_projects
+read json-field, json-text from antimatter.projects
+read everything from antimatter.pull_request_results
+read Confirmed-root from antimatter.workspace
+
+constant command-timeout as number is 20000
+constant git-output-limit as number is 16384
+constant github-output-limit as number is 1048576
+constant patch-output-limit as number is 4194304
+constant process-limit as number is 2
+constant receipt-limit as number is 8
+constant retention-ms as number is 30000
+constant summary-fields as text is "number,title,author,isDraft,baseRefName,headRefName,updatedAt,reviewDecision,statusCheckRollup"
+constant scope-error as text is "This chat’s folder changed. Reopen Pull requests to use its current folder."
+
+Pull-request-job begin record
+    field receipt as text
+    field thread as text
+    field workspace as Confirmed-root
+    field pr-number as number
+    field offset as number
+    field stage as text
+    field handle as number
+    field retired as boolean
+    field repository as Option of Pull-request-repository
+    field response as text
+    field patch as text
+    field failure as text
+    field finished-at as number
+end record
+
+public Pull-request-jobs begin record
+    field git as text
+    field gh as text
+    field jobs as array of Pull-request-job
+end record
+
+public make-pull-request-jobs receives directories as text returns Pull-request-jobs begin paragraph
+    give build Pull-request-jobs with git being (path-tool with directories, "git"),
+        gh being (path-tool with directories, "gh"), jobs being []
+end paragraph
+
+public pull-requests-active receives service as Pull-request-jobs returns boolean begin paragraph
+    repeat for each job in service.jobs
+        when job.handle does not equal 0 then give yes end when
+    end repeat
+    give no
+end paragraph
+
+done-json receives result as text returns text begin paragraph
+    give "{" plus (json-field with "done", "true") plus "," plus (json-field with "result", result) plus "}"
+end paragraph
+
+issue-result receives repository as Option of Pull-request-repository, pr-number as number, code as text returns Result of text, text begin paragraph
+    when pr-number equals 0 then give nil.std.core::Result.Ok holding (pull-request-list-error with repository, code) end when
+    value issue is describe-pull-request-issue with code
+    give nil.std.core::Result.Error holding (issue.message plus " " plus issue.action)
+end paragraph
+
+public empty-pull-request-list returns Result of text, text begin paragraph
+    give nil.std.core::Result.Ok holding (done-json with (pull-request-list-error with Option.None, "no-workspace"))
+end paragraph
+
+scoped-workspace receives state-root as text, root as text, thread as text, identity as text returns Result of Confirmed-root, text begin paragraph
+    when root equals "" or thread equals "" or identity equals "" then give nil.std.core::Result.Error holding scope-error end when
+    value scoped is require-editor-root with state-root, root, thread, identity
+    when scoped.is-error with nothing then give nil.std.core::Result.Error holding scope-error end when
+    give scoped
+end paragraph
+
+start-command receives workspace as Confirmed-root, tool-path as text, arguments as array of text, limit as number returns Result of number, text begin paragraph
+    !!! Keep the launcher account’s credentials, but avoid inherited repository overrides and interactive programs.
+    variable command as array of text is [
+        "--unset=GIT_DIR", "--unset=GIT_WORK_TREE", "--unset=GIT_COMMON_DIR", "--unset=GIT_CONFIG",
+        "--unset=GIT_CONFIG_PARAMETERS", "--unset=GIT_CONFIG_COUNT", "--unset=GIT_CEILING_DIRECTORIES",
+        "--unset=GIT_OBJECT_DIRECTORY", "--unset=GIT_ALTERNATE_OBJECT_DIRECTORIES", "--unset=GH_REPO",
+        "GH_HOST=github.com", "GH_PROMPT_DISABLED=1", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0",
+        "GH_PAGER=cat", "GIT_PAGER=cat", "PAGER=cat", "NO_COLOR=1", tool-path]
+    repeat for each argument in arguments
+        append argument to command
+    end repeat
+    give nil.std.process::start_verified with workspace.root, workspace.identity, "/usr/bin/env",
+        command, "", command-timeout, limit
+end paragraph
+
+public start-pull-request-job receives service as Pull-request-jobs, state-root as text, root as text, thread as text,
+    identity as text, pr-number as number returns Result of text, text begin paragraph
+    give open-pull-request-job with service, state-root, root, thread, identity, pr-number, -1
+end paragraph
+
+public start-pull-request-tool-job receives service as Pull-request-jobs, state-root as text, root as Confirmed-root, thread as text,
+    pr-number as number, offset as number returns Result of text, text begin paragraph
+    when pr-number is less than 1 or pr-number is greater than maximum-pull-request-number or offset is less than 0
+        or offset is greater than maximum-pull-request-offset then give Result.Error holding "Provide a valid pull request number and diff offset." end when
+    give open-pull-request-job with service, state-root, root.root, thread, root.identity, pr-number, offset
+end paragraph
+
+open-pull-request-job receives service as Pull-request-jobs, state-root as text, root as text, thread as text,
+    identity as text, pr-number as number, offset as number returns Result of text, text begin paragraph
+    value scoped is scoped-workspace with state-root, root, thread, identity
+    when scoped.is-error with nothing then give nil.std.core::Result.Error holding scope-error end when
+    value workspace is scoped.unwrap with nothing
+    when service.git equals "" then
+        value unavailable is issue-result with Option.None, pr-number, "git-missing"
+        when unavailable.is-error with nothing then give unavailable end when
+        give nil.std.core::Result.Ok holding (done-json with (unavailable.unwrap with nothing))
+    end when
+    variable active as number is 0
+    repeat for each job in service.jobs
+        when job.handle does not equal 0 then set active to active plus 1 end when
+    end repeat
+    when active is at least process-limit then
+        give nil.std.core::Result.Error holding "Wait for another Pull requests request to finish."
+    end when
+    value generated is random-hex with 24
+    when generated.is-error with nothing then give nil.std.core::Result.Error holding "Could not start reading pull requests." end when
+    value receipt is generated.unwrap with nothing
+    value started is start-command with workspace, service.git, ["rev-parse", "--show-toplevel"], git-output-limit
+    when started.is-error with nothing then give nil.std.core::Result.Error holding "Could not start Git in this project." end when
+    variable kept as array of Pull-request-job is []
+    variable evicted as boolean is (the length of service.jobs) is less than receipt-limit
+    repeat for each job in service.jobs
+        when not evicted and job.handle equals 0 then
+            set evicted to yes
+        otherwise
+            append job to kept
+        end when
+    end repeat
+    append (build Pull-request-job with receipt being receipt, workspace being workspace, thread being thread,
+        pr-number being pr-number, offset being offset, stage being "root", handle being (started.unwrap with nothing), repository being Option.None,
+        retired being no, response being "", patch being "", failure being "", finished-at being 0) to kept
+    set service.jobs to kept
+    give nil.std.core::Result.Ok holding ("{" plus (json-field with "done", "false") plus "," plus (json-field with "receipt", (json-text with receipt)) plus "}")
+end paragraph
+
+finish-job receives job as Pull-request-job, outcome as Result of text, text returns nothing begin paragraph
+    set job.finished-at to nil.std.datetime::monotonic_milliseconds with nothing
+    when outcome.is-error with nothing then
+        set job.failure to outcome.unwrap-error with nothing
+    otherwise
+        set job.response to done-json with (outcome.unwrap with nothing)
+    end when
+end paragraph
+
+finish-issue receives job as Pull-request-job, code as text returns nothing begin paragraph
+    evaluate finish-job with job, (issue-result with job.repository, job.pr-number, code)
+end paragraph
+
+command-succeeded receives outcome as ProcessResult returns boolean begin paragraph
+    give outcome.exit-code equals 0 and outcome.signal equals 0 and not outcome.timed-out
+        and not outcome.cancelled and not outcome.output-limited
+end paragraph
+
+root-reported receives output as text, root as text returns boolean begin paragraph
+    give output equals (root plus (nil.std.text::from_byte with 10))
+end paragraph
+
+start-request-details receives service as Pull-request-jobs, job as Pull-request-job returns nothing begin paragraph
+    value repo is "github.com/" plus (job.repository.unwrap with nothing).slug
+    value arguments is when job.pr-number equals 0
+        give ["pr", "list", "--repo", repo, "--state", "open", "--limit", (pull-request-limit becomes text), "--json", summary-fields]
+        otherwise give ["pr", "view", (job.pr-number becomes text), "--repo", repo, "--json",
+            (summary-fields plus ",body,files,changedFiles,additions,deletions")]
+    end when
+    value started is start-command with job.workspace, service.gh, arguments, github-output-limit
+    when started.is-error with nothing then evaluate finish-issue with job, "gh-missing" give nothing end when
+    set job.stage to "github"
+    set job.handle to started.unwrap with nothing
+end paragraph
+
+advance-command receives service as Pull-request-jobs, job as Pull-request-job, outcome as ProcessResult returns nothing begin paragraph
+    when job.stage equals "root" then
+        when not (command-succeeded with outcome) or not (root-reported with outcome.stdout, job.workspace.root) then
+            evaluate finish-issue with job, "not-repository"
+            give nothing
+        end when
+        value started is start-command with job.workspace, service.git, ["remote", "get-url", "origin"], git-output-limit
+        when started.is-error with nothing then
+            evaluate finish-issue with job, "no-origin"
+            give nothing
+        end when
+        set job.stage to "origin"
+        set job.handle to started.unwrap with nothing
+        give nothing
+    end when
+    when job.stage equals "origin" then
+        when not (command-succeeded with outcome) or (nil.std.text::trim with outcome.stdout) equals "" then
+            evaluate finish-issue with job, "no-origin"
+            give nothing
+        end when
+        value parsed is parse-github-repository with outcome.stdout, job.workspace.root
+        when parsed.is-error with nothing then
+            evaluate finish-issue with job, (parsed.unwrap-error with nothing)
+            give nothing
+        end when
+        value repository is parsed.unwrap with nothing
+        set job.repository to Option.Some holding repository
+        when service.gh equals "" then
+            evaluate finish-issue with job, "gh-missing"
+            give nothing
+        end when
+        when job.offset is less than 0 then
+            evaluate start-request-details with service, job
+            give nothing
+        end when
+        value repo is "github.com/" plus repository.slug
+        value started is start-command with job.workspace, service.gh,
+            ["pr", "diff", (job.pr-number becomes text), "--repo", repo, "--color", "never"], patch-output-limit
+        when started.is-error with nothing then
+            evaluate finish-issue with job, "gh-missing"
+            give nothing
+        end when
+        set job.stage to "patch"
+        set job.handle to started.unwrap with nothing
+        give nothing
+    end when
+    when not (command-succeeded with outcome) then
+        value code is when outcome.output-limited or outcome.cancelled give "failed"
+            otherwise give (gh-failure-kind with outcome.stdout, outcome.stderr, outcome.timed-out)
+        end when
+        evaluate finish-issue with job, code
+        give nothing
+    end when
+    value repository is job.repository.unwrap with nothing
+    when job.stage equals "patch" then
+        value page is pull-request-patch-result with repository, job.pr-number, job.offset, outcome.stdout
+        when page.is-error with nothing or job.offset is greater than 0 then
+            evaluate finish-job with job, page
+            give nothing
+        end when
+        set job.patch to page.unwrap with nothing
+        evaluate start-request-details with service, job
+        give nothing
+    end when
+    value normalized is when job.pr-number equals 0 give (pull-request-list-result with repository, outcome.stdout)
+        otherwise give (pull-request-detail-result with repository, job.pr-number, outcome.stdout)
+    end when
+    when normalized.is-error with nothing then
+        evaluate finish-issue with job, (normalized.unwrap-error with nothing)
+    otherwise when job.offset equals 0 then
+        evaluate finish-job with job, (pull-request-tool-result with job.patch, (normalized.unwrap with nothing))
+    otherwise
+        evaluate finish-job with job, normalized
+    end when
+end paragraph
+
+public advance-pull-request-jobs receives service as Pull-request-jobs, state-root as text returns nothing begin paragraph
+    when (the length of service.jobs) equals 0 then give nothing end when
+    value stamp is nil.std.datetime::monotonic_milliseconds with nothing
+    variable kept as array of Pull-request-job is []
+    repeat for each job in service.jobs
+        when job.handle does not equal 0 then
+            value waited is nil.std.process::poll with job.handle
+            when waited.is-error with nothing then
+                set job.handle to 0
+                evaluate finish-issue with job, "failed"
+            otherwise
+                value found is waited.unwrap with nothing
+                when found.is-some with nothing then
+                    set job.handle to 0
+                    when not job.retired then
+                        value allowed is scoped-workspace with state-root, job.workspace.root, job.thread, job.workspace.identity
+                        when allowed.is-error with nothing then
+                            evaluate finish-job with job, (nil.std.core::Result.Error holding scope-error)
+                        otherwise
+                            evaluate advance-command with service, job, (found.unwrap with nothing)
+                        end when
+                    end when
+                end when
+            end when
+        end when
+        when job.handle does not equal 0 or (not job.retired and stamp minus job.finished-at is less than retention-ms) then
+            append job to kept
+        end when
+    end repeat
+    set service.jobs to kept
+end paragraph
+
+retire-job receives job as Pull-request-job returns nothing begin paragraph
+    when not job.retired and job.handle does not equal 0 then evaluate nil.std.process::cancel with job.handle end when
+    set job.retired to yes
+end paragraph
+
+public stop-pull-request-jobs receives service as Pull-request-jobs returns nothing begin paragraph
+    repeat for each job in service.jobs
+        evaluate retire-job with job
+    end repeat
+end paragraph
+
+public poll-pull-request-job receives service as Pull-request-jobs, state-root as text, receipt as text,
+    cancelled as boolean returns Result of text, text begin paragraph
+    repeat for each job in service.jobs
+        when job.receipt does not equal receipt or job.retired then continue repeating end when
+        when cancelled then
+            evaluate retire-job with job
+            give nil.std.core::Result.Ok holding "null"
+        end when
+        value allowed is scoped-workspace with state-root, job.workspace.root, job.thread, job.workspace.identity
+        when allowed.is-error with nothing then
+            evaluate retire-job with job
+            give nil.std.core::Result.Error holding scope-error
+        end when
+        when job.handle does not equal 0 then give nil.std.core::Result.Ok holding ("{" plus (json-field with "done", "false") plus "}") end when
+        when job.failure does not equal "" then give nil.std.core::Result.Error holding job.failure end when
+        give nil.std.core::Result.Ok holding job.response
+    end repeat
+    give nil.std.core::Result.Error holding "This Pull requests request expired. Refresh the page."
+end paragraph

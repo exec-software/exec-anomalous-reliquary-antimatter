@@ -1,0 +1,805 @@
+book antimatter.dictation
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read nil.std.text
+read random-hex from nil.std.security
+read member-of, shape-of, tool-fields-allowed from antimatter.preferences
+read Provider-session, Provider-target, provider-source-target, provider-target-current from antimatter.local_provider
+read Local-exchange, close-exchange, poll-exchange from antimatter.local_exchange
+read workspace-thread, active-workspace-thread, Saved-thread-presence, track-saved-thread-presence, confirm-saved-thread-presence from antimatter.threads
+read json-field, json-text from antimatter.projects
+read read-state, store-state from antimatter.state
+read Recording-status, request-recording, read-recording-status, voice-window-lease, batch-capture-duration from antimatter.dictation_exchange
+read window-authorized from antimatter.window_exchange
+read Batch-audio, prepare-recording, transcribe-recording, recording-transcript from antimatter.dictation_wav
+read voice-text, allowed-voice-source, voice-identifier, voice-source-list, defined-voice-input-mode, remote-voice-consent, voice-consent-current from antimatter.voice_sources
+read Live-voice, Live-audio-packet, live-audio-batch-limit, start-live-voice, cancel-live-voice,
+    fail-live-voice, revoke-live-voice, append-live-voice, append-live-voice-batch, finish-live-voice,
+    advance-live-voice, live-voice-report, live-voice-controls, mute-live-voice, resume-live-voice,
+    change-live-input-mode, start-live-hold, end-live-hold,
+    arm-live-capture, live-capture-duration from antimatter.voice_realtime
+
+constant recording-renewal-window as number is 30000
+constant recording-renewal-recent-speech as number is 120000
+
+constant changed-voice-scope as text is "The Voice source or conversation changed. Start Voice again."
+
+Recording begin record
+    field id as text
+    field voice-session as text
+    field realtime as boolean
+    field automatic as boolean
+    field capture-expires as number
+    field last-utterance as number
+    field next-renewal as number
+    field renewal-generation as number
+    field owner as text
+    field child-token as text
+    field thread as text
+    field selection as Dictation-input
+    field expires as number
+    field phase as text
+    field upstream as Option of Local-exchange
+    field audio as Option of Batch-audio
+    field status as number
+    field body as text
+    field error as text
+end record
+
+public Dictation-input begin record
+    field target as Provider-target
+    field model as text
+    field input-mode as text
+    field allow-remote as boolean
+end record
+
+Local-voice-session begin record
+    field id as text
+    field owner as text
+    field thread as text
+    field conversation as boolean
+    field automatic as boolean
+    field lease as text
+    field playback-channel as text
+    field selection as Dictation-input
+    field presence as Saved-thread-presence
+    field live as Option of Live-voice
+end record
+
+public Dictation-service begin record
+    field exchange as text
+    field trust-file as text
+    field current as Option of Recording
+    field voice as Option of Local-voice-session
+    field next-voice-check as number
+    field next-voice-scope-check as number
+end record
+
+public make-dictation receives exchange as text, trust-file as text returns Dictation-service begin paragraph
+    give build Dictation-service with exchange being exchange, trust-file being trust-file, current being nil.std.core::Option.None,
+        voice being nil.std.core::Option.None, next-voice-check being 0, next-voice-scope-check being 0
+end paragraph
+
+public dictation-child-authorized receives service as Dictation-service, token as text returns boolean begin paragraph
+    give token does not equal "" and service.current.is-some with nothing
+        and (service.current.unwrap with nothing).child-token equals token
+end paragraph
+
+settings-document receives state-root as text returns Result of `Value`, text begin paragraph
+    value source is read-state with state-root, "voice-local.json", "{}"
+    when source.is-error with nothing then give nil.std.core::Result.Error holding "Could not read the saved Voice settings." end when
+    give from-json with (source.unwrap with nothing)
+end paragraph
+
+remote-input-enabled receives document as `Value` returns boolean begin paragraph
+    value mode is voice-text with document, "inputMode"
+    give (defined-voice-input-mode with mode) and ((bool-value with (member-of with document, "allowRemote")).unwrap-or with no)
+end paragraph
+
+saved-mode-valid receives document as `Value` returns boolean begin paragraph
+    give not ((object-has with document, "inputMode").unwrap-or with yes)
+        or (defined-voice-input-mode with (voice-text with document, "inputMode"))
+end paragraph
+
+public dictation-settings receives state-root as text returns Result of text, text begin paragraph
+    value saved is settings-document with state-root
+    value sources is voice-source-list with state-root
+    when saved.is-error with nothing or sources.is-error with nothing then
+        give nil.std.core::Result.Error holding "Could not read the saved Voice settings or sources."
+    end when
+    value stored is saved.unwrap with nothing
+    value mode is voice-text with stored, "inputMode"
+    value option is when defined-voice-input-mode with mode give ("," plus (json-field with "inputMode", (json-text with mode))
+        plus "," plus (json-field with "allowRemote", (when (remote-input-enabled with stored) and (voice-consent-current with state-root, stored) give "true" otherwise give "false" end when)))
+        otherwise give "" end when
+    give nil.std.core::Result.Ok holding ("{" plus (json-field with "sourceId", (json-text with (voice-text with stored, "sourceId")))
+        plus "," plus (json-field with "model", (json-text with (voice-text with stored, "model")))
+        plus "," plus (json-field with "sources", (sources.unwrap with nothing)) plus option plus "}")
+end paragraph
+
+public configure-dictation receives service as Dictation-service, providers as Provider-session, state-root as text, settings as `Value` returns Result of text, text begin paragraph
+    when service.voice.is-some with nothing then give nil.std.core::Result.Error holding "Stop Voice before changing its source or model." end when
+    when service.current.is-some with nothing then give nil.std.core::Result.Error holding "Finish or cancel the current dictation first." end when
+    value source is voice-text with settings, "sourceId"
+    value model is nil.std.text::trim with (voice-text with settings, "model")
+    value mode is voice-text with settings, "inputMode"
+    value remote is remote-input-enabled with settings
+    when not (voice-identifier with model, 300) or source equals "" or (nil.std.text::length with source) is greater than 200
+        or not (tool-fields-allowed with settings, ["sourceId", "model", "inputMode", "allowRemote"]) or not (saved-mode-valid with settings)
+        or (((object-has with settings, "allowRemote").unwrap-or with no)
+            and ((bool-value with (member-of with settings, "allowRemote")).is-error with nothing or mode equals "")) then
+        give nil.std.core::Result.Error holding "Choose a Voice input source, model and supported endpoint."
+    end when
+    value target is provider-source-target with providers, state-root, source
+    when target.is-error with nothing or not (allowed-voice-source with (target.unwrap with nothing), remote) then
+        give nil.std.core::Result.Error holding "Choose an unauthenticated source on 127.0.0.1, or explicitly allow an authenticated HTTPS source."
+    end when
+    value approved is remote and (target.unwrap with nothing).secure
+    value destination is when approved give ("," plus (json-field with "remoteBaseUrl", (json-text with (target.unwrap with nothing).base-url)))
+        otherwise give "" end when
+    value option is when mode equals "" give "" otherwise give ("," plus (json-field with "inputMode", (json-text with mode))
+        plus "," plus (json-field with "allowRemote", (when approved give "true" otherwise give "false" end when)) plus destination) end when
+    value written is store-state with state-root, "voice-local.json", ("{" plus (json-field with "sourceId", (json-text with source))
+        plus "," plus (json-field with "model", (json-text with model)) plus option plus "}")
+    when written.is-error with nothing then give nil.std.core::Result.Error holding "Could not save the Voice settings." end when
+    give dictation-settings with state-root
+end paragraph
+
+public saved-dictation-input receives providers as Provider-session, state-root as text returns Result of Dictation-input, text begin paragraph
+    value saved is settings-document with state-root
+    when saved.is-error with nothing then give nil.std.core::Result.Error holding "Save an input source in Voice settings first." end when
+    value settings is saved.unwrap with nothing
+    value model is voice-text with settings, "model"
+    value mode is voice-text with settings, "inputMode"
+    value resolved is provider-source-target with providers, state-root, (voice-text with settings, "sourceId")
+    when resolved.is-error with nothing then give Result.Error holding "Save a permitted input source in Voice settings first." end when
+    value endpoint is resolved.unwrap with nothing
+    value remote is (remote-input-enabled with settings) and (remote-voice-consent with settings, endpoint)
+    when not (allowed-voice-source with endpoint, remote)
+        or not (saved-mode-valid with settings) or not (voice-identifier with model, 300) then
+        give nil.std.core::Result.Error holding "Save a permitted input source in Voice settings first."
+    end when
+    give nil.std.core::Result.Ok holding (build Dictation-input with target being endpoint, model being model,
+        input-mode being mode, allow-remote being remote)
+end paragraph
+
+public dictation-input-current receives providers as Provider-session, state-root as text, selection as Dictation-input returns boolean begin paragraph
+    value observed is settings-document with state-root
+    when observed.is-error with nothing then give no end when
+    value settings is observed.unwrap with nothing
+    give (voice-text with settings, "sourceId") equals selection.target.provider-id
+        and (voice-text with settings, "model") equals selection.model and (voice-text with settings, "inputMode") equals selection.input-mode
+        and ((remote-input-enabled with settings) and (remote-voice-consent with settings, selection.target)) equals selection.allow-remote and (saved-mode-valid with settings)
+        and (provider-target-current with providers, state-root, selection.target)
+end paragraph
+
+public begin-dictation receives service as Dictation-service, providers as Provider-session, state-root as text,
+    thread as text, owner as text returns Result of text, text begin paragraph
+    when service.exchange equals "" then give nil.std.core::Result.Error holding "Open Antimatter's desktop window to dictate." end when
+    when service.voice.is-some with nothing then give nil.std.core::Result.Error holding "Use the recording controls in the active Voice session." end when
+    when service.current.is-some with nothing then give nil.std.core::Result.Error holding "Finish or cancel the current dictation first." end when
+    when thread equals "" or (nil.std.text::length with thread) is greater than 200 or (workspace-thread with state-root, thread).is-error with nothing then
+        give nil.std.core::Result.Error holding "Choose a saved conversation to dictate into."
+    end when
+    value saved is saved-dictation-input with providers, state-root
+    when saved.is-error with nothing then give nil.std.core::Result.Error holding (saved.unwrap-error with nothing) end when
+    when (saved.unwrap with nothing).input-mode equals "realtime" then give Result.Error holding "Start Voice to use the saved realtime endpoint." end when
+    give open-dictation-recording with service, (saved.unwrap with nothing), thread, owner, "", no, no, no
+end paragraph
+
+open-dictation-recording receives service as Dictation-service, selection as Dictation-input,
+    thread as text, owner as text, voice-session as text, realtime as boolean, conversation as boolean, automatic as boolean returns Result of text, text begin paragraph
+    value receipt is random-hex with 24
+    value token is random-hex with 24
+    when receipt.is-error with nothing or token.is-error with nothing then give nil.std.core::Result.Error holding "Could not start dictation." end when
+    value id is receipt.unwrap with nothing
+    value child is token.unwrap with nothing
+    value lifetime is when realtime give (live-capture-duration plus 75000) otherwise give 65000 end when
+    value expires is (nil.std.datetime::monotonic_milliseconds with nothing) plus lifetime
+    value opening is when realtime give "open-live-voice"
+        otherwise when automatic give "open-auto-voice"
+        otherwise when voice-session equals "" give "open" otherwise give "open-voice" end when
+    value issued is request-recording with service.exchange, id, opening, child, expires, conversation
+    when issued.is-error with nothing then give nil.std.core::Result.Error holding "Could not open the recording window." end when
+    set service.current to nil.std.core::Option.Some holding (build Recording with id being id, voice-session being voice-session,
+        realtime being realtime, automatic being automatic, capture-expires being expires, last-utterance being 0, next-renewal being 0,
+        renewal-generation being minus 1, owner being owner,
+        child-token being child, thread being thread, selection being selection,
+        expires being expires, phase being "window", upstream being nil.std.core::Option.None, audio being nil.std.core::Option.None,
+        status being 0, body being "", error being "")
+    give nil.std.core::Result.Ok holding (json-text with id)
+end paragraph
+
+close-recording-input receives service as Dictation-service, session as Recording returns nothing begin paragraph
+    when session.child-token equals "" then give nothing end when
+    evaluate request-recording with service.exchange, session.id, "close", "", 0, no
+    set session.child-token to ""
+end paragraph
+
+stop-dictation receives service as Dictation-service, session as Recording returns nothing begin paragraph
+    when session.upstream.is-some with nothing then evaluate close-exchange with (session.upstream.unwrap with nothing) end when
+    set session.audio to nil.std.core::Option.None
+    evaluate close-recording-input with service, session
+    set service.current to nil.std.core::Option.None
+end paragraph
+
+voice-window-current receives service as Dictation-service, session as Local-voice-session returns boolean begin paragraph
+    give (window-authorized with service.exchange, session.owner)
+        and (voice-window-lease with service.exchange, session.owner) equals session.lease
+end paragraph
+
+stop-voice-session receives service as Dictation-service, session as Local-voice-session returns nothing begin paragraph
+    set service.voice to nil.std.core::Option.None
+    when session.live.is-some with nothing then evaluate cancel-live-voice with (session.live.unwrap with nothing) end when
+    when service.current.is-some with nothing then
+        value utterance is service.current.unwrap with nothing
+        when utterance.voice-session equals session.id then evaluate stop-dictation with service, utterance end when
+    end when
+end paragraph
+
+reap-voice-window receives service as Dictation-service returns nothing begin paragraph
+    when service.voice.is-none with nothing then give nothing end when
+    value session is service.voice.unwrap with nothing
+    when not (voice-window-current with service, session) then evaluate stop-voice-session with service, session end when
+end paragraph
+
+public start-owned-voice receives service as Dictation-service, providers as Provider-session, state-root as text,
+    thread as text, owner as text, realtime as boolean, speak-replies as boolean, conversation as boolean, automatic as boolean returns Result of text, text begin paragraph
+    evaluate reap-voice-window with service
+    value lease is voice-window-lease with service.exchange, owner
+    when lease equals "" then give nil.std.core::Result.Error holding "Show the Antimatter window before starting Voice." end when
+    when service.voice.is-some with nothing then give nil.std.core::Result.Error holding "Stop the active Voice session first." end when
+    when service.current.is-some with nothing then give nil.std.core::Result.Error holding "Finish or cancel the current dictation first." end when
+    when thread equals "" or (the length of thread) is greater than 200 then
+        give nil.std.core::Result.Error holding "Choose a saved conversation before starting Voice."
+    end when
+    value presence is track-saved-thread-presence with thread
+    when not (confirm-saved-thread-presence with state-root, presence) then
+        give nil.std.core::Result.Error holding "Choose a saved conversation before starting Voice."
+    end when
+    value saved is saved-dictation-input with providers, state-root
+    when saved.is-error with nothing then give nil.std.core::Result.Error holding (saved.unwrap-error with nothing) end when
+    value selection is saved.unwrap with nothing
+    when selection.input-mode does not equal "" and (selection.input-mode equals "realtime") does not equal realtime then
+        give Result.Error holding "The saved Voice input mode changed. Start Voice again."
+    end when
+    when automatic and (realtime or selection.input-mode equals "") then
+        give Result.Error holding "Choose a saved Transcriptions or Audio Chat endpoint to start Auto detect."
+    end when
+    when automatic and not (voice-thread-active with state-root, thread) then
+        give Result.Error holding "Select this conversation before starting Auto detect."
+    end when
+    value identity is random-hex with 24
+    when identity.is-error with nothing then give nil.std.core::Result.Error holding "Could not start Voice." end when
+    value id is identity.unwrap with nothing
+    value channel is when realtime and speak-replies give ((random-hex with 24).unwrap-or with "") otherwise give "" end when
+    variable live as Option of Live-voice is nil.std.core::Option.None
+    when realtime then
+        value stamp is nil.std.datetime::monotonic_milliseconds with nothing
+        value running is start-live-voice with selection.target, selection.model, selection.allow-remote, service.trust-file, stamp
+        when running.is-error with nothing then give nil.std.core::Result.Error holding (running.unwrap-error with nothing) end when
+        set live to nil.std.core::Option.Some holding (running.unwrap with nothing)
+    end when
+    set service.next-voice-scope-check to 0
+    value opened is open-dictation-recording with service, selection, thread, owner, id, realtime, conversation, automatic
+    when opened.is-error with nothing then
+        when live.is-some with nothing then evaluate cancel-live-voice with (live.unwrap with nothing) end when
+        give opened
+    end when
+    set service.voice to nil.std.core::Option.Some holding (build Local-voice-session with
+        id being id, owner being owner, thread being thread, conversation being conversation, automatic being automatic, lease being lease, playback-channel being channel,
+        selection being selection, presence being presence, live being live)
+    give nil.std.core::Result.Ok holding ("{" plus (json-field with "sessionId", (json-text with id)) plus ","
+        plus (json-field with "recordingId", (opened.unwrap with nothing))
+        plus (when channel equals "" give "" otherwise give ("," plus (json-field with "playbackChannel", (json-text with channel))) end when) plus "}")
+end paragraph
+
+voice-scope-current receives providers as Provider-session, state-root as text, session as Local-voice-session returns boolean begin paragraph
+    give (dictation-input-current with providers, state-root, session.selection)
+        and (confirm-saved-thread-presence with state-root, session.presence)
+end paragraph
+
+public owned-voice-conversation receives service as Dictation-service, providers as Provider-session, state-root as text,
+    id as text, owner as text returns text begin paragraph
+    evaluate reap-voice-window with service
+    when service.voice.is-none with nothing then give "" end when
+    value session is service.voice.unwrap with nothing
+    when not session.conversation or session.id does not equal id or session.owner does not equal owner
+        or not (voice-scope-current with providers, state-root, session) then give "" end when
+    value active is active-workspace-thread with state-root
+    when active.is-error with nothing then give "" end when
+    give when (voice-text with (active.unwrap with nothing), "id") equals session.thread give session.thread otherwise give "" end when
+end paragraph
+
+public route-manual-voice receives service as Dictation-service, providers as Provider-session, state-root as text,
+    action as text, id as text, owner as text returns Result of text, text begin paragraph
+    evaluate reap-voice-window with service
+    when service.voice.is-none with nothing then
+        when action equals "record" then give nil.std.core::Result.Error holding "This Voice session has ended." end when
+        give nil.std.core::Result.Ok holding "false"
+    end when
+    value session is service.voice.unwrap with nothing
+    when session.id does not equal id or session.owner does not equal owner then
+        when action equals "record" then give nil.std.core::Result.Error holding "This Voice session has ended." end when
+        give nil.std.core::Result.Ok holding "false"
+    end when
+    when action equals "end" then
+        evaluate stop-voice-session with service, session
+        give nil.std.core::Result.Ok holding "true"
+    end when
+    when not (voice-scope-current with providers, state-root, session) then
+        when session.live.is-some with nothing and action equals "active" then
+            evaluate revoke-live-voice with (session.live.unwrap with nothing), changed-voice-scope, (nil.std.datetime::monotonic_milliseconds with nothing)
+            give nil.std.core::Result.Ok holding "true"
+        end when
+        evaluate stop-voice-session with service, session
+        when action equals "record" then give nil.std.core::Result.Error holding changed-voice-scope end when
+        give nil.std.core::Result.Ok holding "false"
+    end when
+    when action equals "active" then give nil.std.core::Result.Ok holding "true" end when
+    when session.live.is-some with nothing then give nil.std.core::Result.Error holding "Start a new Voice session to listen again." end when
+    when service.current.is-some with nothing then give nil.std.core::Result.Error holding "Finish or cancel the current recording first." end when
+    give open-dictation-recording with service, session.selection, session.thread, owner, id, no, session.conversation, session.automatic
+end paragraph
+
+public read-owned-live-voice receives service as Dictation-service, providers as Provider-session, state-root as text,
+    id as text, owner as text, cursor as number returns Result of text, text begin paragraph
+    value active is route-manual-voice with service, providers, state-root, "active", id, owner
+    when active.is-error with nothing or (active.unwrap with nothing) does not equal "true" then
+        give nil.std.core::Result.Ok holding "null"
+    end when
+    value session is service.voice.unwrap with nothing
+    when session.live.is-none with nothing then give nil.std.core::Result.Ok holding "null" end when
+    give live-voice-report with (session.live.unwrap with nothing), cursor
+end paragraph
+
+read-live-audio-batch receives body as `Value` returns Result of array of Live-audio-packet, text begin paragraph
+    value problem is "Invalid live audio batch."
+    value opened is array-items-bounded with body, live-audio-batch-limit, 180000
+    when opened.is-error with nothing then give Result.Error holding problem end when
+    value items is opened.unwrap with nothing
+    when items.total-length is less than 1 or items.total-length is greater than live-audio-batch-limit then
+        give Result.Error holding problem
+    end when
+    variable packets as array of Live-audio-packet is []
+    repeat for index from 0 to (items.length with nothing)
+        value item is (items.get with index).unwrap with nothing
+        value audio is text-value with (member-of with item, "audio")
+        value audible is bool-value with (member-of with item, "audible")
+        when audio.is-error with nothing or audible.is-error with nothing then give Result.Error holding problem end when
+        append (build Live-audio-packet with audio being (audio.unwrap with nothing), audible being (audible.unwrap with nothing)) to packets
+    end repeat
+    give Result.Ok holding packets
+end paragraph
+
+public route-live-child receives service as Dictation-service, providers as Provider-session, state-root as text,
+    action as text, generation as number, content as `Value`, audible as boolean returns Result of text, text begin paragraph
+    evaluate reap-voice-window with service
+    when service.voice.is-none with nothing or service.current.is-none with nothing then
+        give nil.std.core::Result.Error holding "This Voice session has ended."
+    end when
+    value session is service.voice.unwrap with nothing
+    value recording-value is service.current.unwrap with nothing
+    when not recording-value.realtime or recording-value.voice-session does not equal session.id or session.live.is-none with nothing then
+        give nil.std.core::Result.Error holding "This recording belongs to a different Voice mode."
+    end when
+    value live is session.live.unwrap with nothing
+    value stamp is nil.std.datetime::monotonic_milliseconds with nothing
+    when not (voice-scope-current with providers, state-root, session) then
+        evaluate revoke-live-voice with live, changed-voice-scope, stamp
+        give nil.std.core::Result.Error holding changed-voice-scope
+    end when
+    when action equals "live-ready" then give nil.std.core::Result.Ok holding (live-voice-controls with live) end when
+    value observed is read-recording-status with service.exchange
+    when observed.id does not equal recording-value.id or observed.phase does not equal "recording"
+        or recording-value.phase does not equal "arming" then
+        give nil.std.core::Result.Error holding "The live microphone lease is not active."
+    end when
+    when action equals "live-playback-channel" then
+        when live.phase does not equal "ready" and live.phase does not equal "streaming" and live.phase does not equal "muted"
+            and live.phase does not equal "manual-idle" and live.phase does not equal "manual-holding" then
+            give nil.std.core::Result.Error holding "The live microphone lease is not active."
+        end when
+        give nil.std.core::Result.Ok holding (json-text with session.playback-channel)
+    end when
+    when action equals "live-finish" then
+        evaluate finish-live-voice with live, stamp
+        evaluate stop-dictation with service, recording-value
+        give nil.std.core::Result.Ok holding "true"
+    end when
+    when action equals "live-mute" then give mute-live-voice with live, generation, stamp end when
+    when action equals "live-resume" then give resume-live-voice with live, generation, stamp end when
+    when action equals "live-input-mode" then
+        give change-live-input-mode with live, generation, ((text-value with content).unwrap-or with ""), stamp
+    end when
+    when action equals "live-hold-start" then give start-live-hold with live, generation, stamp end when
+    when action equals "live-hold-end" or action equals "live-hold-cancel" then
+        give end-live-hold with live, generation, (action equals "live-hold-cancel"), stamp
+    end when
+    when action equals "live-audio-batch" then
+        value packets is read-live-audio-batch with content
+        when packets.is-error with nothing then give Result.Error holding (packets.unwrap-error with nothing) end when
+        give append-live-voice-batch with live, generation, (packets.unwrap with nothing), stamp
+    end when
+    give append-live-voice with live, generation, ((text-value with content).unwrap-or with ""), audible, stamp
+end paragraph
+
+public route-dictation receives service as Dictation-service, providers as Provider-session, state-root as text, action as text,
+    identity as text, token as text, value-text as text, main-window as boolean returns Result of text, text begin paragraph
+    when service.current.is-none with nothing then give nil.std.core::Result.Error holding "This dictation has ended." end when
+    value session is service.current.unwrap with nothing
+    when main-window then
+        when session.owner does not equal token or session.id does not equal identity then give nil.std.core::Result.Error holding "This dictation has ended." end when
+    otherwise when session.child-token does not equal token or token equals "" then
+        give nil.std.core::Result.Error holding "This recording document has expired."
+    end when
+    when session.voice-session does not equal "" then
+        evaluate reap-voice-window with service
+        when service.voice.is-none with nothing then give nil.std.core::Result.Error holding "This Voice session has ended." end when
+    end when
+
+    when action equals "stop-voice" and not main-window and session.voice-session does not equal "" then
+        evaluate stop-voice-session with service, (service.voice.unwrap with nothing)
+        give nil.std.core::Result.Ok holding "true"
+    end when
+    when action equals "cancel" or action equals "fail" then
+        when main-window then
+            evaluate stop-dictation with service, session
+        otherwise
+            evaluate close-recording-input with service, session
+            when session.upstream.is-some with nothing then
+                evaluate close-exchange with (session.upstream.unwrap with nothing)
+                set session.upstream to nil.std.core::Option.None
+                set session.audio to nil.std.core::Option.None
+            end when
+            set session.phase to (when action equals "fail" give "failed" otherwise give "cancelled" end when)
+            set session.error to "The microphone did not finish recording. Check your system input and try again."
+            set session.expires to (nil.std.datetime::monotonic_milliseconds with nothing) plus 10000
+        end when
+        give nil.std.core::Result.Ok holding "true"
+    end when
+    value observed is read-recording-status with service.exchange
+    value phase is when observed.id equals session.id give observed.phase otherwise give "opening" end when
+    value stamp is nil.std.datetime::monotonic_milliseconds with nothing
+    evaluate adopt-batch-renewal with session, observed, stamp
+    value auto-open is session.automatic and session.child-token does not equal "" and stamp is less than session.capture-expires
+    when session.automatic and session.child-token does not equal "" and (not auto-open or phase equals "closing" or phase equals "closed") then
+        evaluate stop-dictation with service, session
+        when main-window then give Result.Ok holding (phase-result with "cancelled") end when
+        give Result.Error holding "The microphone lease ended."
+    end when
+    value use-scope is action equals "arm" or action equals "submit" or action equals "retry" or action equals "batch-continue"
+        or (main-window and (session.phase equals "done" or session.audio.is-some with nothing))
+    when use-scope and not (recording-scope-current with service, providers, state-root, session) then
+        evaluate stop-dictation with service, session
+        give Result.Error holding changed-voice-scope
+    end when
+    when main-window then
+        when action equals "batch-continue" then
+            when session.phase does not equal "awaiting" then give Result.Error holding "This segment is not ready to continue." end when
+            when not auto-open or phase does not equal "recording" then
+                evaluate stop-dictation with service, session
+                give Result.Ok holding "false"
+            end when
+            set session.phase to "arming"
+            set session.expires to session.capture-expires
+            give Result.Ok holding "true"
+        end when
+        when action equals "retry" then
+            when session.voice-session equals "" or session.voice-session does not equal value-text or session.realtime
+                or session.phase does not equal "failed" or session.audio.is-none with nothing then
+                give Result.Error holding "No saved audio is available for this Voice session."
+            end when
+            value started is send-recording with service, session, (session.audio.unwrap with nothing)
+            when started.is-error with nothing then give started end when
+            give Result.Ok holding (json-text with identity)
+        end when
+        when session.phase equals "done" then
+            when (workspace-thread with state-root, session.thread).is-error with nothing then
+                evaluate stop-dictation with service, session
+                give nil.std.core::Result.Error holding "This conversation is no longer available."
+            end when
+            value continuing is auto-open and phase equals "recording"
+            value result is "{" plus (json-field with "phase", (json-text with (when continuing give "segment-done" otherwise give "done" end when))) plus "," plus
+                (json-field with "text", (json-text with session.body)) plus "}"
+            when continuing then
+                set session.body to ""
+                set session.phase to "awaiting"
+                set session.expires to session.capture-expires
+            otherwise
+                evaluate stop-dictation with service, session
+            end when
+            give nil.std.core::Result.Ok holding result
+        end when
+        when session.phase equals "cancelled" then
+            evaluate stop-dictation with service, session
+            give nil.std.core::Result.Ok holding (phase-result with "cancelled")
+        end when
+        when session.phase equals "failed" and session.audio.is-some with nothing then
+            give Result.Ok holding ("{" plus (json-field with "phase", (json-text with "retry-audio")) plus ","
+                plus (json-field with "error", (json-text with session.error)) plus "}")
+        end when
+        when session.phase equals "failed" or (phase equals "closed" and session.phase does not equal "sending") then
+            value failure is when session.phase equals "failed" give session.error otherwise give observed.error end when
+            evaluate stop-dictation with service, session
+            when failure does not equal "" then give nil.std.core::Result.Error holding failure end when
+            give nil.std.core::Result.Ok holding (phase-result with "cancelled")
+        end when
+        give nil.std.core::Result.Ok holding (phase-result with (when session.phase equals "sending" give "transcribing" otherwise give phase end when))
+    end when
+
+    when action equals "arm" and session.phase equals "window" and phase equals "ready" then
+        when session.realtime then
+            value live is (service.voice.unwrap with nothing).live.unwrap with nothing
+            when live.phase does not equal "ready" then
+                give nil.std.core::Result.Error holding "Wait for the live transcription source before starting the microphone."
+            end when
+        end when
+        when session.automatic and not auto-open then give Result.Error holding "This recording window expired." end when
+        value issued is request-recording with service.exchange, session.id, "arm", "", (stamp plus 5000), no
+        when issued.is-error with nothing then give nil.std.core::Result.Error holding "Could not arm the microphone." end when
+        set session.phase to "arming"
+        when session.automatic then
+            set session.capture-expires to stamp plus batch-capture-duration
+            set session.expires to session.capture-expires
+        end when
+        when session.realtime then
+            value active-voice is service.voice.unwrap with nothing
+            value live is active-voice.live.unwrap with nothing
+            evaluate arm-live-capture with live, stamp
+            set session.capture-expires to live.capture-deadline
+            when active-voice.playback-channel does not equal "" then
+                value waiting is begin text
+                    {"phase":"waiting","playbackRequested":true}
+                end text
+                give nil.std.core::Result.Ok holding waiting
+            end when
+        end when
+        give nil.std.core::Result.Ok holding (phase-result with "waiting")
+    end when
+    when action equals "status" then
+        when phase equals "closed" or (session.automatic and not auto-open) then
+            give Result.Error holding "The microphone lease ended."
+        end when
+        when session.phase equals "arming" then give Result.Ok holding (phase-result with phase) end when
+        when auto-open and (session.phase equals "sending" or session.phase equals "done" or session.phase equals "awaiting") then
+            give Result.Ok holding (phase-result with "transcribing")
+        end when
+    end when
+    when action equals "submit" and session.phase equals "arming" and phase equals "recording" then
+        when session.realtime then give nil.std.core::Result.Error holding "This recorder sends live PCM audio." end when
+        when session.automatic and not auto-open then give Result.Error holding "This recording window expired." end when
+        when not session.automatic then evaluate close-recording-input with service, session end when
+        value mode is when session.selection.input-mode equals "" give "transcriptions" otherwise give session.selection.input-mode end when
+        value prepared is prepare-recording with value-text, mode
+        when prepared.is-error with nothing then
+            evaluate fail-batch-recording with service, session, (prepared.unwrap-error with nothing)
+            give nil.std.core::Result.Error holding session.error
+        end when
+        value audio is prepared.unwrap with nothing
+        when session.automatic then set session.last-utterance to stamp end when
+        when session.voice-session does not equal "" then set session.audio to nil.std.core::Option.Some holding audio end when
+        give send-recording with service, session, audio
+    end when
+    give nil.std.core::Result.Error holding "The recording has expired or was already used."
+end paragraph
+
+fail-batch-recording receives service as Dictation-service, session as Recording, error as text returns nothing begin paragraph
+    evaluate close-recording-input with service, session
+    set session.phase to "failed"
+    set session.error to error
+    set session.body to ""
+    set session.expires to (nil.std.datetime::monotonic_milliseconds with nothing) plus 10000
+end paragraph
+
+send-recording receives service as Dictation-service, session as Recording, audio as Batch-audio returns Result of text, text begin paragraph
+    value selection is session.selection
+    value started is transcribe-recording with selection.target, selection.model, audio, selection.allow-remote, service.trust-file
+    when started.is-error with nothing then
+        evaluate fail-batch-recording with service, session, (started.unwrap-error with nothing)
+        when session.audio.is-none with nothing then give Result.Error holding session.error end when
+    otherwise
+        set session.upstream to nil.std.core::Option.Some holding (started.unwrap with nothing)
+        set session.phase to "sending"
+        set session.error to ""
+        set session.body to ""
+        set session.status to 0
+        set session.expires to (nil.std.datetime::monotonic_milliseconds with nothing) plus 32000
+    end when
+    give Result.Ok holding (phase-result with "transcribing")
+end paragraph
+
+recording-scope-current receives service as Dictation-service, providers as Provider-session, state-root as text, session as Recording returns boolean begin paragraph
+    when not (window-authorized with service.exchange, session.owner) or not (dictation-input-current with providers, state-root, session.selection) then give no end when
+    when session.automatic then give voice-thread-active with state-root, session.thread end when
+    give (workspace-thread with state-root, session.thread).is-ok with nothing
+end paragraph
+
+voice-thread-active receives state-root as text, thread as text returns boolean begin paragraph
+    value active is active-workspace-thread with state-root
+    give active.is-ok with nothing and (voice-text with (active.unwrap with nothing), "id") equals thread
+end paragraph
+
+renewal-acknowledged receives session as Recording, observed as Recording-status, stamp as number returns boolean begin paragraph
+    give session.child-token does not equal "" and observed.id equals session.id and observed.phase equals "recording"
+        and session.next-renewal is greater than 0 and observed.renewed-request equals session.next-renewal
+        and observed.renewable-until is greater than session.capture-expires
+        and observed.renewable-until is at most (stamp plus batch-capture-duration)
+end paragraph
+
+adopt-batch-renewal receives session as Recording, observed as Recording-status, stamp as number returns nothing begin paragraph
+    when not session.automatic or not (renewal-acknowledged with session, observed, stamp) then give nothing end when
+    set session.capture-expires to observed.renewable-until
+    when session.phase equals "arming" or session.phase equals "awaiting" then set session.expires to session.capture-expires end when
+end paragraph
+
+phase-result receives phase as text returns text begin paragraph
+    give "{" plus (json-field with "phase", (json-text with phase)) plus "}"
+end paragraph
+
+advance-live-renewal receives service as Dictation-service, providers as Provider-session, state-root as text, owner as Local-voice-session,
+    live as Live-voice, recording-value as Recording, stamp as number returns nothing begin paragraph
+    when recording-value.voice-session does not equal owner.id or recording-value.phase does not equal "arming"
+        or (live.phase does not equal "streaming" and live.phase does not equal "manual-holding")
+        or live.capture-deadline is at most stamp or live.deadline is at most stamp
+        or (stamp plus recording-renewal-window) is less than live.capture-deadline or live.last-audible-input equals 0 or (live.last-audible-input plus recording-renewal-recent-speech) is at most stamp then
+        give nothing
+    end when
+    value observed is read-recording-status with service.exchange
+    when observed.id does not equal recording-value.id or observed.phase does not equal "recording" or observed.renewable-until is at most 0 then give nothing end when
+    value acknowledged is live.generation equals recording-value.renewal-generation and (renewal-acknowledged with recording-value, observed, stamp)
+    when not acknowledged and stamp is less than recording-value.next-renewal then give nothing end when
+    when not (voice-window-current with service, owner) or not (voice-thread-active with state-root, owner.thread)
+        or not (voice-scope-current with providers, state-root, owner) then
+        evaluate revoke-live-voice with live, changed-voice-scope, stamp
+        give nothing
+    end when
+    when acknowledged then
+        set recording-value.capture-expires to observed.renewable-until
+        set recording-value.expires to recording-value.capture-expires
+        set live.capture-deadline to recording-value.capture-expires
+        give nothing
+    end when
+    set recording-value.next-renewal to stamp plus 1000
+    set recording-value.renewal-generation to live.generation
+    evaluate request-recording with service.exchange, recording-value.id, "renew", "", recording-value.next-renewal, no
+end paragraph
+
+advance-owned-live receives service as Dictation-service, providers as Provider-session, state-root as text,
+    voice-session as Local-voice-session, stamp as number returns nothing begin paragraph
+    when voice-session.live.is-none with nothing then give nothing end when
+    value live is voice-session.live.unwrap with nothing
+    when service.current.is-some with nothing then
+        evaluate advance-live-renewal with service, providers, state-root, voice-session, live, (service.current.unwrap with nothing), stamp
+    end when
+    evaluate advance-live-voice with live, stamp
+    value terminal is live.phase equals "finished" or live.phase equals "failed"
+    when terminal and stamp is at least live.deadline then evaluate stop-voice-session with service, voice-session give nothing end when
+    when service.current.is-none with nothing then give nothing end when
+    value recording-value is service.current.unwrap with nothing
+    when terminal or live.phase equals "commit-pending" or live.phase equals "finishing" then
+        evaluate stop-dictation with service, recording-value
+        give nothing
+    end when
+    value observed is read-recording-status with service.exchange
+    when (observed.id equals recording-value.id and observed.phase equals "closed") or stamp is at least recording-value.expires then
+        evaluate fail-live-voice with live, "The live recording window closed. Start Voice again.", stamp
+        evaluate stop-dictation with service, recording-value
+    end when
+end paragraph
+
+public advance-dictation receives service as Dictation-service, providers as Provider-session, state-root as text returns nothing begin paragraph
+    when service.voice.is-some with nothing then
+        value stamp is nil.std.datetime::monotonic_milliseconds with nothing
+        when stamp is at least service.next-voice-check then
+            set service.next-voice-check to stamp plus 100
+            evaluate reap-voice-window with service
+        end when
+        when service.voice.is-some with nothing then
+            value session is service.voice.unwrap with nothing
+            when session.live.is-some with nothing and stamp is at least service.next-voice-scope-check then
+                set service.next-voice-scope-check to stamp plus 1000
+                when not (voice-scope-current with providers, state-root, session) then
+                    evaluate revoke-live-voice with (session.live.unwrap with nothing), changed-voice-scope, stamp
+                end when
+            end when
+            evaluate advance-owned-live with service, providers, state-root, session, stamp
+        end when
+    end when
+    when service.current.is-none with nothing then give nothing end when
+    value session is service.current.unwrap with nothing
+    value current-time is nil.std.datetime::monotonic_milliseconds with nothing
+    when session.automatic and session.child-token does not equal "" then
+        when current-time is at least service.next-voice-scope-check then
+            set service.next-voice-scope-check to current-time plus 1000
+            when not (recording-scope-current with service, providers, state-root, session) then
+                evaluate stop-voice-session with service, (service.voice.unwrap with nothing)
+                give nothing
+            end when
+        end when
+        value observed is read-recording-status with service.exchange
+        evaluate adopt-batch-renewal with session, observed, current-time
+        when (observed.id equals session.id and (observed.phase equals "closing" or observed.phase equals "closed"))
+            or current-time is at least session.capture-expires then
+            evaluate close-recording-input with service, session
+            when session.upstream.is-some with nothing then
+                evaluate close-exchange with (session.upstream.unwrap with nothing)
+                set session.upstream to nil.std.core::Option.None
+            end when
+            set session.audio to nil.std.core::Option.None
+            set session.body to ""
+            set session.phase to "cancelled"
+            set session.expires to current-time plus 10000
+            give nothing
+        end when
+        when session.phase equals "arming" and observed.id equals session.id and observed.phase equals "recording"
+            and observed.renewable-until is greater than 0 and session.last-utterance is greater than 0
+            and (session.last-utterance plus recording-renewal-recent-speech) is greater than current-time
+            and (current-time plus recording-renewal-window) is at least session.capture-expires
+            and current-time is at least session.next-renewal then
+            value owner-session is service.voice.unwrap with nothing
+            when not (voice-window-current with service, owner-session)
+                or not (recording-scope-current with service, providers, state-root, session) then
+                evaluate stop-voice-session with service, owner-session
+                give nothing
+            end when
+            set session.next-renewal to current-time plus 1000
+            evaluate request-recording with service.exchange, session.id, "renew", "", session.next-renewal, no
+        end when
+    end when
+    when session.upstream.is-none with nothing and session.phase equals "failed" and session.audio.is-some with nothing then
+        when current-time is at least service.next-voice-scope-check then
+            set service.next-voice-scope-check to current-time plus 1000
+            when not (recording-scope-current with service, providers, state-root, session) then evaluate stop-dictation with service, session end when
+        end when
+        give nothing
+    end when
+    when current-time is at least session.expires then
+        when session.upstream.is-some with nothing and session.audio.is-some with nothing then
+            evaluate close-exchange with (session.upstream.unwrap with nothing)
+            set session.upstream to nil.std.core::Option.None
+            evaluate fail-batch-recording with service, session, "The saved Voice source did not finish the request."
+            give nothing
+        end when
+        evaluate stop-dictation with service, session
+        give nothing
+    end when
+    when session.upstream.is-none with nothing then give nothing end when
+    value upstream is session.upstream.unwrap with nothing
+    when not (recording-scope-current with service, providers, state-root, session) then
+        evaluate close-exchange with upstream
+        set session.upstream to nil.std.core::Option.None
+        set session.audio to nil.std.core::Option.None
+        evaluate fail-batch-recording with service, session, changed-voice-scope
+        give nothing
+    end when
+    value polled is poll-exchange with upstream
+    when polled.is-error with nothing then
+        evaluate close-exchange with upstream
+        set session.upstream to nil.std.core::Option.None
+        evaluate fail-batch-recording with service, session, "The saved Voice source did not finish the request."
+        give nothing
+    end when
+    value batch is polled.unwrap with nothing
+    when batch.head-ready then set session.status to batch.status end when
+    set session.body to session.body plus batch.body
+    when not batch.complete then give nothing end when
+    set session.upstream to nil.std.core::Option.None
+    value transcript is when session.status is at least 200 and session.status is less than 300
+        give (recording-transcript with session.body, session.selection.input-mode)
+        otherwise give (Result.Error holding ("The saved Voice source returned HTTP " plus (session.status becomes text) plus ".")) end when
+    set session.body to ""
+    when transcript.is-ok with nothing and session.selection.target.credential does not equal ""
+        and (nil.std.text::contains with (transcript.unwrap with nothing), session.selection.target.credential) then
+        evaluate fail-batch-recording with service, session, "The saved Voice source did not return a valid transcript."
+    otherwise when transcript.is-ok with nothing then
+        set session.audio to nil.std.core::Option.None
+        set session.body to transcript.unwrap with nothing
+        set session.phase to "done"
+        set session.expires to current-time plus 10000
+    otherwise
+        evaluate fail-batch-recording with service, session, (transcript.unwrap-error with nothing)
+    end when
+end paragraph

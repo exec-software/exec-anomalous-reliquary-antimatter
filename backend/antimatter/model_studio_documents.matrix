@@ -1,0 +1,570 @@
+book antimatter.model_studio_documents
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.collections
+read nil.std.datetime
+read nil.std.system.environment
+read nil.std.io
+read nil.std.image.raster
+read RootedDirectory from nil.std.io
+read nil.std.io.checksum
+read nil.std.text
+read audio-text, audio-integer, audio-revision-limit from antimatter.audio_document_schema
+read audio-member from antimatter.audio_json
+read everything from antimatter.model_studio_schema
+read apply-studio-edits from antimatter.model_studio_edits
+read json-field, json-text from antimatter.projects
+read read-bounded-state, state-bytes, store-state from antimatter.state
+
+constant history-limit as number is 50
+constant history-bytes as number is 8388608
+constant unavailable as text is "This model document is unavailable."
+constant changed as text is "The model changed. Reopen it and try again."
+constant layout-file as text is "model-selection.json"
+!!! The marker cannot be a valid model id. A visible panel with no document
+!!! permits stack inspection only, and closing the panel clears that grant.
+public constant empty-studio-panel as text is ":panel:"
+
+Model-tree begin record
+    field path as text
+    field identity as text
+end record
+
+Model-session begin record
+    field document as `Value`
+    field fingerprint as text
+    field revision as number
+    field undo as array of text
+    field redo as array of text
+end record
+
+child-directory receives directory as Model-tree, name as text, create as boolean returns Result of Model-tree, text begin paragraph
+    value path is directory.path plus "/" plus name
+    when directory.identity equals "" then give nil.std.core::Result.Ok holding (build Model-tree with path being path, identity being "") end when
+    value entry is nil.std.io::probe_verified_rooted_path with directory.path, directory.identity, name
+    when entry.is-error with nothing then give nil.std.core::Result.Error holding "The 3D profile directory is unavailable." end when
+    when (entry.unwrap with nothing) equals "missing" then
+        when not create then give nil.std.core::Result.Ok holding (build Model-tree with path being path, identity being "") end when
+        value created is nil.std.io::create_private_directory with path
+        when created.is-error with nothing then give nil.std.core::Result.Error holding "Could not create the private 3D directory." end when
+        value synced is nil.std.io::sync_directory with directory.path
+        when synced.is-error with nothing then give nil.std.core::Result.Error holding (synced.unwrap-error with nothing) end when
+    end when
+    when not ((nil.std.io::is_private_directory with path).unwrap-or with no) then
+        give nil.std.core::Result.Error holding "The 3D directory must be private."
+    end when
+    value opened is nil.std.io::inspect_rooted_directory with path
+    when opened.is-error with nothing or (opened.unwrap with nothing).path does not equal path then
+        give nil.std.core::Result.Error holding "The 3D directory moved or uses a symbolic link."
+    end when
+    give nil.std.core::Result.Ok holding (build Model-tree with path being path, identity being (opened.unwrap with nothing).identity)
+end paragraph
+
+model-directory receives state-root as text, create as boolean returns Result of Model-tree, text begin paragraph
+    value root is nil.std.io::inspect_rooted_directory with state-root
+    when root.is-error with nothing then give nil.std.core::Result.Error holding "The Antimatter profile directory is unavailable." end when
+    value physical is root.unwrap with nothing
+    give child-directory with (build Model-tree with path being physical.path, identity being physical.identity), "model-documents", create
+end paragraph
+
+json-list receives items as array of text returns text begin paragraph
+    give "[" plus (nil.std.text::join with (nil.std.collections::vec_from with items), ",") plus "]"
+end paragraph
+
+history-from receives node as `Value` returns Result of array of text, text begin paragraph
+    value listed is array-items-bounded with node, history-limit, model-session-bytes
+    when listed.is-error with nothing then give nil.std.core::Result.Error holding "This stored 3D history is invalid." end when
+    value rows is listed.unwrap with nothing
+    when rows.total-length is greater than history-limit then give nil.std.core::Result.Error holding "This stored 3D history is too large." end when
+    variable history as array of text is []
+    repeat for index from 0 to rows.total-length
+        value document is (rows.get with index).unwrap with nothing
+        append document.encoded to history
+    end repeat
+    give nil.std.core::Result.Ok holding history
+end paragraph
+
+deletion-record receives id as text returns text begin paragraph
+    give "{" plus (json-field with "deleted", "true") plus "," plus (json-field with "id", (json-text with id)) plus "}"
+end paragraph
+
+is-deletion-record receives directory as Model-tree, id as text returns boolean begin paragraph
+    when directory.identity equals "" or not (valid-model-id with id) then give no end when
+    value found is nil.std.io::read_verified_rooted_snapshot_with_permissions with directory.path, directory.identity, (id plus ".json"), 256
+    when found.is-error with nothing then give no end when
+    value marker is found.unwrap with nothing
+    give marker.permissions equals 384 and (nil.std.text::from_bytes with marker.content) equals (deletion-record with id)
+end paragraph
+
+Model-file-snapshot begin record
+    field data as text
+    field fingerprint as text
+end record
+
+load-model-file receives directory as Model-tree, id as text returns Result of Model-file-snapshot, text begin paragraph
+    when directory.identity equals "" or not (valid-model-id with id) then give nil.std.core::Result.Error holding unavailable end when
+    value loaded is nil.std.io::read_verified_rooted_snapshot_with_permissions with directory.path, directory.identity, (id plus ".json"), model-session-bytes
+    when loaded.is-error with nothing then give nil.std.core::Result.Error holding unavailable end when
+    value snapshot is loaded.unwrap with nothing
+    when snapshot.permissions does not equal 384 then give nil.std.core::Result.Error holding "This 3D session must be a private file." end when
+    value contents is nil.std.text::from_bytes with snapshot.content
+    when contents equals (deletion-record with id) then give nil.std.core::Result.Error holding unavailable end when
+    give nil.std.core::Result.Ok holding (build Model-file-snapshot with data being contents, fingerprint being snapshot.sha256)
+end paragraph
+
+load-session receives directory as Model-tree, id as text returns Result of Model-session, text begin paragraph
+    value read-back is load-model-file with directory, id
+    when read-back.is-error with nothing then give nil.std.core::Result.Error holding (read-back.unwrap-error with nothing) end when
+    value snapshot is read-back.unwrap with nothing
+    value parsed is from-json-bounded with snapshot.data, model-session-bytes
+    when parsed.is-error with nothing then give nil.std.core::Result.Error holding "This stored 3D session is invalid." end when
+    value stored is parsed.unwrap with nothing
+    value document is audio-member with stored, "document"
+    value revision is audio-integer with document, "revision"
+    when (audio-integer with stored, "version") does not equal 1 then give nil.std.core::Result.Error holding "This stored 3D version is unsupported." end when
+    value validated is validate-model-document with document, id, revision
+    when validated.is-error with nothing then give nil.std.core::Result.Error holding (validated.unwrap-error with nothing) end when
+    value before is history-from with (audio-member with stored, "undo")
+    value after is history-from with (audio-member with stored, "redo")
+    when before.is-error with nothing or after.is-error with nothing then give nil.std.core::Result.Error holding "This stored 3D history is invalid." end when
+    give nil.std.core::Result.Ok holding (build Model-session with document being document, fingerprint being snapshot.fingerprint, revision being revision,
+        undo being (before.unwrap with nothing), redo being (after.unwrap with nothing))
+end paragraph
+
+view-json receives session as Model-session returns text begin paragraph
+    value can-undo is when (the length of session.undo) is greater than 0 give "true" otherwise give "false" end when
+    value can-redo is when (the length of session.redo) is greater than 0 give "true" otherwise give "false" end when
+    give "{" plus (json-field with "document", session.document.encoded) plus "," plus (json-field with "canUndo", can-undo)
+        plus "," plus (json-field with "canRedo", can-redo) plus "}"
+end paragraph
+
+store-json receives session as Model-session returns text begin paragraph
+    give "{" plus (json-field with "version", "1") plus "," plus (json-field with "document", session.document.encoded)
+        plus "," plus (json-field with "undo", (json-list with session.undo)) plus "," plus (json-field with "redo", (json-list with session.redo)) plus "}"
+end paragraph
+
+put-field receives document as `Value`, key as text, node as `Value` returns `Value` begin paragraph
+    give (object-set-bounded with document, key, node, model-session-bytes).unwrap with nothing
+end paragraph
+
+metadata receives document as `Value`, revision as number, created as text, updated as text returns `Value` begin paragraph
+    value with-revision is put-field with document, "revision", ((integer-value with (revision becomes text)).unwrap with nothing)
+    value with-created is put-field with with-revision, "createdAt", ((string-value with created).unwrap with nothing)
+    give put-field with with-created, "updatedAt", ((string-value with updated).unwrap with nothing)
+end paragraph
+
+timestamp returns text begin paragraph
+    give (nil.std.datetime::format_utc_iso8601 with (now in milliseconds)).unwrap-or with "1970-01-01T00:00:00.000Z"
+end paragraph
+
+
+retain-assets receives document as `Value`, known as `Value` returns Result of `Value`, text begin paragraph
+    variable retained is known
+    repeat for each key in ["meshes", "textures"]
+        repeat for each item in (model-rows with document, key)
+            value id is audio-text with item, "assetId"
+            when not (valid-model-asset with id) then give Result.Error holding "Invalid 3D asset name." end when
+            set retained to put-field with retained, id, ((integer-value with "1").unwrap with nothing)
+            !!! A reference image belongs to its source even when it is not a
+            !!! visible texture. Undo and redo can be its last remaining owners.
+            value concept is audio-text with (audio-member with item, "source"), "conceptAssetId"
+            when concept does not equal "" then
+                when not (valid-model-asset with concept) or not ((nil.std.text::ends-with with concept, ".png")
+                    or (nil.std.text::ends-with with concept, ".jpg")) then give Result.Error holding "Invalid 3D reference image." end when
+                set retained to put-field with retained, concept, ((integer-value with "1").unwrap with nothing)
+            end when
+        end repeat
+    end repeat
+    give Result.Ok holding retained
+end paragraph
+
+retain-history receives history as array of text, known as `Value` returns Result of `Value`, text begin paragraph
+    variable retained is known
+    repeat for each item in history
+        value parsed is from-json-bounded with item, model-document-bytes
+        when parsed.is-error with nothing then give nil.std.core::Result.Error holding "This stored 3D history is invalid." end when
+        value sources is retain-assets with (parsed.unwrap with nothing), retained
+        when sources.is-error with nothing then give sources end when
+        set retained to sources.unwrap with nothing
+    end repeat
+    give nil.std.core::Result.Ok holding retained
+end paragraph
+
+reap-assets receives directory as Model-tree, id as text, session as Model-session returns nothing begin paragraph
+    value inspected is child-directory with directory, ("assets-" plus id), no
+    when inspected.is-error with nothing or (inspected.unwrap with nothing).identity equals "" then give nothing end when
+    value assets is inspected.unwrap with nothing
+    value current is retain-assets with session.document, ((new-object with nothing).unwrap with nothing)
+    when current.is-error with nothing then give nothing end when
+    value before is retain-history with session.undo, (current.unwrap with nothing)
+    when before.is-error with nothing then give nothing end when
+    value after is retain-history with session.redo, (before.unwrap with nothing)
+    when after.is-error with nothing then give nothing end when
+    value retained is after.unwrap with nothing
+    value entries is nil.std.io::list_verified_rooted_directory with assets.path, assets.identity, "", 512
+    when entries.is-error with nothing then give nothing end when
+    repeat for each entry in (entries.unwrap with nothing)
+        when entry.kind equals "file" and (valid-model-asset with entry.name) and not ((object-has with retained, entry.name).unwrap-or with yes) then
+            evaluate nil.std.io::remove_verified_rooted_entry with assets.path, assets.identity, entry.name
+        end when
+    end repeat
+end paragraph
+
+private-size receives directory as Model-tree returns number begin paragraph
+    value entries is nil.std.io::list_verified_rooted_directory with directory.path, directory.identity, "", 512
+    when entries.is-error with nothing then give 1073741824 end when
+    variable total as number is 0
+    repeat for each entry in (entries.unwrap with nothing)
+        when entry.kind equals "file" and (valid-model-asset with entry.name) then
+            set total to total plus entry.size
+        end when
+    end repeat
+    give total
+end paragraph
+
+new-history receives history as array of text, previous as text, reserved as number returns array of text begin paragraph
+    variable total as number is reserved plus (the length of previous) plus 1
+    value length is the length of history
+    variable start as number is when length is at least history-limit give (length minus history-limit plus 1) otherwise give 0 end when
+    repeat for index from start to length
+        set total to total plus (the length of (history at index)) plus 1
+    end repeat
+    repeat while start is less than length and total is greater than history-bytes
+        set total to total minus (the length of (history at start)) minus 1
+        set start to start plus 1
+    end repeat
+    variable kept as array of text is []
+    repeat for index from start to length
+        append (history at index) to kept
+    end repeat
+    when total is at most history-bytes then append previous to kept end when
+    give kept
+end paragraph
+
+persist-model receives directory as Model-tree, id as text, session as Model-session returns Result of text, text begin paragraph
+    value next is state-bytes with (store-json with session)
+    when (the length of next) is greater than model-session-bytes then give nil.std.core::Result.Error holding "This 3D history is too large." end when
+    value saved is nil.std.io::replace_verified_rooted_snapshot with directory.path, directory.identity, (id plus ".json"), session.fingerprint, next, model-session-bytes
+    when saved.is-error with nothing then give nil.std.core::Result.Error holding changed end when
+    evaluate reap-assets with directory, id, session
+    give nil.std.core::Result.Ok holding (view-json with session)
+end paragraph
+
+advance-model receives directory as Model-tree, id as text, session as Model-session, document as `Value` returns Result of text, text begin paragraph
+    value before is new-history with session.undo, session.document.encoded, 0
+    give persist-model with directory, id, (build Model-session with document being document, fingerprint being session.fingerprint,
+        revision being (session.revision plus 1), undo being before, redo being [])
+end paragraph
+
+travel-model receives directory as Model-tree, id as text, session as Model-session, undoing as boolean returns Result of text, text begin paragraph
+    value source is when undoing give session.undo otherwise give session.redo end when
+    value destination is when undoing give session.redo otherwise give session.undo end when
+    value count is the length of source
+    when count equals 0 then give nil.std.core::Result.Ok holding (view-json with session) end when
+    value parsed is from-json-bounded with (source at (count minus 1)), model-document-bytes
+    when parsed.is-error with nothing then give nil.std.core::Result.Error holding "This stored 3D history is invalid." end when
+    value target is parsed.unwrap with nothing
+    value checked is validate-model-document with target, id, (audio-integer with target, "revision")
+    when checked.is-error with nothing then give nil.std.core::Result.Error holding (checked.unwrap-error with nothing) end when
+    when not (asset-members-preserved with directory, id, session.document, target, no) then
+        give Result.Error holding "This revision needs an unavailable or damaged 3D asset. Restore the file and try again."
+    end when
+    variable remaining as array of text is []
+    variable reserved as number is 0
+    repeat for index from 0 to (count minus 1)
+        value item is source at index
+        append item to remaining
+        set reserved to reserved plus (the length of item) plus 1
+    end repeat
+    value moved is new-history with destination, session.document.encoded, reserved
+    value revision is session.revision plus 1
+    value next is metadata with target, revision, (audio-text with session.document, "createdAt"), (timestamp with nothing)
+    value before is when undoing give remaining otherwise give moved end when
+    value after is when undoing give moved otherwise give remaining end when
+    give persist-model with directory, id, (build Model-session with document being next, fingerprint being session.fingerprint,
+        revision being revision, undo being before, redo being after)
+end paragraph
+
+
+public model-summary receives document as `Value` returns text begin paragraph
+    value meshes is model-rows with document, "meshes"
+    variable triangles as number is 0
+    variable open-notes as number is 0
+    repeat for each mesh in meshes
+        set triangles to triangles plus (audio-integer with (audio-member with mesh, "stats"), "triangles")
+    end repeat
+    repeat for each note-row in (model-rows with document, "notes")
+        when not ((bool-value with (audio-member with note-row, "resolved")).unwrap-or with no) then set open-notes to open-notes plus 1 end when
+    end repeat
+    give "{" plus (json-field with "id", (audio-member with document, "id").encoded)
+        plus "," plus (json-field with "title", (audio-member with document, "title").encoded)
+        plus "," plus (json-field with "updatedAt", (audio-member with document, "updatedAt").encoded)
+        plus "," plus (json-field with "revision", (audio-member with document, "revision").encoded)
+        plus "," plus (json-field with "meshCount", ((the length of meshes) becomes text))
+        plus "," plus (json-field with "triangles", (triangles becomes text)) plus "," plus (json-field with "openNotes", (open-notes becomes text)) plus "}"
+end paragraph
+
+!!! A selection is permission for this desktop session, never a persistent
+!!! preference that can authorize a future Chat after the application restarts.
+selection-root receives state-root as text returns text begin paragraph
+    value folder is nil.std.system::get_environment_variable with "ANTIMATTER_SESSION_DIR"
+    give folder.unwrap-or with state-root
+end paragraph
+
+public selected-model receives state-root as text returns text begin paragraph
+    value saved is read-bounded-state with (selection-root with state-root), layout-file, "null", 256
+    when saved.is-error with nothing then give "" end when
+    value parsed is from-json with (saved.unwrap with nothing)
+    when parsed.is-error with nothing then give "" end when
+    give (text-value with (parsed.unwrap with nothing)).unwrap-or with ""
+end paragraph
+
+public select-model receives state-root as text, id as text returns Result of text, text begin paragraph
+    value saved is store-state with (selection-root with state-root), layout-file, (json-text with id)
+    when saved.is-error with nothing then give Result.Error holding "Could not select this 3D document." end when
+    give Result.Ok holding "true"
+end paragraph
+
+!!! A crash or filesystem error can interrupt physical deletion after the
+!!! compare-and-swap has removed the session from all app entry points.
+resume-model-deletion receives directory as Model-tree, state-root as text, id as text returns nothing begin paragraph
+    when (selected-model with state-root) equals id then evaluate select-model with state-root, "" end when
+    value folder is "assets-" plus id
+    value checked is child-directory with directory, folder, no
+    when checked.is-error with nothing then give nothing end when
+    when (checked.unwrap with nothing).identity does not equal "" then
+        value removed is nil.std.io::remove_verified_rooted_entry with directory.path, directory.identity, folder
+        when removed.is-error with nothing then give nothing end when
+    end when
+    value synced is nil.std.io::sync_directory with directory.path
+    when synced.is-error with nothing then give nothing end when
+    evaluate nil.std.io::remove_verified_rooted_entry with directory.path, directory.identity, (id plus ".json")
+    evaluate nil.std.io::sync_directory with directory.path
+end paragraph
+
+list-model receives directory as Model-tree, state-root as text returns Result of text, text begin paragraph
+    when directory.identity equals "" then give nil.std.core::Result.Ok holding "[]" end when
+    value entries is nil.std.io::list_verified_rooted_directory with directory.path, directory.identity, "", 512
+    when entries.is-error with nothing then give nil.std.core::Result.Error holding "Could not list private 3D sessions." end when
+    variable rows as array of text is []
+    repeat for each entry in (entries.unwrap with nothing)
+        when entry.kind does not equal "file" or not (nil.std.text::ends_with with entry.name, ".json") then continue repeating end when
+        value id is nil.std.text::remove_suffix with entry.name, ".json"
+        when entry.size is at most 256 and (is-deletion-record with directory, id) then
+            evaluate resume-model-deletion with directory, state-root, id
+            continue repeating
+        end when
+        value loaded is load-session with directory, id
+        when loaded.is-ok with nothing then append (model-summary with (loaded.unwrap with nothing).document) to rows end when
+    end repeat
+    give nil.std.core::Result.Ok holding (json-list with rows)
+end paragraph
+
+
+!!! Ordinary edits check ownership, type and size without reading the entire
+!!! scene. New and restored references also have to match their digest. Keep
+!!! that check bounded even for a 192 MiB mesh.
+check-asset receives folder as Model-tree, asset as text, fresh as boolean returns boolean begin paragraph
+    value info is nil.std.io::stat-verified-rooted-path with folder.path, folder.identity, asset
+    when info.is-error with nothing then give no end when
+    value entry is info.unwrap with nothing
+    value image is (nil.std.text::ends-with with asset, ".jpg") or (nil.std.text::ends-with with asset, ".png")
+    value limit is when image give model-texture-bytes otherwise give model-mesh-bytes end when
+    when entry.kind does not equal "file" or entry.size is less than 16 or entry.size is greater than limit then give no end when
+    value opened is nil.std.io::open-rooted-file-check with folder.path, folder.identity, asset, entry.size,
+        (nil.std.text::substring with asset, 6, 64)
+    when opened.is-error with nothing then give no end when
+    value token is opened.unwrap with nothing
+    when not fresh then give (nil.std.io::close-rooted-file-stage with token, no).is-ok with nothing end when
+    variable offset as number is 0
+    repeat while offset is less than entry.size
+        value checked is (nil.std.io::verify-rooted-file-stage with token, 1048576).unwrap-or with -1
+        when checked is at most offset then stop repeating end when
+        set offset to checked
+    end repeat
+    when offset equals entry.size and (nil.std.io::finish-rooted-file-check with token).is-ok with nothing then give yes end when
+    evaluate nil.std.io::close-rooted-file-stage with token, no
+    give no
+end paragraph
+
+asset-members-preserved receives directory as Model-tree, id as text, current as `Value`, next as `Value`, tool as boolean returns boolean begin paragraph
+    value empty is (new-object with nothing).unwrap with nothing
+    value requested is retain-assets with next, empty
+    when requested.is-error with nothing then give no end when
+    value assets is requested.unwrap with nothing
+    value count is (nil.std.nildata::size with assets).unwrap-or with -1
+    when count is at most 0 then give count equals 0 end when
+    value located is child-directory with directory, ("assets-" plus id), no
+    when located.is-error with nothing or (located.unwrap with nothing).identity equals "" then give no end when
+    value previous is retain-assets with current, empty
+    when previous.is-error with nothing then give no end when
+    value known is previous.unwrap with nothing
+    repeat for index from 0 to count
+        value asset is ((object-key with assets, index).unwrap with nothing).unwrap with nothing
+        value fresh is not ((object-has with known, asset).unwrap-or with no)
+        when (fresh and tool) or not (check-asset with (located.unwrap with nothing), asset, fresh) then give no end when
+    end repeat
+    give yes
+end paragraph
+
+public model-action receives state-root as text, action as text, id as text, revision as number, input as `Value` returns Result of text, text begin paragraph
+    when (action equals "create" or action equals "commit") and ((kind-bounded with input, model-document-bytes).unwrap-or with "") does not equal "object" then
+        give nil.std.core::Result.Error holding "Choose a valid 3D session document."
+    end when
+    value located is model-directory with state-root, (action equals "create")
+    when located.is-error with nothing then give nil.std.core::Result.Error holding (located.unwrap-error with nothing) end when
+    value directory is located.unwrap with nothing
+    when action equals "list" then give list-model with directory, state-root end when
+    when not (valid-model-id with id) then give nil.std.core::Result.Error holding unavailable end when
+    when action equals "create" then
+        value now-at is timestamp with nothing
+        value document is metadata with input, 0, now-at, now-at
+        value checked is validate-model-document with document, id, 0
+        when checked.is-error with nothing then give nil.std.core::Result.Error holding (checked.unwrap-error with nothing) end when
+        when (the length of (model-rows with document, "meshes")) does not equal 0 or (the length of (model-rows with document, "textures")) does not equal 0 then
+            give nil.std.core::Result.Error holding "Import model assets into a saved document."
+        end when
+        value session is build Model-session with document being document, fingerprint being "", revision being 0, undo being [], redo being []
+        value saved is nil.std.io::create_verified_rooted_file with directory.path, directory.identity, (id plus ".json"), (state-bytes with (store-json with session)), no
+        when saved.is-error with nothing then give nil.std.core::Result.Error holding "Could not create the private 3D session." end when
+        give nil.std.core::Result.Ok holding (view-json with session)
+    end when
+    value loaded is load-session with directory, id
+    when loaded.is-error with nothing then give nil.std.core::Result.Error holding (loaded.unwrap-error with nothing) end when
+    give apply-session-action with directory, state-root, id, (loaded.unwrap with nothing), action, revision, input
+end paragraph
+
+!!! 3D model calls enter here with the directory identity captured by the
+!!! trusted desktop. The renderer can only enter through model-action.
+public model-tool-action receives state-root as text, admitted as RootedDirectory, id as text, action as text,
+    revision as number, input as `Value` returns Result of text, text begin paragraph
+    value checked is model-directory with state-root, no
+    when checked.is-error with nothing then give nil.std.core::Result.Error holding unavailable end when
+    value directory is checked.unwrap with nothing
+    when directory.identity does not equal admitted.identity or directory.path does not equal admitted.path then
+        give nil.std.core::Result.Error holding "The selected 3D directory changed."
+    end when
+    value loaded is load-session with directory, id
+    when loaded.is-error with nothing then give nil.std.core::Result.Error holding (loaded.unwrap-error with nothing) end when
+    give apply-session-action with directory, state-root, id, (loaded.unwrap with nothing), action, revision, input
+end paragraph
+
+apply-session-action receives directory as Model-tree, state-root as text, id as text, session as Model-session,
+    action as text, revision as number, input as `Value` returns Result of text, text begin paragraph
+    when action equals "read" then give nil.std.core::Result.Ok holding (view-json with session) end when
+    when revision does not equal session.revision then give nil.std.core::Result.Error holding changed end when
+    when action equals "remove" then
+        value deleted is nil.std.io::replace_verified_rooted_snapshot with directory.path, directory.identity, (id plus ".json"),
+            session.fingerprint, (state-bytes with (deletion-record with id)), model-session-bytes
+        when deleted.is-error with nothing then give nil.std.core::Result.Error holding "Could not remove this 3D session. Reopen it and try again." end when
+        evaluate resume-model-deletion with directory, state-root, id
+        give list-model with directory, state-root
+    end when
+    when revision is at least audio-revision-limit then give nil.std.core::Result.Error holding "This 3D session has reached its revision limit." end when
+    when action equals "undo" or action equals "redo" then give travel-model with directory, id, session, (action equals "undo") end when
+    when action equals "commit" or action equals "model-edit" then
+        value draft as Result of `Value`, text is when action equals "model-edit"
+            give (apply-studio-edits with session.document, input) otherwise give (nil.std.core::Result.Ok holding input) end when
+        when draft.is-error with nothing then give nil.std.core::Result.Error holding (draft.unwrap-error with nothing) end when
+        value next is metadata with (draft.unwrap with nothing), (revision plus 1), (audio-text with session.document, "createdAt"), (timestamp with nothing)
+        value checked is validate-model-document with next, id, (revision plus 1)
+        when checked.is-error with nothing then give nil.std.core::Result.Error holding (checked.unwrap-error with nothing) end when
+        when not (asset-members-preserved with directory, id, session.document, next, (action equals "model-edit")) then
+            give nil.std.core::Result.Error holding "A 3D asset is missing, damaged or no longer private. Restore or import it before saving."
+        end when
+        give advance-model with directory, id, session, next
+    end when
+    give nil.std.core::Result.Error holding "This 3D session operation is unavailable."
+end paragraph
+
+
+read-owned-asset receives directory as Model-tree, id as text, asset as text returns Result of text, text begin paragraph
+    when not (valid-model-id with id) or not (valid-model-asset with asset) then give Result.Error holding "Invalid 3D asset." end when
+    value located is child-directory with directory, ("assets-" plus id), no
+    when located.is-error with nothing or (located.unwrap with nothing).identity equals "" then give Result.Error holding "The model asset folder is unavailable." end when
+    value folder is located.unwrap with nothing
+    value texture is (nil.std.text::ends_with with asset, ".png") or (nil.std.text::ends_with with asset, ".jpg")
+    value limit is when texture give model-texture-bytes otherwise give model-mesh-bytes end when
+    value read-back is nil.std.io::read_verified_rooted_snapshot_with_permissions with folder.path, folder.identity, asset, limit
+    when read-back.is-error with nothing then give Result.Error holding "The 3D asset is unavailable." end when
+    value data is read-back.unwrap with nothing
+    when data.permissions does not equal 384 or data.sha256 does not equal (nil.std.text::substring with asset, 6, 64) then
+        give Result.Error holding "The 3D asset changed or is no longer private."
+    end when
+    give Result.Ok holding (nil.std.text::from_bytes with data.content)
+end paragraph
+
+public read-model-asset receives state-root as text, id as text, asset as text returns Result of text, text begin paragraph
+    value located is model-directory with state-root, no
+    when located.is-error with nothing then give Result.Error holding unavailable end when
+    value directory is located.unwrap with nothing
+    value loaded is load-session with directory, id
+    when loaded.is-error with nothing then give Result.Error holding unavailable end when
+    value session is loaded.unwrap with nothing
+    value current is retain-assets with session.document, ((new-object with nothing).unwrap with nothing)
+    when current.is-error with nothing then give Result.Error holding unavailable end when
+    value before is retain-history with session.undo, (current.unwrap with nothing)
+    when before.is-error with nothing then give Result.Error holding unavailable end when
+    value after is retain-history with session.redo, (before.unwrap with nothing)
+    when after.is-error with nothing or not ((object-has with (after.unwrap with nothing), asset).unwrap-or with no) then
+        give Result.Error holding "This asset does not belong to the model."
+    end when
+    give read-owned-asset with directory, id, asset
+end paragraph
+
+little-word receives bytes as array of override byte, offset as number returns number begin paragraph
+    variable amount as number is 0
+    repeat for index from 0 to 4
+        set amount to amount times 256 plus ((bytes at (offset plus 3 minus index)) becomes number)
+    end repeat
+    give amount
+end paragraph
+
+public stage-model-asset receives state-root as text, id as text, revision as number, suffix as text,
+    bytes as array of override byte returns Result of text, text begin paragraph
+    when not (model-choice with suffix, ["png", "jpg", "glb", "gltf", "stl", "obj", "ply"]) then
+        give Result.Error holding "Choose a supported mesh or texture."
+    end when
+    value size is the length of bytes
+    when size is less than 16 or size is greater than model-mesh-bytes then give Result.Error holding "Invalid 3D asset length." end when
+    when suffix equals "png" or suffix equals "jpg" then
+        when size is greater than model-texture-bytes then give Result.Error holding "Texture assets must be at most 64 MiB." end when
+        value image is nil.std.image::inspect_png_jpeg with bytes, 16384, 268435456
+        value expected is when suffix equals "png" give "image/png" otherwise give "image/jpeg" end when
+        when image.is-error with nothing or (image.unwrap with nothing).media-type does not equal expected then give Result.Error holding "Invalid PNG or JPEG texture." end when
+    end when
+    when suffix equals "glb" and ((little-word with bytes, 0) does not equal 1179937895 or
+        (little-word with bytes, 4) does not equal 2 or (little-word with bytes, 8) does not equal size) then
+        give Result.Error holding "The GLB header or length is invalid. Choose a complete glTF 2.0 file."
+    end when
+    when suffix equals "gltf" or suffix equals "obj" then
+        repeat for index from 0 to (when size is less than 4096 give size otherwise give 4096 end when)
+            when ((bytes at index) becomes number) equals 0 then give Result.Error holding "Choose a text mesh." end when
+        end repeat
+    end when
+    value located is model-directory with state-root, no
+    when located.is-error with nothing then give Result.Error holding unavailable end when
+    value directory is located.unwrap with nothing
+    value loaded is load-session with directory, id
+    when loaded.is-error with nothing or (loaded.unwrap with nothing).revision does not equal revision then give Result.Error holding changed end when
+    value digest is nil.std.io::sha256_hex with bytes
+    when digest.is-error with nothing then give Result.Error holding "Could not verify this asset." end when
+    value asset is "asset-" plus (digest.unwrap with nothing) plus "." plus suffix
+    value child is child-directory with directory, ("assets-" plus id), yes
+    when child.is-error with nothing then give Result.Error holding (child.unwrap-error with nothing) end when
+    value folder is child.unwrap with nothing
+    value exists is nil.std.io::probe_verified_rooted_path with folder.path, folder.identity, asset
+    when (exists.unwrap-or with "") equals "missing" then
+        evaluate reap-assets with directory, id, (loaded.unwrap with nothing)
+        when (private-size with folder) plus size is greater than 1073741824 then
+            give Result.Error holding "The 3D document and its edit history exceed the 1 GiB storage limit."
+        end when
+        value written is nil.std.io::create_verified_rooted_file with folder.path, folder.identity, asset, bytes, no
+        when written.is-error with nothing then give Result.Error holding "Could not store the 3D asset." end when
+    otherwise
+        value checked is read-owned-asset with directory, id, asset
+        when checked.is-error with nothing then give checked end when
+    end when
+    give Result.Ok holding (json-text with asset)
+end paragraph

@@ -1,0 +1,141 @@
+book antimatter.remote_effect_pages
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read RootedDirectory from nil.std.io
+read nil.std.io
+read nil.std.text
+read json-field, json-text from antimatter.projects
+read member-of from antimatter.preferences
+read receipt-array from antimatter.remote_command_receipts
+read private-profile-directory from antimatter.remote_settings
+
+public constant remote-effect-error as text is "The private Remote effect index could not be verified."
+public constant effect-page-limit as number is 512
+public constant effect-page-bytes as number is 1048576
+constant directory-name as text is "remote-effect-index"
+constant prefix-pattern is (nil.std.text::compile-pattern with "[0-9a-f]{2}").unwrap with nothing
+constant digest-pattern is (nil.std.text::compile-pattern with "[0-9a-f]{64}").unwrap with nothing
+
+public Remote-effect-page begin record
+    field prefix as text
+    field slot as text
+    field digest as text
+    field count as number
+    field oldest as number
+    field sequence as number
+    field first-key as text
+end record
+
+public Effect-page-frontier begin record
+    field wall as number
+    field sequence as number
+    field key as text
+end record
+
+text-field receives node as `Value`, name as text returns text begin paragraph
+    give (text-value with (member-of with node, name)).unwrap-or with ""
+end paragraph
+
+number-field receives node as `Value`, name as text returns number begin paragraph
+    give (as-i64 with (member-of with node, name)).unwrap-or with -1
+end paragraph
+
+public read-effect-head receives prefix as text, node as `Value` returns Result of Remote-effect-page, text begin paragraph
+    value slot is text-field with node, "slot"
+    value digest is text-field with node, "digest"
+    value count is number-field with node, "count"
+    value oldest is number-field with node, "oldest"
+    value sequence is number-field with node, "sequence"
+    value first-key is text-field with node, "firstKey"
+    when not (((nil.std.text::full-match with prefix-pattern, prefix).unwrap-or with Option.None).is-some with nothing) or
+        not (((nil.std.text::full-match with digest-pattern, digest).unwrap-or with Option.None).is-some with nothing) or
+        (slot does not equal "a" and slot does not equal "b") or count is less than 0 or count is greater than effect-page-limit or
+        (count equals 0 and (oldest does not equal 0 or sequence does not equal 0 or first-key does not equal "")) or
+        (count is greater than 0 and (oldest is less than 0 or sequence is less than 1 or
+        not (((nil.std.text::full-match with digest-pattern, first-key).unwrap-or with Option.None).is-some with nothing))) then
+        give Result.Error holding remote-effect-error
+    end when
+    give Result.Ok holding (build Remote-effect-page with prefix being prefix, slot being slot, digest being digest, count being count,
+        oldest being oldest, sequence being sequence, first-key being first-key)
+end paragraph
+
+public open-effect-root receives profile as RootedDirectory, create as boolean returns Result of RootedDirectory, text begin paragraph
+    give private-profile-directory with profile, directory-name, create, remote-effect-error
+end paragraph
+
+page-name receives prefix as text, slot as text returns text begin paragraph
+    give prefix plus "-" plus slot plus ".json"
+end paragraph
+
+public recorded-effect-page receives root as RootedDirectory, page as Remote-effect-page returns Result of `Value`, text begin paragraph
+    value name is page-name with page.prefix, page.slot
+    when not ((nil.std.io::is_private_regular_file with (root.path plus "/" plus name)).unwrap-or with no) then give Result.Error holding remote-effect-error end when
+    value readout is nil.std.io::read_verified_rooted_snapshot_with_permissions with root.path, root.identity, name, effect-page-bytes
+    when readout.is-error with nothing then give Result.Error holding remote-effect-error end when
+    value stored is readout.unwrap with nothing
+    when stored.sha256 does not equal page.digest or stored.permissions does not equal 384 then give Result.Error holding remote-effect-error end when
+    value decoded is nil.std.text::decode-utf8 with stored.content, no
+    when decoded.is-error with nothing then give Result.Error holding remote-effect-error end when
+    give Result.Ok holding (build `Value` with encoded being (decoded.unwrap with nothing))
+end paragraph
+
+oldest-effect receives rows as array of `Value` returns Result of Effect-page-frontier, text begin paragraph
+    variable oldest as number is 0
+    variable sequence as number is 0
+    variable key as text is ""
+    repeat for each row in rows
+        value wall is number-field with row, "appliedAt"
+        value order is number-field with row, "sequence"
+        value identity is text-field with row, "key"
+        when wall is less than 0 or order is less than 1 or identity equals "" then give Result.Error holding remote-effect-error end when
+        when key equals "" or wall is less than oldest or (wall equals oldest and order is less than sequence) then
+            set oldest to wall
+            set sequence to order
+            set key to identity
+        end when
+    end repeat
+    give Result.Ok holding (build Effect-page-frontier with wall being oldest, sequence being sequence, key being key)
+end paragraph
+
+public stage-effect-page receives root as RootedDirectory, prefix as text, previous-slot as text, rows as array of `Value` returns Result of `Value`, text begin paragraph
+    value oldest is oldest-effect with rows
+    when oldest.is-error with nothing then give Result.Error holding (oldest.unwrap-error with nothing) end when
+    give write-effect-page with root, prefix, previous-slot, rows, (oldest.unwrap with nothing)
+end paragraph
+
+!!! Legacy migration already walks validated typed rows to create these pages.
+public stage-migrated-effect-page receives root as RootedDirectory, prefix as text, rows as array of `Value`,
+    oldest as Effect-page-frontier returns Result of `Value`, text begin paragraph
+    give write-effect-page with root, prefix, "", rows, oldest
+end paragraph
+
+write-effect-page receives root as RootedDirectory, prefix as text, previous-slot as text, rows as array of `Value`, oldest as Effect-page-frontier
+    returns Result of `Value`, text begin paragraph
+    when (the length of rows) is greater than effect-page-limit then give Result.Error holding "A Remote effect page is full." end when
+    !!! The conversation snapshot selects the active slot. An interrupted
+    !!! write can leave an unselected page for the next attempt to replace.
+    value slot is when previous-slot equals "a" give "b" otherwise give "a" end when
+    value name is page-name with prefix, slot
+    value encoded is receipt-array with rows, Option.None
+    when (nil.std.text::byte_at with encoded, effect-page-bytes) is at least 0 then give Result.Error holding "A Remote effect page is full." end when
+    value bytes is nil.std.text::to-bytes with encoded
+    value digest is (nil.std.io::sha256_hex with bytes).unwrap-or with ""
+    when digest equals "" then give Result.Error holding remote-effect-error end when
+    value summary is from-json with ("{" plus (json-field with "slot", (json-text with slot)) plus "," plus (json-field with "digest", (json-text with digest))
+        plus "," plus (json-field with "count", ((the length of rows) becomes text)) plus "," plus (json-field with "oldest", (oldest.wall becomes text))
+        plus "," plus (json-field with "sequence", (oldest.sequence becomes text)) plus "," plus (json-field with "firstKey", (json-text with oldest.key)) plus "}")
+    when summary.is-error with nothing then give Result.Error holding remote-effect-error end when
+    value entry is (nil.std.io::probe_verified_rooted_path with root.path, root.identity, name).unwrap-or with ""
+    when entry equals "missing" then
+        when (nil.std.io::create_verified_rooted_file with root.path, root.identity, name, bytes, no).is-error with nothing then give Result.Error holding remote-effect-error end when
+    otherwise when entry equals "file" then
+        value occupied is nil.std.io::read_versioned_rooted_snapshot with root.path, root.identity, name, effect-page-bytes
+        when occupied.is-error with nothing then give Result.Error holding remote-effect-error end when
+        value old is occupied.unwrap with nothing
+        when (nil.std.io::replace_versioned_owned_rooted_file with root.path, root.identity, name, old.sha256, old.revision, bytes, effect-page-bytes).is-error with nothing then
+            give Result.Error holding remote-effect-error
+        end when
+    otherwise give Result.Error holding remote-effect-error end when
+    give summary
+end paragraph

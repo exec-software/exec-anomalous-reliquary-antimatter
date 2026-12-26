@@ -1,0 +1,176 @@
+book antimatter.voice_input_probe
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read nil.std.text
+read everything from nilweb.http.headers
+read split-on from nilweb.text.scan
+read Dictation-input, saved-dictation-input, dictation-input-current from antimatter.dictation
+read Local-exchange, open-exchange, close-exchange, poll-exchange,
+    open-response-head-exchange, poll-response-head-exchange from antimatter.local_exchange
+read Provider-session from antimatter.local_provider
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read voice-text from antimatter.voice_sources
+read window-authorized from antimatter.window_exchange
+
+constant timeout-ms as number is 5000
+constant catalog-limit as number is 2097152
+constant transport-failure as text is "Could not check the saved Voice input source."
+constant changed-input as text is "The saved Voice input changed. Check the saved input again."
+
+public Voice-input-probe begin record
+    field exchange as Local-exchange
+    field selection as Dictation-input
+    field trust-file as text
+    field owner as text
+    field downstream as number
+    field keep-alive as boolean
+    field deadline as number
+    field suffix as text
+    field body as text
+    field model-available as boolean
+    field input as text
+end record
+
+public start-voice-input-probe receives providers as Provider-session, state-root as text, owner as text,
+    downstream as number, keep-alive as boolean, trust-file as text returns Result of Voice-input-probe, text begin paragraph
+    value saved is saved-dictation-input with providers, state-root
+    when saved.is-error with nothing then give Result.Error holding (saved.unwrap-error with nothing) end when
+    value selected is saved.unwrap with nothing
+    value stamp is nil.std.datetime::monotonic_milliseconds with nothing
+    value headers is add-field with (no-headers with nothing), "Accept", "application/json"
+    value opened is open-exchange with selected.target, "GET", "/models", headers, "", trust-file, timeout-ms, catalog-limit
+    when opened.is-error with nothing then give Result.Error holding transport-failure end when
+    give Result.Ok holding (build Voice-input-probe with exchange being (opened.unwrap with nothing), selection being selected,
+        owner being owner, trust-file being trust-file, downstream being downstream, keep-alive being keep-alive, deadline being (stamp plus timeout-ms),
+        suffix being "/models", body being "", model-available being no, input being "unknown")
+end paragraph
+
+input-capability receives model as `Value` returns text begin paragraph
+    value audio is bool-value with (member-of with (member-of with model, "modalities"), "audio")
+    when audio.is-ok with nothing then give (when audio.unwrap with nothing give "supported" otherwise give "unsupported" end when) end when
+    value direct is member-of with model, "input_modalities"
+    value inputs is when (shape-of with direct) equals "null" give (member-of with (member-of with model, "architecture"), "input_modalities")
+        otherwise give direct end when
+    when (shape-of with inputs) equals "array" then
+        repeat for index from 0 to ((size with inputs).unwrap with nothing)
+            value modality is ((array-get with inputs, index).unwrap with nothing).unwrap with nothing
+            when ((text-value with modality).unwrap-or with "") equals "audio" then give "supported" end when
+        end repeat
+        give "unsupported"
+    end when
+    value advertised is member-of with model, "capabilities"
+    when (shape-of with advertised) equals "array" then
+        repeat for index from 0 to ((size with advertised).unwrap with nothing)
+            value entry is ((array-get with advertised, index).unwrap with nothing).unwrap with nothing
+            value name is (text-value with entry).unwrap-or with ""
+            when name equals "audio" or name equals "input_audio" or name equals "audio_input" or name equals "transcription" then give "supported" end when
+        end repeat
+    end when
+    give "unknown"
+end paragraph
+
+interpret-catalog receives probe as Voice-input-probe returns Result of boolean, text begin paragraph
+    value parsed is from-json with probe.body
+    when parsed.is-error with nothing then give Result.Error holding "The saved Voice source returned invalid or oversized JSON." end when
+    value models is member-of with (parsed.unwrap with nothing), "data"
+    when (shape-of with models) equals "array" then
+        repeat for index from 0 to ((size with models).unwrap with nothing)
+            value model is ((array-get with models, index).unwrap with nothing).unwrap with nothing
+            when (voice-text with model, "id") equals probe.selection.model then
+                set probe.model-available to yes
+                set probe.input to input-capability with model
+                stop repeating
+            end when
+        end repeat
+    end when
+    set probe.body to ""
+    give Result.Ok holding yes
+end paragraph
+
+speech-capability receives status as number, headers as array of header-field returns text begin paragraph
+    when status equals 404 or status equals 410 then give "unsupported" end when
+    when status does not equal 405 then give "unknown" end when
+    value allowed is field-values with headers, "Allow"
+    when (the length of allowed) equals 0 then give "available" end when
+    repeat for each allow-value in allowed
+        repeat for each method in (split-on with allow-value, ",")
+            when (nil.std.text::lowercase_unicode with (nil.std.text::trim with method)) equals "post" then give "available" end when
+        end repeat
+    end repeat
+    give "unknown"
+end paragraph
+
+probe-summary receives probe as Voice-input-probe, speech as text returns text begin paragraph
+    value listed is when probe.model-available give "true" otherwise give "false" end when
+    value realtime is probe.selection.input-mode equals "realtime"
+    value model is nil.std.text::to-lower with probe.selection.model
+    value moonshine is nil.std.text::index-of with model, "moonshine"
+    value streaming is nil.std.text::index-of with model, "streaming"
+    value advertised-live is realtime and probe.model-available and moonshine is at least 0 and streaming is greater than moonshine
+    value introduction is when realtime give "Streaming input sends audio while you speak. Connection readiness is checked when you start Voice."
+        otherwise give "This mode transcribes each recording after you release Hold to Talk." end when
+    variable notes as text is "[" plus (json-text with introduction)
+    when advertised-live then
+        set notes to notes plus "," plus (json-text with "Moonshine Streaming supports English speech. Keep an audio chat model for other languages.")
+    end when
+    when not probe.model-available then
+        set notes to notes plus "," plus (json-text with "The selected model was not advertised by this source.")
+    end when
+    when probe.input equals "unknown" then
+        set notes to notes plus "," plus (json-text with "Audio input support is not advertised. A recording is needed to verify this model.")
+    end when
+    when speech equals "available" then
+        set notes to notes plus "," plus (json-text with "The speech route exists. Generating speech requires its own configured source and model.")
+    end when
+    give "{" plus (json-field with "modelAvailable", listed) plus "," plus (json-field with "input", (json-text with probe.input))
+        plus "," plus (json-field with "speech", (json-text with speech))
+        plus "," plus (json-field with "realtime", (when advertised-live give "true" otherwise give "false" end when))
+        plus "," plus (json-field with "notes", (notes plus "]")) plus "}"
+end paragraph
+
+probe-error receives probe as Voice-input-probe, message as text returns Option of Result of text, text begin paragraph
+    evaluate close-exchange with probe.exchange
+    give Option.Some holding (Result.Error holding message)
+end paragraph
+
+public advance-voice-input-probe receives probe as Voice-input-probe, providers as Provider-session, state-root as text,
+    window-exchange as text, recording-active as boolean returns Option of Result of text, text begin paragraph
+    when recording-active then give probe-error with probe, "Finish or cancel the current dictation first." end when
+    when not (window-authorized with window-exchange, probe.owner) then give probe-error with probe, "Voice requires the main Antimatter window." end when
+    when not (dictation-input-current with providers, state-root, probe.selection) then give probe-error with probe, changed-input end when
+    value budget is probe.deadline minus (nil.std.datetime::monotonic_milliseconds with nothing)
+    when budget is at most 0 then give probe-error with probe, "The saved Voice source did not respond in time." end when
+    value catalog is probe.suffix equals "/models"
+    value polled is when catalog give (poll-exchange with probe.exchange) otherwise give (poll-response-head-exchange with probe.exchange) end when
+    when polled.is-error with nothing then give probe-error with probe, transport-failure end when
+    value response is polled.unwrap with nothing
+    when catalog then set probe.body to probe.body plus response.body end when
+    when not response.complete then give Option.None end when
+
+    when response.status equals 301 or response.status equals 302 or response.status equals 303
+        or response.status equals 307 or response.status equals 308 then give probe-error with probe, transport-failure end when
+
+    when catalog then
+        when response.status is less than 200 or response.status is at least 300 then
+            give probe-error with probe, "The saved Voice source returned HTTP " plus (response.status becomes text) plus " for its model catalog."
+        end when
+        value interpreted is interpret-catalog with probe
+        when interpreted.is-error with nothing then give probe-error with probe, (interpreted.unwrap-error with nothing) end when
+    otherwise when probe.suffix equals "/audio/transcriptions" then
+        when response.status equals 404 or response.status equals 410 then set probe.input to "unsupported" end when
+    otherwise
+        give Option.Some holding (Result.Ok holding (probe-summary with probe, (speech-capability with response.status, response.fields)))
+    end when
+    value mode is probe.selection.input-mode
+    value suffix is when catalog and (mode equals "" or mode equals "transcriptions") give "/audio/transcriptions" otherwise give "/audio/speech" end when
+    value remaining is probe.deadline minus (nil.std.datetime::monotonic_milliseconds with nothing)
+    when remaining is at most 0 then give probe-error with probe, "The saved Voice source did not respond in time." end when
+    value opened is open-response-head-exchange with probe.selection.target, suffix, (no-headers with nothing), probe.trust-file, remaining
+    when opened.is-error with nothing then give probe-error with probe, transport-failure end when
+    set probe.exchange to opened.unwrap with nothing
+    set probe.suffix to suffix
+    give Option.None
+end paragraph

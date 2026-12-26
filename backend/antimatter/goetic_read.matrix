@@ -1,0 +1,391 @@
+book antimatter.goetic_read
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.core.sorting
+read nil.std.datetime
+read nil.std.text
+read add-field, no-headers from nilweb.http.headers
+read Local-exchange, open-exchange-path, poll-exchange, close-exchange from antimatter.local_exchange
+read Goetic-connection, Goetic-authorization, goetic-protected-text from antimatter.goetic_connection
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+
+constant response-limit as number is 4194304
+constant request-timeout as number is 15000
+constant maximum-cards as number is 128
+constant page-size as number is 100
+constant invalid-reply as text is "Goetic returned an invalid response."
+constant cancelled as text is "The Goetic connection or panel changed."
+constant absolute-error as text is "Could not read Goetic. Check its connection and credentials."
+
+public Goetic-observed-card begin record
+    field id as text
+    field revision as number
+    field stage as number
+    field archived as boolean
+    field blocked as boolean
+end record
+
+public Goetic-read begin record
+    field owner as text
+    field authorization as Goetic-authorization
+    field generation as number
+    field downstream as number
+    field keep-alive as boolean
+    field until-ms as number
+    field trust-file as text
+    field operation as text
+    field universe as text
+    field board as text
+    field card as text
+    field archived as text
+    field exchange as Local-exchange
+    field body as text
+    field status as number
+    field total as number
+    field board-fields as text
+    field ids as array of text
+    field entries as array of text
+    field view-serial as number
+    field phase-count as number
+    field observed as array of Goetic-observed-card
+end record
+
+raw-text receives node as `Value`, key as text returns text begin paragraph
+    give (text-value with (member-of with node, key)).unwrap-or with ""
+end paragraph
+
+text-field receives node as `Value`, key as text, name as text returns text begin paragraph
+    give json-field with name, (json-text with (raw-text with node, key))
+end paragraph
+
+number-member receives node as `Value`, key as text, fallback as number returns number begin paragraph
+    give (as-i64 with (member-of with node, key)).unwrap-or with fallback
+end paragraph
+
+number-field receives node as `Value`, key as text, name as text returns text begin paragraph
+    give json-field with name, ((number-member with node, key, 0) becomes text)
+end paragraph
+
+bool-field receives node as `Value`, key as text, name as text returns text begin paragraph
+    give json-field with name, (when (bool-value with (member-of with node, key)).unwrap-or with no give "true" otherwise give "false" end when)
+end paragraph
+
+join-fields receives fields as array of text returns text begin paragraph
+    give nil.std.text::join with (nil.std.collections::vec-from with fields), ","
+end paragraph
+
+json-array receives items as array of text returns text begin paragraph
+    give "[" plus (join-fields with items) plus "]"
+end paragraph
+
+public goetic-valid-id receives id as text returns boolean begin paragraph
+    when (the length of id) is less than 1 or (the length of id) is greater than 128 then give no end when
+    value pattern is (nil.std.text::compile-pattern with "[A-Za-z0-9][A-Za-z0-9_-]*").unwrap with nothing
+    value checked is nil.std.text::full-match with pattern, id
+    give checked.is-ok with nothing and (checked.unwrap with nothing).is-some with nothing
+end paragraph
+
+ids-contain receives ids as array of text, id as text returns boolean begin paragraph
+    repeat for each existing in ids
+        when existing equals id then give yes end when
+    end repeat
+    give no
+end paragraph
+
+public goetic-board-route receives universe as text, board as text returns text begin paragraph
+    give "/api/v1/universes/" plus universe plus "/boards/" plus board
+end paragraph
+
+open-goetic-read receives authorization as Goetic-authorization, path as text, trust-file as text, timeout-ms as number
+    returns Result of Local-exchange, text begin paragraph
+    variable headers is add-field with (no-headers with nothing), "Accept", "application/json"
+    set headers to add-field with headers, "Authorization", ("Bearer " plus authorization.secret)
+    value opened is open-exchange-path with authorization.target.endpoint, "GET", path, headers, "", trust-file, timeout-ms, response-limit
+    when opened.is-error with nothing then give Result.Error holding absolute-error end when
+    give opened
+end paragraph
+
+public start-goetic-read receives service as Goetic-connection, name as text, universe as text, board as text, card as text,
+    archived as text, owner as text, trust-file as text, downstream as number, keep-alive as boolean, present as number
+    returns Result of Goetic-read, text begin paragraph
+    when service.lookup does not equal 0 or service.changing.is-some with nothing then give Result.Error holding "Goetic settings are changing." end when
+    when service.trouble does not equal "" then give Result.Error holding service.trouble end when
+    when service.current.secret equals "" then give Result.Error holding "Configure a Goetic agent token in the Goetic panel first." end when
+    when name equals "board" or name equals "history" then
+        when not (goetic-valid-id with universe) or not (goetic-valid-id with board) then give Result.Error holding "Choose a Goetic universe and board." end when
+    end when
+    when name equals "board" and archived does not equal "exclude" and archived does not equal "include" and archived does not equal "only" then
+        give Result.Error holding "Choose a Goetic archive filter."
+    end when
+    when name equals "history" and not (goetic-valid-id with card) then give Result.Error holding "Choose a Goetic card." end when
+    value route is consider name
+        when "identity" give "/api/v1/meta"
+        when "universes" give "/api/v1/universes"
+        when "board" give (goetic-board-route with universe, board)
+        when "history" give ((goetic-board-route with universe, board) plus "/work/" plus card plus "/history")
+        otherwise give ""
+    end consider
+    when route equals "" then give Result.Error holding "That Goetic operation is unavailable." end when
+    value opened is open-goetic-read with service.current, route, trust-file, request-timeout
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    give Result.Ok holding (build Goetic-read with owner being owner, authorization being service.current, generation being service.generation,
+        downstream being downstream, keep-alive being keep-alive, until-ms being (present plus request-timeout), trust-file being trust-file,
+        operation being name, universe being universe, board being board, card being card, archived being archived,
+        exchange being (opened.unwrap with nothing), body being "", status being 0, total being 0, board-fields being "", ids being [], entries being [],
+        view-serial being 0, phase-count being 0, observed being [])
+end paragraph
+
+public stop-goetic-read receives pending as Goetic-read returns nothing begin paragraph
+    evaluate close-exchange with pending.exchange
+    set pending.body to ""
+end paragraph
+
+optional-array receives node as `Value`, key as text returns `Value` begin paragraph
+    value items is member-of with node, key
+    when (shape-of with items) equals "null" then give (new-array with nothing).unwrap with nothing end when
+    give items
+end paragraph
+
+normalized-ref receives node as `Value`, id as text, universe as text returns text begin paragraph
+    give "{" plus (join-fields with [(json-field with "id", (json-text with id)), (json-field with "universeId", (json-text with universe)),
+        (text-field with node, "name", "name"), (text-field with node, "kind", "kind"), (number-field with node, "wip_limit", "wipLimit"),
+        (number-field with node, "stage_count", "stageCount")]) plus "}"
+end paragraph
+
+project-identity receives body as `Value` returns Result of text, text begin paragraph
+    value caller is member-of with body, "caller"
+    value raw is array-items with (optional-array with caller, "scopes"), 128
+    when (shape-of with caller) does not equal "object" or not (goetic-valid-id with (raw-text with caller, "entity_id")) or raw.is-error with nothing then
+        give Result.Error holding invalid-reply
+    end when
+    value items is raw.unwrap with nothing
+    variable actions as array of text is []
+    repeat for index from 0 to (items.length with nothing)
+        value action is raw-text with (items.get with index).unwrap with nothing, "action"
+        when action does not equal "" and not (ids-contain with actions, action) then append action to actions end when
+    end repeat
+    variable safe as array of text is []
+    repeat for each action in (nil.std.core::sort_text with actions)
+        append (json-text with action) to safe
+    end repeat
+    give Result.Ok holding ("{" plus (join-fields with [(text-field with body, "workspace_name", "workspaceName"),
+        (text-field with caller, "name", "agentName"), (text-field with caller, "entity_id", "entityId"),
+        (json-field with "scopes", (json-array with safe))]) plus "}")
+end paragraph
+
+project-boards receives universe as `Value`, id as text returns Result of text, text begin paragraph
+    value selected is array-items with (optional-array with universe, "boards"), 128
+    when selected.is-error with nothing then give Result.Error holding invalid-reply end when
+    value items is selected.unwrap with nothing
+    variable refs as array of text is []
+    variable ids as array of text is []
+    repeat for index from 0 to (items.length with nothing)
+        value board is (items.get with index).unwrap with nothing
+        value board-id is raw-text with board, "id"
+        value parent is raw-text with board, "universe_id"
+        when not (goetic-valid-id with board-id) or (parent does not equal "" and parent does not equal id) or (ids-contain with ids, board-id) then
+            give Result.Error holding invalid-reply
+        end when
+        append board-id to ids
+        append (normalized-ref with board, board-id, id) to refs
+    end repeat
+    give Result.Ok holding (json-array with refs)
+end paragraph
+
+project-universes receives body as `Value` returns Result of text, text begin paragraph
+    value selected is array-items with (optional-array with body, "universes"), 64
+    when selected.is-error with nothing then give Result.Error holding invalid-reply end when
+    value items is selected.unwrap with nothing
+    variable rows as array of text is []
+    variable ids as array of text is []
+    repeat for index from 0 to (items.length with nothing)
+        value universe is (items.get with index).unwrap with nothing
+        value id is raw-text with universe, "id"
+        when not (goetic-valid-id with id) or (ids-contain with ids, id) then give Result.Error holding invalid-reply end when
+        value refs is project-boards with universe, id
+        when refs.is-error with nothing then give refs end when
+        append id to ids
+        append ("{" plus (join-fields with [(text-field with universe, "id", "id"), (text-field with universe, "name", "name"),
+            (text-field with universe, "description", "description"), (json-field with "boards", (refs.unwrap with nothing))]) plus "}") to rows
+    end repeat
+    give Result.Ok holding (json-array with rows)
+end paragraph
+
+project-phases receives lifecycle as `Value` returns Result of text, text begin paragraph
+    value selected is array-items with (optional-array with lifecycle, "stages"), 64
+    when selected.is-error with nothing then give Result.Error holding invalid-reply end when
+    value items is selected.unwrap with nothing
+    variable phases as array of text is []
+    repeat for index from 0 to (items.length with nothing)
+        value phase is (items.get with index).unwrap with nothing
+        append ("{" plus (join-fields with [(text-field with phase, "name", "name"), (text-field with phase, "entry", "entry"),
+            (text-field with phase, "exit", "exit"), (text-field with phase, "evidence", "evidence"), (text-field with phase, "handoff", "handoff")]) plus "}") to phases
+    end repeat
+    give Result.Ok holding (json-array with phases)
+end paragraph
+
+project-board-fields receives pending as Goetic-read, body as `Value` returns Result of text, text begin paragraph
+    value board is member-of with body, "board"
+    value universe is member-of with body, "universe"
+    value observed-board is raw-text with board, "id"
+    value observed-parent is raw-text with board, "universe_id"
+    value declared-universe is raw-text with universe, "id"
+    when (shape-of with board) does not equal "object" or (observed-board does not equal "" and observed-board does not equal pending.board) or
+        (observed-parent does not equal "" and observed-parent does not equal pending.universe) or
+        (declared-universe does not equal "" and declared-universe does not equal pending.universe) then give Result.Error holding invalid-reply end when
+    value lifecycle is member-of with board, "lifecycle"
+    value stages is member-of with lifecycle, "stages"
+    set pending.phase-count to (size with stages).unwrap-or with 0
+    value phases is project-phases with lifecycle
+    when phases.is-error with nothing then give phases end when
+    give Result.Ok holding (join-fields with [(json-field with "board", (normalized-ref with board, pending.board, pending.universe)),
+        (text-field with universe, "name", "universeName"), (text-field with lifecycle, "name", "lifecycleName"),
+        (text-field with lifecycle, "cadence", "cadence"), (json-field with "phases", (phases.unwrap with nothing))])
+end paragraph
+
+card-fields receives item as `Value`, id as text, revision as number, stage as text returns text begin paragraph
+    give join-fields with [(json-field with "id", (json-text with id)), (json-field with "revision", (revision becomes text)),
+        (number-field with item, "stage", "stage"), (json-field with "stageName", (json-text with stage)),
+        (text-field with item, "title", "title"), (text-field with item, "description", "description"),
+        (text-field with item, "acceptance", "acceptance"), (text-field with item, "assignee", "assignee"),
+        (text-field with item, "collaboration", "collaboration"), (bool-field with item, "blocked", "blocked"),
+        (text-field with item, "blocker", "blocker"), (text-field with item, "evidence", "evidence"), (text-field with item, "handoff", "handoff"),
+        (text-field with item, "actor_id", "actorId"), (bool-field with item, "archived", "archived"), (number-field with item, "at", "at")]
+end paragraph
+
+public project-goetic-card receives row as `Value`, expected-id as text returns Result of text, text begin paragraph
+    value id is raw-text with row, "id"
+    value revision is number-member with row, "revision", 0
+    value item is member-of with row, "current"
+    when not (goetic-valid-id with id) or (expected-id does not equal "" and expected-id does not equal id) or revision is less than 1 or
+        (shape-of with item) does not equal "object" or (number-member with item, "stage", -1) is less than 0 then
+        give Result.Error holding invalid-reply
+    end when
+    give Result.Ok holding ("{" plus (card-fields with item, id, revision, (raw-text with row, "stage_name")) plus "}")
+end paragraph
+
+append-board-page receives pending as Goetic-read, body as `Value` returns Result of boolean, text begin paragraph
+    value selected is array-items with (optional-array with body, "items"), page-size
+    when selected.is-error with nothing then give Result.Error holding invalid-reply end when
+    value items is selected.unwrap with nothing
+    value page-count is items.length with nothing
+    value prior is the length of pending.entries
+    value total is number-member with body, "total", (prior plus page-count)
+    when total is less than (prior plus page-count) or total is greater than maximum-cards or (prior is greater than 0 and total does not equal pending.total) then
+        give Result.Error holding invalid-reply
+    end when
+    set pending.total to total
+    repeat for index from 0 to page-count
+        value row is (items.get with index).unwrap with nothing
+        value id is raw-text with row, "id"
+        value item is member-of with row, "current"
+        when not (goetic-valid-id with id) or (ids-contain with pending.ids, id) or (shape-of with item) does not equal "object" then
+            give Result.Error holding invalid-reply
+        end when
+        append id to pending.ids
+        value revision is number-member with row, "revision", 0
+        append (build Goetic-observed-card with id being id, revision being revision,
+            stage being (number-member with item, "stage", -1), archived being ((bool-value with (member-of with item, "archived")).unwrap-or with no),
+            blocked being ((bool-value with (member-of with item, "blocked")).unwrap-or with no)) to pending.observed
+        append ("{" plus (card-fields with item, id, revision, (raw-text with row, "stage_name")) plus "}") to pending.entries
+    end repeat
+    give Result.Ok holding ((the length of pending.entries) equals total)
+end paragraph
+
+project-history receives pending as Goetic-read, body as `Value` returns Result of text, text begin paragraph
+    value selected is array-items with (optional-array with body, "revisions"), 256
+    when selected.is-error with nothing then give Result.Error holding invalid-reply end when
+    value items is selected.unwrap with nothing
+    variable history as array of text is []
+    repeat for index from 0 to (items.length with nothing)
+        value entry is (items.get with index).unwrap with nothing
+        value revision is number-member with entry, "number", 0
+        append ("{" plus (card-fields with entry, pending.card, revision, "") plus "," plus (json-field with "number", (revision becomes text))
+            plus "," plus (text-field with entry, "action", "action") plus "}") to history
+    end repeat
+    give Result.Ok holding (json-array with history)
+end paragraph
+
+public goetic-public-error receives body as `Value`, status as number, secret as text returns text begin paragraph
+    value message is raw-text with (member-of with body, "error"), "message"
+    when message does not equal "" and (the length of message) is at most 512 and not (goetic-protected-text with message, secret) then
+        give message
+    end when
+    give "Goetic answered HTTP " plus (status becomes text) plus "."
+end paragraph
+
+checked-projection receives pending as Goetic-read, answer as Result of text, text returns Option of Result of text, text begin paragraph
+    when answer.is-ok with nothing and (goetic-protected-text with (answer.unwrap with nothing), pending.authorization.secret) then
+        give Option.Some holding (Result.Error holding invalid-reply)
+    end when
+    give Option.Some holding answer
+end paragraph
+
+next-board-page receives pending as Goetic-read, phase as text, query as text, present as number returns Option of Result of text, text begin paragraph
+    value route is (goetic-board-route with pending.universe, pending.board) plus "/work?" plus query plus "take=100&archived=" plus pending.archived
+    value opened is open-goetic-read with pending.authorization, route, pending.trust-file, (pending.until-ms minus present)
+    when opened.is-error with nothing then give Option.Some holding (Result.Error holding absolute-error) end when
+    set pending.exchange to opened.unwrap with nothing
+    set pending.body to ""
+    set pending.status to 0
+    set pending.operation to phase
+    give Option.None
+end paragraph
+
+public advance-goetic-read receives pending as Goetic-read, service as Goetic-connection, allowed as boolean, present as number
+    returns Option of Result of text, text begin paragraph
+    when not allowed or pending.generation does not equal service.generation or service.changing.is-some with nothing then
+        evaluate stop-goetic-read with pending
+        give Option.Some holding (Result.Error holding cancelled)
+    end when
+    when present is at least pending.until-ms then
+        evaluate stop-goetic-read with pending
+        give Option.Some holding (Result.Error holding "The Goetic read timed out.")
+    end when
+    value polled is poll-exchange with pending.exchange
+    when polled.is-error with nothing then
+        evaluate stop-goetic-read with pending
+        give Option.Some holding (Result.Error holding absolute-error)
+    end when
+    value packet is polled.unwrap with nothing
+    when packet.head-ready then
+        set pending.status to packet.status
+        when packet.status is at least 300 and packet.status is less than 400 then
+            evaluate stop-goetic-read with pending
+            give Option.Some holding (Result.Error holding "Goetic redirected the read. Use its configured origin.")
+        end when
+    end when
+    set pending.body to pending.body plus packet.body
+    when not packet.complete then give Option.None end when
+    value decoded is from-json with pending.body
+    set pending.body to ""
+    when decoded.is-error with nothing or (shape-of with (decoded.unwrap with nothing)) does not equal "object" then
+        give Option.Some holding (Result.Error holding invalid-reply)
+    end when
+    value body is decoded.unwrap with nothing
+    when pending.status is less than 200 or pending.status is at least 300 then give Option.Some holding (Result.Error holding (goetic-public-error with body, pending.status, pending.authorization.secret)) end when
+    consider pending.operation
+        when "identity" then give checked-projection with pending, (project-identity with body)
+        when "universes" then give checked-projection with pending, (project-universes with body)
+        when "history" then give checked-projection with pending, (project-history with pending, body)
+        when "board" then begin block
+            value projected is project-board-fields with pending, body
+            when projected.is-error with nothing then give Option.Some holding projected end when
+            set pending.board-fields to projected.unwrap with nothing
+            give next-board-page with pending, "first-page", "", present
+        end block
+        otherwise begin block
+            value done is append-board-page with pending, body
+            when done.is-error with nothing then give Option.Some holding (Result.Error holding (done.unwrap-error with nothing)) end when
+            when done.unwrap with nothing then
+                give checked-projection with pending, (Result.Ok holding ("{" plus pending.board-fields plus "," plus
+                    (json-field with "cards", (json-array with pending.entries)) plus "," plus (json-field with "total", (pending.total becomes text)) plus "}"))
+            end when
+            value count is the length of pending.entries
+            when pending.operation does not equal "first-page" or count equals 0 then give Option.Some holding (Result.Error holding invalid-reply) end when
+            give next-board-page with pending, "second-page", ("skip=" plus (count becomes text) plus "&"), present
+        end block
+    end consider
+end paragraph

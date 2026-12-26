@@ -1,0 +1,431 @@
+book antimatter.preview_capture_exchange
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.io
+read RootedDirectory from nil.std.io
+read nil.std.text
+read Preview-command, read-preview-command, read-preview-bounds, preview-observation-command, enqueue-preview-observation,
+    read-observation-command, enqueue-window-screenshot, enqueue-named-screenshot-selection from antimatter.preview_exchange
+read member-of, shape-of from antimatter.preferences
+read store-state from antimatter.state
+read standing-screen-capture from antimatter.screen_capture_permission
+read window-authorized from antimatter.window_exchange
+
+public constant maximum-preview-capture as number is 16777216
+public constant preview-capture-chunk as number is 196608
+public constant preview-capture-lost as text is "The current desktop Preview changed or is no longer visible."
+public constant window-capture-lost as text is "The desktop screenshot is unavailable or its owner changed."
+constant marker-pattern is (nil.std.text::compile-pattern with "[a-f0-9]{48}").unwrap with nothing
+constant sha-pattern is (nil.std.text::compile-pattern with "[a-f0-9]{64}").unwrap with nothing
+
+public Preview-lease begin record
+    field exchange as RootedDirectory
+    field receipt as text
+    field authority as text
+    field generation as text
+    field action as text
+    field target as text
+    field selection as text
+    field authorization as text
+    field standing-grant as text
+    field deadline as number
+end record
+
+public Named-screenshot-request begin record
+    field exchange as RootedDirectory
+    field receipt as text
+    field authority as text
+    field generation as text
+    field query as text
+    field deadline as number
+end record
+
+public Named-screenshot-proof begin record
+    field title as text
+    field native-owned as boolean
+end record
+
+public Preview-capture-proof begin record
+    field phase as text
+    field width as number
+    field height as number
+    field bytes as number
+    field sha as text
+end record
+
+marker receives value-text as text returns boolean begin paragraph
+    give ((nil.std.text::full-match with marker-pattern, value-text).unwrap-or with Option.None).is-some with nothing
+end paragraph
+
+json-text receives input as text returns text begin paragraph
+    give ((string-value with input).unwrap with nothing).encoded
+end paragraph
+
+field-json receives name as text, encoded as text returns text begin paragraph
+    give quote plus name plus quote plus ":" plus encoded
+end paragraph
+
+string-field receives document as `Value`, field-name as text returns text begin paragraph
+    give (text-value with (member-of with document, field-name)).unwrap-or with ""
+end paragraph
+
+number-field receives document as `Value`, field-name as text returns number begin paragraph
+    give (as-i64 with (member-of with document, field-name)).unwrap-or with 0
+end paragraph
+
+exchange-current receives held as RootedDirectory returns boolean begin paragraph
+    value current is nil.std.io::inspect-rooted-directory with held.path
+    give current.is-ok with nothing and (current.unwrap with nothing).path equals held.path
+        and (current.unwrap with nothing).identity equals held.identity
+end paragraph
+
+read-record receives held as RootedDirectory, name as text returns `Value` begin paragraph
+    value opened is nil.std.io::read-verified-rooted-snapshot-with-permissions with held.path, held.identity, name, 8192
+    when opened.is-ok with nothing then
+        value observed is opened.unwrap with nothing
+        when observed.permissions equals 384 then
+            value parsed is from-json-bounded with (nil.std.text::from-bytes with observed.content), 8192
+            when parsed.is-ok with nothing then give parsed.unwrap with nothing end when
+        end when
+    end when
+    give (new-object with nothing).unwrap with nothing
+end paragraph
+
+public open-capture-exchange receives exchange as text returns Option of RootedDirectory begin paragraph
+    when exchange equals "" or not ((nil.std.io::is-private-directory with exchange).unwrap-or with no) then give Option.None end when
+    value found is nil.std.io::inspect-rooted-directory with exchange
+    when found.is-error with nothing or (found.unwrap with nothing).path does not equal exchange then give Option.None end when
+    give Option.Some holding (found.unwrap with nothing)
+end paragraph
+
+desktop-screenshot-owner-record receives target as text returns text begin paragraph
+    give when target equals "screen" give "screen-screenshot-owner"
+        otherwise when target equals "named" give "named-screenshot-owner"
+        otherwise give "window-screenshot-owner" end when
+end paragraph
+
+public desktop-screenshot-target receives target as text returns boolean begin paragraph
+    give target equals "screen" or target equals "window" or target equals "named"
+end paragraph
+
+public publish-window-capture-owner receives held as RootedDirectory, authority as text, generation as text, target as text,
+    valid-until as number returns boolean begin paragraph
+    when not (desktop-screenshot-target with target) or not (exchange-current with held) then give no end when
+    value document is "{" plus (field-json with "owner", (json-text with authority)) plus ","
+        plus (field-json with "generation", (json-text with generation)) plus ","
+        plus (field-json with "validUntil", (valid-until becomes text)) plus "}"
+    give (store-state with held.path, (desktop-screenshot-owner-record with target), document).is-ok with nothing
+end paragraph
+
+desktop-capture-generation receives held as RootedDirectory, owner as text, target as text, stamp as number returns text begin paragraph
+    when not (desktop-screenshot-target with target) or not (marker with owner) or not (window-authorized with held.path, owner) then give "" end when
+    value scope is read-record with held, (desktop-screenshot-owner-record with target)
+    value generation is string-field with scope, "generation"
+    when (string-field with scope, "owner") does not equal owner or not (marker with generation)
+        or (number-field with scope, "validUntil") is at most stamp then give "" end when
+    give generation
+end paragraph
+
+public active-desktop-capture-generation receives exchange as text, owner as text, target as text, stamp as number returns text begin paragraph
+    value held is open-capture-exchange with exchange
+    when held.is-none with nothing then give "" end when
+    give desktop-capture-generation with (held.unwrap with nothing), owner, target, stamp
+end paragraph
+
+public named-screenshot-request-query-valid receives query as text returns boolean begin paragraph
+    give query does not equal "" and (nil.std.text::length with query) is at most 256
+end paragraph
+
+public named-screenshot-request-for receives held as RootedDirectory, stamp as number returns Option of Named-screenshot-request begin paragraph
+    when not (exchange-current with held) then give Option.None end when
+    value command is read-record with held, "named-screenshot-command"
+    value receipt is string-field with command, "receipt"
+    value deadline is number-field with command, "deadline"
+    when not (marker with receipt) or (string-field with command, "action") does not equal "screenshot-prepare"
+        or stamp is at least deadline or deadline is greater than (stamp plus 6500) then give Option.None end when
+    value parsed is from-json-bounded with (string-field with command, "address"), 2048
+    when parsed.is-error with nothing then give Option.None end when
+    value scope is parsed.unwrap with nothing
+    value authority is string-field with scope, "owner"
+    value generation is string-field with scope, "generation"
+    value query is string-field with scope, "query"
+    when not (marker with generation) or not (named-screenshot-request-query-valid with query)
+        or (desktop-capture-generation with held, authority, "named", stamp) does not equal generation then give Option.None end when
+    give Option.Some holding (build Named-screenshot-request with exchange being held, receipt being receipt,
+        authority being authority, generation being generation, query being query, deadline being deadline)
+end paragraph
+
+public request-named-screenshot-selection receives exchange as text, owner as text, generation as text, query as text, stamp as number
+    returns Result of Named-screenshot-request, text begin paragraph
+    value found is open-capture-exchange with exchange
+    when found.is-none with nothing or not (named-screenshot-request-query-valid with query) then give Result.Error holding window-capture-lost end when
+    value held is found.unwrap with nothing
+    when generation equals "" or (desktop-capture-generation with held, owner, "named", stamp) does not equal generation then
+        give Result.Error holding window-capture-lost
+    end when
+    when not (exchange-current with held) or (desktop-capture-generation with held, owner, "named", stamp) does not equal generation then
+        give Result.Error holding window-capture-lost
+    end when
+    value last is read-record with held, "named-screenshot-reply"
+    value released is read-record with held, "named-screenshot-release"
+    when (string-field with last, "generation") equals generation and (string-field with last, "title") does not equal ""
+        and (string-field with last, "receipt") does not equal (string-field with released, "receipt") then
+        give Result.Error holding "Antimatter already has a window screenshot request."
+    end when
+    value scope is "{" plus (field-json with "owner", (json-text with owner)) plus ","
+        plus (field-json with "generation", (json-text with generation)) plus ","
+        plus (field-json with "query", (json-text with query)) plus "}"
+    value queued is enqueue-named-screenshot-selection with exchange, scope
+    when queued.code does not equal 200 then give Result.Error holding queued.body end when
+    value pending is named-screenshot-request-for with held, stamp
+    when pending.is-none with nothing or queued.body does not equal (json-text with (pending.unwrap with nothing).receipt) then
+        give Result.Error holding window-capture-lost
+    end when
+    give Result.Ok holding (pending.unwrap with nothing)
+end paragraph
+
+public publish-named-screenshot-selection receives request as Named-screenshot-request, title as text, native-owned as boolean, failure as text
+    returns boolean begin paragraph
+    when not (exchange-current with request.exchange) then give no end when
+    value current is read-record with request.exchange, "named-screenshot-command"
+    when (string-field with current, "receipt") does not equal request.receipt then give no end when
+    value document is "{" plus (field-json with "receipt", (json-text with request.receipt))
+        plus "," plus (field-json with "generation", (json-text with request.generation))
+        plus "," plus (field-json with "title", (json-text with title))
+        plus "," plus (field-json with "owned", (when native-owned give "true" otherwise give "false" end when))
+        plus "," plus (field-json with "failure", (json-text with failure)) plus "}"
+    give (store-state with request.exchange.path, "named-screenshot-reply", document).is-ok with nothing
+end paragraph
+
+public poll-named-screenshot-selection receives request as Named-screenshot-request, stamp as number
+    returns Option of Result of Named-screenshot-proof, text begin paragraph
+    when stamp is at least request.deadline or not (exchange-current with request.exchange)
+        or (desktop-capture-generation with request.exchange, request.authority, "named", stamp) does not equal request.generation then
+        give Option.Some holding (Result.Error holding window-capture-lost)
+    end when
+    value response is read-record with request.exchange, "named-screenshot-reply"
+    when (string-field with response, "receipt") does not equal request.receipt
+        or (string-field with response, "generation") does not equal request.generation then give Option.None end when
+    value failure is string-field with response, "failure"
+    when failure does not equal "" then give Option.Some holding (Result.Error holding failure) end when
+    value title is string-field with response, "title"
+    when title equals "" or (nil.std.text::length with title) is greater than 1024 then give Option.Some holding (Result.Error holding window-capture-lost) end when
+    value ownership is (bool-value with (member-of with response, "owned")).unwrap-or with no
+    give Option.Some holding (Result.Ok holding (build Named-screenshot-proof with title being title, native-owned being ownership))
+end paragraph
+
+public release-named-screenshot-selection receives request as Named-screenshot-request returns nothing begin paragraph
+    when not (exchange-current with request.exchange) then give nothing end when
+    evaluate store-state with request.exchange.path, "named-screenshot-release",
+        ("{" plus (field-json with "receipt", (json-text with request.receipt)) plus "}")
+end paragraph
+
+public named-screenshot-released receives request as Named-screenshot-request returns boolean begin paragraph
+    give not (exchange-current with request.exchange)
+        or (string-field with (read-record with request.exchange, "named-screenshot-release"), "receipt") equals request.receipt
+end paragraph
+
+public publish-preview-capture-owner receives held as RootedDirectory, authority as text, generation as text, url as text, bounds as text returns boolean begin paragraph
+    when not (exchange-current with held) then give no end when
+    value document is "{" plus (field-json with "owner", (json-text with authority)) plus ","
+        plus (field-json with "generation", (json-text with generation)) plus ","
+        plus (field-json with "url", (json-text with url)) plus "," plus (field-json with "bounds", (json-text with bounds)) plus "}"
+    give (store-state with held.path, "preview-capture-owner", document).is-ok with nothing
+end paragraph
+
+capture-owner-generation receives held as RootedDirectory, owner as text returns text begin paragraph
+    when not (marker with owner) or not (window-authorized with held.path, owner) then give "" end when
+    value scope is read-record with held, "preview-capture-owner"
+    value generation is string-field with scope, "generation"
+    when (string-field with scope, "owner") does not equal owner or not (marker with generation) then give "" end when
+    value state is read-record with held, "preview-state"
+    value bounds is read-preview-bounds with held.path
+    value current-url is ready-preview-url with state
+    when bounds equals "" or bounds does not equal (string-field with scope, "bounds")
+        or current-url equals "" or current-url does not equal (string-field with scope, "url") then give "" end when
+    give generation
+end paragraph
+
+public preview-lease-for receives held as RootedDirectory, command as Preview-command returns Result of Preview-lease, text begin paragraph
+    when (not (preview-observation-command with command.action) and command.action does not equal "screenshot")
+        or not (marker with command.receipt) then give Result.Error holding preview-capture-lost end when
+    value parsed is from-json-bounded with command.address, 384
+    when parsed.is-error with nothing then give Result.Error holding preview-capture-lost end when
+    value scope is parsed.unwrap with nothing
+    value owner is string-field with scope, "owner"
+    value generation is string-field with scope, "generation"
+    when not (marker with owner) or not (marker with generation) then give Result.Error holding preview-capture-lost end when
+    value target is string-field with scope, "target"
+    value selection is string-field with scope, "selection"
+    value authorization is string-field with scope, "authorization"
+    value grant is string-field with scope, "grant"
+    when command.action equals "screenshot" then
+        when not (desktop-screenshot-target with target) or (target equals "named" and not (marker with selection))
+            or (target does not equal "named" and selection does not equal "") then give Result.Error holding window-capture-lost end when
+        when authorization does not equal "confirmed" and authorization does not equal "standing" and authorization does not equal "owned" then
+            give Result.Error holding window-capture-lost
+        end when
+        when (authorization equals "owned" and target does not equal "named") or
+            (authorization equals "standing" and not (marker with grant)) or (authorization does not equal "standing" and grant does not equal "") then
+            give Result.Error holding window-capture-lost
+        end when
+    otherwise when target does not equal "" or selection does not equal "" or authorization does not equal "" or grant does not equal "" then
+        give Result.Error holding preview-capture-lost
+    end when
+    give Result.Ok holding (build Preview-lease with exchange being held, receipt being command.receipt,
+        authority being owner, generation being generation, action being command.action, target being target,
+        selection being selection, authorization being authorization, standing-grant being grant, deadline being command.deadline)
+end paragraph
+
+public request-preview-lease receives exchange as text, authority as text, action as text returns Result of Preview-lease, text begin paragraph
+    when exchange equals "" then give Result.Error holding preview-capture-lost end when
+    value folder is nil.std.io::inspect-rooted-directory with exchange
+    when folder.is-error with nothing or (folder.unwrap with nothing).path does not equal exchange
+        or not ((nil.std.io::is-private-directory with exchange).unwrap-or with no) then give Result.Error holding preview-capture-lost end when
+    value held is folder.unwrap with nothing
+    value generation is capture-owner-generation with held, authority
+    when generation equals "" then give Result.Error holding "There is no visible native Preview page." end when
+    value scope is "{" plus (field-json with "owner", (json-text with authority)) plus ","
+        plus (field-json with "generation", (json-text with generation)) plus "}"
+    value queued is enqueue-preview-observation with exchange, action, scope
+    when queued.code does not equal 200 then give Result.Error holding queued.body end when
+    value command is read-preview-command with exchange
+    when queued.body does not equal (json-text with command.receipt) then give Result.Error holding preview-capture-lost end when
+    give preview-lease-for with held, command
+end paragraph
+
+public request-window-capture-lease receives exchange as text, authority as text, generation as text, target as text,
+    selection as text, authorization as text, standing-grant as text, stamp as number returns Result of Preview-lease, text begin paragraph
+    value folder is open-capture-exchange with exchange
+    when folder.is-none with nothing or generation equals "" then give Result.Error holding window-capture-lost end when
+    value held is folder.unwrap with nothing
+    when (desktop-capture-generation with held, authority, target, stamp) does not equal generation then give Result.Error holding window-capture-lost end when
+    value scope is "{" plus (field-json with "owner", (json-text with authority)) plus ","
+        plus (field-json with "generation", (json-text with generation)) plus ","
+        plus (field-json with "target", (json-text with target)) plus ","
+        plus (field-json with "selection", (json-text with selection)) plus ","
+        plus (field-json with "authorization", (json-text with authorization)) plus ","
+        plus (field-json with "grant", (json-text with standing-grant)) plus "}"
+    value queued is enqueue-window-screenshot with exchange, scope
+    when queued.code does not equal 200 then give Result.Error holding queued.body end when
+    value command is read-observation-command with exchange, "screenshot"
+    when queued.body does not equal (json-text with command.receipt) then give Result.Error holding window-capture-lost end when
+    give preview-lease-for with held, command
+end paragraph
+
+public screenshot-authorization-current receives lease as Preview-lease, state-root as text returns boolean begin paragraph
+    give lease.authorization does not equal "standing" or (standing-screen-capture with state-root) equals lease.standing-grant
+end paragraph
+
+public capture-lease-loss receives lease as Preview-lease returns text begin paragraph
+    give when lease.action equals "screenshot" give window-capture-lost otherwise give preview-capture-lost end when
+end paragraph
+
+lease-command-current receives lease as Preview-lease returns boolean begin paragraph
+    when not (exchange-current with lease.exchange) then give no end when
+    value command is preview-lease-for with lease.exchange, (read-observation-command with lease.exchange.path, lease.action)
+    when command.is-error with nothing then give no end when
+    value observed is command.unwrap with nothing
+    give observed.receipt equals lease.receipt and observed.authority equals lease.authority
+        and observed.generation equals lease.generation and observed.action equals lease.action and observed.target equals lease.target
+        and observed.selection equals lease.selection and observed.authorization equals lease.authorization
+        and observed.standing-grant equals lease.standing-grant and observed.deadline equals lease.deadline
+end paragraph
+
+public preview-lease-current receives lease as Preview-lease, stamp as number returns boolean begin paragraph
+    when stamp is at least lease.deadline or not (lease-command-current with lease) then give no end when
+    value generation is when lease.action equals "screenshot" give (desktop-capture-generation with lease.exchange, lease.authority, lease.target, stamp)
+        otherwise give (capture-owner-generation with lease.exchange, lease.authority) end when
+    give generation equals lease.generation
+end paragraph
+
+public requested-preview-ready receives exchange as text, authority as text, requested as text returns boolean begin paragraph
+    value located is nil.std.io::inspect-rooted-directory with exchange
+    when located.is-error with nothing then give no end when
+    value held is located.unwrap with nothing
+    when (capture-owner-generation with held, authority) equals "" then give no end when
+    value observed is ready-preview-url with (read-record with held, "preview-state")
+    when observed equals requested then give yes end when
+    value current is read-preview-command with held.path
+    value completed is read-record with held, "preview-reply"
+    give current.action equals "open" and current.address equals requested and current.receipt does not equal ""
+        and current.receipt equals (string-field with completed, "receipt") and (string-field with completed, "failure") equals ""
+end paragraph
+
+public preview-lease-address receives lease as Preview-lease returns text begin paragraph
+    give ready-preview-url with (read-record with lease.exchange, "preview-state")
+end paragraph
+
+lease-fields receives lease as Preview-lease returns text begin paragraph
+    give (field-json with "receipt", (json-text with lease.receipt)) plus "," plus (field-json with "owner", (json-text with lease.authority))
+        plus "," plus (field-json with "generation", (json-text with lease.generation))
+end paragraph
+
+matches-lease receives lease as Preview-lease, node as `Value` returns boolean begin paragraph
+    give (string-field with node, "receipt") equals lease.receipt and (string-field with node, "owner") equals lease.authority
+        and (string-field with node, "generation") equals lease.generation
+end paragraph
+
+public preview-capture-filename receives lease as Preview-lease returns text begin paragraph
+    value filename-prefix is when lease.action equals "screenshot" give "window-screenshot" otherwise give "preview-capture" end when
+    give filename-prefix plus "-" plus lease.receipt plus ".png"
+end paragraph
+
+capture-record-name receives lease as Preview-lease, suffix as text returns text begin paragraph
+    value filename-prefix is when lease.action equals "screenshot" give "window-screenshot" otherwise give "preview-capture" end when
+    give filename-prefix plus "-" plus suffix
+end paragraph
+
+public publish-preview-capture-proof receives lease as Preview-lease, proof as Preview-capture-proof returns boolean begin paragraph
+    value document is "{" plus (lease-fields with lease) plus "," plus (field-json with "phase", (json-text with proof.phase))
+        plus "," plus (field-json with "width", (proof.width becomes text)) plus "," plus (field-json with "height", (proof.height becomes text))
+        plus "," plus (field-json with "bytes", (proof.bytes becomes text)) plus "," plus (field-json with "sha256", (json-text with proof.sha)) plus "}"
+    give (store-state with lease.exchange.path, (capture-record-name with lease, "proof"), document).is-ok with nothing
+end paragraph
+
+public preview-capture-pixel-limit receives lease as Preview-lease returns number begin paragraph
+    give when lease.target equals "screen" give 8388608 otherwise give 4194304 end when
+end paragraph
+
+public valid-preview-capture-size receives lease as Preview-lease, width as number, height as number, bytes as number returns boolean begin paragraph
+    give width is greater than 0 and width is at most 4096 and height is greater than 0 and height is at most 4096
+        and width times height is at most (preview-capture-pixel-limit with lease) and bytes is at least 33 and bytes is at most maximum-preview-capture
+end paragraph
+
+public read-preview-capture-proof receives lease as Preview-lease returns Option of Preview-capture-proof begin paragraph
+    value document is read-record with lease.exchange, (capture-record-name with lease, "proof")
+    when not (matches-lease with lease, document) then give Option.None end when
+    value phase is string-field with document, "phase"
+    value width is number-field with document, "width"
+    value height is number-field with document, "height"
+    value bytes is number-field with document, "bytes"
+    value sha is string-field with document, "sha256"
+    when (phase does not equal "ready" and phase does not equal "permitted") or not (valid-preview-capture-size with lease, width, height, bytes)
+        or ((nil.std.text::full-match with sha-pattern, sha).unwrap-or with Option.None).is-none with nothing then give Option.None end when
+    give Option.Some holding (build Preview-capture-proof with phase being phase, width being width, height being height, bytes being bytes, sha being sha)
+end paragraph
+
+public preview-observation-signal receives lease as Preview-lease returns text begin paragraph
+    value observed is read-record with lease.exchange, (capture-record-name with lease, "signal")
+    when not (matches-lease with lease, observed) then give "" end when
+    give string-field with observed, "action"
+end paragraph
+
+public write-preview-observation-signal receives lease as Preview-lease, action as text returns boolean begin paragraph
+    when not (lease-command-current with lease) then give no end when
+    value command is "{" plus (lease-fields with lease) plus "," plus (field-json with "action", (json-text with action)) plus "}"
+    give (store-state with lease.exchange.path, (capture-record-name with lease, "signal"), command).is-ok with nothing
+end paragraph
+
+ready-preview-url receives document as `Value` returns text begin paragraph
+    when ((bool-value with (member-of with document, "loading")).unwrap-or with yes)
+        or (shape-of with (member-of with document, "error")) does not equal "null" then give "" end when
+    give string-field with document, "url"
+end paragraph
+
+public preview-capture-url receives snapshot as text returns text begin paragraph
+    value decoded is from-json-bounded with snapshot, 8192
+    when decoded.is-error with nothing then give "" end when
+    give ready-preview-url with (decoded.unwrap with nothing)
+end paragraph

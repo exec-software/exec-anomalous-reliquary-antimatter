@@ -1,0 +1,117 @@
+book antimatter.remote_project_history
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.io
+read nil.std.security.mac
+read nil.std.text
+read member-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read Remote-file, load-remote-file, remote-directory-under from antimatter.remote_settings
+read Confirmed-root, workspace-root from antimatter.workspace
+
+constant filename as text is "project-roots.json"
+constant maximum-roots as number is 64
+constant maximum-file as number is 524288
+constant unavailable as text is "The saved Remote project history could not be verified."
+constant empty-file as text is begin text
+    {"version":1,"roots":[]}
+end text
+
+public Remote-project-history begin record
+    field directory as RootedDirectory
+    field stored as Remote-file
+    field enrolled as array of Confirmed-root
+end record
+
+text-member receives node as `Value`, field-name as text returns text begin paragraph
+    give (text-value with (member-of with node, field-name)).unwrap-or with ""
+end paragraph
+
+enrollment-message receives root as Confirmed-root returns text begin paragraph
+    give "antimatter-remote-project-enrollment-v1" plus newline plus root.identity plus newline plus root.root
+end paragraph
+
+public read-remote-project-history receives state-root as text, project-key as text returns Result of Remote-project-history, text begin paragraph
+    value opened is nil.std.io::inspect-rooted-directory with state-root
+    when opened.is-error with nothing then give Result.Error holding unavailable end when
+    value directory is remote-directory-under with (opened.unwrap with nothing), no
+    when directory.is-error with nothing then give Result.Error holding unavailable end when
+    value folder is directory.unwrap with nothing
+    value loaded is load-remote-file with folder, filename, empty-file, maximum-file, unavailable
+    when loaded.is-error with nothing then give Result.Error holding unavailable end when
+    value stored is loaded.unwrap with nothing
+    value checked is array-items-bounded with (member-of with stored.document, "roots"), maximum-roots, maximum-file
+    when checked.is-error with nothing then give Result.Error holding unavailable end when
+    value rows is checked.unwrap with nothing
+    when rows.total-length is greater than maximum-roots then give Result.Error holding unavailable end when
+    variable enrolled as array of Confirmed-root is []
+    repeat for offset from 0 to rows.total-length
+        value row is (rows.get with offset).unwrap with nothing
+        value path is text-member with row, "path"
+        value identity is text-member with row, "identity"
+        when path equals "" or identity equals "" then continue repeating end when
+        value root is build Confirmed-root with root being path, identity being identity
+        value proof is text-member with row, "proof"
+        when (nil.std.security::matches-hmac-sha256-hex with project-key, (enrollment-message with root), proof).unwrap-or with no then
+            append root to enrolled
+        end when
+    end repeat
+    give Result.Ok holding (build Remote-project-history with directory being folder, stored being stored, enrolled being enrolled)
+end paragraph
+
+public current-remote-project-root receives state-root as text, expected as Confirmed-root returns Option of Confirmed-root begin paragraph
+    value checked is workspace-root with state-root, expected.root
+    when checked.is-error with nothing then give Option.None end when
+    value live is checked.unwrap with nothing
+    when live.root does not equal expected.root or live.identity does not equal expected.identity then give Option.None end when
+    give Option.Some holding live
+end paragraph
+
+root-offset receives enrolled as array of Confirmed-root, path as text returns number begin paragraph
+    repeat for offset from 0 to (the length of enrolled)
+        when (enrolled at offset).root equals path then give offset end when
+    end repeat
+    give minus 1
+end paragraph
+
+!!! Listener startup and authenticated Chat bootstrap supply only the live
+!!! default and confirmed Chat roots that Remote can expose.
+public remember-visible-remote-roots receives history as Remote-project-history, state-root as text, project-key as text,
+    visible as array of Confirmed-root returns nothing begin paragraph
+    value folder is history.directory
+    when folder.identity equals "" then give nothing end when
+    variable enrolled is history.enrolled
+    variable changed as boolean is no
+    repeat for each expected in visible
+        value offset is root-offset with enrolled, expected.root
+        when offset is less than 0 and (the length of enrolled) is at least maximum-roots then continue repeating end when
+        when offset is at least 0 and (enrolled at offset).identity equals expected.identity then continue repeating end when
+        value live is current-remote-project-root with state-root, expected
+        when live.is-none with nothing then continue repeating end when
+        value root is live.unwrap with nothing
+        when offset is at least 0 then
+            set enrolled at offset to root
+        otherwise
+            append root to enrolled
+        end when
+        set changed to yes
+    end repeat
+    when not changed then give nothing end when
+    variable entries as array of text is []
+    repeat for each root in enrolled
+        value signed is nil.std.security::hmac-sha256-hex with project-key, (enrollment-message with root)
+        when signed.is-error with nothing then give nothing end when
+        append ("{" plus (json-field with "path", (json-text with root.root))
+            plus "," plus (json-field with "identity", (json-text with root.identity))
+            plus "," plus (json-field with "proof", (json-text with (signed.unwrap with nothing))) plus "}") to entries
+    end repeat
+    value rows is "[" plus (nil.std.text::join with (nil.std.collections::vec-from with entries), ",") plus "]"
+    value bytes is nil.std.text::to-bytes with ("{" plus (json-field with "version", "1") plus "," plus (json-field with "roots", rows) plus "}")
+    when (the length of bytes) is greater than maximum-file then give nothing end when
+    when history.stored.checksum equals "" then
+        evaluate nil.std.io::create-verified-rooted-file with folder.path, folder.identity, filename, bytes, no
+    otherwise
+        evaluate nil.std.io::replace-verified-rooted-snapshot with folder.path, folder.identity, filename, history.stored.checksum, bytes, maximum-file
+    end when
+end paragraph

@@ -1,0 +1,82 @@
+book antimatter.agent_schedule_write_grant
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read Provider-target from antimatter.local_provider
+read task-field from antimatter.agent_task_store
+read member-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read state-bytes from antimatter.state
+
+constant key-name as text is "agent-schedule-write-key"
+constant key-size as number is 64
+constant key-pattern is (nil.std.text::compile-pattern with "[0-9a-f]{64}").unwrap with nothing
+constant key-unavailable as text is "The private Agent schedule authorization key is unavailable."
+
+Schedule-write-key begin record
+    field identity as text
+    field secret as text
+end record
+
+read-schedule-write-key receives state-root as text, create as boolean returns Result of Schedule-write-key, text begin paragraph
+    value inspected is nil.std.io::inspect_rooted_directory with state-root
+    when inspected.is-error with nothing then give Result.Error holding key-unavailable end when
+    value root is inspected.unwrap with nothing
+    value present is nil.std.io::probe_verified_rooted_path with root.path, root.identity, key-name
+    when present.is-error with nothing then give Result.Error holding key-unavailable end when
+    when (present.unwrap with nothing) equals "missing" and create then
+        value random is nil.std.security::random-hex with 32
+        when random.is-error with nothing then give Result.Error holding key-unavailable end when
+        value created is nil.std.io::create_verified_rooted_file with root.path, root.identity, key-name,
+            (state-bytes with (random.unwrap with nothing)), no
+        when created.is-error with nothing then give Result.Error holding key-unavailable end when
+    end when
+    when not ((nil.std.io::is_private_regular_file with (root.path plus "/" plus key-name)).unwrap-or with no) then
+        give Result.Error holding key-unavailable
+    end when
+    value loaded is nil.std.io::read_verified_rooted_snapshot_with_permissions with root.path, root.identity, key-name, key-size
+    when loaded.is-error with nothing then give Result.Error holding key-unavailable end when
+    value snapshot is loaded.unwrap with nothing
+    value secret is (nil.std.text::decode-utf8 with snapshot.content, no).unwrap-or with ""
+    when snapshot.permissions does not equal 384
+        or ((nil.std.text::full-match with key-pattern, secret).unwrap-or with Option.None).is-none with nothing then
+        give Result.Error holding key-unavailable
+    end when
+    give Result.Ok holding (build Schedule-write-key with identity being root.identity, secret being secret)
+end paragraph
+
+!!! Queue status, timing and reports evolve independently of the approved work.
+!!! Provider credentials contribute to the MAC only and are never stored in the task.
+schedule-write-message receives key as Schedule-write-key, row as `Value`, binding as text, endpoint as Provider-target returns text begin paragraph
+    variable fields as array of text is [(json-field with "profile", (json-text with key.identity)),
+        (json-field with "binding", (json-text with binding)), (json-field with "workspaceGrant", (member-of with row, "workspaceGrant").encoded),
+        (json-field with "credential", (json-text with endpoint.credential)), (json-field with "credentialRef", (json-text with endpoint.credential-ref))]
+    repeat for each name in ["id", "source", "scheduleOwner", "agentId", "workspace", "workspaceAccess",
+        "prompt", "scheduleBrief", "providerId", "model", "scheduleOrigin", "scheduleProtocol"]
+        append (json-field with name, (json-text with (task-field with row, name))) to fields
+    end repeat
+    give "antimatter-agent-schedule-write-v1" plus newline plus (nil.std.text::join with (nil.std.collections::vec-from with fields), ",")
+end paragraph
+
+public sign-agent-schedule-writes receives state-root as text, row as `Value`, binding as text, endpoint as Provider-target
+    returns Result of text, text begin paragraph
+    value loaded is read-schedule-write-key with state-root, yes
+    when loaded.is-error with nothing then give Result.Error holding key-unavailable end when
+    value key is loaded.unwrap with nothing
+    value mac is nil.std.security::hmac-sha256-hex with key.secret, (schedule-write-message with key, row, binding, endpoint)
+    when mac.is-error with nothing then give Result.Error holding "Could not authorize this schedule’s workspace file changes." end when
+    give Result.Ok holding (mac.unwrap with nothing)
+end paragraph
+
+public agent-schedule-writes-authenticated receives state-root as text, row as `Value`, binding as text, endpoint as Provider-target returns boolean begin paragraph
+    value mac is task-field with row, "scheduleWriteMac"
+    when binding equals "" or mac equals "" or (task-field with row, "source") does not equal "schedule"
+        or (task-field with row, "scheduleOwner") does not equal "user" or (task-field with row, "workspaceAccess") does not equal "write"
+        or (task-field with row, "providerId") does not equal endpoint.provider-id
+        or (task-field with row, "scheduleOrigin") does not equal endpoint.base-url
+        or (task-field with row, "scheduleProtocol") does not equal endpoint.protocol then give no end when
+    value loaded is read-schedule-write-key with state-root, no
+    when loaded.is-error with nothing then give no end when
+    value key is loaded.unwrap with nothing
+    give (nil.std.security::matches-hmac-sha256-hex with key.secret, (schedule-write-message with key, row, binding, endpoint), mac).unwrap-or with no
+end paragraph

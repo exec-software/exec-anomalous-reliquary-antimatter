@@ -1,0 +1,67 @@
+book antimatter.impulse_manual_store
+
+read everything from nil.std.core
+read nil.std.io
+read RootedDirectory from nil.std.io
+read nil.std.io.checksum
+read nil.std.text
+read everything from antimatter.impulse_journal
+read decode-compatible-impulse-journal, encode-impulse-journal from antimatter.impulse_journal_codec
+read window-authorized from antimatter.window_exchange
+
+constant journal-file as text is "impulse.json"
+constant saved-byte-limit as number is 4194304
+constant invalid-journal as text is "The private Impulse journal changed or could not be saved."
+public constant impulse-owner-revoked as text is "The Impulse beat stopped after its session or source changed."
+
+public Impulse-manual-store begin record
+    field folder as RootedDirectory
+    field revision as text
+    field sha as text
+    field journal as Impulse-journal
+end record
+
+public open-impulse-manual-store receives state-root as text, stamp as number returns Result of Impulse-manual-store, text begin paragraph
+    value located is nil.std.io::inspect-rooted-directory with state-root
+    when located.is-error with nothing then give Result.Error holding invalid-journal end when
+    value folder is located.unwrap with nothing
+    value kind is nil.std.io::probe-verified-rooted-path with folder.path, folder.identity, journal-file
+    when kind.is-error with nothing then give Result.Error holding invalid-journal end when
+    when (kind.unwrap with nothing) equals "missing" then
+        value lease is nil.std.io::capture-owned-rooted-missing-revision with folder.path, folder.identity, journal-file
+        when lease.is-error with nothing then give Result.Error holding invalid-journal end when
+        give Result.Ok holding (build Impulse-manual-store with folder being folder, revision being (lease.unwrap with nothing),
+            sha being "", journal being (make-impulse-journal with stamp))
+    end when
+    value private-file is (nil.std.io::is-private-regular-file with (folder.path plus "/" plus journal-file)).unwrap-or with no
+    when not private-file then give Result.Error holding invalid-journal end when
+    value snapshot is nil.std.io::read-versioned-rooted-snapshot with folder.path, folder.identity, journal-file, saved-byte-limit
+    when snapshot.is-error with nothing then give Result.Error holding invalid-journal end when
+    value saved is snapshot.unwrap with nothing
+    value decoded is decode-compatible-impulse-journal with (nil.std.text::from-bytes with saved.content), stamp
+    when decoded.is-error with nothing then give Result.Error holding (decoded.unwrap-error with nothing) end when
+    give Result.Ok holding (build Impulse-manual-store with folder being folder, revision being saved.revision,
+        sha being saved.sha256, journal being (decoded.unwrap with nothing))
+end paragraph
+
+public publish-impulse-manual-store receives lease as Impulse-manual-store, journal as Impulse-journal, window-exchange as text, owner as text
+    returns Result of Impulse-manual-store, text begin paragraph
+    value encoded is encode-impulse-journal with journal
+    when encoded.is-error with nothing then give Result.Error holding (encoded.unwrap-error with nothing) end when
+    value contents is nil.std.text::to-bytes with ((encoded.unwrap with nothing) plus newline)
+    when (the length of contents) is greater than saved-byte-limit then
+        give Result.Error holding "This beat would exceed the saved Impulse journal limit."
+    end when
+    value digest is nil.std.io::sha256-hex with contents
+    when digest.is-error with nothing then give Result.Error holding invalid-journal end when
+    value folder is lease.folder
+    !!! Recheck the live window after encoding, just before publishing the journal.
+    when not (window-authorized with window-exchange, owner) then give Result.Error holding impulse-owner-revoked end when
+    value saved is when lease.sha equals ""
+        give (nil.std.io::create-versioned-owned-rooted-file with folder.path, folder.identity, journal-file, lease.revision, contents, saved-byte-limit)
+        otherwise give (nil.std.io::replace-versioned-owned-rooted-file with folder.path, folder.identity, journal-file, lease.sha, lease.revision, contents, saved-byte-limit)
+    end when
+    when saved.is-error with nothing then give Result.Error holding invalid-journal end when
+    give Result.Ok holding (build Impulse-manual-store with folder being folder, revision being (saved.unwrap with nothing),
+        sha being (digest.unwrap with nothing), journal being journal)
+end paragraph

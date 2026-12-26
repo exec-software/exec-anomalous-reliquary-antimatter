@@ -1,0 +1,105 @@
+book antimatter.tool_text_sidecar
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read RootedDirectory, inspect-rooted-directory, is-private-directory, probe-verified-rooted-path,
+    read-owned-rooted-snapshot, read-versioned-rooted-snapshot, replace-versioned-owned-rooted-file,
+    capture-owned-rooted-missing-revision, create-versioned-owned-rooted-file, sha256-hex from nil.std.io
+read decode-utf8, to-bytes from nil.std.text
+read chat-member, chat-shape, chat-json-text from antimatter.chat_json
+read json-field, json-text from antimatter.projects
+read workspace-thread from antimatter.threads
+read unique-historical-row, read-durable-tool-archive from antimatter.historical_tool_archive
+
+constant file-limit as number is 4194304
+constant unavailable as text is "This historical tool text is unavailable in the current conversation revision."
+
+historical-arguments receives thread as `Value`, revision as number, message-id as text, activity-id as text
+    returns Result of text, text begin paragraph
+    value stored is (as-i64 with (chat-member with thread, "revision")).unwrap-or with (minus 1)
+    when stored does not equal revision then give Result.Error holding unavailable end when
+    value messages is chat-member with thread, "messages"
+    value selected is unique-historical-row with messages, "id", message-id, 20000
+    when selected.is-none with nothing then give Result.Error holding unavailable end when
+    value message is (selected.unwrap with nothing).node
+    value metadata is chat-member with message, "meta"
+    value role is (chat-json-text with (chat-member with message, "role")).unwrap-or with ""
+    when role does not equal "assistant" or (chat-shape with (chat-member with metadata, "finishedAt")) does not equal "integer" then
+        give Result.Error holding unavailable
+    end when
+    value stored-tools is chat-member with metadata, "tools"
+    value occurrence is unique-historical-row with stored-tools, "activityId", activity-id, 4000
+    when occurrence.is-none with nothing then give Result.Error holding unavailable end when
+    value tool is (occurrence.unwrap with nothing).node
+    value status is (chat-json-text with (chat-member with tool, "status")).unwrap-or with ""
+    value awaiting is (bool-value with (chat-member with tool, "awaitingApproval")).unwrap-or with no
+    when awaiting or (status does not equal "done" and status does not equal "failed" and status does not equal "denied") then
+        give Result.Error holding unavailable
+    end when
+    value args is chat-member with tool, "args"
+    value result is chat-member with tool, "result"
+    value supplied-args is when (chat-shape with args) equals "text" give args.encoded otherwise give (json-text with "") end when
+    value supplied-result is when (chat-shape with result) equals "text" give result.encoded otherwise give "null" end when
+    give Result.Ok holding ("{" plus (json-field with "args", supplied-args) plus "," plus (json-field with "result", supplied-result) plus "}")
+end paragraph
+
+cache-text receives directory as RootedDirectory, filename as text, scope as text, details as text returns text begin paragraph
+    !!! This is session-owned read-through storage. The conversation remains
+    !!! authoritative, so losing the sidecar cannot lose history.
+    value document is "{" plus (json-field with "scope", (json-text with scope)) plus "," plus (json-field with "details", details) plus "}"
+    when (the length of document) is greater than file-limit then give details end when
+    value known is probe-verified-rooted-path with directory.path, directory.identity, filename
+    when known.is-error with nothing then give details end when
+    when (known.unwrap with nothing) equals "missing" then
+        value absent is capture-owned-rooted-missing-revision with directory.path, directory.identity, filename
+        when absent.is-ok with nothing then
+            evaluate create-versioned-owned-rooted-file with directory.path, directory.identity, filename,
+                (absent.unwrap with nothing), (to-bytes with document), file-limit
+        end when
+    otherwise when (known.unwrap with nothing) equals "file" then
+        value existing is read-owned-rooted-snapshot with directory.path, directory.identity, filename, file-limit
+        when existing.is-error with nothing then give details end when
+        value decoded is decode-utf8 with (existing.unwrap with nothing).content, no
+        when decoded.is-ok with nothing and (decoded.unwrap with nothing) equals document then
+            value cached is from-json-bounded with (decoded.unwrap with nothing), file-limit
+            when cached.is-ok with nothing then give (chat-member with (cached.unwrap with nothing), "details").encoded end when
+        end when
+        value version is read-versioned-rooted-snapshot with directory.path, directory.identity, filename, file-limit
+        when version.is-ok with nothing then
+            value prior is version.unwrap with nothing
+            evaluate replace-versioned-owned-rooted-file with directory.path, directory.identity, filename,
+                prior.sha256, prior.revision, (to-bytes with document), file-limit
+        end when
+    end when
+    give details
+end paragraph
+
+public historical-tool-text receives state-root as text, exchange as text, thread-id as text, revision as number,
+    message-id as text, activity-id as text returns Result of text, text begin paragraph
+    when revision is less than 1 or thread-id equals "" or message-id equals "" or activity-id equals ""
+        or (the length of thread-id) is greater than 256 or (the length of message-id) is greater than 256
+        or (the length of activity-id) is greater than 256 then give Result.Error holding unavailable end when
+    value loaded is workspace-thread with state-root, thread-id
+    when loaded.is-error with nothing then give Result.Error holding unavailable end when
+    value thread is loaded.unwrap with nothing
+    value found is historical-arguments with thread, revision, message-id, activity-id
+    when found.is-error with nothing then give found end when
+    value profile is inspect-rooted-directory with state-root
+    when profile.is-ok with nothing then
+        value archived is read-durable-tool-archive with (profile.unwrap with nothing), thread, thread-id, message-id, activity-id
+        when archived.is-some with nothing then
+            value row is archived.unwrap with nothing
+            give Result.Ok holding ("{" plus (json-field with "args", (chat-member with row, "args").encoded) plus ","
+                plus (json-field with "result", (chat-member with row, "result").encoded) plus "}")
+        end when
+    end when
+    value details is found.unwrap with nothing
+    when (the length of details) is greater than file-limit minus 4096 then give Result.Error holding unavailable end when
+    when not ((is-private-directory with exchange).unwrap-or with no) then give Result.Ok holding details end when
+    value opened is inspect-rooted-directory with exchange
+    when opened.is-error with nothing then give Result.Ok holding details end when
+    value filename is sha256-hex with (to-bytes with thread-id)
+    when filename.is-error with nothing then give Result.Ok holding details end when
+    value scope is (json-text with thread-id) plus ":" plus (revision becomes text) plus ":" plus (json-text with message-id) plus ":" plus (json-text with activity-id)
+    give Result.Ok holding (cache-text with (opened.unwrap with nothing), ("tool-text-" plus (filename.unwrap with nothing) plus ".json"), scope, details)
+end paragraph

@@ -1,0 +1,525 @@
+book antimatter.node_host
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.io
+read nil.std.collections
+read nil.std.security.mac
+read nil.std.text
+read everything from nilweb.server.engine
+read everything from nilweb.http.headers
+read everything from nilweb.http.method
+read everything from nilweb.http.request
+read everything from nilweb.http.response
+read encode-component from nilweb.http.uri
+read everything from antimatter.node_host_settings
+read everything from antimatter.node_host_trust
+read everything from antimatter.remote_identity
+read random-remote-token from antimatter.remote_pairing_offers
+read read-node-scopes, node-scopes-json, valid-node-id, has-node-scope from antimatter.node_pair_protocol
+read read-kernel-text from antimatter.vitals_hardware
+read Vitals-sampler from antimatter.vitals
+read sample-cluster-vitals from antimatter.node_vitals
+read Catalog-downloads from antimatter.catalog_downloads
+read node-host-inventory from antimatter.node_host_inventory
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read remote-bind-address-available from antimatter.remote_settings
+
+read Cluster-local-action, Node-engine-request, parse-cluster-local-action, engine-management-scope from antimatter.cluster_engines
+read read-paired-engine-inventory from antimatter.node_engine_exchange
+
+constant keyring-error as text is "Answering as an inference node requires an unlocked system keyring."
+constant identity-error as text is "The protected inference node certificate could not be prepared."
+constant listener-error as text is "The inference node could not bind to the selected address and port."
+constant offer-error as text is "This pairing offer is invalid or expired."
+constant lifetime as number is 120000
+constant verify-period as number is 500
+constant vitals-period as number is 250
+
+Node-host-offer begin record
+    field id as text
+    field owner as text
+    field deadline as number
+    field hash as text
+    field code as text
+    field scopes as array of text
+end record
+
+public Node-host begin record
+    field profile as text
+    field version as text
+    field enabled-keyring as boolean
+    field config as Option of Node-host-config
+    field phase as text
+    field error as text
+    field lock as number
+    field identity as Remote-identity-service
+    field receipt as text
+    field material as Option of Remote-listener-identity
+    field trust as Option of Node-trust
+    field wire as Option of engine
+    field offer as Option of Node-host-offer
+    field verify-after as number
+    field vitals-until as number
+    field vitals-document as text
+    field engine-request as Option of Node-engine-request
+    field disable-on-failure as boolean
+end record
+
+public make-node-host receives profile as text, version as text, keyring as boolean returns Node-host begin paragraph
+    give build Node-host with profile being profile, version being version, enabled-keyring being keyring,
+        config being Option.None, phase being "off", error being (when keyring give "" otherwise give keyring-error end when),
+        lock being 0, identity being (make-node-identity-service with keyring),
+        receipt being "", material being Option.None, trust being Option.None, wire being Option.None, offer being Option.None,
+        verify-after being 0, vitals-until being 0, vitals-document being "", engine-request being Option.None, disable-on-failure being no
+end paragraph
+
+stop-node-listener receives host as Node-host returns nothing begin paragraph
+    set host.offer to Option.None
+    set host.vitals-until to 0
+    set host.vitals-document to ""
+    set host.engine-request to Option.None
+    when host.wire.is-some with nothing then evaluate stop-engine with (host.wire.unwrap with nothing) end when
+    set host.wire to Option.None
+    evaluate close-remote-identity with host.identity
+    set host.material to Option.None
+    set host.receipt to ""
+    when host.trust.is-some with nothing and (host.trust.unwrap with nothing).phase does not equal "ready" then
+        evaluate close-node-trust with (host.trust.unwrap with nothing)
+        set host.trust to Option.None
+    end when
+    when host.lock does not equal 0 then evaluate nil.std.io::release_file_lock with host.lock end when
+    set host.lock to 0
+    set host.phase to "off"
+end paragraph
+
+public close-node-host receives host as Node-host returns nothing begin paragraph
+    evaluate stop-node-listener with host
+    when host.trust.is-some with nothing then evaluate close-node-trust with (host.trust.unwrap with nothing) end when
+    set host.trust to Option.None
+end paragraph
+
+host-failed receives host as Node-host, problem as text returns nothing begin paragraph
+    evaluate close-node-host with host
+    set host.error to problem
+    when host.disable-on-failure and host.config.is-some with nothing then
+        value config is host.config.unwrap with nothing
+        when config.enabled then
+            set config.enabled to no
+            when (save-node-host-config with config).is-error with nothing then set config.enabled to yes end when
+        end when
+    end when
+end paragraph
+
+begin-node-listener receives host as Node-host, present as number returns nothing begin paragraph
+    when not host.enabled-keyring then evaluate host-failed with host, keyring-error give nothing end when
+    value config is host.config.unwrap with nothing
+    when not (remote-bind-address-available with config.address) then
+        evaluate host-failed with host, "Choose a network address assigned to this computer."
+        give nothing
+    end when
+    value root is config.root
+    value file is ".host.lock"
+    value entry is (nil.std.io::probe_verified_rooted_path with root.path, root.identity, file).unwrap-or with ""
+    when entry does not equal "missing" and entry does not equal "file" then evaluate host-failed with host, identity-error give nothing end when
+    value locked is nil.std.io::acquire_file_lock with (root.path plus "/" plus file), (entry equals "missing")
+    when locked.is-error with nothing then evaluate host-failed with host, "This inference node is already starting or running." give nothing end when
+    set host.lock to locked.unwrap with nothing
+    when host.trust.is-some with nothing then evaluate close-node-trust with (host.trust.unwrap with nothing) end when
+    set host.trust to Option.None
+    value prepared is prepare-remote-listener-identity with host.identity, host.profile, present
+    when prepared.is-error with nothing then evaluate host-failed with host, identity-error give nothing end when
+    set host.receipt to prepared.unwrap with nothing
+    set host.phase to "identity"
+end paragraph
+
+public initialize-node-host receives host as Node-host, desktop as boolean, present as number returns nothing begin paragraph
+    value saved is read-node-host-config with host.profile, no
+    when saved.is-error with nothing then set host.error to node-settings-error give nothing end when
+    set host.config to Option.Some holding (saved.unwrap with nothing)
+    when desktop and (saved.unwrap with nothing).enabled then evaluate begin-node-listener with host, present end when
+end paragraph
+
+public node-host-status receives host as Node-host returns text begin paragraph
+    value has-config is host.config.is-some with nothing
+    value configured as boolean is has-config and (host.config.unwrap with nothing).enabled
+    value address is when has-config give (host.config.unwrap with nothing).address otherwise give "" end when
+    value port is when has-config give (host.config.unwrap with nothing).port otherwise give 43129 end when
+    value endpoint is node-host-endpoint with address, port
+    value pin is when host.trust.is-some with nothing and (host.trust.unwrap with nothing).phase equals "ready"
+        give (json-text with (host.trust.unwrap with nothing).identity.certificate-pin) otherwise give "null" end when
+    value controllers is when host.trust.is-some with nothing
+        give (node-host-controllers with (host.trust.unwrap with nothing)) otherwise give "[]" end when
+    value error is when host.error equals "" give "null" otherwise give (json-text with host.error) end when
+    value pending is host.phase equals "identity" or host.phase equals "trust"
+    value controls is when host.enabled-keyring give "true" otherwise give "false" end when
+    give "{" plus (json-field with "inventoryOnly", "false") plus "," plus (json-field with "reportsAvailable", "true") plus "," plus
+        (json-field with "vitalsAvailable", "true") plus "," plus (json-field with "engineControlsAvailable", controls) plus "," plus
+        (json-field with "available", controls) plus "," plus
+        (json-field with "enabled", (when configured give "true" otherwise give "false" end when)) plus "," plus
+        (json-field with "running", (when host.phase equals "running" give "true" otherwise give "false" end when)) plus "," plus
+        (json-field with "starting", (when pending give "true" otherwise give "false" end when)) plus "," plus
+        (json-field with "address", (when address equals "" give "null" otherwise give (json-text with address) end when)) plus "," plus
+        (json-field with "port", (port becomes text)) plus "," plus
+        (json-field with "endpoint", (when endpoint equals "" give "null" otherwise give (json-text with endpoint) end when)) plus "," plus
+        (json-field with "certificatePin", pin) plus "," plus (json-field with "interfaces", (node-host-interfaces with nothing)) plus "," plus
+        (json-field with "controllers", controllers) plus "," plus (json-field with "error", error) plus "}"
+end paragraph
+
+public configure-node-host receives host as Node-host, patch as `Value`, present as number returns Result of text, text begin paragraph
+    value changed is update-node-host-config with host.profile, patch
+    when changed.is-error with nothing then give Result.Error holding (changed.unwrap-error with nothing) end when
+    evaluate stop-node-listener with host
+    set host.error to ""
+    set host.config to Option.Some holding (changed.unwrap with nothing)
+    set host.disable-on-failure to yes
+    when (changed.unwrap with nothing).enabled then evaluate begin-node-listener with host, present end when
+    give Result.Ok holding (node-host-status with host)
+end paragraph
+
+read-field receives document as `Value`, name as text returns text begin paragraph
+    give (text-value with (member-of with document, name)).unwrap-or with ""
+end paragraph
+
+offer-message receives id as text, secret as text returns text begin paragraph
+    give "antimatter-inference-node-offer-v1" plus newline plus id plus newline plus secret
+end paragraph
+
+public retire-node-offer receives host as Node-host, owner as text, present as number returns nothing begin paragraph
+    when host.offer.is-none with nothing then give nothing end when
+    value offer is host.offer.unwrap with nothing
+    when present is at least offer.deadline or owner does not equal offer.owner then set host.offer to Option.None end when
+end paragraph
+
+public active-node-offer-id receives host as Node-host returns text begin paragraph
+    give when host.offer.is-some with nothing give (host.offer.unwrap with nothing).id otherwise give "" end when
+end paragraph
+
+public create-node-offer receives host as Node-host, owner as text, wanted as `Value`, wall as number, present as number
+    returns Result of text, text begin paragraph
+    when host.phase does not equal "running" or (the length of owner) does not equal 48 then
+        give Result.Error holding "Turn this box on as an inference node before pairing a controller."
+    end when
+    value requested as Result of array of text, text is when (shape-of with wanted) equals "null" give (Result.Ok holding ["inventory"])
+        otherwise give (read-node-scopes with wanted) end when
+    when requested.is-error with nothing then
+        give Result.Error holding "Choose a valid inference node permission."
+    end when
+    value scopes as array of text is requested.unwrap with nothing
+    value trust is host.trust.unwrap with nothing
+    when not (node-trust-current with trust) then give Result.Error holding identity-error end when
+    set host.offer to Option.None
+    value id is (random-remote-token with 16).unwrap-or with ""
+    value secret is (random-remote-token with 32).unwrap-or with ""
+    when id equals "" or secret equals "" then give Result.Error holding "The pairing code could not be created." end when
+    value tag is nil.std.security::hmac_sha256_hex with trust.key, (offer-message with id, secret)
+    when tag.is-error with nothing then give Result.Error holding "The pairing code could not be created." end when
+    value config is host.config.unwrap with nothing
+    value endpoint is node-host-endpoint with config.address, config.port
+    value expires is (wall plus lifetime) becomes text
+    value scope-parameter is encode-component with (nil.std.text::join with (nil.std.collections::vec-from with scopes), ",")
+    value opaque is "ANTIMATTER-NODE-V1?endpoint=" plus (encode-component with endpoint)
+        plus "&node=" plus trust.node-id plus "&offer=" plus id plus "&secret=" plus secret
+        plus "&pin=" plus (encode-component with trust.identity.certificate-pin) plus "&expires=" plus expires plus "&scopes=" plus scope-parameter
+    set host.offer to Option.Some holding (build Node-host-offer with id being id, owner being owner, deadline being (present plus lifetime),
+        hash being (tag.unwrap with nothing), code being opaque, scopes being scopes)
+    give Result.Ok holding ("{" plus (json-field with "id", (json-text with id)) plus "," plus
+        (json-field with "endpoint", (json-text with endpoint)) plus "," plus (json-field with "expiresAt", expires)
+        plus "," plus (json-field with "scopes", (node-scopes-json with scopes)) plus "}")
+end paragraph
+
+public owned-node-offer-code receives host as Node-host, owner as text, id as text, present as number returns text begin paragraph
+    when host.phase does not equal "running" or host.offer.is-none with nothing then give "" end when
+    value offer is host.offer.unwrap with nothing
+    when offer.owner does not equal owner or offer.id does not equal id or present is at least offer.deadline then give "" end when
+    give offer.code
+end paragraph
+
+public cancel-node-offer receives host as Node-host, owner as text, id as text, present as number returns boolean begin paragraph
+    when (owned-node-offer-code with host, owner, id, present) equals "" then give no end when
+    set host.offer to Option.None
+    give yes
+end paragraph
+
+public revoke-node-host-controller receives host as Node-host, id as text, wall as number returns Result of text, text begin paragraph
+    when not (valid-node-id with id) then give Result.Error holding "Invalid controller identifier." end when
+    when host.trust.is-none with nothing then give Result.Error holding "The inference node trust store is unavailable." end when
+    value stopped is revoke-node-controller with (host.trust.unwrap with nothing), id, wall
+    when stopped.is-error with nothing then give Result.Error holding (stopped.unwrap-error with nothing) end when
+    give Result.Ok holding (node-host-status with host)
+end paragraph
+
+node-http-reply receives wire as engine, delivery as pumped, verb as request-method, status as number, body as text returns nothing begin paragraph
+    variable response is make-response with status, "application/json; charset=utf-8", body
+    set response to with-header with response, "Cache-Control", "no-store"
+    set response to with-header with response, "X-Content-Type-Options", "nosniff"
+    set response to with-header with response, "Referrer-Policy", "no-referrer"
+    evaluate reply with wire, delivery.handle, (render-response with response, verb), no
+end paragraph
+
+node-http-error receives wire as engine, delivery as pumped, verb as request-method, status as number, code as text, detail as text returns nothing begin paragraph
+    evaluate node-http-reply with wire, delivery, verb, status, ("{" plus (json-field with "error", (json-text with code)) plus "," plus
+        (json-field with "message", (json-text with detail)) plus "}")
+end paragraph
+
+pair-node-http receives host as Node-host, wire as engine, delivery as pumped, request as http-request, wall as number, present as number returns nothing begin paragraph
+    value parsed is from-json-bounded with request.body, 4096
+    when parsed.is-error with nothing then
+        evaluate node-http-error with wire, delivery, request.verb, 400, "PAIRING_REFUSED", "The pairing request is invalid."
+        give nothing
+    end when
+    value input is parsed.unwrap with nothing
+    value trust is host.trust.unwrap with nothing
+    value id is read-field with input, "offerId"
+    value secret is read-field with input, "secret"
+    when host.offer.is-none with nothing or (the length of secret) does not equal 43 or not (valid-node-id with id) then
+        evaluate node-http-error with wire, delivery, request.verb, 401, "PAIRING_REFUSED", offer-error
+        give nothing
+    end when
+    value offer is host.offer.unwrap with nothing
+    when present is at least offer.deadline or id does not equal offer.id or not ((nil.std.security::matches_hmac_sha256_hex with
+        trust.key, (offer-message with id, secret), offer.hash).unwrap-or with no) then
+        evaluate node-http-error with wire, delivery, request.verb, 401, "PAIRING_REFUSED", offer-error
+        give nothing
+    end when
+    set host.offer to Option.None
+    value label is nil.std.text::trim with (read-field with input, "controllerName")
+    value version is nil.std.text::trim with (read-field with input, "clientVersion")
+    value scopes is read-node-scopes with (member-of with input, "scopes")
+    when ((nil.std.nildata::size with input).unwrap-or with 0) does not equal 5 or not (valid-node-host-label with label, 80)
+        or not (valid-node-host-label with version, 40) or (nil.std.text::contains with label, secret)
+        or scopes.is-error with nothing then
+        evaluate node-http-error with wire, delivery, request.verb, 400, "PAIRING_REFUSED", "The pairing request is invalid."
+        give nothing
+    end when
+    variable granted as array of text is []
+    repeat for each scope in (scopes.unwrap with nothing)
+        when has-node-scope with offer.scopes, scope then append scope to granted end when
+    end repeat
+    when (the length of granted) equals 0 then
+        evaluate node-http-error with wire, delivery, request.verb, 400, "PAIRING_REFUSED", "That pairing granted nothing."
+        give nothing
+    end when
+    value issued is issue-node-controller with trust, label, version, granted, wall
+    when issued.is-error with nothing then
+        value problem is issued.unwrap-error with nothing
+        value status is when problem equals node-controller-limit give 409 otherwise give 503 end when
+        evaluate node-http-error with wire, delivery, request.verb, status, "PAIRING_REFUSED", problem
+        give nothing
+    end when
+    value result is issued.unwrap with nothing
+    value response is "{" plus (json-field with "protocol", (json-text with "antimatter-node-1")) plus "," plus (json-field with "node", result.node) plus ","
+        plus (json-field with "controller", result.controller) plus "," plus (json-field with "credential", (json-text with result.credential)) plus "}"
+    evaluate node-http-reply with wire, delivery, request.verb, 200, response
+end paragraph
+
+public take-node-engine-request receives host as Node-host returns Option of Node-engine-request begin paragraph
+    value held is host.engine-request
+    set host.engine-request to Option.None
+    give held
+end paragraph
+
+public node-engine-scopes-current receives host as Node-host, request as Node-engine-request returns array of text begin paragraph
+    when host.phase does not equal "running" or host.trust.is-none with nothing then give [] end when
+    give node-controller-scopes-current with (host.trust.unwrap with nothing), request.controller
+end paragraph
+
+scopes-allow-engine receives scopes as array of text, action as Option of Cluster-local-action returns boolean begin paragraph
+    when action.is-none with nothing then
+        give (has-node-scope with scopes, "manage-engines") or (has-node-scope with scopes, "manage-vulkan")
+    end when
+    value chosen is action.unwrap with nothing
+    value required is engine-management-scope with chosen.server-id
+    give (has-node-scope with scopes, required) and (not chosen.force or
+        (required equals "manage-engines" and (has-node-scope with scopes, "interrupt-engines")))
+end paragraph
+
+public node-engine-access-current receives host as Node-host, request as Node-engine-request returns boolean begin paragraph
+    give scopes-allow-engine with (node-engine-scopes-current with host, request), request.action
+end paragraph
+
+public node-engine-response receives host as Node-host, request as Node-engine-request, status as number, body as text returns nothing begin paragraph
+    value wire is request.wire
+    when not wire.live then give nothing end when
+    value scopes is node-engine-scopes-current with host, request
+    when not (scopes-allow-engine with scopes, request.action) then
+        evaluate node-http-error with wire, request.delivery, request.verb, 403, "SCOPE_REQUIRED", "The engine management grant is no longer active."
+    otherwise when status equals 200 then
+        value expected is when request.action.is-some with nothing give (request.action.unwrap with nothing).server-id otherwise give "" end when
+        value projected is read-paired-engine-inventory with ("{" plus (json-field with "engines", body) plus "}"), "", scopes, expected
+        when projected.is-error with nothing then
+            evaluate node-http-error with wire, request.delivery, request.verb, 503, "ENGINE_STATUS_UNAVAILABLE", "Engine status is unavailable on this node."
+        otherwise
+            evaluate node-http-reply with wire, request.delivery, request.verb, status,
+                ("{" plus (json-field with "engines", (projected.unwrap with nothing)) plus "}")
+        end when
+    otherwise
+        evaluate node-http-error with wire, request.delivery, request.verb, status, "ENGINE_ACTION_REFUSED", body
+    end when
+end paragraph
+
+receive-node-engine-request receives host as Node-host, wire as engine, delivery as pumped, request as http-request,
+    mutation as boolean, authorization as text, wall as number returns nothing begin paragraph
+    value trust is host.trust.unwrap with nothing
+    value first is authorize-node-controller with trust, authorization, "manage-engines", wall
+    value allowed is when first equals 403 give (authorize-node-controller with trust, authorization, "manage-vulkan", wall)
+        otherwise give first end when
+    when allowed equals 401 then
+        evaluate node-http-error with wire, delivery, request.verb, 401, "UNAUTHORIZED", "This node does not know you."
+        give nothing
+    end when
+    when allowed equals 403 then
+        evaluate node-http-error with wire, delivery, request.verb, 403, "SCOPE_REQUIRED", "Pair again with engine management permission."
+        give nothing
+    end when
+    when host.engine-request.is-some with nothing then
+        evaluate node-http-error with wire, delivery, request.verb, 429, "BUSY", "An engine request is pending."
+        give nothing
+    end when
+    value controller is node-authorized-controller-id with authorization
+    variable action as Option of Cluster-local-action is Option.None
+    when mutation then
+        value decoded is from-json-bounded with request.body, 8192
+        when decoded.is-error with nothing then
+            evaluate node-http-error with wire, delivery, request.verb, 422, "INVALID_ACTION", "The engine action is invalid."
+            give nothing
+        end when
+        value checked is parse-cluster-local-action with (decoded.unwrap with nothing)
+        when checked.is-error with nothing then
+            evaluate node-http-error with wire, delivery, request.verb, 422, "INVALID_ACTION", (checked.unwrap-error with nothing)
+            give nothing
+        end when
+        value admitted is checked.unwrap with nothing
+        set action to Option.Some holding admitted
+        value scopes is node-controller-scopes-current with trust, controller
+        when not (scopes-allow-engine with scopes, action) then
+            value required is engine-management-scope with admitted.server-id
+            value problem is when required equals "manage-vulkan" and admitted.force give "Paired Vulkan controls require an idle router."
+                otherwise when admitted.force give "Pair again with permission to interrupt active Beholdd work."
+                otherwise give "Pair again with permission to manage this engine." end when
+            evaluate node-http-error with wire, delivery, request.verb, 403, "SCOPE_REQUIRED", problem
+            give nothing
+        end when
+    end when
+    value receipt is build pumped with found being yes, handle being delivery.handle, request being "", keep-alive being no, peer being delivery.peer
+    set host.engine-request to Option.Some holding (build Node-engine-request with wire being wire,
+        controller being controller, delivery being receipt, verb being request.verb, action being action)
+end paragraph
+
+route-node-http receives host as Node-host, wire as engine, delivery as pumped, readings as Option of Vitals-sampler,
+    downloads as Catalog-downloads, wall as number, present as number returns nothing begin paragraph
+    when not delivery.found then give nothing end when
+    value request is parse-request with delivery.request
+    when not wire.secure or not request.well-formed or (has-field with request.fields, "Origin") then
+        evaluate node-http-error with wire, delivery, request.verb, 403, "INVALID_REQUEST", "This inference node requires a native HTTPS request."
+        give nothing
+    end when
+    value method is method-name with request.verb
+    when request.target equals "/v1/pair" and method equals "POST" then
+        when has-field with request.fields, "Authorization" then
+            evaluate node-http-error with wire, delivery, request.verb, 400, "PAIRING_REFUSED", "The pairing request is invalid."
+        otherwise evaluate pair-node-http with host, wire, delivery, request, wall, present end when
+        give nothing
+    end when
+    value engine-report is request.target equals "/v1/engines" and method equals "GET" and request.body equals ""
+    value engine-action is request.target equals "/v1/engines/action" and method equals "POST"
+    when engine-report or engine-action then
+        value fields is field-values with request.fields, "Authorization"
+        value authorization is when (the length of fields) equals 1 give (fields at 0) otherwise give "" end when
+        evaluate receive-node-engine-request with host, wire, delivery, request, engine-action, authorization, wall
+        give nothing
+    end when
+    value inventory is request.target equals "/v1/report"
+    when (inventory or request.target equals "/v1/vitals") and method equals "GET" and request.body equals "" then
+        value fields is field-values with request.fields, "Authorization"
+        value authorization is when (the length of fields) equals 1 give (fields at 0) otherwise give "" end when
+        value trust is host.trust.unwrap with nothing
+        value required is when inventory give "inventory" otherwise give "vitals" end when
+        value allowed is authorize-node-controller with trust, authorization, required, wall
+        when allowed equals 401 or (inventory and allowed equals 403) then
+            evaluate node-http-error with wire, delivery, request.verb, 401, "UNAUTHORIZED", "This node does not know you."
+            give nothing
+        end when
+        when allowed equals 403 then
+            evaluate node-http-error with wire, delivery, request.verb, 403, "SCOPE_REQUIRED", "Pair again with the required permission on this node."
+            give nothing
+        end when
+        when inventory then
+            evaluate node-http-reply with wire, delivery, request.verb, 200,
+                (node-host-inventory with trust.node-id, trust.node-name, host.version, readings, downloads, wall)
+            give nothing
+        end when
+        when readings.is-none with nothing then
+            evaluate node-http-error with wire, delivery, request.verb, 503, "UNAVAILABLE", "Vitals are unavailable on this node."
+            give nothing
+        end when
+        when present is at least host.vitals-until then
+            value sampled is sample-cluster-vitals with (readings.unwrap with nothing)
+            set host.vitals-document to sampled.unwrap-or with ""
+            set host.vitals-until to present plus vitals-period
+        end when
+        when host.vitals-document equals "" then
+            evaluate node-http-error with wire, delivery, request.verb, 503, "UNAVAILABLE", "Vitals are unavailable on this node."
+        otherwise evaluate node-http-reply with wire, delivery, request.verb, 200, host.vitals-document end when
+        give nothing
+    end when
+    evaluate node-http-error with wire, delivery, request.verb, 404, "NOT_FOUND", "No such route."
+end paragraph
+
+public advance-node-host receives host as Node-host, owner as text, readings as Option of Vitals-sampler,
+    downloads as Catalog-downloads, wall as number, present as number returns nothing begin paragraph
+    when host.phase equals "off" then give nothing end when
+    evaluate retire-node-offer with host, owner, present
+    when host.phase equals "identity" then
+        evaluate advance-remote-identity with host.identity, present
+        when remote-identity-active with host.identity then give nothing end when
+        value loaded is take-remote-listener-identity with host.identity, host.receipt, present
+        when loaded.is-error with nothing then evaluate host-failed with host, identity-error give nothing end when
+        value material is loaded.unwrap with nothing
+        when material.verified.root.identity does not equal (host.config.unwrap with nothing).root.identity then
+            evaluate host-failed with host, identity-error give nothing
+        end when
+        value label is nil.std.text::trim with (read-kernel-text with "/proc/sys/kernel/hostname", 256)
+        value node-name is when valid-node-host-label with label, 80 give label otherwise give "this box" end when
+        value trust is begin-node-trust with material.verified, node-name, present
+        when trust.is-error with nothing then evaluate host-failed with host, (trust.unwrap-error with nothing) give nothing end when
+        set host.material to Option.Some holding material
+        set host.trust to Option.Some holding (trust.unwrap with nothing)
+        set host.phase to "trust"
+        give nothing
+    end when
+    value trust is host.trust.unwrap with nothing
+    value config is host.config.unwrap with nothing
+    when host.phase equals "trust" then
+        evaluate advance-node-trust with trust, wall, present
+        when trust.error does not equal "" then evaluate host-failed with host, trust.error give nothing end when
+        when trust.phase does not equal "ready" then give nothing end when
+        when not (remote-bind-address-available with config.address) or not (node-trust-current with trust) then
+            evaluate host-failed with host, listener-error give nothing
+        end when
+        value material is host.material.unwrap with nothing
+        value listening is start-tls-engine with config.address, config.port, 8, material.certificate-pem, material.private-key-pem
+        set host.material to Option.None
+        evaluate close-remote-identity with host.identity
+        when not listening.live then evaluate host-failed with host, listener-error give nothing end when
+        set host.wire to Option.Some holding listening
+        set host.verify-after to present plus verify-period
+        set host.phase to "running"
+        set host.disable-on-failure to no
+        give nothing
+    end when
+    when present is at least host.verify-after then
+        set host.verify-after to present plus verify-period
+        value current is read-node-host-config with host.profile, no
+        when current.is-error with nothing or not (remote-bind-address-available with config.address)
+            or (current.unwrap with nothing).checksum does not equal config.checksum
+            or (current.unwrap with nothing).root.identity does not equal config.root.identity or not (node-trust-current with trust) then
+            evaluate host-failed with host, "The inference node interface or protected settings changed."
+            give nothing
+        end when
+    end when
+    value wire is host.wire.unwrap with nothing
+    evaluate route-node-http with host, wire, (pump with wire, 0), readings, downloads, wall, present
+    when not wire.live then evaluate host-failed with host, listener-error end when
+end paragraph

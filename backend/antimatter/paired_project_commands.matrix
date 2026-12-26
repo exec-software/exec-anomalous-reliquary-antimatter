@@ -1,0 +1,178 @@
+book antimatter.paired_project_commands
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.io
+read nil.std.io.path
+read nil.std.process
+read nil.std.system.environment
+read nil.std.text
+read parse-chat-command, confirmed-command-directory from antimatter.chat_shell
+read Confirmed-root, relative-to-root from antimatter.workspace
+read member-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+
+constant sandbox as text is "/usr/bin/bwrap"
+constant bash as text is "/bin/bash"
+constant maximum-output as number is 24000
+
+public constant paired-command-definition as text is begin text
+    {"type":"function","function":{"name":"run_command","description":"Run a Bash command in this paired chat’s confirmed project and wait for its exit status. Each command needs the phone owner’s approval. Use ordinary Bash syntax for command-line work. The sandbox provides an isolated environment with the project and read-only system tools.","parameters":{"type":"object","properties":{"command":{"type":"string"},"cwd":{"type":"string","description":"A directory inside the confirmed project. Defaults to its root."},"timeout_ms":{"type":"integer","minimum":1,"maximum":300000}},"required":["command"],"additionalProperties":false}}}
+end text
+
+public Paired-command-plan begin record
+    field script as text
+    field cwd as text
+    field directory-id as text
+    field timeout as number
+end record
+
+public Paired-command-job begin record
+    field handle as number
+    field plan as Paired-command-plan
+    field revoked as boolean
+end record
+
+public paired-command-supported receives workspace as Confirmed-root, state-root as text returns boolean begin paragraph
+    when workspace.root equals "/" or (relative-to-root with workspace.root, state-root, yes).is-ok with nothing
+        or (relative-to-root with state-root, workspace.root, yes).is-ok with nothing then give no end when
+    value home is (nil.std.system::get_environment_variable with "HOME").unwrap-or with ""
+    when home does not equal "" and (relative-to-root with workspace.root, home, yes).is-ok with nothing then give no end when
+    give (nil.std.io::is_executable with sandbox) and (nil.std.io::is_executable with bash)
+end paragraph
+
+!!! Reject terminal controls and the Unicode formatting controls that can
+!!! reorder or disguise the literal command in the approval view.
+reviewable receives content as text returns boolean begin paragraph
+    repeat for offset from 0 to (the length of content)
+        value first is nil.std.text::byte-at with content, offset
+        when first is at least 128 and first is less than 192 then continue repeating end when
+        when first is at least 240 then continue repeating end when
+        variable code as number is first
+        when first is at least 192 then
+            value next is (nil.std.text::byte-at with content, (offset plus 1)) minus 128
+            when first is at least 224 then
+                value last is (nil.std.text::byte-at with content, (offset plus 2)) minus 128
+                set code to ((first minus 224) times 4096) plus (next times 64) plus last
+            otherwise set code to ((first minus 192) times 64) plus next end when
+        end when
+        when (code is less than 32 and code does not equal 9 and code does not equal 10)
+            or (code is at least 127 and code is at most 159) or code equals 1564 or code equals 65279
+            or (code is at least 8206 and code is at most 8207) or (code is at least 8232 and code is at most 8238)
+            or (code is at least 8288 and code is at most 8303) then give no end when
+    end repeat
+    give yes
+end paragraph
+
+public parse-paired-command receives workspace as Confirmed-root, raw as text returns Result of Paired-command-plan, text begin paragraph
+    value checked is parse-chat-command with raw
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    value command is checked.unwrap with nothing
+    value fields is (from-json-bounded with raw, 24576).unwrap with nothing
+    value script is (text-value with (member-of with fields, "command")).unwrap with nothing
+    when (the length of script) is greater than 16384 or not (reviewable with script) or not (reviewable with command.cwd) then
+        give Result.Error holding "Use a command and directory that can be displayed clearly for approval."
+    end when
+    value lexical is nil.std.io::normalize with command.cwd
+    value requested is when lexical equals "/" give lexical otherwise give (nil.std.text::remove-suffix with lexical, "/") end when
+    value directory is confirmed-command-directory with workspace, requested
+    when directory.is-error with nothing then give Result.Error holding (directory.unwrap-error with nothing) end when
+    value relative is relative-to-root with workspace.root, (directory.unwrap with nothing).path, yes
+    when relative.is-error with nothing then give Result.Error holding (relative.unwrap-error with nothing) end when
+    value cwd is relative.unwrap with nothing
+    give Result.Ok holding (build Paired-command-plan with script being script, cwd being cwd,
+        directory-id being (directory.unwrap with nothing).identity, timeout being command.timeout)
+end paragraph
+
+public paired-command-review-location receives plan as Paired-command-plan returns text begin paragraph
+    value directory is when plan.cwd equals "" give "Project root" otherwise give ("Project folder " plus (json-text with plan.cwd)) end when
+    give directory plus " · " plus (plan.timeout becomes text) plus " ms timeout"
+end paragraph
+
+public paired-command-review receives plan as Paired-command-plan returns text begin paragraph
+    give "Bash command for this project" plus newline plus newline plus plan.script
+end paragraph
+
+!!! Linux classic seccomp BPF is made of 8-byte instructions. These filters
+!!! apply inside the namespace, after Bubblewrap creates the sandbox.
+filter-instruction receives op as number, jump-true as number, jump-false as number, operand as number returns text begin paragraph
+    variable instruction is (nil.std.text::from_byte with op)
+        plus (nil.std.text::from_byte with 0) plus (nil.std.text::from_byte with jump-true) plus (nil.std.text::from_byte with jump-false)
+    variable remaining is operand
+    repeat for index from 0 to 4
+        set instruction to instruction plus (nil.std.text::from_byte with (remaining remainder 256))
+        set remaining to remaining over 256
+    end repeat
+    give instruction
+end paragraph
+
+paired-sandbox-filter returns text begin paragraph
+    constant load-word as number is 32
+    constant equal as number is 21
+    constant mask-set as number is 69
+    constant verdict as number is 6
+    constant kill-process as number is 2147483648
+    constant deny-permission as number is 327681
+    constant allow as number is 2147418112
+    constant audit-linux-amd64 as number is 3221225534
+    constant x32-syscall as number is 1073741824
+    variable data is (filter-instruction with load-word, 0, 0, 4)
+        plus (filter-instruction with equal, 1, 0, audit-linux-amd64) plus (filter-instruction with verdict, 0, 0, kill-process)
+        plus (filter-instruction with load-word, 0, 0, 0)
+        plus (filter-instruction with mask-set, 0, 1, x32-syscall) plus (filter-instruction with verdict, 0, 0, kill-process)
+    !!! socket, including pathname UNIX sockets mounted with a project, and
+    !!! io_uring_setup, which otherwise offers a separate socket interface.
+    repeat for each syscall in [41, 425]
+        set data to data plus (filter-instruction with equal, 0, 1, syscall) plus (filter-instruction with verdict, 0, 0, deny-permission)
+    end repeat
+    give data plus (filter-instruction with verdict, 0, 0, allow)
+end paragraph
+
+public start-paired-command receives workspace as Confirmed-root, plan as Paired-command-plan returns Result of Paired-command-job, text begin paragraph
+    value directory is confirmed-command-directory with workspace, plan.cwd
+    when directory.is-error with nothing then give Result.Error holding (directory.unwrap-error with nothing) end when
+    when (directory.unwrap with nothing).identity does not equal plan.directory-id then
+        give Result.Error holding "The reviewed project command directory changed. Request a fresh approval."
+    end when
+    value cwd is when plan.cwd equals "" give "/workspace" otherwise give ("/workspace/" plus plan.cwd) end when
+    value arguments is ["--unshare-all", "--unshare-user", "--disable-userns", "--unshare-net", "--die-with-parent", "--new-session",
+        "--clearenv", "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "HOME", "/tmp/home", "--setenv", "LANG", "C.UTF-8",
+        "--setenv", "GOTOOLCHAIN", "local", "--ro-bind", "/usr", "/usr", "--ro-bind-try", "/bin", "/bin", "--ro-bind-try", "/lib", "/lib",
+        "--ro-bind-try", "/lib64", "/lib64", "--tmpfs", "/tmp", "--dir", "/tmp/home", "--proc", "/proc", "--dev", "/dev",
+        "--bind-fd", "3", "/workspace", "--chdir", cwd, "--seccomp", "0", "--", bash, "--noprofile", "--norc", "-c", plan.script]
+    value started is nil.std.process::start_with_directory_verified with workspace.root, workspace.identity, workspace.root, workspace.identity,
+        sandbox, arguments, (paired-sandbox-filter with nothing), plan.timeout, maximum-output
+    when started.is-error with nothing then give Result.Error holding "The paired project command could not start in its sandbox." end when
+    give Result.Ok holding (build Paired-command-job with handle being (started.unwrap with nothing), plan being plan, revoked being no)
+end paragraph
+
+public paired-command-display receives plan as Paired-command-plan returns text begin paragraph
+    value directory is when plan.cwd equals "" give "." otherwise give plan.cwd end when
+    give "{" plus (json-field with "command", (json-text with plan.script))
+        plus "," plus (json-field with "cwd", (json-text with directory))
+        plus "," plus (json-field with "timeout_ms", (plan.timeout becomes text)) plus "}"
+end paragraph
+
+public stop-paired-command receives job as Paired-command-job returns nothing begin paragraph
+    when not job.revoked then
+        set job.revoked to yes
+        evaluate nil.std.process::cancel with job.handle
+    end when
+end paragraph
+
+public poll-paired-command receives job as Paired-command-job returns Option of Result of text, text begin paragraph
+    value polled is nil.std.process::poll with job.handle
+    when polled.is-error with nothing then give Option.Some holding (Result.Error holding "The paired project command could not be observed.") end when
+    value result is polled.unwrap with nothing
+    when result.is-none with nothing then give Option.None end when
+    value finished is result.unwrap with nothing
+    when job.revoked or finished.cancelled then give Option.Some holding (Result.Error holding "The paired project command was stopped.") end when
+    when finished.timed-out then give Option.Some holding (Result.Error holding "The paired project command timed out.") end when
+    value raw is finished.stdout plus newline plus finished.stderr
+    value valid is nil.std.text::decode_utf8 with (nil.std.text::to_bytes with raw), no
+    value output is nil.std.text::prefix_utf16 with (valid.unwrap-or with "[Non-UTF-8 command output withheld.]"), 16000
+    value status is "Exit status " plus (finished.exit-code becomes text)
+    value report is status plus newline plus output plus (when finished.output-limited give (newline plus "[Output limit reached.]") otherwise give "" end when)
+    when finished.exit-code does not equal 0 or finished.signal does not equal 0 or finished.output-limited then give Option.Some holding (Result.Error holding report) end when
+    give Option.Some holding (Result.Ok holding report)
+end paragraph

@@ -1,0 +1,402 @@
+book antimatter.runtime_local_weights
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.io
+read RootedDirectory from nil.std.io
+read nil.std.model.gguf
+read GgufMetadata from nil.std.model.gguf
+read nil.std.text
+read get-environment-variable from nil.std.system
+read nil.std.collections
+read valid-catalog-file, valid-catalog-digest, catalog-text from antimatter.catalog_metadata
+read ordinary-command-word from antimatter.runtime_units
+read json-field, json-text from antimatter.projects
+read member-of from antimatter.preferences
+
+constant quant-form is (nil.std.text::compile-pattern with "(^|[-_.])((UD-)?I?Q[1-8](_[A-Z0-9]+){0,3}|BF16|F32|F16|MXFP4|NVFP4)($|[-_.])").unwrap with nothing
+constant canonical-split is (nil.std.text::compile-pattern with "(.+)-([0-9]{5})-of-([0-9]{5})").unwrap with nothing
+constant split-like is (nil.std.text::compile-pattern with ".+[-_.][0-9]+-of-[0-9]+").unwrap with nothing
+constant companion is (nil.std.text::compile-pattern with "^(mmproj|imatrix|dflash|mtp|draft)[-_.]").unwrap with nothing
+constant maximum-shards as number is 16
+constant read-window as number is 1048576
+constant maximum-entries as number is 128
+constant maximum-prefix-scan as number is 67108864
+constant manifest-directory as text is "engine-profile-local-weights"
+constant manifest-limit as number is 32768
+constant local-key-form is (nil.std.text::compile-pattern with "local:[0-9a-f]{64}").unwrap with nothing
+constant unknown as text is "The local engine weights changed or could not be verified."
+
+public Local-weight-file begin record
+    field path as text
+    field size as number
+    field sha256 as text
+    field revision as text
+end record
+
+public Local-weight-set begin record
+    field root as RootedDirectory
+    field path as text
+    field quant as text
+    field architecture as text
+    field name as text
+    field size as number
+    field files as array of Local-weight-file
+end record
+
+Local-weight-name begin record
+    field path as text
+    field group as text
+    field quant as text
+    field index as number
+    field count as number
+    field split as boolean
+end record
+
+Local-weight-budget begin record
+    field remaining as number
+end record
+
+quant-label receives stem as text returns text begin paragraph
+    value upper is nil.std.text::to-upper with stem
+    variable offset as number is 0
+    variable label as text is ""
+    repeat while offset is less than (the length of upper)
+        value found is (nil.std.text::search-pattern with quant-form, upper, offset).unwrap-or with Option.None
+        when found.is-none with nothing then stop repeating end when
+        value matched is found.unwrap with nothing
+        set label to (nil.std.text::capture-index with matched, 2).unwrap with nothing
+        set offset to ((nil.std.text::capture-start with matched, 2).unwrap with nothing) plus (the length of label)
+    end repeat
+    give label
+end paragraph
+
+parse-local-weight-name receives path as text returns Option of Local-weight-name begin paragraph
+    when not (valid-catalog-file with path) or not (ordinary-command-word with path)
+        or not (nil.std.text::ends-with with (nil.std.text::to-lower with path), ".gguf") then give Option.None end when
+    value filename is nil.std.io::basename with path
+    when ((nil.std.text::search-pattern with companion, (nil.std.text::to-lower with filename), 0).unwrap-or with Option.None).is-some with nothing then
+        give Option.None
+    end when
+    variable stem is nil.std.text::substring with filename, 0, ((the length of filename) minus 5)
+    variable index as number is 0
+    variable count as number is 1
+    value split is (nil.std.text::full-match with canonical-split, stem).unwrap-or with Option.None
+    when split.is-some with nothing then
+        when not (nil.std.text::ends-with with filename, ".gguf") then give Option.None end when
+        value matched is split.unwrap with nothing
+        set stem to (nil.std.text::capture-index with matched, 1).unwrap with nothing
+        set index to ((Convert.try-to-i64 with ((nil.std.text::capture-index with matched, 2).unwrap with nothing)).unwrap-or with 0) minus 1
+        set count to (Convert.try-to-i64 with ((nil.std.text::capture-index with matched, 3).unwrap with nothing)).unwrap-or with 0
+    otherwise when ((nil.std.text::full-match with split-like, (nil.std.text::to-lower with stem)).unwrap-or with Option.None).is-some with nothing then
+        give Option.None
+    end when
+    when index is less than 0 or count is at most index or count is greater than maximum-shards then give Option.None end when
+    variable quant is quant-label with stem
+    variable parent is nil.std.io::dirname with path
+    value group is parent plus "/" plus stem
+    repeat while quant equals "" and parent does not equal "." and parent does not equal ""
+        set quant to quant-label with (nil.std.io::basename with parent)
+        value upper is nil.std.io::dirname with parent
+        when upper equals parent then stop repeating end when
+        set parent to upper
+    end repeat
+    give Option.Some holding (build Local-weight-name with path being path, group being group, quant being quant,
+        index being index, count being count, split being (split.is-some with nothing))
+end paragraph
+
+weight-root receives anchor as text returns Option of RootedDirectory begin paragraph
+    when not (nil.std.text::starts-with with anchor, "/") then give Option.None end when
+    value parent is nil.std.io::dirname with anchor
+    value upper is nil.std.io::dirname with parent
+    value root is when (quant-label with (nil.std.io::basename with parent)) does not equal "" give upper otherwise give parent end when
+    value home is (get-environment-variable with "HOME").unwrap-or with ""
+    when root equals "/" or root equals "" or root equals home then give Option.None end when
+    value admitted is nil.std.io::inspect-rooted-directory with root
+    when admitted.is-error with nothing or (admitted.unwrap with nothing).path does not equal root then give Option.None end when
+    give Option.Some holding (admitted.unwrap with nothing)
+end paragraph
+
+relative-to-root receives root as RootedDirectory, path as text returns text begin paragraph
+    value prefix is root.path plus "/"
+    when not (nil.std.text::starts-with with path, prefix) then give "" end when
+    give nil.std.text::remove-prefix with path, prefix
+end paragraph
+
+list-weights receives root as RootedDirectory, directory as text, depth as number, budget as Local-weight-budget returns Result of array of text, text begin paragraph
+    when budget.remaining is less than 1 then give Result.Error holding unknown end when
+    value opened is nil.std.io::list-verified-rooted-directory with root.path, root.identity, directory, budget.remaining
+    when opened.is-error with nothing then give Result.Error holding unknown end when
+    value entries is opened.unwrap with nothing
+    set budget.remaining to budget.remaining minus (the length of entries)
+    variable paths as array of text is []
+    variable children as array of text is []
+    value prefix is when directory equals "" give "" otherwise give (directory plus "/") end when
+    repeat for each entry in entries
+        when (nil.std.text::starts-with with entry.name, ".") then continue repeating end when
+        value path is prefix plus entry.name
+        when entry.kind equals "file" and (nil.std.text::ends-with with (nil.std.text::to-lower with path), ".gguf") then
+            append path to paths
+        otherwise when depth is greater than 0 and entry.kind equals "directory" then
+            append path to children
+        end when
+    end repeat
+    when (the length of children) is greater than 16 then give Result.Error holding unknown end when
+    repeat for each child in children
+        value nested is list-weights with root, child, depth minus 1, budget
+        when nested.is-error with nothing then continue repeating end when
+        value found is nested.unwrap with nothing
+        repeat for each path in found
+            append path to paths
+        end repeat
+    end repeat
+    give Result.Ok holding paths
+end paragraph
+
+read-weight-metadata receives token as number, maximum as number, budget as Local-weight-budget returns Result of GgufMetadata, text begin paragraph
+    variable amount is when maximum is less than 65536 give maximum otherwise give 65536 end when
+    variable prefix as text is ""
+    repeat while amount is at most maximum and amount is at most 33554432
+        repeat while (the length of prefix) is less than amount
+            value pending is amount minus (the length of prefix)
+            value count is when pending is less than read-window give pending otherwise give read-window end when
+            when count is greater than budget.remaining then give Result.Error holding unknown end when
+            value readout is nil.std.io::read-rooted-file-text with token, (the length of prefix), count
+            when readout.is-error with nothing or (the length of (readout.unwrap with nothing)) does not equal count then
+                give Result.Error holding unknown
+            end when
+            set budget.remaining to budget.remaining minus count
+            set prefix to prefix plus (readout.unwrap with nothing)
+        end repeat
+        value inspected is nil.std.model.gguf::inspect-weight-metadata with (nil.std.text::to-bytes with prefix)
+        when inspected.is-error with nothing then give inspected end when
+        value metadata is inspected.unwrap with nothing
+        when metadata.required-bytes equals 0 then give inspected end when
+        value next is when metadata.required-bytes is greater than amount times 2 give metadata.required-bytes otherwise give amount times 2 end when
+        value limit is when maximum is less than 33554432 give maximum otherwise give 33554432 end when
+        when amount is at least limit then give Result.Error holding unknown end when
+        set amount to when next is less than limit give next otherwise give limit end when
+    end repeat
+    give Result.Error holding unknown
+end paragraph
+
+discover-set receives root as RootedDirectory, first as Local-weight-name, names as array of Local-weight-name, budget as Local-weight-budget
+    returns Option of Local-weight-set begin paragraph
+    variable selected as array of Local-weight-name is []
+    repeat for each entry in names
+        when entry.group equals first.group then append entry to selected end when
+    end repeat
+    when (the length of selected) does not equal first.count then give Option.None end when
+    variable part-files as array of Local-weight-file is []
+    variable architecture as text is ""
+    variable name as text is ""
+    variable combined as number is 0
+    repeat for index from 0 to first.count
+        value current is selected at index
+        when current.count does not equal first.count or current.index does not equal index or current.split does not equal first.split
+            or current.quant does not equal first.quant then give Option.None end when
+        value opened is nil.std.io::open-rooted-owned-file-digest with root.path, root.identity, current.path, 9007199254740991
+        when opened.is-error with nothing then give Option.None end when
+        value token is opened.unwrap with nothing
+        value before is nil.std.io::rooted-owned-file-witness with token
+        when before.is-error with nothing then
+            evaluate nil.std.io::close-rooted-file-stage with token, no
+            give Option.None
+        end when
+        value stamped is before.unwrap with nothing
+        value projected is read-weight-metadata with token, stamped.size-bytes, budget
+        value after is nil.std.io::rooted-owned-file-witness with token
+        evaluate nil.std.io::close-rooted-file-stage with token, no
+        when projected.is-error with nothing or after.is-error with nothing
+            or (after.unwrap with nothing).revision does not equal stamped.revision then give Option.None end when
+        value metadata is projected.unwrap with nothing
+        when current.split then
+            when (metadata.split-count.unwrap-or with 0) does not equal first.count
+                or (metadata.split-index.unwrap-or with -1) does not equal index then give Option.None end when
+        otherwise when metadata.split-count.is-some with nothing then give Option.None
+        end when
+        value family is metadata.architecture.unwrap-or with ""
+        value title is metadata.name.unwrap-or with ""
+        when index equals 0 then
+            when family equals "" or title equals "" or not (catalog-text with family, 80) or not (catalog-text with title, 384) then give Option.None end when
+            set architecture to family
+            set name to title
+        end when
+        when (family does not equal "" and family does not equal architecture) or (title does not equal "" and title does not equal name)
+            or stamped.size-bytes is greater than (9007199254740991 minus combined) then give Option.None end when
+        set combined to combined plus stamped.size-bytes
+        append (build Local-weight-file with path being current.path, size being stamped.size-bytes,
+            sha256 being "", revision being stamped.revision) to part-files
+    end repeat
+    give Option.Some holding (build Local-weight-set with root being root, path being (root.path plus "/" plus first.path),
+        quant being (when first.quant equals "" give "Service default" otherwise give first.quant end when),
+        architecture being architecture, name being name, size being combined, files being part-files)
+end paragraph
+
+public discover-local-runtime-weights receives serving as text, original as text, pinned as Option of RootedDirectory returns array of Local-weight-set begin paragraph
+    value anchor is when original equals "" give serving otherwise give original end when
+    value admitted as Option of RootedDirectory is when pinned.is-some with nothing give pinned otherwise give (weight-root with anchor) end when
+    when admitted.is-none with nothing then give [] end when
+    value root is admitted.unwrap with nothing
+    value model is relative-to-root with root, serving
+    value first is parse-local-weight-name with model
+    when first.is-none with nothing or (first.unwrap with nothing).index does not equal 0 then give [] end when
+    value guarded is nil.std.io::open-rooted-owned-file-digest with root.path, root.identity, model, 9007199254740991
+    when guarded.is-error with nothing then give [] end when
+    evaluate nil.std.io::close-rooted-file-stage with (guarded.unwrap with nothing), no
+    value walked is list-weights with root, "", 2, (build Local-weight-budget with remaining being maximum-entries)
+    when walked.is-error with nothing then give [] end when
+    variable names as array of Local-weight-name is []
+    repeat for each path in (sort-text with (walked.unwrap with nothing))
+        value parsed is parse-local-weight-name with path
+        when parsed.is-some with nothing then append (parsed.unwrap with nothing) to names end when
+    end repeat
+    value budget is build Local-weight-budget with remaining being maximum-prefix-scan
+    value current is discover-set with root, (first.unwrap with nothing), names, budget
+    when current.is-none with nothing then give [] end when
+    value base is current.unwrap with nothing
+    variable results as array of Local-weight-set is [base]
+    repeat for each item in names
+        when item.index does not equal 0 or item.path equals model or item.quant equals "" and (root.path plus "/" plus item.path) does not equal anchor then continue repeating end when
+        when (the length of results) is at least maximum-shards or budget.remaining is less than 1 then stop repeating end when
+        value other is discover-set with root, item, names, budget
+        when other.is-none with nothing then continue repeating end when
+        value variant is other.unwrap with nothing
+        when variant.architecture equals base.architecture and variant.name equals base.name then append variant to results end when
+    end repeat
+    give results
+end paragraph
+
+public valid-local-weight-key receives key as text returns boolean begin paragraph
+    give (the length of key) equals 70 and ((nil.std.text::full-match with local-key-form, key).unwrap-or with Option.None).is-some with nothing
+end paragraph
+
+public local-weight-key receives weights as Local-weight-set returns text begin paragraph
+    variable input as text is "local-weights-v1" plus newline plus (json-text with weights.root.path) plus newline plus weights.root.identity
+        plus newline plus (json-text with weights.path) plus newline plus (json-text with weights.quant)
+        plus newline plus (json-text with weights.architecture) plus newline plus (json-text with weights.name)
+    repeat for each file in weights.files
+        set input to input plus newline plus (json-text with file.path) plus newline plus (file.size becomes text) plus newline plus file.revision
+    end repeat
+    value hashed is nil.std.io::sha256_hex with (nil.std.text::to-bytes with input)
+    give when hashed.is-ok with nothing give ("local:" plus (hashed.unwrap with nothing)) otherwise give "" end when
+end paragraph
+
+manifest-path receives key as text returns text begin paragraph
+    give manifest-directory plus "/" plus (nil.std.text::remove-prefix with key, "local:") plus ".json"
+end paragraph
+
+local-file-current receives root as RootedDirectory, file as Local-weight-file returns boolean begin paragraph
+    value opened is nil.std.io::open-rooted-owned-file-digest with root.path, root.identity, file.path, file.size
+    when opened.is-error with nothing then give no end when
+    value token is opened.unwrap with nothing
+    value measured is nil.std.io::rooted-owned-file-witness with token
+    evaluate nil.std.io::close-rooted-file-stage with token, no
+    give measured.is-ok with nothing and (measured.unwrap with nothing).size-bytes equals file.size
+        and (measured.unwrap with nothing).revision equals file.revision
+end paragraph
+
+read-text-key receives value-record as `Value`, key as text returns text begin paragraph
+    give (text-value with (member-of with value-record, key)).unwrap-or with ""
+end paragraph
+
+manifest-bytes receives item as Local-weight-set returns text begin paragraph
+    variable parts as array of text is []
+    repeat for each file in item.files
+        append ("{" plus (json-field with "path", (json-text with file.path)) plus "," plus (json-field with "size", (file.size becomes text))
+            plus "," plus (json-field with "revision", (json-text with file.revision)) plus ","
+            plus (json-field with "sha256", (json-text with file.sha256)) plus "}") to parts
+    end repeat
+    give "{" plus (json-field with "root", (json-text with item.root.path)) plus "," plus (json-field with "identity", (json-text with item.root.identity)) plus ","
+        plus (json-field with "path", (json-text with item.path)) plus "," plus (json-field with "quant", (json-text with item.quant)) plus ","
+        plus (json-field with "architecture", (json-text with item.architecture)) plus "," plus (json-field with "name", (json-text with item.name))
+        plus "," plus (json-field with "files", ("[" plus (nil.std.text::join with (nil.std.collections::vec-from with parts), ",") plus "]")) plus "}"
+end paragraph
+
+public save-local-runtime-weight receives profile as RootedDirectory, item as Local-weight-set returns Result of boolean, text begin paragraph
+    value key is local-weight-key with item
+    when not (valid-local-weight-key with key) then give Result.Error holding unknown end when
+    repeat for each file in item.files
+        when not (valid-catalog-digest with file.sha256) then give Result.Error holding unknown end when
+    end repeat
+    value location is nil.std.io::probe-verified-rooted-path with profile.path, profile.identity, manifest-directory
+    when location.is-error with nothing then give Result.Error holding unknown end when
+    when (location.unwrap with nothing) equals "missing" then
+        value created is nil.std.io::create-verified-rooted-private-directory with profile.path, profile.identity, manifest-directory
+        when created.is-error with nothing then give Result.Error holding unknown end when
+    end when
+    when not ((nil.std.io::is-private-directory with (profile.path plus "/" plus manifest-directory)).unwrap-or with no) then give Result.Error holding unknown end when
+    value relative is manifest-path with key
+    value expected is manifest-bytes with item
+    when (the length of expected) is greater than manifest-limit then give Result.Error holding unknown end when
+    value present is nil.std.io::probe-verified-rooted-path with profile.path, profile.identity, relative
+    when present.is-error with nothing then give Result.Error holding unknown end when
+    when (present.unwrap with nothing) equals "missing" then
+        value listed is nil.std.io::list-verified-rooted-directory with profile.path, profile.identity, manifest-directory, 128
+        when listed.is-error with nothing or (the length of (listed.unwrap with nothing)) is at least 128 then give Result.Error holding unknown end when
+        value saved is nil.std.io::create-verified-rooted-file with profile.path, profile.identity, relative, (nil.std.text::to-bytes with expected), no
+        when saved.is-error with nothing then give Result.Error holding unknown end when
+        give Result.Ok holding yes
+    end when
+    value saved is nil.std.io::read-verified-rooted-snapshot-with-permissions with profile.path, profile.identity, relative, manifest-limit
+    when saved.is-error with nothing or (saved.unwrap with nothing).permissions does not equal 384
+        or (nil.std.text::from-bytes with (saved.unwrap with nothing).content) does not equal expected then give Result.Error holding unknown end when
+    give Result.Ok holding yes
+end paragraph
+
+public load-local-runtime-weight receives profile as RootedDirectory, key as text returns Result of Local-weight-set, text begin paragraph
+    when not (valid-local-weight-key with key) or not ((nil.std.io::is-private-directory with (profile.path plus "/" plus manifest-directory)).unwrap-or with no) then
+        give Result.Error holding unknown
+    end when
+    value saved is nil.std.io::read-verified-rooted-snapshot-with-permissions with profile.path, profile.identity, (manifest-path with key), manifest-limit
+    when saved.is-error with nothing or (saved.unwrap with nothing).permissions does not equal 384 then give Result.Error holding unknown end when
+    value raw is nil.std.text::from-bytes with (saved.unwrap with nothing).content
+    value decoded is from-json-bounded with raw, manifest-limit
+    when decoded.is-error with nothing then give Result.Error holding unknown end when
+    value item is decoded.unwrap with nothing
+    value root-path is read-text-key with item, "root"
+    value expected-root is read-text-key with item, "identity"
+    value absolute is read-text-key with item, "path"
+    value checked is nil.std.io::inspect-rooted-directory with root-path
+    when checked.is-error with nothing or (checked.unwrap with nothing).identity does not equal expected-root
+        or (checked.unwrap with nothing).path does not equal root-path then give Result.Error holding unknown end when
+    value root is checked.unwrap with nothing
+    value start is parse-local-weight-name with (relative-to-root with root, absolute)
+    when start.is-none with nothing then give Result.Error holding unknown end when
+    value first is start.unwrap with nothing
+    value listed is array-items with (member-of with item, "files"), maximum-shards
+    when listed.is-error with nothing or (listed.unwrap with nothing).total-length does not equal first.count then give Result.Error holding unknown end when
+    value parts is listed.unwrap with nothing
+    variable files as array of Local-weight-file is []
+    variable combined as number is 0
+    repeat for index from 0 to first.count
+        value row is (parts.get with index).unwrap with nothing
+        value path is read-text-key with row, "path"
+        value parsed is parse-local-weight-name with path
+        when parsed.is-none with nothing then give Result.Error holding unknown end when
+        value ordinal is parsed.unwrap with nothing
+        when ordinal.group does not equal first.group or ordinal.index does not equal index or ordinal.count does not equal first.count
+            or ordinal.split does not equal first.split or ordinal.quant does not equal first.quant or (index equals 0 and path does not equal first.path) then
+            give Result.Error holding unknown
+        end when
+        value amount is (as-i64 with (member-of with row, "size")).unwrap-or with 0
+        value sha is read-text-key with row, "sha256"
+        value revision is read-text-key with row, "revision"
+        when amount is less than 1 or amount is greater than (9007199254740991 minus combined)
+            or not (valid-catalog-digest with sha) or not (valid-catalog-digest with revision) then give Result.Error holding unknown end when
+        value part is build Local-weight-file with path being path, size being amount, sha256 being sha, revision being revision
+        when not (local-file-current with root, part) then give Result.Error holding unknown end when
+        set combined to combined plus amount
+        append part to files
+    end repeat
+    value quant is read-text-key with item, "quant"
+    value arch is read-text-key with item, "architecture"
+    value name is read-text-key with item, "name"
+    value expected-label is when first.quant equals "" give "Service default" otherwise give first.quant end when
+    when quant does not equal expected-label or arch equals "" or name equals "" or not (catalog-text with arch, 80) or not (catalog-text with name, 384) then
+        give Result.Error holding unknown
+    end when
+    value result is build Local-weight-set with root being root, path being absolute, quant being quant, architecture being arch, name being name, size being combined, files being files
+    when (local-weight-key with result) does not equal key or (manifest-bytes with result) does not equal raw then give Result.Error holding unknown end when
+    give Result.Ok holding result
+end paragraph

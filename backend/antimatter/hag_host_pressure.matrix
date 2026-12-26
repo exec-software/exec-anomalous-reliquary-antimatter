@@ -1,0 +1,253 @@
+book antimatter.hag_host_pressure
+
+read everything from nil.std.core
+read RootedDirectory from nil.std.io
+read nil.std.io
+read nil.std.text
+
+public constant hag-active-sample-ms as number is 2000
+constant gib as number is 1073741824
+constant maximum-safe as number is 9007199254740991
+constant quiet-period as number is 1000
+constant quiet-duration as number is 10000
+constant admission-window as number is 60000
+constant telemetry-error as text is "HAG could not read host memory and CPU temperature safeguards."
+public constant hag-pressure-clock-error as text is "The HAG pressure sample clock is invalid."
+constant decimal-counter is (nil.std.text::compile-pattern with "[0-9]{1,16}").unwrap with nothing
+constant sensor-label is (nil.std.text::compile-pattern with "temp[0-9]{1,8}_label").unwrap with nothing
+constant class-entry is (nil.std.text::compile-pattern with "hwmon[0-9]{1,8}").unwrap with nothing
+public constant hag-quiet-error as text is "HAG needs ten seconds of cool startup headroom."
+
+public Hag-host-pressure begin record
+    field available as number
+    field cpu as number
+end record
+
+Hag-Tctl-source begin record
+    field chip as RootedDirectory
+    field entry as text
+    field link as text
+    field input as text
+end record
+
+public Hag-host-sources begin record
+    field proc-root as RootedDirectory
+    field hwmon as RootedDirectory
+    field devices as RootedDirectory
+    field sensor as Hag-Tctl-source
+end record
+
+public Hag-quiet-window begin record
+    field phase as text
+    field error as text
+    field deadline as number
+    field last-tick as number
+    field next-sample as number
+    field quiet-since as number
+end record
+
+counter receives raw as text returns number begin paragraph
+    value clean is nil.std.text::trim with raw
+    when ((nil.std.text::full-match with decimal-counter, clean).unwrap-or with Option.None).is-none with nothing then give -1 end when
+    give (Convert.try-to-i64 with clean).unwrap-or with -1
+end paragraph
+
+read-source receives root as RootedDirectory, relative as text, limit as number returns Result of text, text begin paragraph
+    value held is nil.std.io::read-verified-rooted-stream with root.path, root.identity, relative, limit
+    when held.is-error with nothing or not (nil.std.text::is-valid-utf8 with (held.unwrap with nothing), no) then
+        give Result.Error holding telemetry-error
+    end when
+    give Result.Ok holding (nil.std.text::from-bytes with (held.unwrap with nothing))
+end paragraph
+
+host-memory-bytes receives meminfo as text returns Result of number, text begin paragraph
+    value lines is nil.std.text::split-lines with meminfo
+    variable available as number is -1
+    repeat for index from 0 to (lines.length with nothing)
+        value line is (lines.get with index).unwrap with nothing
+        when not (nil.std.text::starts-with with line, "MemAvailable:") then continue repeating end when
+        value words is nil.std.text::split-whitespace with line
+        when available is at least 0 or (words.length with nothing) does not equal 3
+            or ((words.get with 0).unwrap-or with "") does not equal "MemAvailable:"
+            or ((words.get with 2).unwrap-or with "") does not equal "kB" then give Result.Error holding telemetry-error end when
+        set available to counter with ((words.get with 1).unwrap with nothing)
+        when available is less than 0 or available is greater than 8796093022207 then give Result.Error holding telemetry-error end when
+    end repeat
+    when available is less than 0 then give Result.Error holding telemetry-error end when
+    give Result.Ok holding (available times 1024)
+end paragraph
+
+same-directory receives first as RootedDirectory, second as RootedDirectory returns boolean begin paragraph
+    give first.path equals second.path and first.identity equals second.identity
+end paragraph
+
+current-directory receives directory as RootedDirectory returns boolean begin paragraph
+    value current is nil.std.io::inspect-rooted-directory with directory.path
+    give current.is-ok with nothing and (same-directory with directory, (current.unwrap with nothing))
+end paragraph
+
+same-sensor receives first as Hag-Tctl-source, second as Hag-Tctl-source returns boolean begin paragraph
+    give first.entry equals second.entry and first.link equals second.link and first.input equals second.input
+        and (same-directory with first.chip, second.chip)
+end paragraph
+
+public same-hag-host-sources receives first as Hag-host-sources, second as Hag-host-sources returns boolean begin paragraph
+    give (same-directory with first.proc-root, second.proc-root) and (same-directory with first.hwmon, second.hwmon)
+        and (same-directory with first.devices, second.devices) and (same-sensor with first.sensor, second.sensor)
+end paragraph
+
+select-Tctl-input receives chip as RootedDirectory returns Result of text, text begin paragraph
+    value entries is nil.std.io::directory-names with chip.path, 256
+    when entries.is-error with nothing then give Result.Error holding telemetry-error end when
+    variable input as text is ""
+    repeat for each entry in (entries.unwrap with nothing)
+        when ((nil.std.text::full-match with sensor-label, entry).unwrap-or with Option.None).is-none with nothing then continue repeating end when
+        value label is read-source with chip, entry, 128
+        when label.is-error with nothing then give Result.Error holding telemetry-error end when
+        when (nil.std.text::trim with (label.unwrap with nothing)) does not equal "Tctl" then continue repeating end when
+        when input does not equal "" then give Result.Error holding telemetry-error end when
+        set input to (nil.std.text::remove-suffix with entry, "_label") plus "_input"
+    end repeat
+    when input equals "" or ((nil.std.io::probe-verified-rooted-path with chip.path, chip.identity, input).unwrap-or with "") does not equal "file" then
+        give Result.Error holding telemetry-error
+    end when
+    give Result.Ok holding input
+end paragraph
+
+select-host-sensor receives hwmon as RootedDirectory, devices as RootedDirectory returns Result of Hag-Tctl-source, text begin paragraph
+    when not (current-directory with hwmon) then give Result.Error holding telemetry-error end when
+    value entries is nil.std.io::directory-names with hwmon.path, 128
+    when entries.is-error with nothing then give Result.Error holding telemetry-error end when
+    variable selected as Option of Hag-Tctl-source is Option.None
+    value physical-prefix is devices.path plus "/"
+    repeat for each entry in (entries.unwrap with nothing)
+        when ((nil.std.text::full-match with class-entry, entry).unwrap-or with Option.None).is-none with nothing then continue repeating end when
+        value alias is hwmon.path plus "/" plus entry
+        value link is (nil.std.io::read-symbolic-link with alias).unwrap-or with ""
+        variable relative as text is ""
+        when nil.std.text::starts-with with link, "../../devices/" then
+            set relative to nil.std.text::remove-prefix with link, "../../devices/"
+        otherwise when nil.std.text::starts-with with link, physical-prefix then
+            set relative to nil.std.text::remove-prefix with link, physical-prefix
+        end when
+        when relative equals "" then give Result.Error holding telemetry-error end when
+        value held is nil.std.io::inspect-verified-rooted-directory with devices.path, devices.identity, relative
+        when held.is-error with nothing then give Result.Error holding telemetry-error end when
+        value chip is held.unwrap with nothing
+        value driver is nil.std.text::trim with ((read-source with chip, "name", 128).unwrap-or with "")
+        when driver equals "" or ((nil.std.io::read-symbolic-link with alias).unwrap-or with "") does not equal link then
+            give Result.Error holding telemetry-error
+        end when
+        when driver does not equal "k10temp" then continue repeating end when
+        value input is select-Tctl-input with chip
+        when selected.is-some with nothing or input.is-error with nothing then give Result.Error holding telemetry-error end when
+        set selected to Option.Some holding (build Hag-Tctl-source with chip being chip, entry being entry, link being link, input being (input.unwrap with nothing))
+    end repeat
+    when selected.is-none with nothing or not (current-directory with hwmon) or not (current-directory with devices) then
+        give Result.Error holding telemetry-error
+    end when
+    give Result.Ok holding (selected.unwrap with nothing)
+end paragraph
+
+!!! Class entries are kernel links. Only paths below the held devices root
+!!! can supply a sensor, and all device and attribute operations are no-follow.
+public discover-hag-host-sources receives proc-root as RootedDirectory, sysfs as text returns Result of Hag-host-sources, text begin paragraph
+    value root is nil.std.io::inspect-rooted-directory with sysfs
+    when root.is-error with nothing or (root.unwrap with nothing).path does not equal sysfs then give Result.Error holding telemetry-error end when
+    value held is root.unwrap with nothing
+    value hwmon is nil.std.io::inspect-verified-rooted-directory with held.path, held.identity, "class/hwmon"
+    value devices is nil.std.io::inspect-verified-rooted-directory with held.path, held.identity, "devices"
+    when hwmon.is-error with nothing or devices.is-error with nothing then give Result.Error holding telemetry-error end when
+    value classes is hwmon.unwrap with nothing
+    value physical is devices.unwrap with nothing
+    value sensor is select-host-sensor with classes, physical
+    when sensor.is-error with nothing then give Result.Error holding telemetry-error end when
+    give Result.Ok holding (build Hag-host-sources with proc-root being proc-root, hwmon being classes, devices being physical, sensor being (sensor.unwrap with nothing))
+end paragraph
+
+sensor-current receives sources as Hag-host-sources returns boolean begin paragraph
+    value observed is select-host-sensor with sources.hwmon, sources.devices
+    give observed.is-ok with nothing and (same-sensor with sources.sensor, (observed.unwrap with nothing))
+end paragraph
+
+public sample-hag-host-pressure receives sources as Hag-host-sources returns Result of Hag-host-pressure, text begin paragraph
+    when not (sensor-current with sources) then give Result.Error holding telemetry-error end when
+    value meminfo is read-source with sources.proc-root, "meminfo", 16384
+    when meminfo.is-error with nothing then give Result.Error holding telemetry-error end when
+    value available is host-memory-bytes with (meminfo.unwrap with nothing)
+    when available.is-error with nothing then give Result.Error holding telemetry-error end when
+    value sensor is sources.sensor
+    value cpu is counter with ((read-source with sensor.chip, sensor.input, 128).unwrap-or with "")
+    when cpu is less than 1 or cpu is greater than 150000 or not (sensor-current with sources) then give Result.Error holding telemetry-error end when
+    give Result.Ok holding (build Hag-host-pressure with available being (available.unwrap with nothing), cpu being cpu)
+end paragraph
+
+public check-hag-host-pressure receives telemetry as Hag-host-pressure, starting as boolean returns Result of boolean, text begin paragraph
+    when telemetry.available is less than 0 or telemetry.available is greater than maximum-safe
+        or telemetry.cpu is less than 1 or telemetry.cpu is greater than 150000 then give Result.Error holding telemetry-error end when
+    value reserve is when starting give 12 otherwise give 4 end when
+    when telemetry.available is less than (reserve times gib) then
+        give Result.Error holding ("HAG requires " plus (reserve becomes text) plus " GiB of available host memory.")
+    end when
+    when (starting and telemetry.cpu is greater than 60000) or (not starting and telemetry.cpu is at least 90000) then
+        give Result.Error holding "HAG reached its CPU temperature limit."
+    end when
+    give Result.Ok holding yes
+end paragraph
+
+public valid-hag-pressure-clock receives present as number returns boolean begin paragraph
+    give present is at least 0 and present is at most (maximum-safe minus admission-window)
+end paragraph
+
+public begin-hag-quiet-window receives present as number returns Result of Hag-quiet-window, text begin paragraph
+    when not (valid-hag-pressure-clock with present) then give Result.Error holding hag-pressure-clock-error end when
+    give Result.Ok holding (build Hag-quiet-window with phase being "waiting", error being "", deadline being (present plus admission-window),
+        last-tick being present, next-sample being present, quiet-since being -1)
+end paragraph
+
+refuse-quiet receives window as Hag-quiet-window, problem as text returns nothing begin paragraph
+    set window.phase to "refused"
+    set window.error to problem
+end paragraph
+
+public advance-hag-quiet receives window as Hag-quiet-window, sources as Hag-host-sources, present as number returns nothing begin paragraph
+    when window.phase does not equal "waiting" then give nothing end when
+    when present is less than window.last-tick or not (valid-hag-pressure-clock with present) then
+        evaluate refuse-quiet with window, hag-pressure-clock-error
+        give nothing
+    end when
+    when present is greater than window.deadline then
+        evaluate refuse-quiet with window, (when window.error equals "" give hag-quiet-error otherwise give window.error end when)
+        give nothing
+    end when
+    set window.last-tick to present
+    when present is less than window.next-sample and present is less than window.deadline then give nothing end when
+    value sample is sample-hag-host-pressure with sources
+    when sample.is-error with nothing then
+        evaluate refuse-quiet with window, (sample.unwrap-error with nothing)
+        give nothing
+    end when
+    value safe is check-hag-host-pressure with (sample.unwrap with nothing), yes
+    when present is at least (window.next-sample plus quiet-period) then set window.quiet-since to -1 end when
+    when safe.is-error with nothing then
+        set window.quiet-since to -1
+        set window.error to safe.unwrap-error with nothing
+    otherwise
+        set window.error to ""
+        when window.quiet-since is less than 0 then set window.quiet-since to present end when
+        when (present minus window.quiet-since) is at least quiet-duration then set window.phase to "qualified" end when
+    end when
+    set window.next-sample to present plus quiet-period
+    when present equals window.deadline and window.phase equals "waiting" then
+        evaluate refuse-quiet with window, (when window.error equals "" give hag-quiet-error otherwise give window.error end when)
+    end when
+end paragraph
+
+public recheck-hag-startup-pressure receives window as Hag-quiet-window, sources as Hag-host-sources, present as number returns Result of boolean, text begin paragraph
+    when window.phase does not equal "qualified" or present is less than window.last-tick or present is greater than window.next-sample then
+        give Result.Error holding hag-quiet-error
+    end when
+    value sample is sample-hag-host-pressure with sources
+    when sample.is-error with nothing then give Result.Error holding (sample.unwrap-error with nothing) end when
+    give check-hag-host-pressure with (sample.unwrap with nothing), yes
+end paragraph

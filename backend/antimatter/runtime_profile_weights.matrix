@@ -1,0 +1,434 @@
+book antimatter.runtime_profile_weights
+
+read everything from nil.std.core
+read RootedDirectory from nil.std.io
+read nil.std.io
+read nil.std.collections
+read nil.std.text
+read Catalog-downloads from antimatter.catalog_downloads
+read Catalog-download from antimatter.catalog_download_records
+read Catalog-transfer-file from antimatter.catalog_transfer_plan
+read catalog-root-available, valid-catalog-download-id from antimatter.catalog_transfer_storage
+read catalog-text, valid-catalog-digest, complete-catalog-model-shards from antimatter.catalog_metadata
+read ordinary-command-word from antimatter.runtime_units
+read Local-weight-file, Local-weight-set, discover-local-runtime-weights, valid-local-weight-key, local-weight-key,
+    save-local-runtime-weight, load-local-runtime-weight from antimatter.runtime_local_weights
+read json-field, json-text from antimatter.projects
+
+constant problem as text is "An installed Engine profile weight file no longer matches its verified catalog entry."
+constant maximum-shards as number is 16
+constant read-window as number is 1048576
+constant key-form is (nil.std.text::compile-pattern with "[0-9a-f-]{36}:[0-9a-f]{64}").unwrap with nothing
+constant companion-form is (nil.std.text::compile-pattern with "^(mmproj|imatrix|dflash|mtp|draft)[-_.]").unwrap with nothing
+
+public Runtime-weight-set begin record
+    field id as text
+    field key as text
+    field repo as text
+    field revision as text
+    field architecture as text
+    field model-name as text
+    field root as RootedDirectory
+    field path as text
+    field quant as text
+    field size as number
+    field files as array of Local-weight-file
+end record
+
+public Runtime-weight-inventory begin record
+    field baseline as text
+    field json as text
+end record
+
+public Runtime-weight-plan begin record
+    field original as Runtime-weight-set
+    field before as Runtime-weight-set
+    field after as Runtime-weight-set
+end record
+
+public Runtime-weight-admission begin record
+    field plan as Option of Runtime-weight-plan
+end record
+
+public Runtime-weight-checks begin record
+    field plan as Runtime-weight-plan
+    field witnesses as array of Runtime-weight-witness
+    field completed as number
+end record
+
+Runtime-weight-file-check begin record
+    field token as number
+    field size as number
+end record
+
+public Runtime-weight-witness begin record
+    field variant as Runtime-weight-set
+    field stages as array of Runtime-weight-file-check
+    field checked as number
+end record
+
+public valid-runtime-weight-key receives key as text returns boolean begin paragraph
+    when valid-local-weight-key with key then give yes end when
+    when (the length of key) does not equal 101 then give no end when
+    give ((nil.std.text::full-match with key-form, key).unwrap-or with Option.None).is-some with nothing
+        and (valid-catalog-download-id with (nil.std.text::substring with key, 0, 36))
+end paragraph
+
+weight-manifest-key receives job as Catalog-download returns text begin paragraph
+    variable manifest as text is "engine-weight-v1" plus newline plus job.id plus newline
+        plus (json-text with job.root.path) plus newline plus job.root.identity plus newline
+        plus (nil.std.text::to-lower with job.plan.repo) plus newline plus job.plan.revision
+    repeat for each file in job.plan.files
+        set manifest to manifest plus newline plus (json-text with file.path) plus newline
+            plus (file.size becomes text) plus newline plus file.sha256
+    end repeat
+    value digest is nil.std.io::sha256_hex with (nil.std.text::to-bytes with manifest)
+    when digest.is-error with nothing then give "" end when
+    give job.id plus ":" plus (digest.unwrap with nothing)
+end paragraph
+
+absolute-model-file receives job as Catalog-download returns text begin paragraph
+    give job.root.path plus "/" plus job.id plus "/" plus (job.plan.files at 0).path
+end paragraph
+
+usable-download receives job as Catalog-download returns boolean begin paragraph
+    value count is the length of job.plan.files
+    give job.state equals "ready" and job.removal equals "" and job.plan.role equals "model"
+        and count is at least 1 and count is at most maximum-shards and job.done-files equals count
+        and job.plan.quantization does not equal "" and (catalog-text with job.plan.quantization, 64)
+        and (valid-catalog-download-id with job.id) and job.metadata-checked and job.facts.is-some with nothing
+        and (job.facts.unwrap with nothing).architecture does not equal ""
+        and (job.facts.unwrap with nothing).model-name does not equal "" and (catalog-root-available with job.root)
+end paragraph
+
+weight-set receives job as Catalog-download returns Option of Runtime-weight-set begin paragraph
+    when not (usable-download with job) then give Option.None end when
+    variable paths as array of text is []
+    variable parts as array of Local-weight-file is []
+    variable size as number is 0
+    repeat for each file in job.plan.files
+        value name is nil.std.text::to-lower with (nil.std.io::basename with file.path)
+        value companion is nil.std.text::search-pattern with companion-form, name, 0
+        when companion.is-error with nothing or (companion.unwrap with nothing).is-some with nothing
+            or file.size is less than 1 or not (valid-catalog-digest with file.sha256)
+            or size is greater than (9007199254740991 minus file.size) then give Option.None end when
+        set size to size plus file.size
+        append file.path to paths
+        append (build Local-weight-file with path being file.path, size being file.size, sha256 being file.sha256, revision being "") to parts
+    end repeat
+    when not (complete-catalog-model-shards with paths) or size does not equal job.plan.size then give Option.None end when
+    value key is weight-manifest-key with job
+    when key equals "" then give Option.None end when
+    give Option.Some holding (build Runtime-weight-set with id being job.id, key being key, repo being (nil.std.text::to-lower with job.plan.repo),
+        revision being job.plan.revision, architecture being (job.facts.unwrap with nothing).architecture,
+        model-name being (job.facts.unwrap with nothing).model-name,
+        root being job.root, path being (absolute-model-file with job), quant being job.plan.quantization, size being size, files being parts)
+end paragraph
+
+local-runtime-weight receives weights as Local-weight-set returns Runtime-weight-set begin paragraph
+    give build Runtime-weight-set with id being "", key being (local-weight-key with weights), repo being "", revision being "",
+        architecture being weights.architecture, model-name being weights.name, root being weights.root, path being weights.path,
+        quant being weights.quant, size being weights.size, files being weights.files
+end paragraph
+
+local-weight-record receives variant as Runtime-weight-set returns Local-weight-set begin paragraph
+    give build Local-weight-set with root being variant.root, path being variant.path, quant being variant.quant,
+        architecture being variant.architecture, name being variant.model-name, size being variant.size, files being variant.files
+end paragraph
+
+public close-runtime-weight-witness receives witness as Runtime-weight-witness returns nothing begin paragraph
+    repeat for each stage in witness.stages
+        evaluate nil.std.io::close-rooted-file-stage with stage.token, no
+    end repeat
+    set witness.stages to []
+    set witness.checked to 0
+end paragraph
+
+public start-runtime-weight-witness receives variant as Runtime-weight-set returns Result of Runtime-weight-witness, text begin paragraph
+    value count is the length of variant.files
+    when count is less than 1 or count is greater than maximum-shards then give Result.Error holding problem end when
+    value witness is build Runtime-weight-witness with variant being variant, stages being [], checked being 0
+    repeat for each file in variant.files
+        value opened is when variant.id equals ""
+            give (nil.std.io::open-rooted-owned-file-digest with variant.root.path, variant.root.identity, file.path, file.size)
+            otherwise give (nil.std.io::open-rooted-file-check with variant.root.path, variant.root.identity,
+                (variant.id plus "/" plus file.path), file.size, file.sha256) end when
+        when opened.is-error with nothing then
+            evaluate close-runtime-weight-witness with witness
+            give Result.Error holding problem
+        end when
+        value token is opened.unwrap with nothing
+        append (build Runtime-weight-file-check with token being token, size being file.size) to witness.stages
+        when variant.id equals "" then
+            value current is nil.std.io::rooted-owned-file-witness with token
+            when current.is-error with nothing or (current.unwrap with nothing).revision does not equal file.revision
+                or (current.unwrap with nothing).size-bytes does not equal file.size then
+                evaluate close-runtime-weight-witness with witness
+                give Result.Error holding problem
+            end when
+        end when
+    end repeat
+    give Result.Ok holding witness
+end paragraph
+
+public runtime-weight-witness-current receives witness as Runtime-weight-witness returns boolean begin paragraph
+    when (the length of witness.stages) equals 0 or witness.checked does not equal (the length of witness.stages) then give no end when
+    repeat for each stage in witness.stages
+        when (nil.std.io::check-rooted-file-witness with stage.token).is-error with nothing then give no end when
+    end repeat
+    give yes
+end paragraph
+
+public advance-runtime-weight-witness receives witness as Runtime-weight-witness returns Result of boolean, text begin paragraph
+    when (the length of witness.stages) equals 0 then give Result.Error holding problem end when
+    repeat for index from 0 to 8
+        when witness.checked equals (the length of witness.stages) then
+            when not (runtime-weight-witness-current with witness) then give Result.Error holding problem end when
+            give Result.Ok holding yes
+        end when
+        value stage is witness.stages at witness.checked
+        value verified is nil.std.io::verify-rooted-file-stage with stage.token, read-window
+        when verified.is-error with nothing then give Result.Error holding problem end when
+        when (verified.unwrap with nothing) equals stage.size then
+            when (nil.std.io::check-rooted-file-witness with stage.token).is-error with nothing then give Result.Error holding problem end when
+            when witness.variant.id equals "" then
+                value measured is nil.std.io::rooted-owned-file-witness with stage.token
+                value file is witness.variant.files at witness.checked
+                when measured.is-error with nothing then give Result.Error holding problem end when
+                value current is measured.unwrap with nothing
+                when current.revision does not equal file.revision or not (valid-catalog-digest with current.sha256)
+                    or (file.sha256 does not equal "" and file.sha256 does not equal current.sha256) then give Result.Error holding problem end when
+                set file.sha256 to current.sha256
+            end when
+            set witness.checked to witness.checked plus 1
+        end when
+    end repeat
+    give Result.Ok holding no
+end paragraph
+
+!!! Inventory uses the installed catalog QA and quick namespace/size checks.
+!!! A mutation caller must drive the retained digest witness to completion.
+reachable-set receives variant as Runtime-weight-set returns boolean begin paragraph
+    value opened is start-runtime-weight-witness with variant
+    when opened.is-error with nothing then give no end when
+    evaluate close-runtime-weight-witness with (opened.unwrap with nothing)
+    give yes
+end paragraph
+
+catalog-runtime-weights receives downloads as Catalog-downloads, serving as text returns array of Runtime-weight-set begin paragraph
+    when serving equals "" or downloads.storage-error does not equal "" then give [] end when
+    variable baseline as Option of Runtime-weight-set is Option.None
+    repeat for each job in downloads.jobs
+        when (the length of job.plan.files) equals 0 or (absolute-model-file with job) does not equal serving then continue repeating end when
+        value decoded is weight-set with job
+        when decoded.is-none with nothing or baseline.is-some with nothing then give [] end when
+        set baseline to decoded
+    end repeat
+    when baseline.is-none with nothing then give [] end when
+    value base is baseline.unwrap with nothing
+    when not (reachable-set with base) then give [] end when
+    variable variants as array of Runtime-weight-set is [base]
+    repeat for each job in downloads.jobs
+        when job.id equals base.id or job.plan.revision does not equal base.revision
+            or (nil.std.text::to-lower with job.plan.repo) does not equal base.repo then continue repeating end when
+        value candidate is weight-set with job
+        when candidate.is-none with nothing then continue repeating end when
+        value variant is candidate.unwrap with nothing
+        when variant.architecture does not equal base.architecture or variant.model-name does not equal base.model-name
+            or not (reachable-set with variant) then continue repeating end when
+        append variant to variants
+    end repeat
+    give variants
+end paragraph
+
+runtime-weight-candidates receives profile as RootedDirectory, downloads as Catalog-downloads, serving as text, original-key as text
+    returns array of Runtime-weight-set begin paragraph
+    when serving equals "" then give [] end when
+    when not (valid-local-weight-key with original-key) then
+        when original-key does not equal "" then give catalog-runtime-weights with downloads, serving end when
+        repeat for each job in downloads.jobs
+            when (the length of job.plan.files) is greater than 0 and (absolute-model-file with job) equals serving then
+                give catalog-runtime-weights with downloads, serving
+            end when
+        end repeat
+        when downloads.storage.is-ok with nothing and (nil.std.text::starts-with with serving, ((downloads.storage.unwrap with nothing).path plus "/")) then
+            give []
+        end when
+    end when
+    variable admitted as Option of RootedDirectory is Option.None
+    variable anchor as text is ""
+    when valid-local-weight-key with original-key then
+        value original is load-local-runtime-weight with profile, original-key
+        when original.is-error with nothing then give [] end when
+        value known is original.unwrap with nothing
+        set admitted to Option.Some holding known.root
+        set anchor to known.path
+    end when
+    value discovered is discover-local-runtime-weights with serving, anchor, admitted
+    variable result as array of Runtime-weight-set is []
+    repeat for each item in discovered
+        append (local-runtime-weight with item) to result
+    end repeat
+    give result
+end paragraph
+
+find-runtime-weight receives variants as array of Runtime-weight-set, key as text returns Option of Runtime-weight-set begin paragraph
+    repeat for each variant in variants
+        when variant.key equals key then give Option.Some holding variant end when
+    end repeat
+    give Option.None
+end paragraph
+
+public runtime-weight-edit-current receives profile as RootedDirectory, downloads as Catalog-downloads, serving as text, origin as text, key as text
+    returns boolean begin paragraph
+    when key equals "" then give yes end when
+    value variants is runtime-weight-candidates with profile, downloads, serving, origin
+    give (the length of variants) is greater than 1 and (find-runtime-weight with variants, key).is-some with nothing
+end paragraph
+
+public make-runtime-weight-plan receives profile as RootedDirectory, downloads as Catalog-downloads, serving as text, original-key as text, before-key as text,
+    requested-key as text returns Result of Runtime-weight-admission, text begin paragraph
+    when original-key equals "" and requested-key equals "" then give Result.Ok holding (build Runtime-weight-admission with plan being Option.None) end when
+    value variants is runtime-weight-candidates with profile, downloads, serving, original-key
+    when (the length of variants) equals 0 then give Result.Error holding problem end when
+    value before is variants at 0
+    when before-key does not equal "" and before.key does not equal before-key then give Result.Error holding problem end when
+    value original as Option of Runtime-weight-set is when original-key equals "" give (Option.Some holding before)
+        otherwise give (find-runtime-weight with variants, original-key) end when
+    when original.is-none with nothing then give Result.Error holding problem end when
+    value original-set is original.unwrap with nothing
+    value chosen as Option of Runtime-weight-set is when requested-key equals "" give original
+        otherwise give (find-runtime-weight with variants, requested-key) end when
+    when chosen.is-none with nothing then give Result.Error holding problem end when
+    value target is chosen.unwrap with nothing
+    when not (ordinary-command-word with target.path) or not (ordinary-command-word with original-set.path) then give Result.Error holding problem end when
+    give Result.Ok holding (build Runtime-weight-admission with plan being (Option.Some holding
+        (build Runtime-weight-plan with original being (with-known-local-digest with profile, original-set),
+            before being (with-known-local-digest with profile, before), after being (with-known-local-digest with profile, target))))
+end paragraph
+
+with-known-local-digest receives profile as RootedDirectory, offered as Runtime-weight-set returns Runtime-weight-set begin paragraph
+    when offered.id does not equal "" then give offered end when
+    value recorded is load-local-runtime-weight with profile, offered.key
+    when recorded.is-error with nothing then give offered end when
+    give local-runtime-weight with (recorded.unwrap with nothing)
+end paragraph
+
+recover-local-weight-plan receives profile as RootedDirectory, original-key as text, before-key as text, after-key as text
+    returns Result of Runtime-weight-plan, text begin paragraph
+    value source is load-local-runtime-weight with profile, original-key
+    value before is load-local-runtime-weight with profile, before-key
+    value after is load-local-runtime-weight with profile, after-key
+    when source.is-error with nothing or before.is-error with nothing or after.is-error with nothing then give Result.Error holding problem end when
+    value baseline is source.unwrap with nothing
+    value old is before.unwrap with nothing
+    value next is after.unwrap with nothing
+    repeat for each side in [old, next]
+        when side.root.path does not equal baseline.root.path or side.root.identity does not equal baseline.root.identity
+            or side.architecture does not equal baseline.architecture or side.name does not equal baseline.name then give Result.Error holding problem end when
+    end repeat
+    give Result.Ok holding (build Runtime-weight-plan with original being (local-runtime-weight with baseline),
+        before being (local-runtime-weight with old), after being (local-runtime-weight with next))
+end paragraph
+
+public recover-runtime-weight-plan receives profile as RootedDirectory, downloads as Catalog-downloads, original-key as text, before-key as text, after-key as text
+    returns Result of Runtime-weight-plan, text begin paragraph
+    when valid-local-weight-key with original-key then give recover-local-weight-plan with profile, original-key, before-key, after-key end when
+    when not (valid-runtime-weight-key with after-key) then give Result.Error holding problem end when
+    value id is nil.std.text::substring with after-key, 0, 36
+    repeat for each job in downloads.jobs
+        when job.id does not equal id then continue repeating end when
+        value found is weight-set with job
+        when found.is-none with nothing or (found.unwrap with nothing).key does not equal after-key then give Result.Error holding problem end when
+        value current is found.unwrap with nothing
+        value weights is catalog-runtime-weights with downloads, current.path
+        value original is find-runtime-weight with weights, original-key
+        value before is find-runtime-weight with weights, before-key
+        when original.is-none with nothing or before.is-none with nothing or (find-runtime-weight with weights, after-key).is-none with nothing then
+            give Result.Error holding problem
+        end when
+        give Result.Ok holding (build Runtime-weight-plan with original being (original.unwrap with nothing),
+            before being (before.unwrap with nothing), after being current)
+    end repeat
+    give Result.Error holding problem
+end paragraph
+
+public close-runtime-weight-checks receives checks as Runtime-weight-checks returns nothing begin paragraph
+    repeat for each witness in checks.witnesses
+        evaluate close-runtime-weight-witness with witness
+    end repeat
+    set checks.witnesses to []
+end paragraph
+
+public open-runtime-weight-checks receives plan as Runtime-weight-plan returns Result of Runtime-weight-checks, text begin paragraph
+    value checks is build Runtime-weight-checks with plan being plan, witnesses being [], completed being 0
+    variable keys as array of text is []
+    repeat for each variant in [plan.original, plan.before, plan.after]
+        variable duplicate as boolean is no
+        repeat for each key in keys
+            when key equals variant.key then set duplicate to yes stop repeating end when
+        end repeat
+        when duplicate then continue repeating end when
+        value opened is start-runtime-weight-witness with variant
+        when opened.is-error with nothing then
+            evaluate close-runtime-weight-checks with checks
+            give Result.Error holding problem
+        end when
+        append variant.key to keys
+        append (opened.unwrap with nothing) to checks.witnesses
+    end repeat
+    give Result.Ok holding checks
+end paragraph
+
+public advance-runtime-weight-checks receives checks as Runtime-weight-checks returns Result of boolean, text begin paragraph
+    when checks.completed equals (the length of checks.witnesses) then give Result.Ok holding yes end when
+    value checked is advance-runtime-weight-witness with (checks.witnesses at checks.completed)
+    when checked.is-error with nothing then give checked end when
+    when checked.unwrap with nothing then set checks.completed to checks.completed plus 1 end when
+    give Result.Ok holding (checks.completed equals (the length of checks.witnesses))
+end paragraph
+
+public runtime-weight-check-current receives checks as Runtime-weight-checks, key as text returns boolean begin paragraph
+    repeat for each witness in checks.witnesses
+        when witness.variant.key equals key then give runtime-weight-witness-current with witness end when
+    end repeat
+    give no
+end paragraph
+
+public runtime-weight-plan-current receives checks as Runtime-weight-checks returns boolean begin paragraph
+    give (runtime-weight-check-current with checks, checks.plan.original.key)
+        and (runtime-weight-check-current with checks, checks.plan.before.key)
+        and (runtime-weight-check-current with checks, checks.plan.after.key)
+end paragraph
+
+public persist-runtime-local-witnesses receives profile as RootedDirectory, checks as Runtime-weight-checks returns Result of boolean, text begin paragraph
+    when not (runtime-weight-plan-current with checks) then give Result.Error holding problem end when
+    repeat for each witness in checks.witnesses
+        when witness.variant.id does not equal "" then continue repeating end when
+        value saved is save-local-runtime-weight with profile, (local-weight-record with witness.variant)
+        when saved.is-error with nothing then give saved end when
+    end repeat
+    give Result.Ok holding yes
+end paragraph
+
+public runtime-weight-view receives profile as RootedDirectory, downloads as Catalog-downloads, serving as text, origin as text returns Runtime-weight-inventory begin paragraph
+    value eligible is runtime-weight-candidates with profile, downloads, serving, origin
+    when (the length of eligible) is less than 2 then give build Runtime-weight-inventory with baseline being "", json being "[]" end when
+    variable keys as array of text is []
+    repeat for each item in eligible
+        append ((nil.std.text::pad-left-char with (item.size becomes text), 16, "0") plus item.quant plus item.id) to keys
+    end repeat
+    variable rows as array of text is []
+    repeat for each index in (stable-sort-indices-text with keys, no)
+        value item is eligible at index
+        when item.id equals "" and item.quant equals "Service default" then continue repeating end when
+        append ("{" plus (json-field with "quant", (json-text with item.quant)) plus ","
+            plus (json-field with "path", (json-text with item.path)) plus ","
+            plus (json-field with "weightKey", (json-text with item.key)) plus ","
+            plus (json-field with "bytes", (item.size becomes text)) plus ","
+            plus (json-field with "shards", ((the length of item.files) becomes text)) plus "}") to rows
+    end repeat
+    when (the length of rows) is less than 2 then give build Runtime-weight-inventory with baseline being "", json being "[]" end when
+    give build Runtime-weight-inventory with baseline being serving,
+        json being ("[" plus (nil.std.text::join with (nil.std.collections::vec-from with rows), ",") plus "]")
+end paragraph

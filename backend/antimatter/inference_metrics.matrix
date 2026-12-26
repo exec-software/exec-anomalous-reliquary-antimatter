@@ -1,0 +1,254 @@
+book antimatter.inference_metrics
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read nil.std.math
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+
+Reported-metric begin record
+    field key as text
+    field literal as text
+end record
+
+Prompt-sample begin record
+    field total as number
+    field cached as number
+    field processed as number
+    field elapsed as floating
+end record
+
+public Inference-meter begin record
+    field round as number
+    field started-at as number
+    field started-tick as number
+    field first-token as number
+    field first-kind as text
+    field reported as array of Reported-metric
+    field progress as Option of Prompt-sample
+    field messages-input as floating
+    field messages-created as floating
+end record
+
+public start-inference-meter receives round as number returns Inference-meter begin paragraph
+    give build Inference-meter with round being round, started-at being (nil.std.datetime::now with nothing),
+        started-tick being (nil.std.datetime::monotonic_milliseconds with nothing), first-token being 0,
+        first-kind being "", reported being [], progress being Option.None, messages-input being (minus 1.0), messages-created being 0.0
+end paragraph
+
+elapsed-inference receives meter as Inference-meter returns number begin paragraph
+    value elapsed is (nil.std.datetime::monotonic_milliseconds with nothing) minus meter.started-tick
+    give when elapsed is less than 0 give 0 otherwise give elapsed end when
+end paragraph
+
+public mark-inference-output receives meter as Inference-meter, kind as text returns boolean begin paragraph
+    when kind equals "" or meter.first-kind does not equal "" then give no end when
+    set meter.first-token to elapsed-inference with meter
+    set meter.first-kind to kind
+    give yes
+end paragraph
+
+field-or-alternate receives document as `Value`, first as text, alternate as text returns `Value` begin paragraph
+    value selection is member-of with document, first
+    when (shape-of with selection) equals "null" then give member-of with document, alternate end when
+    give selection
+end paragraph
+
+metric-literal receives document as `Value` returns text begin paragraph
+    value exact is numeric-text with document
+    when exact.is-error with nothing then give "" end when
+    value literal is exact.unwrap with nothing
+    when (the length of literal) is greater than 64 then give "" end when
+    value number-value is Convert.try_to_f64 with literal
+    when number-value.is-error with nothing then give "" end when
+    value observed is number-value.unwrap with nothing
+    when observed is less than 0.0 or not (nil.std.math::is-finite with observed) then give "" end when
+    give literal
+end paragraph
+
+store-report receives meter as Inference-meter, key as text, literal as text returns nothing begin paragraph
+    when literal equals "" then give nothing end when
+    repeat for each current in meter.reported
+        when current.key equals key then
+            set current.literal to literal
+            give nothing
+        end when
+    end repeat
+    append (build Reported-metric with key being key, literal being literal) to meter.reported
+end paragraph
+
+record-metric receives meter as Inference-meter, key as text, document as `Value` returns nothing begin paragraph
+    evaluate store-report with meter, key, (metric-literal with document)
+end paragraph
+
+reported-literal receives meter as Inference-meter, key as text returns text begin paragraph
+    repeat for each current in meter.reported
+        when current.key equals key then give current.literal end when
+    end repeat
+    give ""
+end paragraph
+
+prompt-count receives progress as `Value`, key as text returns number begin paragraph
+    value literal is metric-literal with (member-of with progress, key)
+    when literal equals "" then give minus 1 end when
+    value amount is (Convert.try_to_f64 with literal).unwrap with nothing
+    when amount is greater than 9007199254740991.0 or amount does not equal (nil.std.math::floor with amount) then give minus 1 end when
+    give amount becomes number
+end paragraph
+
+!!! Only the stream dispatcher knows which providers opted in. A progress
+!!! frame is a cumulative observation and never establishes first-token time.
+public observe-prompt-progress receives meter as Inference-meter, document as `Value` returns boolean begin paragraph
+    when meter.first-kind does not equal "" then give no end when
+    value progress is member-of with document, "prompt_progress"
+    when (shape-of with progress) does not equal "object" then give no end when
+    value total is prompt-count with progress, "total"
+    value cached is prompt-count with progress, "cache"
+    value processed is prompt-count with progress, "processed"
+    value milliseconds is metric-literal with (member-of with progress, "time_ms")
+    when total is at most 0 or cached is less than 0 or cached is greater than processed or processed is greater than total
+        or milliseconds equals "" then give no end when
+    value elapsed is (Convert.try_to_f64 with milliseconds).unwrap with nothing
+    when meter.progress.is-some with nothing then
+        value previous is meter.progress.unwrap with nothing
+        when total does not equal previous.total or cached does not equal previous.cached
+            or processed is less than previous.processed or elapsed is less than previous.elapsed
+            or (processed equals previous.processed and elapsed equals previous.elapsed) then give no end when
+    end when
+
+    !!! Processed includes the cached prefix. Keep this last live sample
+    !!! separate from usage and timings that can later refine the totals.
+    set meter.progress to Option.Some holding (build Prompt-sample with total being total, cached being cached,
+        processed being processed, elapsed being elapsed)
+    value sample is "{" plus (json-field with "total", (total becomes text))
+        plus "," plus (json-field with "cached", (cached becomes text))
+        plus "," plus (json-field with "processed", (processed becomes text))
+        plus "," plus (json-field with "elapsedMs", milliseconds) plus "}"
+    evaluate store-report with meter, "promptProgress", sample
+    evaluate store-report with meter, "promptTokens", (total becomes text)
+    evaluate store-report with meter, "cachedPromptTokens", (cached becomes text)
+    evaluate store-report with meter, "prefillTokens", ((processed minus cached) becomes text)
+    evaluate store-report with meter, "promptMs", milliseconds
+    give yes
+end paragraph
+
+record-usage receives meter as Inference-meter, usage as `Value` returns nothing begin paragraph
+    evaluate record-metric with meter, "promptTokens", (field-or-alternate with usage, "prompt_tokens", "input_tokens")
+    evaluate record-metric with meter, "completionTokens", (field-or-alternate with usage, "completion_tokens", "output_tokens")
+    value input-details is field-or-alternate with usage, "prompt_tokens_details", "input_tokens_details"
+    value output-details is field-or-alternate with usage, "completion_tokens_details", "output_tokens_details"
+    evaluate record-metric with meter, "cachedPromptTokens", (member-of with input-details, "cached_tokens")
+    evaluate record-metric with meter, "reasoningTokens", (member-of with output-details, "reasoning_tokens")
+end paragraph
+
+record-timings receives meter as Inference-meter, timings as `Value` returns nothing begin paragraph
+    value prefill is metric-literal with (member-of with timings, "prompt_n")
+    evaluate store-report with meter, "prefillTokens", prefill
+    evaluate record-metric with meter, "cachedPromptTokens", (member-of with timings, "cache_n")
+    evaluate record-metric with meter, "completionTokens", (member-of with timings, "predicted_n")
+    evaluate record-metric with meter, "promptMs", (member-of with timings, "prompt_ms")
+    evaluate record-metric with meter, "decodeMs", (member-of with timings, "predicted_ms")
+    evaluate record-metric with meter, "promptTokensPerSecond", (member-of with timings, "prompt_per_second")
+    evaluate record-metric with meter, "decodeTokensPerSecond", (member-of with timings, "predicted_per_second")
+    value cached is reported-literal with meter, "cachedPromptTokens"
+    when prefill equals "" or cached equals "" or (reported-literal with meter, "promptTokens") does not equal "" then give nothing end when
+    !!! Newly evaluated prompt tokens and the measured cached prefix total the input.
+    value total is ((Convert.try_to_f64 with prefill).unwrap with nothing) plus ((Convert.try_to_f64 with cached).unwrap with nothing)
+    when nil.std.math::is-finite with total then evaluate store-report with meter, "promptTokens", (total becomes text) end when
+end paragraph
+
+public observe-openai-inference receives meter as Inference-meter, document as `Value`, include-engine-timings as boolean returns nothing begin paragraph
+    value usage is member-of with document, "usage"
+    when (shape-of with usage) equals "object" then evaluate record-usage with meter, usage end when
+    when not include-engine-timings then give nothing end when
+    value timings is member-of with document, "timings"
+    when (shape-of with timings) equals "object" then evaluate record-timings with meter, timings end when
+end paragraph
+
+public observe-responses-inference receives meter as Inference-meter, document as `Value` returns nothing begin paragraph
+    value response is member-of with document, "response"
+    value usage is when (shape-of with response) equals "object" give (member-of with response, "usage")
+        otherwise give (member-of with document, "usage") end when
+    when (shape-of with usage) equals "object" then evaluate record-usage with meter, usage end when
+end paragraph
+
+public observe-messages-inference receives meter as Inference-meter, document as `Value` returns nothing begin paragraph
+    value message is member-of with document, "message"
+    value usage is when (shape-of with message) equals "object" give (member-of with message, "usage")
+        otherwise give (member-of with document, "usage") end when
+    when (shape-of with usage) does not equal "object" then give nothing end when
+    evaluate record-metric with meter, "completionTokens", (member-of with usage, "output_tokens")
+    evaluate record-metric with meter, "cachedPromptTokens", (member-of with usage, "cache_read_input_tokens")
+    value uncached is metric-literal with (member-of with usage, "input_tokens")
+    value created is metric-literal with (member-of with usage, "cache_creation_input_tokens")
+    when uncached does not equal "" then set meter.messages-input to (Convert.try_to_f64 with uncached).unwrap with nothing end when
+    when created does not equal "" then set meter.messages-created to (Convert.try_to_f64 with created).unwrap with nothing end when
+    when meter.messages-input is less than 0.0 then give nothing end when
+    !!! Messages reports newly processed, cached and cache-creation input separately.
+    !!! Later usage frames can omit earlier components while updating cumulative counters.
+    value cached is (Convert.try_to_f64 with (reported-literal with meter, "cachedPromptTokens")).unwrap-or with 0.0
+    value total is meter.messages-input plus meter.messages-created plus cached
+    when nil.std.math::is-finite with total then evaluate store-report with meter, "promptTokens", (total becomes text) end when
+end paragraph
+
+inference-text receives document as `Value`, key as text returns text begin paragraph
+    give (text-value with (member-of with document, key)).unwrap-or with ""
+end paragraph
+
+public responses-output-kind receives document as `Value` returns text begin paragraph
+    value event-type is inference-text with document, "type"
+    when event-type equals "response.output_item.added" then
+        value item is member-of with document, "item"
+        when (inference-text with item, "type") equals "function_call" and (inference-text with item, "name") does not equal "" then give "tool" end when
+    end when
+    when (inference-text with document, "delta") equals "" then give "" end when
+    consider event-type
+        when "response.reasoning_text.delta" then give "reasoning"
+        when "response.reasoning_summary_text.delta" then give "reasoning"
+        when "response.output_text.delta" then give "text"
+        when "response.refusal.delta" then give "text"
+        when "response.function_call_arguments.delta" then give "tool"
+        otherwise give ""
+    end consider
+end paragraph
+
+public messages-output-kind receives document as `Value` returns text begin paragraph
+    value event-type is inference-text with document, "type"
+    when event-type equals "content_block_start" then
+        value block-item is member-of with document, "content_block"
+        value kind-name is inference-text with block-item, "type"
+        when kind-name equals "thinking" and (inference-text with block-item, "thinking") does not equal "" then give "reasoning" end when
+        when kind-name equals "text" and (inference-text with block-item, "text") does not equal "" then give "text" end when
+        when kind-name equals "refusal" and (inference-text with block-item, "refusal") does not equal "" then give "text" end when
+        when kind-name equals "tool_use" and (inference-text with block-item, "name") does not equal "" then give "tool" end when
+    end when
+    when event-type equals "content_block_delta" then
+        value delta is member-of with document, "delta"
+        value kind-name is inference-text with delta, "type"
+        when kind-name equals "thinking_delta" and (inference-text with delta, "thinking") does not equal "" then give "reasoning" end when
+        when kind-name equals "text_delta" and (inference-text with delta, "text") does not equal "" then give "text" end when
+        when kind-name equals "refusal_delta" and (inference-text with delta, "refusal") does not equal "" then give "text" end when
+        when kind-name equals "input_json_delta" and (inference-text with delta, "partial_json") does not equal "" then give "tool" end when
+    end when
+    give ""
+end paragraph
+
+public inference-event-json receives meter as Inference-meter, id as text, source as text, model as text, phase as text returns text begin paragraph
+    value elapsed is elapsed-inference with meter
+    variable metrics as text is (json-field with "phase", (json-text with phase))
+        plus "," plus (json-field with "requestStartedAt", (meter.started-at becomes text))
+        plus "," plus (json-field with "requestDurationMs", (elapsed becomes text))
+    when meter.first-kind does not equal "" then
+        set metrics to metrics plus "," plus (json-field with "firstTokenMs", (meter.first-token becomes text))
+            plus "," plus (json-field with "firstTokenKind", (json-text with meter.first-kind))
+    end when
+    repeat for each current in meter.reported
+        set metrics to metrics plus "," plus (json-field with current.key, current.literal)
+    end repeat
+    give "{" plus (json-field with "id", (json-text with id))
+        plus "," plus (json-field with "round", (meter.round becomes text))
+        plus "," plus (json-field with "providerId", (json-text with source))
+        plus "," plus (json-field with "model", (json-text with model))
+        plus "," plus (json-field with "metrics", ("{" plus metrics plus "}")) plus "}"
+end paragraph

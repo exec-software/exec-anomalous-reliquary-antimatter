@@ -1,0 +1,463 @@
+book antimatter.bot_chat_messages
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.collections
+read nil.std.datetime
+read nil.std.io
+read nil.std.math
+read nil.std.text
+read Bot-store, Bot-active-run, find-channel-slot, save-bot-store, string-field, number-field, bool-field,
+    id-valid, clean-bot-text, store-limit, message-limit from antimatter.bot_chat
+read ui-trim from antimatter.desktop_preferences
+read new-uuid from antimatter.identifiers
+read member-of, shape-of, tool-fields-allowed from antimatter.preferences
+read json-field, json-text from antimatter.projects
+
+constant body-limit as number is 8192
+constant maximum-page as number is 100
+constant maximum-characters as number is 32768
+constant maximum-safe-integer as number is 9007199254740991
+constant missing-channel as text is "That public channel is no longer available."
+constant unreadable-messages as text is "Public Bot chat history could not be read. The saved file was left unchanged."
+constant save-failed as text is "Public Bot chat could not be saved. Reload and try again."
+constant empty-object as `Value` is (from-json with "{}").unwrap with nothing
+constant empty-mentions as `Value` is (from-json with "[]").unwrap with nothing
+
+Bot-history-row begin record
+    field row as `Value`
+    field sequence as number
+end record
+
+Bot-post-result begin record
+    field store as Bot-store
+    field message as `Value`
+end record
+
+constant human-sender-json as text is begin text
+{"kind":"human","name":"You"}
+end text
+constant human-sender as `Value` is (from-json with human-sender-json).unwrap with nothing
+
+has-field receives row as `Value`, key as text returns boolean begin paragraph
+    give (object-has with row, key).unwrap-or with no
+end paragraph
+
+positive-safe receives count as number returns boolean begin paragraph
+    give count is greater than 0 and count is at most maximum-safe-integer
+end paragraph
+
+number-json receives row as `Value`, key as text returns text begin paragraph
+    value spelling is (numeric-text with (member-of with row, key)).unwrap-or with ""
+    value decoded is Convert.try-to-f64 with spelling
+    when decoded.is-error with nothing or not (nil.std.math::is-finite with (decoded.unwrap with nothing)) then give "null" end when
+    give spelling
+end paragraph
+
+page-option receives options as `Value`, name as text, fallback as number, cap as number returns number begin paragraph
+    when not (has-field with options, name) then give fallback end when
+    value requested is number-field with options, name
+    when not (positive-safe with requested) then give -1 end when
+    give when requested is greater than cap give cap otherwise give requested end when
+end paragraph
+
+visible-sender receives row as `Value` returns text begin paragraph
+    value sender is member-of with row, "sender"
+    value kind-name is string-field with sender, "kind"
+    when kind-name equals "human" then give "{" plus (json-field with "kind", (json-text with "human")) plus "," plus (json-field with "name", (json-text with "You")) plus "}" end when
+    when kind-name equals "external" then
+        value name is ui-trim with (nil.std.text::prefix-utf16 with (clean-bot-text with (string-field with sender, "name")), 64)
+        when name equals "" then give "" end when
+        give "{" plus (json-field with "kind", (json-text with "external")) plus "," plus (json-field with "name", (json-text with name)) plus "}"
+    end when
+    when kind-name does not equal "agent" then give "" end when
+    value thread is string-field with sender, "threadId"
+    value run is string-field with sender, "runId"
+    when not (id-valid with thread) or not (id-valid with run) then give "" end when
+    value title is nil.std.text::prefix-utf16 with (clean-bot-text with (string-field with sender, "title")), 240
+    value workspace is nil.std.text::prefix-utf16 with (clean-bot-text with (string-field with sender, "workspace")), 240
+    value place is when workspace equals "" or (nil.std.text::contains with workspace, "/") or (nil.std.text::contains with workspace, (nil.std.text::from-byte with 92))
+        give "null" otherwise give (json-text with workspace) end when
+    give "{" plus (json-field with "kind", (json-text with "agent")) plus "," plus (json-field with "threadId", (json-text with thread))
+        plus "," plus (json-field with "runId", (json-text with run)) plus "," plus (json-field with "title", (json-text with title))
+        plus "," plus (json-field with "workspace", place) plus "}"
+end paragraph
+
+visible-mentions receives row as `Value` returns text begin paragraph
+    value opened is array-items-bounded with (member-of with row, "mentionThreadIds"), 64, store-limit
+    when opened.is-error with nothing then give "[]" end when
+    value entries is opened.unwrap with nothing
+    variable encoded as array of text is []
+    repeat for index from 0 to (entries.length with nothing)
+        value id is (text-value with ((entries.get with index).unwrap with nothing)).unwrap-or with ""
+        when id-valid with id then append (json-text with id) to encoded end when
+    end repeat
+    give "[" plus (nil.std.text::join with (nil.std.collections::vec-from with encoded), ",") plus "]"
+end paragraph
+
+render-history-row receives row as `Value`, identifier as text, sequence as number, stamp as text, sender as text, body as text, shortened as boolean returns text begin paragraph
+    value reply-to is string-field with row, "replyTo"
+    value reply-field is when id-valid with reply-to give ("," plus (json-field with "replyTo", (json-text with reply-to))) otherwise give "" end when
+    value erased is number-json with row, "redactedAt"
+    value erased-field is when erased equals "null" give "" otherwise give ("," plus (json-field with "redactedAt", erased)) end when
+    value moderation is text-value with (member-of with row, "moderationReason")
+    value moderation-field is when moderation.is-ok with nothing give ("," plus (json-field with "moderationReason",
+        (json-text with (nil.std.text::prefix-utf16 with (clean-bot-text with (moderation.unwrap with nothing)), 500)))) otherwise give "" end when
+    give "{" plus (json-field with "id", (json-text with (string-field with row, "id"))) plus "," plus (json-field with "channelId", (json-text with identifier))
+        plus "," plus (json-field with "sender", sender) plus "," plus (json-field with "body", (json-text with body))
+        plus "," plus (json-field with "mentionThreadIds", (visible-mentions with row))
+        plus "," plus (json-field with "createdAt", stamp) plus "," plus (json-field with "sequence", (sequence becomes text))
+        plus reply-field plus erased-field plus moderation-field plus (when shortened give ("," plus (json-field with "truncated", "true")) otherwise give "" end when) plus "}"
+end paragraph
+
+public project-bot-message-row receives row as `Value` returns Result of `Value`, text begin paragraph
+    value channel is string-field with row, "channelId"
+    value id is string-field with row, "id"
+    value sequence is number-field with row, "sequence"
+    value stamp is number-json with row, "createdAt"
+    value sender is visible-sender with row
+    when not (id-valid with id) or not (id-valid with channel) or not (positive-safe with sequence) or stamp equals "null" or sender equals "" then
+        give Result.Error holding unreadable-messages
+    end when
+    value body is when has-field with row, "redactedAt" give "" otherwise give (clean-bot-text with (string-field with row, "body")) end when
+    give from-json-bounded with (render-history-row with row, channel, sequence, stamp, sender, body, no), store-limit
+end paragraph
+
+history-candidates receives rows as ArrayItems, identifier as text, before as number, count as number returns nil.std.collections::vec of Bot-history-row begin paragraph
+    variable candidates as array of Bot-history-row is []
+    value kept is nil.std.collections::vec-from with candidates
+    value total is rows.length with nothing
+    repeat for offset from 0 to total
+        value row is (rows.get with (total minus offset minus 1)).unwrap with nothing
+        when (string-field with row, "channelId") does not equal identifier then continue repeating end when
+        value sequence is number-field with row, "sequence"
+        when not (positive-safe with sequence) or sequence is at least before or not (id-valid with (string-field with row, "id")) then continue repeating end when
+        value length is kept.length with nothing
+        when length equals count then
+            value last is (kept.get with (length minus 1)).unwrap with nothing
+            when last.sequence is at least sequence then continue repeating end when
+        end when
+        variable slot as number is length
+        repeat while slot is greater than 0
+            value previous is (kept.get with (slot minus 1)).unwrap with nothing
+            when previous.sequence is at least sequence then stop repeating end when
+            set slot to slot minus 1
+        end repeat
+        evaluate kept.insert with slot, (build Bot-history-row with row being row, sequence being sequence)
+        when length equals count then evaluate kept.remove-at with count end when
+    end repeat
+    give kept
+end paragraph
+
+build-page receives store as Bot-store, identifier as text, channel as `Value`, options as `Value` returns Result of text, text begin paragraph
+    value before is page-option with options, "before", (maximum-safe-integer plus 1), maximum-safe-integer
+    value limit is page-option with options, "limit", 50, maximum-page
+    value max-chars is page-option with options, "maxChars", maximum-characters, maximum-characters
+    when before is less than 0 then give Result.Error holding "The history cursor is invalid." end when
+    when limit is less than 0 or max-chars is less than 0 then give Result.Error holding "The requested page size is invalid." end when
+    value messages is array-items-bounded with store.messages, message-limit, store-limit
+    when messages.is-error with nothing then give Result.Error holding unreadable-messages end when
+    value selected is history-candidates with (messages.unwrap with nothing), identifier, before, (limit plus 1)
+    variable encoded as array of text is []
+    value projected is nil.std.collections::vec-from with encoded
+    variable characters as number is 0
+    variable oldest as number is 0
+    variable truncated as boolean is no
+    variable has-more as boolean is no
+    repeat for index from 0 to (selected.length with nothing)
+        value candidate is (selected.get with index).unwrap with nothing
+        value row is candidate.row
+        value stamp is number-json with row, "createdAt"
+        value sender is visible-sender with row
+        when stamp equals "null" or sender equals "" then continue repeating end when
+        value body is when has-field with row, "redactedAt" give "" otherwise give (clean-bot-text with (string-field with row, "body")) end when
+        value length is nil.std.text::utf16-length with body
+        when (projected.length with nothing) is at least limit
+            or ((projected.length with nothing) is greater than 0 and (characters is at least max-chars or characters plus length is greater than max-chars)) then
+            set has-more to yes
+            stop repeating
+        end when
+        value shortened is characters plus length is greater than max-chars
+        value display is when shortened give (nil.std.text::prefix-utf16 with body, max-chars) otherwise give body end when
+        evaluate projected.insert with 0, (render-history-row with row, identifier, candidate.sequence, stamp, sender, display, shortened)
+        set characters to characters plus (nil.std.text::utf16-length with display)
+        set oldest to candidate.sequence
+        set truncated to truncated or shortened
+    end repeat
+    value cursor is when has-more and oldest is greater than 0 give (oldest becomes text) otherwise give "null" end when
+    give Result.Ok holding ("{" plus (json-field with "channel", channel.encoded) plus "," plus
+        (json-field with "messages", ("[" plus (nil.std.text::join with projected, ",") plus "]"))
+        plus "," plus (json-field with "nextBefore", cursor) plus "," plus
+        (json-field with "truncated", (when truncated give "true" otherwise give "false" end when)) plus "}")
+end paragraph
+
+public read-bot-messages receives store as Bot-store, identifier as text, options as `Value` returns Result of text, text begin paragraph
+    value shape is shape-of with options
+    when shape does not equal "object" and shape does not equal "null" then give Result.Error holding "History options are invalid." end when
+    when shape equals "object" and not (tool-fields-allowed with options, ["before", "limit", "maxChars"]) then
+        give Result.Error holding "History options are invalid."
+    end when
+    value slot is find-channel-slot with store, identifier
+    when slot is less than 0 then give Result.Error holding missing-channel end when
+    value channel is ((array-get with store.channels, slot).unwrap with nothing).unwrap with nothing
+    give build-page with store, identifier, channel, options
+end paragraph
+
+queued-mention receives row as `Value` returns boolean begin paragraph
+    value decoded is array-items-bounded with (member-of with row, "mentions"), 64, store-limit
+    when decoded.is-error with nothing then give yes end when
+    value mentions is decoded.unwrap with nothing
+    when mentions.total-length is greater than 64 then give yes end when
+    repeat for index from 0 to (mentions.length with nothing)
+        value mention is (mentions.get with index).unwrap with nothing
+        when (string-field with mention, "status") equals "queued" then give yes end when
+    end repeat
+    give no
+end paragraph
+
+active-agent-message receives row as `Value`, runs as array of Bot-active-run returns boolean begin paragraph
+    when (the length of runs) equals 0 then give no end when
+    value sender is member-of with row, "sender"
+    when (string-field with sender, "kind") does not equal "agent" then give no end when
+    value thread is string-field with sender, "threadId"
+    value run-id is string-field with sender, "runId"
+    repeat for each run in runs
+        when run.thread-id equals thread and run.run-id equals run-id then give yes end when
+    end repeat
+    give no
+end paragraph
+
+retained-messages receives store as Bot-store, rows as ArrayItems returns Result of `Value`, text begin paragraph
+    when rows.total-length is less than message-limit then give Result.Ok holding store.messages end when
+    variable oldest as number is maximum-safe-integer
+    variable drop as number is -1
+    repeat for index from 0 to (rows.length with nothing)
+        value row is (rows.get with index).unwrap with nothing
+        value sequence is number-field with row, "sequence"
+        when (positive-safe with sequence) and sequence is less than oldest and not (queued-mention with row)
+            and not (active-agent-message with row, store.active-runs) then
+            set oldest to sequence
+            set drop to index
+        end when
+    end repeat
+    when drop is less than 0 then give Result.Error holding "Public Bot chat retention is full of active messages. Try again after active turns finish." end when
+    variable survivors as array of text is []
+    repeat for index from 0 to (rows.length with nothing)
+        when index does not equal drop then append ((rows.get with index).unwrap with nothing).encoded to survivors end when
+    end repeat
+    give from-json-bounded with ("[" plus (nil.std.text::join with (nil.std.collections::vec-from with survivors), ",") plus "]"), store-limit
+end paragraph
+
+write-bot-messages receives store as Bot-store, messages as `Value`, participants as `Value`, sequence as number returns Result of Bot-store, text begin paragraph
+    value updated is build Bot-store with root being store.root, revision being store.revision, sha being store.sha, enabled being store.enabled,
+        generation being store.generation, sequence being sequence, channels being store.channels, participants being participants, messages being messages, active-runs being store.active-runs
+    when not (save-bot-store with updated) then give Result.Error holding save-failed end when
+    give Result.Ok holding updated
+end paragraph
+
+publish-bot-messages receives store as Bot-store, messages as `Value`, identifier as text, channel as `Value` returns Result of text, text begin paragraph
+    value written is write-bot-messages with store, messages, store.participants, store.sequence
+    when written.is-error with nothing then give Result.Error holding (written.unwrap-error with nothing) end when
+    give build-page with (written.unwrap with nothing), identifier, channel, empty-object
+end paragraph
+
+!!! v55 hashes JSON.stringify output. NIL's canonical JSON uses the equally
+!!! valid Unicode escapes for control characters that JavaScript abbreviates.
+hash-string receives input as text returns text begin paragraph
+    value slash is nil.std.text::from-byte with 92
+    value escaped is nil.std.text::replace with input, slash, (slash plus slash)
+    value quotation is nil.std.text::replace with escaped, quote, (slash plus quote)
+    value tab-escaped is nil.std.text::replace with quotation, (nil.std.text::from-byte with 9), (slash plus "t")
+    value line is nil.std.text::replace with tab-escaped, (nil.std.text::from-byte with 10), (slash plus "n")
+    value carriage is nil.std.text::replace with line, (nil.std.text::from-byte with 13), (slash plus "r")
+    give quote plus carriage plus quote
+end paragraph
+
+same-bot-sender receives left as `Value`, right as `Value` returns boolean begin paragraph
+    value kind-name is string-field with left, "kind"
+    when kind-name does not equal (string-field with right, "kind") then give no end when
+    when kind-name equals "human" then give yes end when
+    when kind-name equals "external" then give (string-field with left, "name") equals (string-field with right, "name") end when
+    give (string-field with left, "threadId") equals (string-field with right, "threadId")
+        and (string-field with left, "runId") equals (string-field with right, "runId")
+end paragraph
+
+post-bot-row receives store as Bot-store, identifier as text, input as `Value`, occurrence as text,
+    sender as `Value`, workspace as text, participants as `Value`, targets as array of text,
+    prepared as Result of `Value`, text returns Result of Bot-post-result, text begin paragraph
+    when not store.enabled then give Result.Error holding "Public Bot chat is disabled." end when
+    value slot is find-channel-slot with store, identifier
+    when slot is less than 0 then give Result.Error holding missing-channel end when
+    value channel is ((array-get with store.channels, slot).unwrap with nothing).unwrap with nothing
+    when bool-field with channel, "archived" then give Result.Error holding "This public channel is archived." end when
+    when bool-field with channel, "postingPaused" then give Result.Error holding "Posting is paused in this public channel." end when
+    when not (id-valid with occurrence) then give Result.Error holding "Message occurrence is invalid." end when
+    value supplied is text-value with (member-of with input, "body")
+    when supplied.is-error with nothing or (the length of (supplied.unwrap with nothing)) is greater than body-limit then
+        give Result.Error holding "Public messages can contain at most 8 KiB of text."
+    end when
+    value body is clean-bot-text with (supplied.unwrap with nothing)
+    when (ui-trim with body) equals "" then give Result.Error holding "Write a message before posting." end when
+    value reply is string-field with input, "replyTo"
+    when (has-field with input, "replyTo") and not (id-valid with reply) then give Result.Error holding "Reply identity is invalid." end when
+    variable hashed-targets as array of text is []
+    variable stored-targets as array of text is []
+    repeat for each target in targets
+        append (hash-string with target) to hashed-targets
+        append (json-text with target) to stored-targets
+    end repeat
+    value payload is "[" plus (hash-string with identifier) plus "," plus (hash-string with body) plus ","
+        plus (when reply equals "" give "null" otherwise give (hash-string with reply) end when)
+        plus ",[" plus (nil.std.text::join with (nil.std.collections::vec-from with hashed-targets), ",") plus "]]"
+    value hashed is nil.std.io::sha256-hex with (nil.std.text::to-bytes with payload)
+    when hashed.is-error with nothing then give Result.Error holding save-failed end when
+    value fingerprint is hashed.unwrap with nothing
+    value decoded is array-items-bounded with store.messages, message-limit, store-limit
+    when decoded.is-error with nothing then give Result.Error holding unreadable-messages end when
+    value messages is decoded.unwrap with nothing
+    variable target-available as boolean is reply equals ""
+    repeat for index from 0 to (messages.length with nothing)
+        value row is (messages.get with index).unwrap with nothing
+        value row-channel is string-field with row, "channelId"
+        when not target-available and row-channel equals identifier and (string-field with row, "id") equals reply and not (has-field with row, "redactedAt") then
+            set target-available to yes
+        end when
+        when (string-field with row, "clientMessageId") does not equal occurrence
+            or not (same-bot-sender with (member-of with row, "sender"), sender) then continue repeating end when
+        when (string-field with row, "requestHash") does not equal fingerprint or row-channel does not equal identifier then
+            give Result.Error holding "This message occurrence was already used for different content."
+        end when
+        give Result.Ok holding (build Bot-post-result with store being store, message being row)
+    end repeat
+    when not target-available then give Result.Error holding "Reply to an available message in this channel." end when
+    when prepared.is-error with nothing then give Result.Error holding (prepared.unwrap-error with nothing) end when
+    when not (positive-safe with (store.sequence plus 1)) then give Result.Error holding "Public Bot chat has reached its sequence limit." end when
+    value retained is retained-messages with store, messages
+    when retained.is-error with nothing then give Result.Error holding (retained.unwrap-error with nothing) end when
+    value uuid is new-uuid with nothing
+    when uuid.is-error with nothing then give Result.Error holding save-failed end when
+    value provenance is when (string-field with sender, "kind") equals "agent"
+        give ("," plus (json-field with "sourceWorkspace", (when workspace equals "" give "null" otherwise give (json-text with workspace) end when)))
+        otherwise give "" end when
+    value reply-field is when reply equals "" give "" otherwise give ("," plus (json-field with "replyTo", (json-text with reply))) end when
+    value stamp is now in milliseconds
+    value public-targets is "[" plus (nil.std.text::join with (nil.std.collections::vec-from with stored-targets), ",") plus "]"
+    value mentions is prepared.unwrap with nothing
+    value raw is "{" plus (json-field with "id", (json-text with (uuid.unwrap with nothing))) plus "," plus (json-field with "channelId", (json-text with identifier))
+        plus "," plus (json-field with "sender", sender.encoded) plus "," plus (json-field with "body", (json-text with body))
+        plus "," plus (json-field with "mentionThreadIds", public-targets) plus "," plus (json-field with "createdAt", (stamp becomes text))
+        plus "," plus (json-field with "sequence", (store.sequence becomes text)) plus "," plus (json-field with "clientMessageId", (json-text with occurrence))
+        plus "," plus (json-field with "requestHash", (json-text with fingerprint)) plus "," plus (json-field with "mentions", mentions.encoded) plus reply-field plus provenance plus "}"
+    value posted is from-json with raw
+    when posted.is-error with nothing then give Result.Error holding save-failed end when
+    value row is posted.unwrap with nothing
+    value appended is array-append-bounded with (retained.unwrap with nothing), row, store-limit
+    when appended.is-error with nothing then give Result.Error holding save-failed end when
+    value saved is write-bot-messages with store, (appended.unwrap with nothing), participants, (store.sequence plus 1)
+    when saved.is-error with nothing then give Result.Error holding (saved.unwrap-error with nothing) end when
+    give Result.Ok holding (build Bot-post-result with store being (saved.unwrap with nothing), message being row)
+end paragraph
+
+empty-bot-mention-list receives input as `Value` returns Result of `Value`, text begin paragraph
+    when not (has-field with input, "mentionThreadIds") then give Result.Ok holding empty-mentions end when
+    value mentions is member-of with input, "mentionThreadIds"
+    when (shape-of with mentions) does not equal "array" or ((nil.std.nildata::size with mentions).unwrap-or with 1) does not equal 0 then
+        give Result.Error holding "Use enrolled public participants for explicit Bot Chat mentions."
+    end when
+    give Result.Ok holding empty-mentions
+end paragraph
+
+public post-bot-human-row receives store as Bot-store, identifier as text, input as `Value`, targets as array of text,
+    prepared as Result of `Value`, text returns Result of text, text begin paragraph
+    when not (tool-fields-allowed with input, ["body", "clientMessageId", "replyTo", "mentionThreadIds"]) then
+        give Result.Error holding "A public message is required."
+    end when
+    value occurrence is string-field with input, "clientMessageId"
+    value result is post-bot-row with store, identifier, input, occurrence, human-sender, "", store.participants, targets, prepared
+    when result.is-error with nothing then give Result.Error holding (result.unwrap-error with nothing) end when
+    give read-bot-messages with (result.unwrap with nothing).store, identifier, empty-object
+end paragraph
+
+public post-bot-message receives store as Bot-store, identifier as text, input as `Value` returns Result of text, text begin paragraph
+    value empty is empty-bot-mention-list with input
+    when empty.is-error with nothing then give Result.Error holding (empty.unwrap-error with nothing) end when
+    give post-bot-human-row with store, identifier, input, [], empty
+end paragraph
+
+!!! Sender and occurrence come from the interactive turn or the private inbox.
+public post-bot-peer-with-mentions receives store as Bot-store, identifier as text, input as `Value`, occurrence as text, sender as `Value`,
+    workspace as text, participants as `Value`, targets as array of text, prepared as Result of `Value`, text returns Result of text, text begin paragraph
+    value kind-name is string-field with sender, "kind"
+    when kind-name does not equal "agent" and kind-name does not equal "external" then
+        give Result.Error holding "That public peer sender is invalid."
+    end when
+    when not (tool-fields-allowed with input, ["body", "replyTo", "mentionThreadIds"]) then give Result.Error holding "A public message is required." end when
+    value result is post-bot-row with store, identifier, input, occurrence, sender, workspace, participants, targets, prepared
+    when result.is-error with nothing then give Result.Error holding (result.unwrap-error with nothing) end when
+    value row is (result.unwrap with nothing).message
+    give Result.Ok holding ("{" plus (json-field with "messageId", (json-text with (string-field with row, "id")))
+        plus "," plus (json-field with "channelId", (json-text with identifier)) plus "," plus (json-field with "sequence", ((number-field with row, "sequence") becomes text))
+        plus "," plus (json-field with "detail", (json-text with "Published locally. Mentions do not start work and a reply is optional.")) plus "}")
+end paragraph
+
+public post-bot-peer-row receives store as Bot-store, identifier as text, input as `Value`, occurrence as text, sender as `Value`,
+    workspace as text, participants as `Value` returns Result of text, text begin paragraph
+    value empty is empty-bot-mention-list with input
+    when empty.is-error with nothing then give Result.Error holding (empty.unwrap-error with nothing) end when
+    give post-bot-peer-with-mentions with store, identifier, input, occurrence, sender, workspace, participants, [], empty
+end paragraph
+
+dismissed-mentions receives row as `Value` returns Result of text, text begin paragraph
+    value decoded is array-items-bounded with (member-of with row, "mentions"), 64, store-limit
+    when decoded.is-error with nothing then give Result.Error holding unreadable-messages end when
+    value mentions is decoded.unwrap with nothing
+    when mentions.total-length is greater than 64 then give Result.Error holding unreadable-messages end when
+    variable encoded as array of text is []
+    repeat for index from 0 to (mentions.length with nothing)
+        variable mention is (mentions.get with index).unwrap with nothing
+        when (string-field with mention, "status") equals "queued" then
+            value removed is object-remove with mention, "leaseRunId"
+            when removed.is-error with nothing then give Result.Error holding unreadable-messages end when
+            value updated is object-set with (removed.unwrap with nothing), "status", ((string-value with "dismissed").unwrap with nothing)
+            when updated.is-error with nothing then give Result.Error holding unreadable-messages end when
+            set mention to updated.unwrap with nothing
+        end when
+        append mention.encoded to encoded
+    end repeat
+    give Result.Ok holding ("[" plus (nil.std.text::join with (nil.std.collections::vec-from with encoded), ",") plus "]")
+end paragraph
+
+public redact-bot-message receives store as Bot-store, identifier as text, input as `Value` returns Result of text, text begin paragraph
+    when not (tool-fields-allowed with input, ["messageId", "reason"]) then give Result.Error holding "A moderation request is required." end when
+    value slot is find-channel-slot with store, identifier
+    when slot is less than 0 then give Result.Error holding missing-channel end when
+    value channel is ((array-get with store.channels, slot).unwrap with nothing).unwrap with nothing
+    value message-id is string-field with input, "messageId"
+    when not (id-valid with message-id) then give Result.Error holding "Message identity is invalid." end when
+    value reason is text-value with (member-of with input, "reason")
+    when (has-field with input, "reason") and (reason.is-error with nothing or (nil.std.text::utf16-length with (reason.unwrap with nothing)) is greater than 500) then
+        give Result.Error holding "Moderation notes can contain at most 500 characters."
+    end when
+    value raw-reason is reason.unwrap-or with ""
+    value decoded is array-items-bounded with store.messages, message-limit, store-limit
+    when decoded.is-error with nothing then give Result.Error holding unreadable-messages end when
+    value messages is decoded.unwrap with nothing
+    repeat for index from 0 to (messages.length with nothing)
+        value row is (messages.get with index).unwrap with nothing
+        when (string-field with row, "id") does not equal message-id or (string-field with row, "channelId") does not equal identifier then continue repeating end when
+        when has-field with row, "redactedAt" then give build-page with store, identifier, channel, empty-object end when
+        value mentions is dismissed-mentions with row
+        when mentions.is-error with nothing then give Result.Error holding (mentions.unwrap-error with nothing) end when
+        value moderation-field is when (ui-trim with raw-reason) equals "" give "" otherwise
+            give ("," plus (json-field with "moderationReason", (json-text with (clean-bot-text with raw-reason)))) end when
+        value stamp is now in milliseconds
+        value fields is "{" plus (json-field with "body", (json-text with "")) plus "," plus (json-field with "redactedAt", (stamp becomes text))
+            plus "," plus (json-field with "mentions", (mentions.unwrap with nothing)) plus moderation-field plus "}"
+        value updated is object-set-fields-bounded with row, ((from-json with fields).unwrap with nothing), store-limit
+        when updated.is-error with nothing then give Result.Error holding save-failed end when
+        value amended is array-set-bounded with store.messages, index, (updated.unwrap with nothing), store-limit
+        when amended.is-error with nothing then give Result.Error holding save-failed end when
+        give publish-bot-messages with store, (amended.unwrap with nothing), identifier, channel
+    end repeat
+    give Result.Error holding "That public message is no longer available."
+end paragraph

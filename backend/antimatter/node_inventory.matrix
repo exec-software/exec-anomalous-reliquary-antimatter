@@ -1,0 +1,110 @@
+book antimatter.node_inventory
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.text
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+
+public constant node-inventory-limit as number is 262144
+constant invalid as text is "That box returned an invalid capacity report."
+constant bearer-shaped is (nil.std.text::compile-pattern with "[A-Za-z0-9_-]{22}[.][A-Za-z0-9_-]{43}").unwrap with nothing
+
+public Node-inventory begin record
+    field name as text
+    field memory-free as number
+    field memory-total as number
+    field checkpoints as text
+    field report as text
+end record
+
+read-label receives node as `Value`, name as text returns text begin paragraph
+    give (text-value with (member-of with node, name)).unwrap-or with ""
+end paragraph
+
+public safe-capacity-value receives amount as number returns text begin paragraph
+    give when amount is less than 0 give "null" otherwise give (amount becomes text) end when
+end paragraph
+
+report-number receives node as `Value`, name as text returns number begin paragraph
+    value amount is (as-i64 with (member-of with node, name)).unwrap-or with minus 1
+    give when amount is less than 0 or amount is greater than 9007199254740991 give minus 1 otherwise give amount end when
+end paragraph
+
+public safe-node-report-label receives name as text, fallback as text, limit as number, bearer as text, tail as text returns text begin paragraph
+    value label is nil.std.text::trim with name
+    when label equals "" or (the length of label) is greater than limit or (tail does not equal "" and (nil.std.text::contains with label, tail))
+        or (bearer does not equal "" and (nil.std.text::contains with label, bearer)) then give fallback end when
+    when (the length of label) is at least 66 and
+        ((nil.std.text::search-pattern with bearer-shaped, label, 0).unwrap-or with Option.None).is-some with nothing then give fallback end when
+    repeat for offset from 0 to (the length of label)
+        value octet is nil.std.text::byte-at with label, offset
+        when octet is less than 32 or octet equals 127 then give fallback end when
+    end repeat
+    give label
+end paragraph
+
+compatible-memory receives free as number, total as number returns boolean begin paragraph
+    give total is less than 0 or free is at most total
+end paragraph
+
+public read-node-inventory receives raw as text, node-id as text, saved-name as text, bearer as text returns Result of Node-inventory, text begin paragraph
+    value opened is from-json-bounded with raw, node-inventory-limit
+    when opened.is-error with nothing then give Result.Error holding invalid end when
+    value input is opened.unwrap with nothing
+    when (shape-of with input) does not equal "object" then give Result.Error holding invalid end when
+    when (read-label with input, "protocol") does not equal "antimatter-node-1" then
+        give Result.Error holding "That box speaks a node protocol this version does not understand. Update the older of the two."
+    end when
+    when (read-label with input, "nodeId") does not equal node-id then
+        give Result.Error holding "That box reported a different node identity. Check the node before pairing it again."
+    end when
+    value observed is report-number with input, "observedAt"
+    value free is report-number with input, "memoryFree"
+    value total is report-number with input, "memoryTotal"
+    value devices is array-items with (member-of with input, "accelerators"), 32
+    value prepared is array-items with (member-of with input, "checkpoints"), 256
+    when observed is less than 0 or observed is greater than 8640000000000000 or not (compatible-memory with free, total)
+        or devices.is-error with nothing or prepared.is-error with nothing then give Result.Error holding invalid end when
+    value accelerators is devices.unwrap with nothing
+    value checkpoints is prepared.unwrap with nothing
+    when accelerators.total-length is greater than 32 or checkpoints.total-length is greater than 256 then give Result.Error holding invalid end when
+    value tail is nil.std.text::substring with bearer, 23, 43
+    variable gpu-rows as array of text is []
+    variable checkpoint-rows as array of text is []
+    repeat for index from 0 to (accelerators.length with nothing)
+        value item is (accelerators.get with index).unwrap with nothing
+        value gpu-free is report-number with item, "memoryFree"
+        value gpu-total is report-number with item, "memoryTotal"
+        when (shape-of with item) does not equal "object" or not (compatible-memory with gpu-free, gpu-total) then give Result.Error holding invalid end when
+        value name is safe-node-report-label with (read-label with item, "name"), "an accelerator", 120, bearer, tail
+        append ("{" plus (json-field with "name", (json-text with name)) plus ","
+            plus (json-field with "memoryFree", (safe-capacity-value with gpu-free)) plus ","
+            plus (json-field with "memoryTotal", (safe-capacity-value with gpu-total)) plus "}") to gpu-rows
+    end repeat
+    repeat for index from 0 to (checkpoints.length with nothing)
+        value item is (checkpoints.get with index).unwrap with nothing
+        value id is safe-node-report-label with (read-label with item, "id"), "", 120, bearer, tail
+        when id equals "" then continue repeating end when
+        value name is safe-node-report-label with (read-label with item, "name"), id, 160, bearer, tail
+        value bytes is report-number with item, "bytes"
+        append ("{" plus (json-field with "id", (json-text with id)) plus ","
+            plus (json-field with "name", (json-text with name)) plus ","
+            plus (json-field with "bytes", (when bytes is less than 0 give "0" otherwise give (bytes becomes text) end when)) plus "}") to checkpoint-rows
+    end repeat
+    value name is safe-node-report-label with (read-label with input, "name"), saved-name, 80, bearer, tail
+    value version is safe-node-report-label with (read-label with input, "agentVersion"), "unknown", 40, bearer, tail
+    value gpu-json is "[" plus (nil.std.text::join with (nil.std.collections::vec-from with gpu-rows), ",") plus "]"
+    value checkpoint-json is "[" plus (nil.std.text::join with (nil.std.collections::vec-from with checkpoint-rows), ",") plus "]"
+    value report is "{" plus (json-field with "protocol", (json-text with "antimatter-node-1")) plus ","
+        plus (json-field with "agentVersion", (json-text with version)) plus ","
+        plus (json-field with "nodeId", (json-text with node-id)) plus ","
+        plus (json-field with "name", (json-text with name)) plus ","
+        plus (json-field with "accelerators", gpu-json) plus ","
+        plus (json-field with "checkpoints", checkpoint-json) plus ","
+        plus (json-field with "memoryFree", (safe-capacity-value with free)) plus ","
+        plus (json-field with "memoryTotal", (safe-capacity-value with total)) plus ","
+        plus (json-field with "observedAt", (observed becomes text)) plus "}"
+    give Result.Ok holding (build Node-inventory with name being name, memory-free being free, memory-total being total,
+        checkpoints being checkpoint-json, report being report)
+end paragraph

@@ -1,0 +1,155 @@
+book antimatter.vitals_nvidia
+
+read everything from nil.std.core
+read nil.std.datetime
+read nil.std.io
+read nil.std.math
+read nil.std.process.process
+read nil.std.text
+read json-field, json-text from antimatter.projects
+
+constant nvidia-smi as text is "/usr/bin/nvidia-smi"
+constant refresh-ms as number is 2000
+constant failure-retry-ms as number is 30000
+constant query-timeout-ms as number is 2000
+constant output-limit as number is 32768
+constant maximum-gpus as number is 64
+constant maximum-rows as number is 128
+constant row-layout as text is "^(.{1,256}),([^,]{0,64}),([^,]{0,64}),([^,]{0,64}),([^,]{0,64}),([^,]{0,64})$"
+
+public Nvidia-vitals begin record
+    field working-root as text
+    field readings as text
+    field job as number
+    field requested as boolean
+    field discovered as boolean
+    field absent as boolean
+    field next-query-at as number
+end record
+
+public make-nvidia-vitals receives working-root as text returns Nvidia-vitals begin paragraph
+    give build Nvidia-vitals with working-root being working-root, readings being "[]", job being 0,
+        requested being no, discovered being no, absent being no, next-query-at being 0
+end paragraph
+
+product-name receives cell as text returns text begin paragraph
+    value name is nil.std.text::trim with cell
+    value width is the length of name
+    when width is at least 2 and (nil.std.text::starts-with with name, quote) and (nil.std.text::ends-with with name, quote) then
+        give nil.std.text::replace with (nil.std.text::substring with name, 1, (width minus 2)), (quote plus quote), quote
+    end when
+    give name
+end paragraph
+
+metric-json receives cell as text, scale as override double returns text begin paragraph
+    value parsed is Convert.try_to_f64 with (nil.std.text::trim with cell)
+    when parsed.is-error with nothing then give "null" end when
+    value scaled is (parsed.unwrap with nothing) times scale
+    when not (nil.std.math::is-finite with scaled) then give "null" end when
+    give scaled becomes text
+end paragraph
+
+public nvidia-readings-json receives output as text returns text begin paragraph
+    when (the length of output) is greater than output-limit then give "[]" end when
+    value divider is (nil.std.text::compile-pattern with "\r?\n").unwrap with nothing
+    value divided is nil.std.text::split-matches with divider, output
+    when divided.is-error with nothing then give "[]" end when
+    value form is (nil.std.text::compile-pattern with row-layout).unwrap with nothing
+    variable members as text is ""
+    variable count as number is 0
+    variable examined as number is 0
+    repeat for each line in (divided.unwrap with nothing)
+        when count equals maximum-gpus or examined equals maximum-rows then stop repeating end when
+        set examined to examined plus 1
+        value checked is nil.std.text::full-match with form, line
+        when checked.is-error with nothing or (checked.unwrap with nothing).is-none with nothing then continue repeating end when
+        value row is (checked.unwrap with nothing).unwrap with nothing
+        value name is product-name with ((nil.std.text::capture-index with row, 1).unwrap with nothing)
+        when name equals "" then continue repeating end when
+        value busy is metric-json with ((nil.std.text::capture-index with row, 2).unwrap with nothing), 0.01
+        value used is metric-json with ((nil.std.text::capture-index with row, 3).unwrap with nothing), 1048576.0
+        value total is metric-json with ((nil.std.text::capture-index with row, 4).unwrap with nothing), 1048576.0
+        value celsius is metric-json with ((nil.std.text::capture-index with row, 5).unwrap with nothing), 1.0
+        value watts is metric-json with ((nil.std.text::capture-index with row, 6).unwrap with nothing), 1.0
+        when count is greater than 0 then set members to members plus "," end when
+        set members to members plus "{" plus (json-field with "name", (json-text with name))
+            plus "," plus (json-field with "usage", busy)
+            plus "," plus (json-field with "memoryUsed", used)
+            plus "," plus (json-field with "memoryTotal", total)
+            plus "," plus (json-field with "celsius", celsius)
+            plus "," plus (json-field with "watts", watts) plus "}"
+        set count to count plus 1
+    end repeat
+    give "[" plus members plus "]"
+end paragraph
+
+public request-nvidia-vitals receives service as Nvidia-vitals returns nothing begin paragraph
+    when service.absent or service.requested or service.job is greater than 0 then give nothing end when
+    when (nil.std.datetime::monotonic_milliseconds with nothing) is at least service.next-query-at then
+        set service.requested to yes
+    end when
+end paragraph
+
+public nvidia-vitals-sampling receives service as Nvidia-vitals returns boolean begin paragraph
+    give service.requested or service.job is greater than 0
+end paragraph
+
+open-nvidia-query receives service as Nvidia-vitals returns nothing begin paragraph
+    set service.requested to no
+    when not (nil.std.io::is_executable with nvidia-smi) then
+        set service.absent to yes
+        set service.readings to "[]"
+        give nothing
+    end when
+    value present is nil.std.datetime::monotonic_milliseconds with nothing
+    set service.next-query-at to present plus failure-retry-ms
+    value verified is nil.std.io::inspect_rooted_directory with service.working-root
+    when verified.is-error with nothing then give nothing end when
+    value root is verified.unwrap with nothing
+    value arguments as array of text is [
+        "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw",
+        "--format=csv,noheader,nounits"
+    ]
+    value started is nil.std.process::start_verified with root.path, root.identity, nvidia-smi,
+        arguments, "", query-timeout-ms, output-limit
+    when started.is-ok with nothing then set service.job to started.unwrap with nothing end when
+end paragraph
+
+finish-nvidia-query receives service as Nvidia-vitals, readings as text returns nothing begin paragraph
+    set service.job to 0
+    set service.readings to readings
+    value present is nil.std.datetime::monotonic_milliseconds with nothing
+    when readings does not equal "[]" then
+        set service.discovered to yes
+        set service.next-query-at to present plus refresh-ms
+    otherwise when service.discovered then
+        set service.next-query-at to present plus failure-retry-ms
+    otherwise
+        set service.absent to yes
+    end when
+end paragraph
+
+public advance-nvidia-vitals receives service as Nvidia-vitals returns nothing begin paragraph
+    when service.requested then
+        evaluate open-nvidia-query with service
+        give nothing
+    end when
+    when service.job equals 0 then give nothing end when
+    value polled is nil.std.process::poll with service.job
+    when polled.is-error with nothing then
+        evaluate finish-nvidia-query with service, "[]"
+        give nothing
+    end when
+    value completed is polled.unwrap with nothing
+    when completed.is-none with nothing then give nothing end when
+    value outcome is completed.unwrap with nothing
+    value ok is outcome.exit-code equals 0 and outcome.signal equals 0
+        and not outcome.timed-out and not outcome.cancelled and not outcome.output-limited
+    value readings is when ok give (nvidia-readings-json with outcome.stdout) otherwise give "[]" end when
+    evaluate finish-nvidia-query with service, readings
+end paragraph
+
+public shutdown-nvidia-vitals receives service as Nvidia-vitals returns nothing begin paragraph
+    set service.requested to no
+    when service.job is greater than 0 then evaluate nil.std.process::cancel with service.job end when
+end paragraph

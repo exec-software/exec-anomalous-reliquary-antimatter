@@ -1,0 +1,269 @@
+book antimatter.detached_bridge
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read nil.std.text
+read random-hex from nil.std.security
+read store-state from antimatter.state
+read window-authorized from antimatter.window_exchange
+read everything from antimatter.detached_exchange
+
+Detached-action begin record
+    field receipt as text
+    field panel as text
+    field owner as text
+    field request as text
+    field selected-model as text
+    field expires as number
+end record
+
+public Detached-bridge begin record
+    field exchange as text
+    field shell as text
+    field revision as number
+    field actions as array of Detached-action
+end record
+
+public Detached-reply begin record
+    field code as number
+    field payload as text
+end record
+
+public make-detached-bridge receives exchange as text returns Detached-bridge begin paragraph
+    give build Detached-bridge with exchange being exchange, shell being "null", revision being 0, actions being []
+end paragraph
+
+reply receives code as number, payload as text returns Detached-reply begin paragraph
+    give build Detached-reply with code being code, payload being payload
+end paragraph
+
+encode receives input as text returns text begin paragraph
+    give ((string-value with input).unwrap with nothing).encoded
+end paragraph
+
+field-json receives name as text, payload as text returns text begin paragraph
+    give quote plus name plus quote plus ":" plus payload
+end paragraph
+
+argument receives args as `Value`, index as number returns `Value` begin paragraph
+    give ((array-get with args, index).unwrap-or with Option.None).unwrap-or with ((null-value with nothing).unwrap with nothing)
+end paragraph
+
+text-argument receives args as `Value`, index as number returns text begin paragraph
+    give (text-value with (argument with args, index)).unwrap-or with ""
+end paragraph
+
+member receives node as `Value`, key as text returns `Value` begin paragraph
+    give ((object-get with node, key).unwrap-or with Option.None).unwrap-or with ((null-value with nothing).unwrap with nothing)
+end paragraph
+
+text-member receives node as `Value`, key as text returns text begin paragraph
+    give (text-value with (member with node, key)).unwrap-or with ""
+end paragraph
+
+public detached-panel-for-token receives services as Detached-bridge, token as text returns text begin paragraph
+    when services.exchange equals "" or (nil.std.text::length with token) does not equal 48 then give "" end when
+    repeat for each panel in detached-panels
+        value status is read-detached-status with services.exchange, panel
+        when status.authority equals token and (status.kind equals "opened" or status.kind equals "loading") then give panel end when
+    end repeat
+    give ""
+end paragraph
+
+snapshot receives services as Detached-bridge, panel as text returns text begin paragraph
+    give "{" plus (field-json with "toolWindowId", (encode with panel)) plus ","
+        plus (field-json with "revision", (services.revision becomes text)) plus "," plus (field-json with "shell", services.shell) plus "}"
+end paragraph
+
+list-windows receives services as Detached-bridge, include-closed as boolean returns text begin paragraph
+    variable body as text is "["
+    repeat for each panel in detached-panels
+        value status is read-detached-status with services.exchange, panel
+        when status.kind equals "opened" or (include-closed and (status.kind equals "closed" or status.kind equals "docked")) then
+            when body does not equal "[" then set body to body plus "," end when
+            set body to body plus (detached-window-json with panel, status.bounds, (when include-closed give status.kind otherwise give "" end when))
+        end when
+    end repeat
+    give body plus "]"
+end paragraph
+
+trim-actions receives services as Detached-bridge, stamp as number returns nothing begin paragraph
+    variable retained as array of Detached-action is []
+    repeat for each action in services.actions
+        when stamp is less than action.expires then
+            value status is read-detached-status with services.exchange, action.panel
+            when status.authority equals action.owner then append action to retained end when
+        end when
+    end repeat
+    set services.actions to retained
+end paragraph
+
+main-state receives services as Detached-bridge returns text begin paragraph
+    evaluate trim-actions with services, (nil.std.datetime::monotonic_milliseconds with nothing)
+    variable body as text is "["
+    repeat for each action in services.actions
+        when action.selected-model equals "" then
+            when body does not equal "[" then set body to body plus "," end when
+            set body to body plus "{" plus (field-json with "requestId", (encode with action.receipt)) plus ","
+                plus (field-json with "action", action.request) plus "}"
+        end when
+    end repeat
+    give "{" plus (field-json with "windows", (list-windows with services, yes)) plus ","
+        plus (field-json with "actions", (body plus "]")) plus "}"
+end paragraph
+
+enqueue-window receives services as Detached-bridge, panel as text, action as text, args as `Value` returns Detached-reply begin paragraph
+    value stamp is nil.std.datetime::monotonic_milliseconds with nothing
+    value previous is read-detached-command with services.exchange, panel
+    value status is read-detached-status with services.exchange, panel
+    when previous.receipt does not equal "" and stamp is less than previous.deadline
+        and (status.receipt does not equal previous.receipt or status.kind equals "loading") then
+        when action equals previous.action then give reply with 200, (encode with previous.receipt) end when
+        give reply with 409, "The detached panel is still processing another request."
+    end when
+    value receipt is random-hex with 24
+    when receipt.is-error with nothing then give reply with 422, (receipt.unwrap-error with nothing) end when
+    value id is receipt.unwrap with nothing
+    value bounds is restored-detached-bounds with (argument with args, 1)
+    value sent is issue-detached-command with services.exchange, panel, id, action, bounds, (stamp plus 22000)
+    when sent.is-error with nothing then give reply with 422, (sent.unwrap-error with nothing) end when
+    give reply with 200, (encode with id)
+end paragraph
+
+window-completion receives services as Detached-bridge, panel as text, receipt as text returns Detached-reply begin paragraph
+    value status is read-detached-status with services.exchange, panel
+    value command is read-detached-command with services.exchange, panel
+    when receipt equals "" or (status.receipt does not equal receipt and command.receipt does not equal receipt) then
+        give reply with 422, "The detached panel receipt expired."
+    end when
+    when status.receipt does not equal receipt or status.kind equals "loading" then
+        when (nil.std.datetime::monotonic_milliseconds with nothing) is at least command.deadline then
+            give reply with 422, "The detached panel did not respond."
+        end when
+        give reply with 200, "null"
+    end when
+    when status.failure does not equal "" then give reply with 422, status.failure end when
+    give reply with 200, (detached-window-json with panel, status.bounds, "")
+end paragraph
+
+valid-action receives item as `Value` returns boolean begin paragraph
+    value label is text-member with item, "type"
+    when label equals "openPage" then
+        value page is text-member with item, "page"
+        give page equals "hub" or page equals "orchestrator"
+    end when
+    when label equals "selectProvider" then
+        value provider is text-member with item, "providerId"
+        give provider does not equal "" and (nil.std.text::length with provider) is at most 256
+    end when
+    when label does not equal "openModelLibrary" then give no end when
+    value options is member with item, "request"
+    when ((kind with options).unwrap-or with "") equals "null" then give yes end when
+    when (text-member with options, "title") equals "" then give no end when
+    repeat for each key in ["providerId", "modelId", "title", "description", "actionLabel", "selectedLabel"]
+        value property is member with options, key
+        when ((kind with property).unwrap-or with "") does not equal "null" then
+            value result is text-value with property
+            when result.is-error with nothing or (nil.std.text::length with (result.unwrap with nothing)) is greater than 4096 then give no end when
+        end when
+    end repeat
+    give yes
+end paragraph
+
+submit-action receives services as Detached-bridge, panel as text, token as text, item as `Value` returns Detached-reply begin paragraph
+    when (nil.std.text::length with item.encoded) is greater than 25000 or not (valid-action with item) then
+        give reply with 422, "Invalid detached panel action."
+    end when
+    value stamp is nil.std.datetime::monotonic_milliseconds with nothing
+    evaluate trim-actions with services, stamp
+    repeat for each action in services.actions
+        when action.panel equals panel and action.selected-model equals "" then set action.selected-model to "null" end when
+    end repeat
+    when (the length of services.actions) is at least 24 then give reply with 409, "Too many pending detached panel actions." end when
+    value receipt is random-hex with 24
+    when receipt.is-error with nothing then give reply with 422, (receipt.unwrap-error with nothing) end when
+    value id is receipt.unwrap with nothing
+    value focused is store-state with services.exchange, "detached-main-focus", id
+    when focused.is-error with nothing then give reply with 422, (focused.unwrap-error with nothing) end when
+    append (build Detached-action with receipt being id, panel being panel, owner being token, request being item.encoded,
+        selected-model being "", expires being (stamp plus 600000)) to services.actions
+    give reply with 200, (encode with id)
+end paragraph
+
+action-result receives services as Detached-bridge, token as text, receipt as text returns Detached-reply begin paragraph
+    evaluate trim-actions with services, (nil.std.datetime::monotonic_milliseconds with nothing)
+    repeat for each action in services.actions
+        when action.owner equals token and action.receipt equals receipt then
+            when action.selected-model equals "" then give reply with 200, ("{" plus (field-json with "done", "false") plus "}") end when
+            set action.expires to 0
+            give reply with 200, ("{" plus (field-json with "done", "true") plus "," plus (field-json with "choice", action.selected-model) plus "}")
+        end when
+    end repeat
+    give reply with 200, ("{" plus (field-json with "done", "true") plus "," plus (field-json with "choice", "null") plus "}")
+end paragraph
+
+resolve-action receives services as Detached-bridge, args as `Value` returns Detached-reply begin paragraph
+    value id is text-argument with args, 0
+    value selected-model is argument with args, 1
+    when ((kind with selected-model).unwrap-or with "") does not equal "null" then
+        value provider is text-member with selected-model, "providerId"
+        value model is text-member with selected-model, "modelId"
+        when provider equals "" or model equals "" or (nil.std.text::length with provider) is greater than 256
+            or (nil.std.text::length with model) is greater than 256 then give reply with 422, "Invalid model choice." end when
+    end when
+    repeat for each action in services.actions
+        when action.receipt equals id and action.selected-model equals "" then
+            set action.selected-model to selected-model.encoded
+            give reply with 200, "null"
+        end when
+    end repeat
+    give reply with 200, "null"
+end paragraph
+
+public detached-route receives services as Detached-bridge, channel as text, args as `Value`, count as number returns Detached-reply begin paragraph
+    when count is less than 1 then give reply with 403, "This action requires a trusted Antimatter window." end when
+    value token is text-argument with args, (count minus 1)
+    value main is window-authorized with services.exchange, token
+    value owner is when main give "" otherwise give (detached-panel-for-token with services, token) end when
+    when not main and owner equals "" then give reply with 403, "This action requires a trusted Antimatter window." end when
+    value panel is text-argument with args, 0
+    when channel equals "detached:ready" or channel equals "detached:action" or channel equals "detached:action-result" then
+        when owner equals "" then give reply with 403, "This action requires its detached Antimatter panel." end when
+        when channel equals "detached:ready" and count equals 1 then give reply with 200, (snapshot with services, owner) end when
+        when channel equals "detached:action" and count equals 2 then give submit-action with services, owner, token, (argument with args, 0) end when
+        when channel equals "detached:action-result" and count equals 2 then give action-result with services, token, panel end when
+        give reply with 400, "Invalid detached panel arguments."
+    end when
+    when channel equals "detached:poll" and count equals 3 and (main or panel equals owner) and (known-detached-panel with panel) then
+        give window-completion with services, panel, (text-argument with args, 1)
+    end when
+    when channel equals "detached:close" or channel equals "detached:dock" or channel equals "detached:focus"
+        or (channel equals "detached:create" and main) then
+        value creating is channel equals "detached:create"
+        when not main and panel does not equal owner then give reply with 403, "This panel belongs to another window." end when
+        when not (known-detached-panel with panel) then give reply with 422, "This panel cannot be detached." end when
+        when (creating and count does not equal 3) or (not creating and count does not equal 2) then
+            give reply with 400, "Invalid detached panel arguments."
+        end when
+        value action is when creating give "create" otherwise when channel equals "detached:close" give "close"
+            otherwise when channel equals "detached:dock" give "dock" otherwise give "focus" end when
+        give enqueue-window with services, panel, action, args
+    end when
+    when not main then give reply with 403, "This action requires the main Antimatter window." end when
+    when channel equals "detached:list" and count equals 1 then give reply with 200, (list-windows with services, no) end when
+    when channel equals "detached:main-state" and count equals 1 then give reply with 200, (main-state with services) end when
+    when channel equals "detached:publish-shell" and count equals 2 then
+        value shell is argument with args, 0
+        when ((kind with shell).unwrap-or with "") does not equal "object" or (nil.std.text::length with shell.encoded) is greater than 786432 then
+            give reply with 422, "Invalid detached shell snapshot."
+        end when
+        when services.shell does not equal shell.encoded then
+            set services.shell to shell.encoded
+            set services.revision to services.revision plus 1
+        end when
+        give reply with 200, "null"
+    end when
+    when channel equals "detached:resolve-action" and count equals 3 then give resolve-action with services, args end when
+    give reply with 400, "Invalid detached panel request."
+end paragraph

@@ -1,0 +1,254 @@
+book antimatter.historical_tool_archive
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read everything from antimatter.chat_json
+read json-field, json-text from antimatter.projects
+read RootedDirectory, inspect-rooted-directory, read-owned-rooted-snapshot, read-versioned-rooted-snapshot,
+    capture-owned-rooted-missing-revision, create-versioned-owned-rooted-file, unlink-versioned-owned-rooted-file,
+    inspect-verified-rooted-directory, list-verified-rooted-directory, sync-directory, sha256-hex from nil.std.io
+read decode-utf8, to-bytes, index-of-literal-from, byte-at, substring from nil.std.text
+
+constant archive-limit as number is 4194304
+constant archive-field as text is "historicalToolArchive"
+constant unavailable as text is "This completed workspace read cannot be archived in the current conversation revision."
+
+public Historical-row begin record
+    field position as number
+    field node as `Value`
+end record
+
+public unique-historical-row receives rows as `Value`, field-name as text, id as text, maximum as number
+    returns Option of Historical-row begin paragraph
+    when id equals "" or (the length of id) is greater than 256 then give Option.None end when
+    value opened is chat-json-items with rows, maximum
+    when opened.is-error with nothing then give Option.None end when
+    value items is opened.unwrap with nothing
+    when items.total-length is greater than maximum then give Option.None end when
+    variable found as Option of Historical-row is Option.None
+    repeat for index from 0 to (items.length with nothing)
+        value row is (items.get with index).unwrap with nothing
+        when (member-text with row, field-name) equals id then
+            when found.is-some with nothing then give Option.None end when
+            set found to Option.Some holding (build Historical-row with position being index, node being row)
+        end when
+    end repeat
+    give found
+end paragraph
+
+member-text receives node as `Value`, name as text returns text begin paragraph
+    give (chat-json-text with (chat-member with node, name)).unwrap-or with ""
+end paragraph
+
+digest-of receives text-value as text returns text begin paragraph
+    give (sha256-hex with (to-bytes with text-value)).unwrap-or with ""
+end paragraph
+
+valid-digest receives digest as text returns boolean begin paragraph
+    when (the length of digest) does not equal 64 then give no end when
+    repeat for index from 0 to 64
+        value digit is byte-at with digest, index
+        when not ((digit is at least 48 and digit is at most 57) or (digit is at least 97 and digit is at most 102)) then give no end when
+    end repeat
+    give yes
+end paragraph
+
+Historical-spot begin record
+    field message as Historical-row
+    field activity as Historical-row
+end record
+
+find-spot receives thread as `Value`, message-id as text, activity-id as text returns Option of Historical-spot begin paragraph
+    value selected is unique-historical-row with (chat-member with thread, "messages"), "id", message-id, 20000
+    when selected.is-none with nothing then give Option.None end when
+    value message is selected.unwrap with nothing
+    value metadata is chat-member with message.node, "meta"
+    when (member-text with message.node, "role") does not equal "assistant" or
+        (chat-shape with (chat-member with metadata, "finishedAt")) does not equal "integer" then give Option.None end when
+    value chosen is unique-historical-row with (chat-member with metadata, "tools"), "activityId", activity-id, 4000
+    when chosen.is-none with nothing then give Option.None end when
+    value activity is chosen.unwrap with nothing
+    value tool is activity.node
+    when (member-text with tool, "status") does not equal "done" or (member-text with tool, "tier") does not equal "read"
+        or (member-text with tool, "toolName") does not equal "read_file" or (member-text with tool, "serverId") does not equal "antimatter.workspace"
+        or ((bool-value with (chat-member with tool, "awaitingApproval")).unwrap-or with no) then give Option.None end when
+    give Option.Some holding (build Historical-spot with message being message, activity being activity)
+end paragraph
+
+patch-spot receives thread as `Value`, selected as Historical-spot, activity as `Value` returns Result of `Value`, text begin paragraph
+    value messages is chat-member with thread, "messages"
+    value metadata is chat-member with selected.message.node, "meta"
+    value tools is chat-json-replace with (chat-member with metadata, "tools"), selected.activity.position, activity
+    when tools.is-error with nothing then give tools end when
+    value updated-meta is chat-json-set with metadata, "tools", (tools.unwrap with nothing)
+    when updated-meta.is-error with nothing then give updated-meta end when
+    value updated-message is chat-json-set with selected.message.node, "meta", (updated-meta.unwrap with nothing)
+    when updated-message.is-error with nothing then give updated-message end when
+    value updated-messages is chat-json-replace with messages, selected.message.position, (updated-message.unwrap with nothing)
+    when updated-messages.is-error with nothing then give updated-messages end when
+    give chat-json-set with thread, "messages", (updated-messages.unwrap with nothing)
+end paragraph
+
+public thread-has-tool-archive receives node as `Value` returns boolean begin paragraph
+    give (index-of-literal-from with node.encoded, (quote plus archive-field plus quote plus ":"), 0) is at least 0
+end paragraph
+
+public keep-authorized-tool-archive receives proposed as `Value`, previous as Option of `Value` returns Result of `Value`, text begin paragraph
+    value cleaned is when (thread-has-tool-archive with proposed) give (chat-json-remove with proposed, archive-field)
+        otherwise give (Result.Ok holding proposed) end when
+    when cleaned.is-error with nothing or previous.is-none with nothing then give cleaned end when
+    value prior is previous.unwrap with nothing
+    when not (thread-has-tool-archive with prior) then give cleaned end when
+    value marker is chat-member with prior, archive-field
+    value node is cleaned.unwrap with nothing
+    value selected is find-spot with node, (member-text with marker, "messageId"), (member-text with marker, "activityId")
+    when selected.is-none with nothing then give cleaned end when
+    value spot is selected.unwrap with nothing
+    value tool is spot.activity.node
+    when (digest-of with (member-text with tool, "args")) does not equal (member-text with marker, "argsDigest") then give cleaned end when
+    value result is chat-member with tool, "result"
+    when (chat-shape with result) equals "text" and (digest-of with (member-text with tool, "result")) does not equal
+        (member-text with marker, "resultDigest") then give cleaned end when
+    value stripped is chat-json-remove with tool, "result"
+    when stripped.is-error with nothing then give stripped end when
+    value patched is patch-spot with node, spot, (stripped.unwrap with nothing)
+    when patched.is-error with nothing then give patched end when
+    give chat-json-set with (patched.unwrap with nothing), archive-field, marker
+end paragraph
+
+archive-folder receives thread-id as text returns text begin paragraph
+    give "tool-text-durable/" plus (digest-of with thread-id)
+end paragraph
+
+archive-directory-ready receives profile as RootedDirectory, folder as text returns boolean begin paragraph
+    value parent is inspect-verified-rooted-directory with profile.path, profile.identity, "tool-text-durable"
+    value child is inspect-verified-rooted-directory with profile.path, profile.identity, folder
+    when parent.is-error with nothing or child.is-error with nothing then give no end when
+    give (sync-directory with (child.unwrap with nothing).path).is-ok with nothing
+        and (sync-directory with (parent.unwrap with nothing).path).is-ok with nothing
+        and (sync-directory with profile.path).is-ok with nothing
+end paragraph
+
+!!! Stage bytes durably before the caller may publish a snapshot reference.
+!!! Neither an interrupted call nor a failed CAS removes the inline result.
+public stage-tool-archive receives profile as RootedDirectory, thread as `Value`, thread-id as text,
+    message-id as text, activity-id as text, preparing as boolean returns Result of `Value`, text begin paragraph
+    when (thread-has-tool-archive with thread) then give Result.Error holding unavailable end when
+    value selected is find-spot with thread, message-id, activity-id
+    when selected.is-none with nothing then give Result.Error holding unavailable end when
+    value spot is selected.unwrap with nothing
+    value tool is spot.activity.node
+    value args is chat-member with tool, "args"
+    value result is chat-member with tool, "result"
+    when (chat-shape with args) does not equal "text" or (chat-shape with result) does not equal "text" then give Result.Error holding unavailable end when
+    value document is "{" plus (json-field with "threadId", (json-text with thread-id)) plus "," plus
+        (json-field with "messageId", (json-text with message-id)) plus "," plus (json-field with "activityId", (json-text with activity-id))
+        plus "," plus (json-field with "args", args.encoded) plus "," plus (json-field with "result", result.encoded) plus "}"
+    when (the length of document) is greater than archive-limit then give Result.Error holding unavailable end when
+    value digest is digest-of with document
+    when not (valid-digest with digest) then give Result.Error holding unavailable end when
+    value folder is archive-folder with thread-id
+    value relative is folder plus "/" plus digest plus ".json"
+    value opened is read-owned-rooted-snapshot with profile.path, profile.identity, relative, archive-limit
+    when opened.is-error with nothing and preparing then
+        value absent is capture-owned-rooted-missing-revision with profile.path, profile.identity, relative
+        when absent.is-error with nothing then give Result.Error holding unavailable end when
+        value saved is create-versioned-owned-rooted-file with profile.path, profile.identity, relative, (absent.unwrap with nothing),
+            (to-bytes with document), archive-limit
+        when saved.is-error with nothing then give Result.Error holding unavailable end when
+    otherwise when opened.is-error with nothing or (opened.unwrap with nothing).sha256 does not equal digest then
+        give Result.Error holding unavailable
+    end when
+    when not (archive-directory-ready with profile, folder) then give Result.Error holding unavailable end when
+    when preparing then give Result.Ok holding thread end when
+    value marker is from-json-bounded with ("{" plus (json-field with "messageId", (json-text with message-id))
+        plus "," plus (json-field with "activityId", (json-text with activity-id)) plus "," plus (json-field with "digest", (json-text with digest))
+        plus "," plus (json-field with "argsDigest", (json-text with (digest-of with (member-text with tool, "args"))))
+        plus "," plus (json-field with "resultDigest", (json-text with (digest-of with (member-text with tool, "result")))) plus "}"), 4096
+    when marker.is-error with nothing then give marker end when
+    value stripped is chat-json-remove with tool, "result"
+    when stripped.is-error with nothing then give stripped end when
+    value patched is patch-spot with thread, spot, (stripped.unwrap with nothing)
+    when patched.is-error with nothing then give patched end when
+    give chat-json-set with (patched.unwrap with nothing), archive-field, (marker.unwrap with nothing)
+end paragraph
+
+public read-durable-tool-archive receives profile as RootedDirectory, thread as `Value`, thread-id as text,
+    message-id as text, activity-id as text returns Option of `Value` begin paragraph
+    when not (thread-has-tool-archive with thread) then give Option.None end when
+    value marker is chat-member with thread, archive-field
+    value digest is member-text with marker, "digest"
+    when not (valid-digest with digest) or (member-text with marker, "messageId") does not equal message-id or
+        (member-text with marker, "activityId") does not equal activity-id then give Option.None end when
+    value spot is find-spot with thread, message-id, activity-id
+    when spot.is-none with nothing or (digest-of with (member-text with (spot.unwrap with nothing).activity.node, "args"))
+        does not equal (member-text with marker, "argsDigest") then give Option.None end when
+    value relative is (archive-folder with thread-id) plus "/" plus digest plus ".json"
+    value opened is read-owned-rooted-snapshot with profile.path, profile.identity, relative, archive-limit
+    when opened.is-error with nothing or (opened.unwrap with nothing).sha256 does not equal digest then give Option.None end when
+    value decoded is decode-utf8 with (opened.unwrap with nothing).content, no
+    when decoded.is-error with nothing then give Option.None end when
+    value checked is from-json-bounded with (decoded.unwrap with nothing), archive-limit
+    when checked.is-error with nothing then give Option.None end when
+    value row is checked.unwrap with nothing
+    when (member-text with row, "threadId") does not equal thread-id or (member-text with row, "messageId") does not equal message-id
+        or (member-text with row, "activityId") does not equal activity-id then give Option.None end when
+    give Option.Some holding row
+end paragraph
+
+public restore-durable-tool-archive receives profile as RootedDirectory, thread as `Value` returns Result of `Value`, text begin paragraph
+    when not (thread-has-tool-archive with thread) then give Result.Ok holding thread end when
+    value marker is chat-member with thread, archive-field
+    value message-id is member-text with marker, "messageId"
+    value activity-id is member-text with marker, "activityId"
+    value cleaned is chat-json-remove with thread, archive-field
+    when cleaned.is-error with nothing then give cleaned end when
+    value archived is read-durable-tool-archive with profile, thread, (member-text with thread, "id"), message-id, activity-id
+    value spot is find-spot with thread, message-id, activity-id
+    when archived.is-none with nothing or spot.is-none with nothing then give cleaned end when
+    value selected is spot.unwrap with nothing
+    value restored is chat-json-set with selected.activity.node, "result", (chat-member with (archived.unwrap with nothing), "result")
+    when restored.is-error with nothing then give cleaned end when
+    give patch-spot with (cleaned.unwrap with nothing), selected, (restored.unwrap with nothing)
+end paragraph
+
+prune-thread-archives receives profile as RootedDirectory, thread-id as text, current-digest as text returns nothing begin paragraph
+    when thread-id equals "" then give nothing end when
+    value folder is archive-folder with thread-id
+    value listed is list-verified-rooted-directory with profile.path, profile.identity, folder, 64
+    when listed.is-error with nothing then give nothing end when
+    repeat for each entry in (listed.unwrap with nothing)
+        when entry.kind does not equal "file" or (the length of entry.name) does not equal 69 then continue repeating end when
+        value digest is substring with entry.name, 0, 64
+        when digest equals current-digest or not (valid-digest with digest) or entry.name does not equal (digest plus ".json") then continue repeating end when
+        value relative is folder plus "/" plus entry.name
+        value file is read-versioned-rooted-snapshot with profile.path, profile.identity, relative, archive-limit
+        when file.is-error with nothing or (file.unwrap with nothing).sha256 does not equal digest then continue repeating end when
+        value examined is file.unwrap with nothing
+        value decoded is decode-utf8 with examined.content, no
+        when decoded.is-error with nothing then continue repeating end when
+        value opened is from-json-bounded with (decoded.unwrap with nothing), archive-limit
+        when opened.is-error with nothing then continue repeating end when
+        value sidecar is opened.unwrap with nothing
+        when (member-text with sidecar, "threadId") does not equal thread-id or (member-text with sidecar, "messageId") equals "" or
+            (member-text with sidecar, "activityId") equals "" or (chat-shape with (chat-member with sidecar, "args")) does not equal "text" or
+            (chat-shape with (chat-member with sidecar, "result")) does not equal "text" then continue repeating end when
+        evaluate unlink-versioned-owned-rooted-file with profile.path, profile.identity, relative, digest, examined.revision, archive-limit
+    end repeat
+end paragraph
+
+!!! The caller has published this exact thread. Before removing an abandoned
+!!! stage, keep the digest referenced by the current archive receipt.
+public prune-superseded-tool-archives receives profile as RootedDirectory, thread as `Value`, thread-id as text returns nothing begin paragraph
+    value marker is chat-member with thread, archive-field
+    value digest is member-text with marker, "digest"
+    when not (valid-digest with digest) then give nothing end when
+    evaluate prune-thread-archives with profile, thread-id, digest
+end paragraph
+
+!!! Call after the thread has been removed from the durable snapshot.
+public remove-published-tool-archive receives state-root as text, thread as `Value` returns nothing begin paragraph
+    value opened is inspect-rooted-directory with state-root
+    when opened.is-error with nothing then give nothing end when
+    evaluate prune-thread-archives with (opened.unwrap with nothing), (member-text with thread, "id"), ""
+end paragraph

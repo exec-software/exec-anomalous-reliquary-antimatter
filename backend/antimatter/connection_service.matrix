@@ -1,0 +1,1084 @@
+book antimatter.connection_service
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.io
+read nil.std.net.socket
+read nil.std.security
+read nil.std.security.keyring
+read nil.std.text
+read encode-component from nilweb.http.uri
+read mail-utf8-address from nilweb.mail.mime
+read member-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read Connection-account, Connection-store, Connection-secret, Connection-grant, Connection-send-receipt, Connection-registration, connection-account-index,
+    connection-grant-index, connection-grant-json, connection-is-comms, connection-member, connection-plugin-enabled, connection-provider,
+    connection-public-state, connection-receipt-json, connection-registration-index, connection-request-id, connection-send-index, connection-text,
+    read-connection-store, save-connection-store from antimatter.connection_store
+read Connection-draft, Connection-provider-request, connection-draft-fingerprint, connection-draft-from-json,
+    connection-email-address, connection-provider-read, connection-provider-send, encode-connection-request,
+    connection-gmail-original, connection-gmail-send from antimatter.connection_providers
+read connection-pages-json, connection-project-gmail-message, connection-project-message, connection-project-page from antimatter.connection_messages
+read Connection-http, begin-connection-http, advance-connection-http, cancel-connection-http from antimatter.connection_transport
+read Yahoo-mail, start-yahoo-mail, advance-yahoo-mail, cancel-yahoo-mail from antimatter.connection_yahoo_mail
+read Connection-oauth-attempt, Connection-token-exchange, acknowledge-connection-oauth, advance-connection-oauth, cancel-connection-oauth,
+    connection-oauth-endpoints, start-connection-oauth, submit-connection-oauth-callback, validate-connection-redirect,
+    start-connection-refresh, advance-connection-refresh, cancel-connection-refresh from antimatter.connection_oauth
+read window-authorized from antimatter.window_exchange
+
+constant keyring-name as text is "exec-antimatter-next"
+constant keyring-timeout as number is 2500
+constant keyring-error as text is "Unlock the operating-system keyring to use this connection."
+constant view-changed as text is "This connection changed or was revoked."
+constant invalid-request as text is "Invalid connection request."
+constant unavailable-account as text is "This connection is unavailable."
+constant send-failure as text is "The provider could not confirm the send. Check the destination before retrying."
+constant invalid-response as text is "The provider returned an invalid response."
+constant missing-sign-in as text is "Sign-in expired or was already completed."
+constant busy-registration as text is "Finish sign-in and disconnect this provider's accounts before changing its app registration."
+constant discord-server is (nil.std.text::compile-pattern with "[0-9]{1,25}").unwrap with nothing
+
+public Connection-job begin record
+    field owner as text
+    field downstream as number
+    field keep-alive as boolean
+    field operation as text
+    field project as text
+    field account as Connection-account
+    field folder as text
+    field cursor as text
+    field message as text
+    field draft as Option of Connection-draft
+    field send-reserved as boolean
+    field credential as Option of Connection-secret
+    field registration as Option of Connection-registration
+    field previous-key as text
+    field pending-key as text
+    field refresh as Option of Connection-token-exchange
+    field exchange as Option of Connection-http
+    field yahoo-mail as Option of Yahoo-mail
+    field keyring as number
+    field deadline as number
+    field operation-deadline as number
+    field phase as text
+    field gmail-items as array of text
+    field gmail-results as array of text
+    field gmail-index as number
+    field outcome as Option of Result of text, text
+end record
+
+public Connection-sign-in begin record
+    field owner as text
+    field account as Connection-account
+    field registration as Connection-registration
+    field pending-oauth as Connection-oauth-attempt
+    field keyring as number
+    field keyring-deadline as number
+    field completion as Option of Result of text, text
+end record
+
+public Connection-service begin record
+    field pending as Option of Connection-job
+    field sign-in as Option of Connection-sign-in
+    field keyring-enabled as boolean
+    field secure as boolean
+    field checked-at as number
+    field removals as array of number
+    field error as text
+end record
+
+public make-connection-service receives keyring-enabled as boolean returns Connection-service begin paragraph
+    give build Connection-service with pending being Option.None, sign-in being Option.None, keyring-enabled being keyring-enabled,
+        secure being no, checked-at being 0, removals being [], error being ""
+end paragraph
+
+blank-account returns Connection-account begin paragraph
+    give build Connection-account with id being "", provider being "", label being "", address being "", guild being "", secret-ref being "", grants being []
+end paragraph
+
+public connection-desk-state receives service as Connection-service, root as text returns Result of text, text begin paragraph
+    value stored is read-connection-store with root
+    when stored.is-error with nothing then give Result.Error holding (stored.unwrap-error with nothing) end when
+    give Result.Ok holding (connection-public-state with (stored.unwrap with nothing), service.secure, service.error)
+end paragraph
+
+account-key receives root as text, credential-ref as text returns text begin paragraph
+    value digest is nil.std.io::sha256-hex with (nil.std.text::to-bytes with root)
+    give "connections:" plus (digest.unwrap-or with "") plus ":" plus credential-ref
+end paragraph
+
+public connection-retire-secret receives service as Connection-service, root as text, credential-ref as text returns nothing begin paragraph
+    when not service.keyring-enabled or credential-ref equals "" then give nothing end when
+    value ticket is nil.std.security::keyring-remove-begin with keyring-name, (account-key with root, credential-ref)
+    when ticket.is-ok with nothing then append (ticket.unwrap with nothing) to service.removals end when
+end paragraph
+
+public connection-pump-secret-retirement receives service as Connection-service returns nothing begin paragraph
+    variable waiting as array of number is []
+    repeat for each ticket in service.removals
+        value cleared is nil.std.security::keyring-poll with ticket
+        when cleared.is-ok with nothing and (cleared.unwrap with nothing).status equals "pending" then append ticket to waiting end when
+    end repeat
+    set service.removals to waiting
+end paragraph
+
+valid-token receives credential as text returns boolean begin paragraph
+    value width is the length of credential
+    when width equals 0 or width is greater than 32000 then give no end when
+    repeat for offset from 0 to width
+        value code is nil.std.text::byte-at with credential, offset
+        when code is less than 33 or code equals 127 then give no end when
+    end repeat
+    give yes
+end paragraph
+
+secret-json receives secret as Connection-secret returns text begin paragraph
+    give "{" plus (json-field with "accessToken", (json-text with secret.access-token)) plus "," plus (json-field with "refreshToken", (json-text with secret.refresh-token))
+        plus "," plus (json-field with "expiresAt", (secret.expires-at becomes text)) plus "," plus (json-field with "password", (when secret.password give "true" otherwise give "false" end when)) plus "}"
+end paragraph
+
+decode-secret receives encoded as text returns Result of Connection-secret, text begin paragraph
+    value parsed is from-json-bounded with encoded, 131072
+    when parsed.is-error with nothing then give Result.Error holding keyring-error end when
+    value body is parsed.unwrap with nothing
+    value access is connection-member with body, "accessToken"
+    value refresh is connection-member with body, "refreshToken"
+    value expires is (as-i64 with (member-of with body, "expiresAt")).unwrap-or with -1
+    value password is (bool-value with (member-of with body, "password")).unwrap-or with no
+    when (not password and not (valid-token with access)) or (password and not (connection-text with access, 32000, no))
+        or (refresh does not equal "" and not (valid-token with refresh)) or expires is less than 0 or expires is greater than 8640000000000000 then
+        give Result.Error holding keyring-error
+    end when
+    give Result.Ok holding (build Connection-secret with access-token being access, refresh-token being refresh, expires-at being expires, password being password)
+end paragraph
+
+public change-connection-plugin receives service as Connection-service, root as text, plugin as text, enabled as boolean returns Result of text, text begin paragraph
+    when plugin does not equal "comms" and plugin does not equal "email" then give Result.Error holding invalid-request end when
+    value stored is read-connection-store with root
+    when stored.is-error with nothing then give Result.Error holding (stored.unwrap-error with nothing) end when
+    value saved is stored.unwrap with nothing
+    when plugin equals "comms" then set saved.comms to enabled otherwise set saved.email to enabled end when
+    value complete is save-connection-store with saved
+    when complete.is-error with nothing then give Result.Error holding (complete.unwrap-error with nothing) end when
+    give Result.Ok holding (connection-public-state with saved, service.secure, service.error)
+end paragraph
+
+public disconnect-connection-account receives service as Connection-service, root as text, id as text returns Result of text, text begin paragraph
+    value stored is read-connection-store with root
+    when stored.is-error with nothing then give Result.Error holding (stored.unwrap-error with nothing) end when
+    value saved is stored.unwrap with nothing
+    value index is connection-account-index with saved, id
+    when index is less than 0 then give Result.Error holding unavailable-account end when
+    value removed is saved.accounts at index
+    variable remaining as array of Connection-account is []
+    repeat for each account in saved.accounts
+        when account.id does not equal id then append account to remaining end when
+    end repeat
+    set saved.accounts to remaining
+    value complete is save-connection-store with saved
+    when complete.is-error with nothing then give Result.Error holding (complete.unwrap-error with nothing) end when
+    evaluate connection-retire-secret with service, root, removed.secret-ref
+    give Result.Ok holding (connection-public-state with saved, service.secure, service.error)
+end paragraph
+
+public connection-project-access receives service as Connection-service, root as text, id as text, project as text,
+    change as boolean, may-read as boolean, may-send as boolean returns Result of text, text begin paragraph
+    value stored is read-connection-store with root
+    when stored.is-error with nothing then give Result.Error holding (stored.unwrap-error with nothing) end when
+    value saved is stored.unwrap with nothing
+    value index is connection-account-index with saved, id
+    when index is less than 0 or project equals "" then give Result.Error holding unavailable-account end when
+    value account is saved.accounts at index
+    when not change then
+        when not (connection-plugin-enabled with saved, account.provider) then give Result.Error holding unavailable-account end when
+        value selected is connection-grant-index with account, project
+        when selected is less than 0 then give Result.Ok holding (connection-grant-json with no, no) end when
+        value scope is account.grants at selected
+        give Result.Ok holding (connection-grant-json with scope.may-read, scope.may-send)
+    end when
+    variable grants as array of Connection-grant is []
+    repeat for each scope in account.grants
+        when scope.project does not equal project then append scope to grants end when
+    end repeat
+    when may-read or may-send then
+        when (the length of grants) is at least 10000 then give Result.Error holding "Too many connection grants." end when
+        append (build Connection-grant with project being project, may-read being may-read, may-send being may-send) to grants
+    end when
+    set account.grants to grants
+    value complete is save-connection-store with saved
+    when complete.is-error with nothing then give Result.Error holding (complete.unwrap-error with nothing) end when
+    give Result.Ok holding (connection-public-state with saved, service.secure, service.error)
+end paragraph
+
+public connection-receipt-state receives root as text, id as text returns Result of text, text begin paragraph
+    when not (connection-request-id with id) then give Result.Error holding invalid-request end when
+    value stored is read-connection-store with root
+    when stored.is-error with nothing then give Result.Error holding (stored.unwrap-error with nothing) end when
+    value saved is stored.unwrap with nothing
+    value selected is connection-send-index with saved, id
+    when selected is less than 0 then give Result.Ok holding "null" end when
+    give Result.Ok holding (connection-receipt-json with (saved.sends at selected))
+end paragraph
+
+new-job receives owner as text, downstream as number, keep-alive as boolean, operation as text, present as number returns Connection-job begin paragraph
+    give build Connection-job with owner being owner, downstream being downstream, keep-alive being keep-alive, operation being operation,
+        project being "",
+        account being (blank-account with nothing), folder being "", cursor being "", message being "", draft being Option.None, send-reserved being no,
+        registration being Option.None, previous-key being "", pending-key being "", refresh being Option.None,
+        credential being Option.None, exchange being Option.None, yahoo-mail being Option.None, keyring being 0,
+        deadline being (present plus 30000), phase being "",
+        operation-deadline being (present plus 90000),
+        gmail-items being [], gmail-results being [], gmail-index being 0, outcome being Option.None
+end paragraph
+
+registration-mutable receives saved as Connection-store, provider as text returns boolean begin paragraph
+    repeat for each entry in saved.accounts
+        when entry.provider equals provider then give no end when
+    end repeat
+    give yes
+end paragraph
+
+save-registration receives service as Connection-service, root as text, entry as Connection-registration, previous-key as text returns Result of text, text begin paragraph
+    value stored is read-connection-store with root
+    when stored.is-error with nothing then give Result.Error holding (stored.unwrap-error with nothing) end when
+    value saved is stored.unwrap with nothing
+    when not (registration-mutable with saved, entry.provider) then give Result.Error holding busy-registration end when
+    variable previous as text is ""
+    variable registrations as array of Connection-registration is []
+    repeat for each registered in saved.registrations
+        when registered.provider does not equal entry.provider then append registered to registrations
+        otherwise set previous to registered.secret-ref end when
+    end repeat
+    when previous does not equal previous-key then give Result.Error holding view-changed end when
+    append entry to registrations
+    set saved.registrations to registrations
+    value complete is save-connection-store with saved
+    when complete.is-error with nothing then give Result.Error holding (complete.unwrap-error with nothing) end when
+    when previous does not equal entry.secret-ref then evaluate connection-retire-secret with service, root, previous end when
+    give Result.Ok holding (connection-public-state with saved, service.secure, service.error)
+end paragraph
+
+public begin-connection-registration receives service as Connection-service, root as text, owner as text, input as `Value`,
+    downstream as number, keep-alive as boolean, present as number returns Result of text, text begin paragraph
+    when service.pending.is-some with nothing or service.sign-in.is-some with nothing then give Result.Error holding busy-registration end when
+    value provider is connection-member with input, "provider"
+    value client is nil.std.text::trim with (connection-member with input, "clientId")
+    value supplied-tenant is nil.std.text::trim with (connection-member with input, "tenant")
+    value tenant is when supplied-tenant equals "" give "common" otherwise give supplied-tenant end when
+    value choices is connection-oauth-endpoints with provider, tenant
+    when choices.is-error with nothing then give Result.Error holding (choices.unwrap-error with nothing) end when
+    value redirect is validate-connection-redirect with provider, (connection-member with input, "redirectUri")
+    when redirect.is-error with nothing then give Result.Error holding (redirect.unwrap-error with nothing) end when
+    when not (connection-text with client, 500, no) or not (connection-text with tenant, 100, no) then give Result.Error holding invalid-request end when
+    value stored is read-connection-store with root
+    when stored.is-error with nothing then give Result.Error holding (stored.unwrap-error with nothing) end when
+    value saved is stored.unwrap with nothing
+    when not (registration-mutable with saved, provider) then give Result.Error holding busy-registration end when
+    value existing is connection-registration-index with saved, provider
+    value previous is when existing is at least 0 give (saved.registrations at existing).secret-ref otherwise give "" end when
+    value entry is build Connection-registration with provider being provider, client-id being client, redirect-uri being (redirect.unwrap with nothing),
+        tenant being tenant, secret-ref being previous
+    value secret-input is object-get with input, "clientSecret"
+    when secret-input.is-error with nothing or (secret-input.unwrap with nothing).is-none with nothing then
+        give save-registration with service, root, entry, previous
+    end when
+    when not service.secure then give Result.Error holding keyring-error end when
+    value secret-result is text-value with ((secret-input.unwrap with nothing).unwrap with nothing)
+    when secret-result.is-error with nothing then give Result.Error holding invalid-request end when
+    value secret is secret-result.unwrap with nothing
+    when not (connection-text with secret, 16000, yes) then give Result.Error holding invalid-request end when
+    when secret equals "" then
+        set entry.secret-ref to ""
+        give save-registration with service, root, entry, previous
+    end when
+    value key is (nil.std.security::random-hex with 16).unwrap-or with ""
+    when key equals "" then give Result.Error holding keyring-error end when
+    value ticket is nil.std.security::keyring-store-begin with keyring-name, (account-key with root, key), secret
+    when ticket.is-error with nothing then give Result.Error holding keyring-error end when
+    set entry.secret-ref to key
+    value job is new-job with owner, downstream, keep-alive, "registration", present
+    set job.registration to Option.Some holding entry
+    set job.previous-key to previous
+    set job.phase to "registration-store"
+    set job.keyring to ticket.unwrap with nothing
+    set job.deadline to present plus keyring-timeout
+    set service.pending to Option.Some holding job
+    give Result.Ok holding ""
+end paragraph
+
+start-owned-sign-in receives service as Connection-service, job as Connection-job, secret as text, present as number returns Result of text, text begin paragraph
+    value registration is job.registration.unwrap with nothing
+    value started is start-connection-oauth with registration, secret, present
+    when started.is-error with nothing then give Result.Error holding (started.unwrap-error with nothing) end when
+    value pending-oauth is started.unwrap with nothing
+    set service.error to ""
+    set service.sign-in to Option.Some holding (build Connection-sign-in with owner being job.owner, account being job.account,
+        registration being registration, pending-oauth being pending-oauth, keyring being 0, keyring-deadline being 0, completion being Option.None)
+    give Result.Ok holding ("{" plus (json-field with "id", (json-text with pending-oauth.id)) plus ","
+        plus (json-field with "manual", (when pending-oauth.manual give "true" otherwise give "false" end when)) plus ","
+        plus (json-field with "url", (json-text with pending-oauth.authorize-url)) plus "}")
+end paragraph
+
+public begin-connection-authorization receives service as Connection-service, root as text, owner as text, input as `Value`,
+    downstream as number, keep-alive as boolean, present as number returns Result of text, text begin paragraph
+    when service.pending.is-some with nothing or service.sign-in.is-some with nothing then give Result.Error holding "Finish the current connection request first." end when
+    when not service.secure then give Result.Error holding keyring-error end when
+    value provider is connection-member with input, "provider"
+    value label is nil.std.text::trim with (connection-member with input, "label")
+    value address is nil.std.text::trim with (connection-member with input, "address")
+    when not (connection-provider with provider) or provider equals "discord" or not (connection-text with label, 120, no)
+        or not (connection-text with address, 320, yes) then give Result.Error holding invalid-request end when
+    when (provider equals "gmail" and not (connection-email-address with address))
+        or (provider equals "yahoo" and not (mail-utf8-address with address)) then
+        give Result.Error holding "Enter one account email address."
+    end when
+    value stored is read-connection-store with root
+    when stored.is-error with nothing then give Result.Error holding (stored.unwrap-error with nothing) end when
+    value saved is stored.unwrap with nothing
+    when not (connection-plugin-enabled with saved, provider) then give Result.Error holding "Enable this plugin first." end when
+    when (the length of saved.accounts) is at least 50 then give Result.Error holding "Remove an account before adding another." end when
+    value index is connection-registration-index with saved, provider
+    when index is less than 0 then give Result.Error holding "Add your app registration before signing in." end when
+    value registration is saved.registrations at index
+    value id is (nil.std.security::random-hex with 16).unwrap-or with ""
+    value key is (nil.std.security::random-hex with 16).unwrap-or with ""
+    when id equals "" or key equals "" then give Result.Error holding invalid-request end when
+    value job is new-job with owner, downstream, keep-alive, "authorize", present
+    set job.account to build Connection-account with id being id, provider being provider, label being label, address being address,
+        guild being "", secret-ref being key, grants being []
+    set job.registration to Option.Some holding registration
+    when registration.secret-ref equals "" then give start-owned-sign-in with service, job, "", present end when
+    value ticket is nil.std.security::keyring-lookup-begin with keyring-name, (account-key with root, registration.secret-ref)
+    when ticket.is-error with nothing then give Result.Error holding keyring-error end when
+    set job.phase to "oauth-key"
+    set job.keyring to ticket.unwrap with nothing
+    set job.deadline to present plus keyring-timeout
+    set service.pending to Option.Some holding job
+    give Result.Ok holding ""
+end paragraph
+
+public complete-connection-authorization receives service as Connection-service, owner as text, id as text, callback as text,
+    downstream as number, keep-alive as boolean, present as number returns Result of text, text begin paragraph
+    when service.pending.is-some with nothing then give Result.Error holding "Finish the current connection request first." end when
+    when service.sign-in.is-none with nothing then give Result.Error holding missing-sign-in end when
+    value session is service.sign-in.unwrap with nothing
+    when session.owner does not equal owner or session.pending-oauth.id does not equal id or session.completion.is-some with nothing then
+        give Result.Error holding missing-sign-in
+    end when
+    value accepted is submit-connection-oauth-callback with session.pending-oauth, callback, present
+    when accepted.is-error with nothing then give Result.Error holding (accepted.unwrap-error with nothing) end when
+    value job is new-job with owner, downstream, keep-alive, "oauth-complete", present
+    set job.message to id
+    set job.phase to "oauth-complete"
+    set job.deadline to present plus 35000
+    set service.pending to Option.Some holding job
+    give Result.Ok holding ""
+end paragraph
+
+public begin-connection-state receives service as Connection-service, root as text, owner as text, downstream as number, keep-alive as boolean,
+    present as number returns Result of text, text begin paragraph
+    when not service.keyring-enabled or service.pending.is-some with nothing
+        or (service.checked-at is greater than 0 and (present minus service.checked-at) is less than 5000) then
+        give connection-desk-state with service, root
+    end when
+    value ticket is nil.std.security::keyring-available-begin with nothing
+    when ticket.is-error with nothing then
+        set service.secure to no
+        set service.checked-at to present
+        give connection-desk-state with service, root
+    end when
+    value job is new-job with owner, downstream, keep-alive, "state", present
+    set job.phase to "availability"
+    set job.keyring to ticket.unwrap with nothing
+    set job.deadline to present plus keyring-timeout
+    set service.pending to Option.Some holding job
+    give Result.Ok holding ""
+end paragraph
+
+finish-job receives job as Connection-job, result as Result of text, text returns nothing begin paragraph
+    when job.exchange.is-some with nothing then evaluate cancel-connection-http with (job.exchange.unwrap with nothing) end when
+    when job.yahoo-mail.is-some with nothing then evaluate cancel-yahoo-mail with (job.yahoo-mail.unwrap with nothing) end when
+    when job.refresh.is-some with nothing then evaluate cancel-connection-refresh with (job.refresh.unwrap with nothing) end when
+    when job.keyring is greater than 0 then evaluate nil.std.security::keyring-cancel with job.keyring end when
+    set job.credential to Option.None
+    set job.exchange to Option.None
+    set job.yahoo-mail to Option.None
+    set job.refresh to Option.None
+    set job.keyring to 0
+    set job.outcome to Option.Some holding result
+end paragraph
+
+finish-sign-in receives service as Connection-service, session as Connection-sign-in, root as text, result as Result of text, text returns nothing begin paragraph
+    when session.keyring is greater than 0 then
+        evaluate nil.std.security::keyring-cancel with session.keyring
+        set session.keyring to 0
+    end when
+    when result.is-error with nothing then
+        evaluate connection-retire-secret with service, root, session.account.secret-ref
+        set service.error to result.unwrap-error with nothing
+    otherwise set service.error to "" end when
+    evaluate acknowledge-connection-oauth with session.pending-oauth, (result.is-ok with nothing)
+    set session.completion to Option.Some holding result
+    when service.pending.is-some with nothing then
+        value waiting is service.pending.unwrap with nothing
+        when waiting.operation equals "oauth-complete" and waiting.message equals session.pending-oauth.id and waiting.owner equals session.owner then
+            evaluate finish-job with waiting, result
+        end when
+    end when
+end paragraph
+
+public cancel-connection-authorization receives service as Connection-service, root as text, owner as text, id as text returns Result of text, text begin paragraph
+    when service.sign-in.is-none with nothing then give Result.Ok holding "null" end when
+    value session is service.sign-in.unwrap with nothing
+    when session.owner does not equal owner or session.pending-oauth.id does not equal id then give Result.Error holding missing-sign-in end when
+    when session.completion.is-none with nothing then
+        evaluate finish-sign-in with service, session, root, (Result.Error holding "Sign-in cancelled.")
+        set service.error to ""
+    end when
+    evaluate cancel-connection-oauth with session.pending-oauth
+    set service.sign-in to Option.None
+    give Result.Ok holding "null"
+end paragraph
+
+registration-current receives saved as Connection-store, expected as Connection-registration returns boolean begin paragraph
+    value index is connection-registration-index with saved, expected.provider
+    when index is less than 0 then give no end when
+    value registered is saved.registrations at index
+    give registered.secret-ref equals expected.secret-ref and registered.client-id equals expected.client-id
+        and registered.redirect-uri equals expected.redirect-uri and registered.tenant equals expected.tenant
+end paragraph
+
+store-signed-in-account receives service as Connection-service, saved as Connection-store, account as Connection-account returns Result of text, text begin paragraph
+    append account to saved.accounts
+    value written is save-connection-store with saved
+    when written.is-error with nothing then give Result.Error holding (written.unwrap-error with nothing) end when
+    give Result.Ok holding (connection-public-state with saved, service.secure, "")
+end paragraph
+
+public advance-connection-sign-in receives service as Connection-service, root as text, window as text, present as number, wall-clock as number returns nothing begin paragraph
+    when service.sign-in.is-none with nothing then give nothing end when
+    value session is service.sign-in.unwrap with nothing
+    value pending-oauth is session.pending-oauth
+    when session.completion.is-some with nothing then
+        evaluate advance-connection-oauth with pending-oauth, present, wall-clock
+        when pending-oauth.finished then set service.sign-in to Option.None end when
+        give nothing
+    end when
+    when not (window-authorized with window, session.owner) then
+        evaluate cancel-connection-authorization with service, root, session.owner, pending-oauth.id
+        give nothing
+    end when
+    value observed is read-connection-store with root
+    when observed.is-error with nothing then
+        evaluate finish-sign-in with service, session, root, (Result.Error holding (observed.unwrap-error with nothing))
+        evaluate cancel-connection-oauth with pending-oauth
+        give nothing
+    end when
+    value saved is observed.unwrap with nothing
+    when not (connection-plugin-enabled with saved, session.account.provider) or not (registration-current with saved, session.registration)
+        or (the length of saved.accounts) is at least 50 then
+        evaluate finish-sign-in with service, session, root, (Result.Error holding view-changed)
+        evaluate cancel-connection-oauth with pending-oauth
+        give nothing
+    end when
+    evaluate advance-connection-oauth with pending-oauth, present, wall-clock
+    when pending-oauth.outcome.is-none with nothing then give nothing end when
+    value response is pending-oauth.outcome.unwrap with nothing
+    when response.is-error with nothing then
+        evaluate finish-sign-in with service, session, root, (Result.Error holding (response.unwrap-error with nothing))
+        give nothing
+    end when
+    when session.keyring equals 0 then
+        value secret is response.unwrap with nothing
+        value ticket is nil.std.security::keyring-store-begin with keyring-name, (account-key with root, session.account.secret-ref), (secret-json with secret)
+        when ticket.is-error with nothing then evaluate finish-sign-in with service, session, root, (Result.Error holding keyring-error) give nothing end when
+        set session.keyring to ticket.unwrap with nothing
+        set session.keyring-deadline to present plus keyring-timeout
+        give nothing
+    end when
+    value polled is nil.std.security::keyring-poll with session.keyring
+    when polled.is-ok with nothing and (polled.unwrap with nothing).status equals "pending" and present is less than session.keyring-deadline then give nothing end when
+    when polled.is-ok with nothing and (polled.unwrap with nothing).status equals "ready"
+        and (window-authorized with window, session.owner) then
+        set session.keyring to 0
+        evaluate finish-sign-in with service, session, root, (store-signed-in-account with service, saved, session.account)
+        give nothing
+    end when
+    evaluate finish-sign-in with service, session, root, (Result.Error holding keyring-error)
+end paragraph
+
+start-wire receives job as Connection-job, request as Result of Connection-provider-request, text, present as number returns nothing begin paragraph
+    when request.is-error with nothing then evaluate finish-job with job, (Result.Error holding (request.unwrap-error with nothing)) give nothing end when
+    value options is request.unwrap with nothing
+    value started is begin-connection-http with options.host, options.method, options.path, options.fields, options.body
+    when started.is-error with nothing then evaluate finish-job with job, (Result.Error holding (started.unwrap-error with nothing)) give nothing end when
+    set job.phase to "provider"
+    set job.deadline to present plus 30000
+    set job.exchange to Option.Some holding (started.unwrap with nothing)
+end paragraph
+
+public begin-connection-account receives service as Connection-service, root as text, owner as text, input as `Value`, downstream as number,
+    keep-alive as boolean, present as number returns Result of text, text begin paragraph
+    when service.pending.is-some with nothing then give Result.Error holding "Finish the current connection request first." end when
+    when not service.secure then give Result.Error holding keyring-error end when
+    value provider is connection-member with input, "provider"
+    when provider does not equal "discord" and provider does not equal "slack" and provider does not equal "yahoo" then
+        give Result.Error holding "Use browser sign-in for this provider."
+    end when
+    value label is nil.std.text::trim with (connection-member with input, "label")
+    value address is nil.std.text::trim with (connection-member with input, "address")
+    value guild is nil.std.text::trim with (connection-member with input, "guild")
+    value entered is connection-member with input, "credential"
+    value password is provider equals "yahoo"
+    when not (connection-text with label, 120, no) or not (connection-text with address, 320, yes)
+        or (password and not (connection-text with entered, 16000, no)) or (not password and not (valid-token with entered))
+        or (the length of entered) is greater than 16000
+        or not (connection-text with guild, 100, yes) then give Result.Error holding invalid-request end when
+    when password and not (mail-utf8-address with address) then give Result.Error holding "Enter one account email address." end when
+    when provider equals "discord" and ((nil.std.text::full-match with discord-server, guild).unwrap-or with Option.None).is-none with nothing then
+        give Result.Error holding "Enter the Discord server ID for this bot."
+    end when
+    value stored is read-connection-store with root
+    when stored.is-error with nothing then give Result.Error holding (stored.unwrap-error with nothing) end when
+    value saved is stored.unwrap with nothing
+    when not (connection-plugin-enabled with saved, provider) then give Result.Error holding "Enable this plugin first." end when
+    when (the length of saved.accounts) is at least 50 then give Result.Error holding "Remove an account before adding another." end when
+    value id is nil.std.security::random-hex with 16
+    value key is nil.std.security::random-hex with 16
+    when id.is-error with nothing or key.is-error with nothing then give Result.Error holding invalid-request end when
+    value account is build Connection-account with id being (id.unwrap with nothing), provider being provider, label being label, address being address,
+        guild being guild, secret-ref being (key.unwrap with nothing), grants being []
+    value secret is build Connection-secret with access-token being entered, refresh-token being "", expires-at being 0, password being password
+    value job is new-job with owner, downstream, keep-alive, "connect", present
+    set job.account to account
+    set job.credential to Option.Some holding secret
+    when password then evaluate start-yahoo-wire with job, root, secret, "folders", present
+    otherwise evaluate start-wire with job, (connection-provider-read with account, secret, "folders", "", "", ""), present end when
+    when job.outcome.is-some with nothing then give job.outcome.unwrap with nothing end when
+    set service.pending to Option.Some holding job
+    give Result.Ok holding ""
+end paragraph
+
+account-granted receives account as Connection-account, project as text, sending as boolean returns boolean begin paragraph
+    when project equals "" then give yes end when
+    value slot is connection-grant-index with account, project
+    when slot is less than 0 then give no end when
+    value permission is account.grants at slot
+    give when sending give permission.may-send otherwise give permission.may-read end when
+end paragraph
+
+public connection-project-permits receives root as text, id as text, project as text, sending as boolean returns boolean begin paragraph
+    when project equals "" then give no end when
+    value looked is read-connection-store with root
+    when looked.is-error with nothing then give no end when
+    value saved is looked.unwrap with nothing
+    value index is connection-account-index with saved, id
+    when index is less than 0 then give no end when
+    value account is saved.accounts at index
+    give (connection-plugin-enabled with saved, account.provider) and (account-granted with account, project, sending)
+end paragraph
+
+active-account receives root as text, job as Connection-job returns boolean begin paragraph
+    value account is job.account
+    value looked is read-connection-store with root
+    when looked.is-error with nothing then give no end when
+    value saved is looked.unwrap with nothing
+    when not (connection-plugin-enabled with saved, account.provider) then give no end when
+    when account.id equals "" then give no end when
+    value found is connection-account-index with saved, account.id
+    give found is at least 0 and (saved.accounts at found).secret-ref equals account.secret-ref
+        and (account-granted with (saved.accounts at found), job.project, (job.operation equals "send"))
+end paragraph
+
+public begin-connection-provider receives service as Connection-service, root as text, owner as text, operation as text, id as text,
+    folder as text, cursor as text, message as text, draft as Option of Connection-draft, downstream as number, keep-alive as boolean, present as number
+    returns Result of text, text begin paragraph
+    give open-connection-request with service, root, owner, operation, id, folder, cursor, message, draft, "", downstream, keep-alive, present
+end paragraph
+
+public begin-project-connection-provider receives service as Connection-service, root as text, owner as text, project as text, operation as text,
+    id as text, folder as text, cursor as text, message as text, draft as Option of Connection-draft, present as number returns Result of text, text begin paragraph
+    when project equals "" then give Result.Error holding unavailable-account end when
+    give open-connection-request with service, root, owner, operation, id, folder, cursor, message, draft, project, 0, no, present
+end paragraph
+
+open-connection-request receives service as Connection-service, root as text, owner as text, operation as text, id as text,
+    folder as text, cursor as text, message as text, draft as Option of Connection-draft, project as text, downstream as number, keep-alive as boolean, present as number
+    returns Result of text, text begin paragraph
+    when service.pending.is-some with nothing then give Result.Error holding "Finish the current connection request first." end when
+    value stored is read-connection-store with root
+    when stored.is-error with nothing then give Result.Error holding (stored.unwrap-error with nothing) end when
+    value saved is stored.unwrap with nothing
+    value index is connection-account-index with saved, id
+    when index is less than 0 then give Result.Error holding unavailable-account end when
+    value account is saved.accounts at index
+    when not (connection-plugin-enabled with saved, account.provider) or not (account-granted with account, project, (operation equals "send")) then
+        give Result.Error holding unavailable-account
+    end when
+    when operation equals "send" then
+        when draft.is-none with nothing then give Result.Error holding invalid-request end when
+        value input is draft.unwrap with nothing
+        value prior is connection-send-index with saved, input.id
+        when prior is at least 0 then
+            value recorded is saved.sends at prior
+            when recorded.fingerprint does not equal (connection-draft-fingerprint with id, input) then
+                give Result.Error holding "This send receipt belongs to a different draft."
+            end when
+            give Result.Ok holding (connection-receipt-json with recorded)
+        end when
+    end when
+    when not service.keyring-enabled then give Result.Error holding keyring-error end when
+    value ticket is nil.std.security::keyring-lookup-begin with keyring-name, (account-key with root, account.secret-ref)
+    when ticket.is-error with nothing then give Result.Error holding keyring-error end when
+    value job is new-job with owner, downstream, keep-alive, operation, present
+    set job.account to account
+    set job.project to project
+    set job.folder to folder
+    set job.cursor to cursor
+    set job.message to message
+    set job.draft to draft
+    set job.phase to "lookup"
+    set job.keyring to ticket.unwrap with nothing
+    set job.deadline to present plus keyring-timeout
+    set service.pending to Option.Some holding job
+    give Result.Ok holding ""
+end paragraph
+
+reserve-delivery receives job as Connection-job, root as text returns Result of boolean, text begin paragraph
+    value draft is job.draft.unwrap with nothing
+    value readout is read-connection-store with root
+    when readout.is-error with nothing then give Result.Error holding (readout.unwrap-error with nothing) end when
+    value saved is readout.unwrap with nothing
+    value account-slot is connection-account-index with saved, job.account.id
+    when account-slot is less than 0 or not (connection-plugin-enabled with saved, job.account.provider)
+        or (saved.accounts at account-slot).secret-ref does not equal job.account.secret-ref
+        or not (account-granted with (saved.accounts at account-slot), job.project, yes) then
+        give Result.Error holding view-changed
+    end when
+    value prior is connection-send-index with saved, draft.id
+    when prior is at least 0 then give Result.Error holding "Refresh the existing send receipt before continuing." end when
+    value fingerprint is connection-draft-fingerprint with job.account.id, draft
+    when fingerprint equals "" then give Result.Error holding invalid-request end when
+    append (build Connection-send-receipt with id being draft.id, fingerprint being fingerprint, state being "pending", message-id being "") to saved.sends
+    value reserved is save-connection-store with saved
+    when reserved.is-error with nothing then give reserved end when
+    set job.send-reserved to yes
+    give Result.Ok holding yes
+end paragraph
+
+reserve-send receives job as Connection-job, root as text, wire as Result of Connection-provider-request, text, present as number returns nothing begin paragraph
+    when wire.is-error with nothing then evaluate finish-job with job, (Result.Error holding (wire.unwrap-error with nothing)) give nothing end when
+    value reserved is reserve-delivery with job, root
+    when reserved.is-error with nothing then evaluate finish-job with job, (Result.Error holding (reserved.unwrap-error with nothing)) give nothing end when
+    evaluate start-wire with job, wire, present
+end paragraph
+
+start-yahoo-wire receives job as Connection-job, root as text, secret as Connection-secret, operation as text, present as number returns nothing begin paragraph
+    value opened is start-yahoo-mail with job.account, secret, operation, job.folder, job.cursor, job.message, job.draft
+    when opened.is-error with nothing then evaluate finish-job with job, (Result.Error holding (opened.unwrap-error with nothing)) give nothing end when
+    set job.yahoo-mail to Option.Some holding (opened.unwrap with nothing)
+    !!! Authentication and message transmission begin only when the owned
+    !!! transaction is pumped, after the send receipt is durable.
+    when operation equals "send" then
+        value reserved is reserve-delivery with job, root
+        when reserved.is-error with nothing then evaluate finish-job with job, (Result.Error holding (reserved.unwrap-error with nothing)) give nothing end when
+    end when
+    set job.phase to "yahoo-mail"
+    set job.deadline to present plus 45000
+end paragraph
+
+start-send receives job as Connection-job, root as text, secret as Connection-secret, present as number returns nothing begin paragraph
+    value draft is job.draft.unwrap with nothing
+    when (job.account.provider equals "discord" and (nil.std.text::prefix-utf16 with draft.content, 2000) does not equal draft.content)
+        or (job.account.provider equals "slack" and (nil.std.text::prefix-utf16 with draft.content, 40000) does not equal draft.content) then
+        evaluate finish-job with job, (Result.Error holding "This message exceeds the provider text limit.")
+        give nothing
+    end when
+    when job.account.provider does not equal "gmail" then
+        evaluate reserve-send with job, root, (connection-provider-send with job.account, secret, draft), present
+        give nothing
+    end when
+    when draft.reply-to equals "" then
+        evaluate reserve-send with job, root, (connection-gmail-send with job.account, secret, draft, Option.None, (now in milliseconds)), present
+        give nothing
+    end when
+    evaluate start-wire with job, (connection-gmail-original with job.account, secret, draft), present
+    when job.outcome.is-none with nothing then set job.phase to "gmail-original" end when
+end paragraph
+
+start-provider-with-secret receives job as Connection-job, root as text, secret as Connection-secret, present as number returns nothing begin paragraph
+    set job.credential to Option.Some holding secret
+    when job.account.provider equals "yahoo" then
+        evaluate start-yahoo-wire with job, root, secret, job.operation, present
+    otherwise when job.operation equals "send" then
+        evaluate start-send with job, root, secret, present
+    otherwise
+        evaluate start-wire with job, (connection-provider-read with job.account, secret, job.operation, job.folder, job.cursor, job.message), present
+    end when
+end paragraph
+
+begin-refresh-wire receives job as Connection-job, app-secret as text, present as number returns nothing begin paragraph
+    value launched is start-connection-refresh with (job.registration.unwrap with nothing), app-secret, (job.credential.unwrap with nothing)
+    when launched.is-error with nothing then
+        evaluate finish-job with job, (Result.Error holding (launched.unwrap-error with nothing))
+        give nothing
+    end when
+    set job.refresh to Option.Some holding (launched.unwrap with nothing)
+    set job.credential to Option.None
+    set job.phase to "refresh-provider"
+    set job.deadline to present plus 30000
+end paragraph
+
+begin-owned-refresh receives job as Connection-job, root as text, secret as Connection-secret, present as number returns nothing begin paragraph
+    value stored is read-connection-store with root
+    when stored.is-error with nothing then evaluate finish-job with job, (Result.Error holding (stored.unwrap-error with nothing)) give nothing end when
+    value saved is stored.unwrap with nothing
+    value index is connection-registration-index with saved, job.account.provider
+    when index is less than 0 then evaluate finish-job with job, (Result.Error holding "The app registration is missing. Sign in again.") give nothing end when
+    value registration is saved.registrations at index
+    set job.registration to Option.Some holding registration
+    set job.credential to Option.Some holding secret
+    when registration.secret-ref equals "" then
+        evaluate begin-refresh-wire with job, "", present
+        give nothing
+    end when
+    value ticket is nil.std.security::keyring-lookup-begin with keyring-name, (account-key with root, registration.secret-ref)
+    when ticket.is-error with nothing then evaluate finish-job with job, (Result.Error holding keyring-error) give nothing end when
+    set job.phase to "refresh-key"
+    set job.keyring to ticket.unwrap with nothing
+    set job.deadline to present plus keyring-timeout
+end paragraph
+
+advance-owned-refresh receives job as Connection-job, root as text, present as number, wall-clock as number returns nothing begin paragraph
+    value pending is job.refresh.unwrap with nothing
+    evaluate advance-connection-refresh with pending, wall-clock
+    when pending.outcome.is-none with nothing then give nothing end when
+    value response is pending.outcome.unwrap with nothing
+    when response.is-error with nothing then evaluate finish-job with job, (Result.Error holding (response.unwrap-error with nothing)) give nothing end when
+    value key is (nil.std.security::random-hex with 16).unwrap-or with ""
+    when key equals "" then evaluate finish-job with job, (Result.Error holding keyring-error) give nothing end when
+    value secret is response.unwrap with nothing
+    value ticket is nil.std.security::keyring-store-begin with keyring-name, (account-key with root, key), (secret-json with secret)
+    when ticket.is-error with nothing then evaluate finish-job with job, (Result.Error holding keyring-error) give nothing end when
+    set job.refresh to Option.None
+    set job.credential to Option.Some holding secret
+    set job.pending-key to key
+    set job.phase to "refresh-store"
+    set job.keyring to ticket.unwrap with nothing
+    set job.deadline to present plus keyring-timeout
+end paragraph
+
+commit-owned-refresh receives job as Connection-job, root as text returns Result of boolean, text begin paragraph
+    value observed is read-connection-store with root
+    when observed.is-error with nothing then give Result.Error holding (observed.unwrap-error with nothing) end when
+    value saved is observed.unwrap with nothing
+    value index is connection-account-index with saved, job.account.id
+    when index is less than 0 or not (connection-plugin-enabled with saved, job.account.provider)
+        or not (registration-current with saved, (job.registration.unwrap with nothing)) then give Result.Error holding view-changed end when
+    value account is saved.accounts at index
+    when account.secret-ref does not equal job.account.secret-ref or not (account-granted with account, job.project, (job.operation equals "send")) then
+        give Result.Error holding view-changed
+    end when
+    set account.secret-ref to job.pending-key
+    give save-connection-store with saved
+end paragraph
+
+finish-send receives job as Connection-job, root as text, body as `Value` returns nothing begin paragraph
+    value draft is job.draft.unwrap with nothing
+    value observed is read-connection-store with root
+    when observed.is-error with nothing then evaluate finish-job with job, (Result.Error holding send-failure) give nothing end when
+    value saved is observed.unwrap with nothing
+    value index is connection-send-index with saved, draft.id
+    when index is less than 0 then evaluate finish-job with job, (Result.Error holding send-failure) give nothing end when
+    value receipt is saved.sends at index
+    when receipt.state does not equal "pending" or receipt.fingerprint does not equal (connection-draft-fingerprint with job.account.id, draft) then
+        evaluate finish-job with job, (Result.Error holding send-failure)
+        give nothing
+    end when
+    value key is when job.account.provider equals "slack" give "ts" otherwise give "id" end when
+    value message is connection-member with body, key
+    when job.account.provider does not equal "outlook" and not (connection-text with message, 1024, no) then
+        evaluate finish-job with job, (Result.Error holding send-failure)
+        give nothing
+    end when
+    when connection-text with message, 1024, yes then set receipt.message-id to message end when
+    set receipt.state to "sent"
+    value complete is save-connection-store with saved
+    when complete.is-error with nothing then evaluate finish-job with job, (Result.Error holding send-failure) give nothing end when
+    evaluate finish-job with job, (Result.Ok holding (connection-receipt-json with receipt))
+end paragraph
+
+public connection-job-result receives job as Connection-job, root as text, window as text returns Result of text, text begin paragraph
+    value result is job.outcome.unwrap with nothing
+    when result.is-ok with nothing or not job.send-reserved or not (window-authorized with window, job.owner) then give result end when
+    value input is job.draft.unwrap with nothing
+    value stored is read-connection-store with root
+    when stored.is-error with nothing then give result end when
+    value saved is stored.unwrap with nothing
+    value index is connection-send-index with saved, input.id
+    when index is less than 0 then give result end when
+    value receipt is saved.sends at index
+    when receipt.fingerprint does not equal (connection-draft-fingerprint with job.account.id, input) then give result end when
+    when receipt.state equals "pending" then
+        set receipt.state to "uncertain"
+        evaluate save-connection-store with saved
+    end when
+    give Result.Ok holding (connection-receipt-json with receipt)
+end paragraph
+
+advance-gmail-page receives job as Connection-job, present as number returns nothing begin paragraph
+    when job.gmail-index equals (the length of job.gmail-items) then
+        evaluate finish-job with job, (Result.Ok holding (connection-pages-json with job.gmail-results, job.cursor))
+        give nothing
+    end when
+    value item is job.gmail-items at job.gmail-index
+    value path is "/gmail/v1/users/me/messages/" plus (encode-component with item) plus "?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date"
+    evaluate start-wire with job, (encode-connection-request with job.account, (job.credential.unwrap with nothing), path, "GET", ""), present
+end paragraph
+
+begin-store-connection-account receives job as Connection-job, root as text, secret as Connection-secret, present as number returns nothing begin paragraph
+    value ticket is nil.std.security::keyring-store-begin with keyring-name, (account-key with root, job.account.secret-ref), (secret-json with secret)
+    when ticket.is-error with nothing then evaluate finish-job with job, (Result.Error holding keyring-error) give nothing end when
+    set job.phase to "store-account"
+    set job.keyring to ticket.unwrap with nothing
+    set job.deadline to present plus keyring-timeout
+end paragraph
+
+provider-contains-secret receives secret as Connection-secret, content as text returns boolean begin paragraph
+    give (nil.std.text::contains with content, secret.access-token)
+        or (secret.refresh-token does not equal "" and (nil.std.text::contains with content, secret.refresh-token))
+end paragraph
+
+complete-provider receives job as Connection-job, root as text, content as text, present as number returns nothing begin paragraph
+    value secret is job.credential.unwrap with nothing
+    when provider-contains-secret with secret, content then
+        evaluate finish-job with job, (Result.Error holding invalid-response)
+        give nothing
+    end when
+    value decoded is from-json-bounded with content, 2097152
+    when decoded.is-error with nothing then evaluate finish-job with job, (Result.Error holding invalid-response) give nothing end when
+    value document is decoded.unwrap with nothing
+    when job.phase equals "gmail-original" then
+        value draft is job.draft.unwrap with nothing
+        evaluate reserve-send with job, root, (connection-gmail-send with job.account, secret, draft, (Option.Some holding document), (now in milliseconds)), present
+        give nothing
+    end when
+    when job.operation equals "connect" then
+        value verified is connection-project-page with job.account.provider, "folders", document
+        when verified.is-error with nothing then evaluate finish-job with job, (Result.Error holding (verified.unwrap-error with nothing)) give nothing end when
+        evaluate begin-store-connection-account with job, root, secret, present
+        give nothing
+    end when
+    when job.operation equals "send" then evaluate finish-send with job, root, document give nothing end when
+    when job.operation equals "message" then
+        evaluate finish-job with job, (connection-project-message with job.account.provider, job.message, document)
+        give nothing
+    end when
+    when (the length of job.gmail-items) is greater than 0 then
+        append (connection-project-gmail-message with document, no) to job.gmail-results
+        set job.gmail-index to job.gmail-index plus 1
+        evaluate advance-gmail-page with job, present
+        give nothing
+    end when
+    value projected is connection-project-page with job.account.provider, job.operation, document
+    when projected.is-error with nothing then evaluate finish-job with job, (Result.Error holding (projected.unwrap-error with nothing)) give nothing end when
+    value page is projected.unwrap with nothing
+    when (the length of page.messages) is greater than 0 then
+        set job.gmail-items to page.messages
+        set job.cursor to page.cursor
+        evaluate advance-gmail-page with job, present
+    otherwise
+        evaluate finish-job with job, (Result.Ok holding (connection-pages-json with page.items, page.cursor))
+    end when
+end paragraph
+
+advance-yahoo-response receives job as Connection-job, root as text, window as text, present as number returns nothing begin paragraph
+    value pending is job.yahoo-mail.unwrap with nothing
+    evaluate advance-yahoo-mail with pending
+    when pending.outcome.is-none with nothing then give nothing end when
+    value result is pending.outcome.unwrap with nothing
+    when result.is-error with nothing then evaluate finish-job with job, result give nothing end when
+    when not (window-authorized with window, job.owner) then evaluate finish-job with job, (Result.Error holding view-changed) give nothing end when
+    value secret is job.credential.unwrap with nothing
+    value content is result.unwrap with nothing
+    when provider-contains-secret with secret, content then evaluate finish-job with job, (Result.Error holding invalid-response) give nothing end when
+    when job.operation equals "connect" then
+        evaluate begin-store-connection-account with job, root, secret, present
+    otherwise when job.operation equals "send" then
+        value decoded is from-json-bounded with content, 2097152
+        when decoded.is-error with nothing then evaluate finish-job with job, (Result.Error holding invalid-response) give nothing end when
+        evaluate finish-send with job, root, (decoded.unwrap with nothing)
+    otherwise
+        evaluate finish-job with job, result
+    end when
+end paragraph
+
+save-new-account receives service as Connection-service, job as Connection-job, root as text returns nothing begin paragraph
+    value readout is read-connection-store with root
+    when readout.is-error with nothing then
+        evaluate connection-retire-secret with service, root, job.account.secret-ref
+        evaluate finish-job with job, (Result.Error holding (readout.unwrap-error with nothing))
+        give nothing
+    end when
+    value saved is readout.unwrap with nothing
+    when not (connection-plugin-enabled with saved, job.account.provider) then
+        evaluate connection-retire-secret with service, root, job.account.secret-ref
+        evaluate finish-job with job, (Result.Error holding view-changed)
+        give nothing
+    end when
+    append job.account to saved.accounts
+    value complete is save-connection-store with saved
+    when complete.is-error with nothing then
+        evaluate connection-retire-secret with service, root, job.account.secret-ref
+        evaluate finish-job with job, (Result.Error holding (complete.unwrap-error with nothing))
+    otherwise
+        evaluate finish-job with job, (Result.Ok holding (connection-public-state with saved, service.secure, service.error))
+    end when
+end paragraph
+
+retire-abandoned-job receives service as Connection-service, job as Connection-job, root as text returns nothing begin paragraph
+    when job.phase equals "store-account" then
+        evaluate connection-retire-secret with service, root, job.account.secret-ref
+    otherwise when job.phase equals "registration-store" then
+        evaluate connection-retire-secret with service, root, (job.registration.unwrap with nothing).secret-ref
+    otherwise when job.phase equals "refresh-store" then
+        evaluate connection-retire-secret with service, root, job.pending-key
+    end when
+end paragraph
+
+public advance-connection-service receives service as Connection-service, job as Connection-job, root as text, window as text,
+    present as number, wall-clock as number returns nothing begin paragraph
+    when job.outcome.is-some with nothing then give nothing end when
+    when not (window-authorized with window, job.owner) then
+        evaluate retire-abandoned-job with service, job, root
+        evaluate finish-job with job, (Result.Error holding view-changed)
+        give nothing
+    end when
+    when job.operation does not equal "state" and job.operation does not equal "connect" and job.operation does not equal "registration"
+        and job.operation does not equal "authorize" and job.operation does not equal "oauth-complete" and not (active-account with root, job) then
+        evaluate retire-abandoned-job with service, job, root
+        evaluate finish-job with job, (Result.Error holding view-changed)
+        give nothing
+    end when
+    when present is at least job.deadline or present is at least job.operation-deadline then
+        when job.phase equals "availability" then
+            set service.secure to no
+            set service.checked-at to present
+            evaluate finish-job with job, (connection-desk-state with service, root)
+            give nothing
+        end when
+        when job.phase equals "oauth-complete" then evaluate cancel-connection-authorization with service, root, job.owner, job.message end when
+        evaluate retire-abandoned-job with service, job, root
+        evaluate finish-job with job, (Result.Error holding "Connection request timed out.")
+        give nothing
+    end when
+    when job.phase equals "oauth-complete" then give nothing end when
+    when job.phase equals "yahoo-mail" then
+        evaluate advance-yahoo-response with job, root, window, present
+        give nothing
+    end when
+    when job.phase equals "refresh-provider" then
+        evaluate advance-owned-refresh with job, root, present, wall-clock
+        give nothing
+    end when
+    when job.phase equals "provider" or job.phase equals "gmail-original" then
+        value exchange is job.exchange.unwrap with nothing
+        evaluate advance-connection-http with exchange
+        when exchange.outcome.is-none with nothing then give nothing end when
+        value response is exchange.outcome.unwrap with nothing
+        when response.is-error with nothing then evaluate finish-job with job, (Result.Error holding (response.unwrap-error with nothing)) give nothing end when
+        when not (window-authorized with window, job.owner) then evaluate finish-job with job, (Result.Error holding view-changed) give nothing end when
+        evaluate complete-provider with job, root, (response.unwrap with nothing), present
+        give nothing
+    end when
+    value polled is nil.std.security::keyring-poll with job.keyring
+    when polled.is-ok with nothing and (polled.unwrap with nothing).status equals "pending" then give nothing end when
+    set job.keyring to 0
+    value ready is polled.is-ok with nothing and (polled.unwrap with nothing).status equals "ready"
+    when job.phase equals "availability" then
+        set service.secure to ready
+        set service.checked-at to present
+        evaluate finish-job with job, (connection-desk-state with service, root)
+        give nothing
+    end when
+    when job.phase equals "store-account" then
+        when ready and (window-authorized with window, job.owner) then
+            evaluate save-new-account with service, job, root
+            give nothing
+        end when
+        when ready then evaluate connection-retire-secret with service, root, job.account.secret-ref end when
+        evaluate finish-job with job, (Result.Error holding keyring-error)
+        give nothing
+    end when
+    when job.phase equals "registration-store" then
+        value entry is job.registration.unwrap with nothing
+        variable result as Result of text, text is Result.Error holding keyring-error
+        when ready and (window-authorized with window, job.owner) then
+            set result to save-registration with service, root, entry, job.previous-key
+        end when
+        when result.is-error with nothing then evaluate connection-retire-secret with service, root, entry.secret-ref end when
+        evaluate finish-job with job, result
+        give nothing
+    end when
+    when job.phase equals "oauth-key" then
+        variable result as Result of text, text is Result.Error holding keyring-error
+        when ready and (window-authorized with window, job.owner) then
+            value store is read-connection-store with root
+            value registration is job.registration.unwrap with nothing
+            when store.is-ok with nothing and (registration-current with (store.unwrap with nothing), registration)
+                and (connection-plugin-enabled with (store.unwrap with nothing), registration.provider) then
+                set result to start-owned-sign-in with service, job, (polled.unwrap with nothing).secret, present
+            otherwise set result to Result.Error holding view-changed end when
+        end when
+        evaluate finish-job with job, result
+        give nothing
+    end when
+    when job.phase equals "refresh-key" then
+        when ready and (window-authorized with window, job.owner) then
+            evaluate begin-refresh-wire with job, (polled.unwrap with nothing).secret, present
+        otherwise evaluate finish-job with job, (Result.Error holding keyring-error) end when
+        give nothing
+    end when
+    when job.phase equals "refresh-store" then
+        variable written as Result of boolean, text is Result.Error holding keyring-error
+        when ready and (window-authorized with window, job.owner) then set written to commit-owned-refresh with job, root end when
+        when written.is-error with nothing then
+            evaluate retire-abandoned-job with service, job, root
+            evaluate finish-job with job, (Result.Error holding (written.unwrap-error with nothing))
+            give nothing
+        end when
+        evaluate connection-retire-secret with service, root, job.account.secret-ref
+        set job.account.secret-ref to job.pending-key
+        set job.pending-key to ""
+        when not (window-authorized with window, job.owner) then evaluate finish-job with job, (Result.Error holding view-changed) give nothing end when
+        evaluate start-provider-with-secret with job, root, (job.credential.unwrap with nothing), present
+        give nothing
+    end when
+    when not ready then evaluate finish-job with job, (Result.Error holding keyring-error) give nothing end when
+    value observed is decode-secret with (polled.unwrap with nothing).secret
+    when observed.is-error with nothing then evaluate finish-job with job, (Result.Error holding (observed.unwrap-error with nothing)) give nothing end when
+    value secret is observed.unwrap with nothing
+    when secret.expires-at does not equal 0 and secret.expires-at is at most (wall-clock plus 60000) then
+        evaluate begin-owned-refresh with job, root, secret, present
+        give nothing
+    end when
+    when not (window-authorized with window, job.owner) then evaluate finish-job with job, (Result.Error holding view-changed) give nothing end when
+    evaluate start-provider-with-secret with job, root, secret, present
+end paragraph
+
+public stop-connection-service receives service as Connection-service, root as text returns nothing begin paragraph
+    when service.sign-in.is-some with nothing then
+        value session is service.sign-in.unwrap with nothing
+        evaluate cancel-connection-authorization with service, root, session.owner, session.pending-oauth.id
+    end when
+    when service.pending.is-some with nothing then
+        value job is service.pending.unwrap with nothing
+        evaluate retire-abandoned-job with service, job, root
+        evaluate finish-job with job, (Result.Error holding view-changed)
+    end when
+    repeat for each ticket in service.removals
+        evaluate nil.std.security::keyring-cancel with ticket
+    end repeat
+    set service.pending to Option.None
+    set service.removals to []
+end paragraph

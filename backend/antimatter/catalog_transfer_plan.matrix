@@ -1,0 +1,109 @@
+book antimatter.catalog_transfer_plan
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.text
+read member-of from antimatter.preferences
+read catalog-text, valid-catalog-file, valid-catalog-digest, valid-catalog-repo, valid-catalog-revision from antimatter.catalog_metadata
+read maximum-catalog-file from antimatter.catalog_transfer_wire
+
+public Catalog-transfer-choice begin record
+    field repo as text
+    field revision as text
+    field variant as text
+end record
+
+public Catalog-transfer-file begin record
+    field path as text
+    field size as number
+    field sha256 as text
+end record
+
+public Catalog-transfer-plan begin record
+    field repo as text
+    field revision as text
+    field variant as text
+    field label as text
+    field quantization as text
+    field role as text
+    field requires-account as boolean
+    field files as array of Catalog-transfer-file
+    field size as number
+end record
+
+member-text receives document as `Value`, name as text returns text begin paragraph
+    give (text-value with (member-of with document, name)).unwrap-or with ""
+end paragraph
+
+public read-catalog-transfer-choice receives input as `Value` returns Result of Catalog-transfer-choice, text begin paragraph
+    value repo is member-text with input, "repoId"
+    value revision is member-text with input, "revision"
+    value variant is member-text with input, "variantKey"
+    when not (valid-catalog-repo with repo) or not (valid-catalog-revision with revision)
+        or variant equals "" or not (catalog-text with variant, 512) then
+        give Result.Error holding "Choose a model variant at a pinned commit."
+    end when
+    give Result.Ok holding (build Catalog-transfer-choice with repo being repo, revision being revision, variant being variant)
+end paragraph
+
+make-variant-plan receives candidate as `Value`, selected as Catalog-transfer-choice, canonical-repo as text, requires-account as boolean
+    returns Result of Catalog-transfer-plan, text begin paragraph
+    when not ((bool-value with (member-of with candidate, "complete")).unwrap-or with no) then
+        give Result.Error holding "The model variant is missing one or more shards."
+    end when
+    value shard-count is (as-i64 with (member-of with candidate, "shards")).unwrap-or with 0
+    value listed is array-items with (member-of with candidate, "files"), 1024
+    when listed.is-error with nothing or shard-count is less than 1 or shard-count is greater than 1024 then
+        give Result.Error holding "The model variant does not have a supported GGUF file list."
+    end when
+    value source is listed.unwrap with nothing
+    when source.total-length does not equal shard-count then
+        give Result.Error holding "The model variant is missing one or more shards."
+    end when
+    variable verified as array of Catalog-transfer-file is []
+    variable combined as number is 0
+    repeat for index from 0 to shard-count
+        value part is (source.get with index).unwrap with nothing
+        value path is member-text with part, "path"
+        value digest is member-text with part, "sha256"
+        value size is (as-i64 with (member-of with part, "size")).unwrap-or with 0
+        when not (valid-catalog-file with path) or not (nil.std.text::ends-with with (nil.std.text::to-lower with path), ".gguf")
+            or not (valid-catalog-digest with digest) or size is less than 1 or size is greater than maximum-catalog-file then
+            give Result.Error holding "Each GGUF shard needs a verified SHA-256 and a supported size."
+        end when
+        set combined to combined plus size
+        append (build Catalog-transfer-file with path being path, size being size, sha256 being digest) to verified
+    end repeat
+    give Result.Ok holding (build Catalog-transfer-plan with repo being canonical-repo, revision being selected.revision,
+        variant being selected.variant, label being (member-text with candidate, "label"), quantization being (member-text with candidate, "quant"),
+        role being (member-text with candidate, "role"),
+        requires-account being requires-account, files being verified, size being combined)
+end paragraph
+
+!!! The document is produced by the app's own HTTPS catalog lookup. The
+!!! renderer supplies only the repository, commit and variant selection.
+public plan-catalog-transfer receives selected as Catalog-transfer-choice, trusted-detail as text, signed-in as boolean returns Result of Catalog-transfer-plan, text begin paragraph
+    value decoded is from-json with trusted-detail
+    when decoded.is-error with nothing then give Result.Error holding "Could not read the pinned model file metadata." end when
+    value detail is decoded.unwrap with nothing
+    value repo is member-text with detail, "id"
+    when not (valid-catalog-repo with repo) or (nil.std.text::to-lower with repo) does not equal (nil.std.text::to-lower with selected.repo)
+        or (member-text with detail, "revision") does not equal selected.revision then
+        give Result.Error holding "Hugging Face did not return the requested model commit."
+    end when
+    value requires-account is ((bool-value with (member-of with detail, "private")).unwrap-or with no) or (member-text with detail, "gated") does not equal ""
+    when requires-account and not signed-in then
+        give Result.Error holding "This model requires Hugging Face account access."
+    end when
+    value variants is array-items with (member-of with detail, "variants"), 1024
+    when variants.is-ok with nothing then
+        value choices is variants.unwrap with nothing
+        repeat for index from 0 to (choices.length with nothing)
+            value candidate is (choices.get with index).unwrap with nothing
+            when (member-text with candidate, "key") equals selected.variant then
+                give make-variant-plan with candidate, selected, repo, requires-account
+            end when
+        end repeat
+    end when
+    give Result.Error holding "The requested model commit has no such variant."
+end paragraph

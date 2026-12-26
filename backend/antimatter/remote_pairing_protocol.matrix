@@ -1,0 +1,92 @@
+book antimatter.remote_pairing_protocol
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.text
+read member-of, shape-of from antimatter.preferences
+
+public constant protocol-safe-integer as number is 9007199254740991
+constant body-limit as number is 262144
+constant id-pattern is (nil.std.text::compile-pattern with "[A-Za-z0-9_-][A-Za-z0-9._:-]{0,127}").unwrap with nothing
+constant secret-pattern is (nil.std.text::compile-pattern with "[A-Za-z0-9_-]{43}").unwrap with nothing
+constant all-capabilities is ["chat", "files", "previews", "terminal", "orchestrator", "approvals"]
+
+public Remote-pairing-exchange begin record
+    field offer-id as text
+    field secret as text
+    field device-name as text
+    field client-version as text
+    field minor-version as number
+    field requested as array of text
+end record
+
+public Remote-pairing-error begin record
+    field code as text
+    field status as number
+    field message as text
+end record
+
+public pairing-error receives code as text, status as number, message as text returns Remote-pairing-error begin paragraph
+    give build Remote-pairing-error with code being code, status being status, message being message
+end paragraph
+
+bad-exchange returns Result of Remote-pairing-exchange, Remote-pairing-error begin paragraph
+    give Result.Error holding (pairing-error with "INVALID_REQUEST", 400, "The pairing request is invalid.")
+end paragraph
+
+public parse-remote-pairing-exchange receives authorization as text, body as text returns Result of Remote-pairing-exchange, Remote-pairing-error begin paragraph
+    when (the length of authorization) does not equal 48 or not (nil.std.text::starts-with with authorization, "Pair ") then
+        give Result.Error holding (pairing-error with "UNAUTHORIZED", 401, "Pair authentication is required.")
+    end when
+    value bearer is nil.std.text::remove-prefix with authorization, "Pair "
+    when not (((nil.std.text::full-match with secret-pattern, bearer).unwrap-or with Option.None).is-some with nothing) then
+        give Result.Error holding (pairing-error with "UNAUTHORIZED", 401, "Pair authentication is invalid.")
+    end when
+    when (nil.std.text::byte-at with body, body-limit) is at least 0 then
+        give Result.Error holding (pairing-error with "LIMIT_EXCEEDED", 413, "The pairing request is too large.")
+    end when
+    value parsed is from-json-bounded with body, body-limit
+    when parsed.is-error with nothing then give bad-exchange with nothing end when
+    value document is parsed.unwrap with nothing
+    value protocol is member-of with document, "protocol"
+    value major is (as-i64 with (member-of with protocol, "major")).unwrap-or with -1
+    value minor is (as-i64 with (member-of with protocol, "minor")).unwrap-or with -1
+    when (shape-of with document) does not equal "object" or (shape-of with protocol) does not equal "object"
+        or major is less than 0 or major is greater than protocol-safe-integer then give bad-exchange with nothing end when
+    when major does not equal 1 then give Result.Error holding (pairing-error with "INCOMPATIBLE_PROTOCOL", 426, "This pairing protocol is not supported.") end when
+    value raw-id is (text-value with (member-of with document, "offerId")).unwrap-or with ""
+    value raw-name is (text-value with (member-of with document, "deviceName")).unwrap-or with ""
+    value raw-version is (text-value with (member-of with document, "clientVersion")).unwrap-or with ""
+    value id is nil.std.text::trim with raw-id
+    value name is nil.std.text::trim with raw-name
+    value version is nil.std.text::trim with raw-version
+    when (nil.std.text::prefix-utf16 with raw-id, 128) does not equal raw-id
+        or (nil.std.text::prefix-utf16 with raw-name, 80) does not equal raw-name
+        or (nil.std.text::prefix-utf16 with raw-version, 80) does not equal raw-version then
+        give Result.Error holding (pairing-error with "LIMIT_EXCEEDED", 413, "A pairing request field is too long.")
+    end when
+    when name equals "" or version equals "" or minor is less than 0 or minor is greater than protocol-safe-integer
+        or not (((nil.std.text::full-match with id-pattern, id).unwrap-or with Option.None).is-some with nothing) then
+        give bad-exchange with nothing
+    end when
+    value opened is array-items with (member-of with document, "requestedCapabilities"), 6
+    when opened.is-error with nothing then give bad-exchange with nothing end when
+    value values is opened.unwrap with nothing
+    when values.total-length is greater than 6 then give bad-exchange with nothing end when
+    variable requested as array of text is []
+    repeat for index from 0 to values.total-length
+        value capability is (text-value with ((values.get with index).unwrap with nothing)).unwrap-or with ""
+        variable known as boolean is no
+        repeat for each allowed in all-capabilities
+            when capability equals allowed then set known to yes end when
+        end repeat
+        when not known then give bad-exchange with nothing end when
+        variable duplicate as boolean is no
+        repeat for each seen in requested
+            when capability equals seen then set duplicate to yes end when
+        end repeat
+        when not duplicate then append capability to requested end when
+    end repeat
+    give Result.Ok holding (build Remote-pairing-exchange with offer-id being id, secret being bearer, device-name being name,
+        client-version being version, minor-version being minor, requested being requested)
+end paragraph

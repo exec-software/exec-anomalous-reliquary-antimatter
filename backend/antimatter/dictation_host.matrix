@@ -1,0 +1,252 @@
+book antimatter.dictation_host
+
+read nilwebview
+read nilwebview.microphone
+read nilwebview.window_control
+read everything from nil.std.core
+read nil.std.io
+read nil.std.datetime
+read nil.std.text
+read trusted-desktop-address from antimatter.about_host
+read Recording-request, read-recording-request, record-recording-status, publish-voice-window,
+    batch-capture-duration from antimatter.dictation_exchange
+
+public Recording-host begin record
+    field exchange as text
+    field document as text
+    field child as Option of Window
+    field id as text
+    field token as text
+    field phase as text
+    field navigation as number
+    field attach as number
+    field expires as number
+    field next-check as number
+    field close-after as number
+    field voice-visible as boolean
+    field voice-recording as boolean
+    field realtime as boolean
+    field automatic as boolean
+    field renewable as boolean
+    field last-renewal-request as number
+    field conversation as boolean
+end record
+
+public make-recording-host receives exchange as text, address as text returns Recording-host begin paragraph
+    value trusted is (trusted-desktop-address with address) and exchange does not equal ""
+        and (nil.std.io::is_private_directory with exchange).unwrap-or with no
+    give build Recording-host with exchange being (when trusted give exchange otherwise give "" end when),
+        document being (address plus "dictation.html"), child being Option.None, id being "", token being "", phase being "",
+        navigation being 0, attach being 0, expires being 0, next-check being 0, close-after being 0,
+        voice-visible being no, voice-recording being no, realtime being no, automatic being no,
+        renewable being no, last-renewal-request being 0, conversation being no
+end paragraph
+
+public report-voice-window receives host as Recording-host, owner as text, visible as boolean returns nothing begin paragraph
+    when host.exchange equals "" or owner equals "" or visible equals host.voice-visible then give nothing end when
+    value written is publish-voice-window with host.exchange, owner, visible
+    when (written.unwrap-or with no) then set host.voice-visible to visible end when
+end paragraph
+
+record-phase receives host as Recording-host, phase as text, failure as text returns nothing begin paragraph
+    set host.phase to phase
+    value deadline is when host.renewable and phase equals "recording" give host.expires otherwise give 0 end when
+    evaluate record-recording-status with host.exchange, host.id, phase, failure, deadline, host.last-renewal-request
+end paragraph
+
+public close-recording-host receives host as Recording-host, failure as text returns nothing begin paragraph
+    when host.child.is-none with nothing then give nothing end when
+    value child is host.child.unwrap with nothing
+    evaluate revoke-microphone with child
+    evaluate close-window with child
+    set host.child to Option.None
+    set host.voice-recording to no
+    set host.realtime to no
+    set host.automatic to no
+    set host.renewable to no
+    set host.last-renewal-request to 0
+    set host.conversation to no
+    set host.token to ""
+    set host.navigation to 0
+    set host.attach to 0
+    set host.close-after to 0
+    evaluate record-phase with host, "closed", failure
+end paragraph
+
+begin-recording-close receives host as Recording-host returns nothing begin paragraph
+    when host.close-after does not equal 0 then give nothing end when
+    when host.child.is-none with nothing then give nothing end when
+    value child is host.child.unwrap with nothing
+    when (host.phase does not equal "recording" and host.phase does not equal "armed") or
+        (host.realtime and (microphone-state with child).is-error with nothing) then
+        evaluate close-recording-host with host, ""
+        give nothing
+    end when
+    !!! Revoke immediately. Keep the WebKit view alive briefly so queued
+    !!! microphone state notifications can finish before destroying it.
+    evaluate revoke-microphone with child
+    set host.close-after to (nil.std.datetime::monotonic_milliseconds with nothing) plus 200
+    when host.automatic then evaluate record-phase with host, "closing", "" otherwise set host.phase to "closing" end when
+end paragraph
+
+public hide-recording-host receives host as Recording-host, stamp as number returns nothing begin paragraph
+    when host.close-after does not equal 0 then
+        when stamp is at least host.close-after then evaluate close-recording-host with host, "" end when
+    otherwise
+        evaluate begin-recording-close with host
+    end when
+end paragraph
+
+open-recording receives host as Recording-host, request as Recording-request returns nothing begin paragraph
+    value valid is (nil.std.text::compile_pattern with "[0-9a-f]{48}").unwrap with nothing
+    when (nil.std.text::length with request.token) does not equal 48
+        or ((nil.std.text::full_match with valid, request.token).unwrap with nothing).is-none with nothing then give nothing end when
+    evaluate close-recording-host with host, ""
+    set host.id to request.id
+    set host.token to request.token
+    set host.expires to request.expires
+    value title is when request.action equals "open-live-voice" give "Live transcription"
+        otherwise when request.action equals "open-auto-voice" give "Auto detect Voice" otherwise give "Hold to Talk" end when
+    value made is create-window with title, 430, 250
+    when made.is-error with nothing then
+        evaluate record-phase with host, "closed", "Could not open the recording window."
+        give nothing
+    end when
+    set host.child to Option.Some holding (made.unwrap with nothing)
+    set host.realtime to request.action equals "open-live-voice"
+    set host.automatic to request.action equals "open-auto-voice"
+    set host.voice-recording to request.action equals "open-voice" or host.realtime or host.automatic
+    set host.conversation to host.voice-recording and request.conversation
+    evaluate record-phase with host, "opening", ""
+end paragraph
+
+operation-matches receives event as Event, id as number returns boolean begin paragraph
+    give id does not equal 0 and event.operation.is-some with nothing and (event.operation.unwrap with nothing).id equals id
+end paragraph
+
+advance-recording-window receives host as Recording-host, child as Window, parent as Window returns nothing begin paragraph
+    value polled is poll-event with child
+    when polled.is-error with nothing then
+        evaluate close-recording-host with host, "The recording window stopped responding."
+        give nothing
+    end when
+    value pending is polled.unwrap with nothing
+    when pending.is-none with nothing then give nothing end when
+    value event is pending.unwrap with nothing
+    consider event.kind
+        when EventKind.Ready then begin block
+            value modal is configure-modal-window with child, parent
+            value available is microphone-state with child
+            when modal.is-error with nothing or available.is-error with nothing then
+                evaluate close-recording-host with host, "Native audio-only recording is unavailable."
+                give nothing
+            end when
+            when host.realtime then evaluate close-modal-on-owner-hide with child end when
+            value navigation is navigate with child, host.document
+            when navigation.is-error with nothing then
+                evaluate close-recording-host with host, "Could not load the recording document."
+                give nothing
+            end when
+            set host.navigation to (navigation.unwrap with nothing).id
+        end block
+        when EventKind.NavigationCompleted then begin block
+            when operation-matches with event, host.navigation then
+                set host.navigation to 0
+                value manual is when host.voice-recording give "true" otherwise give "false" end when
+                value live is when host.realtime give "true" otherwise give "false" end when
+                value automatic is when host.automatic give "true" otherwise give "false" end when
+                value conversation is when host.conversation give "true" otherwise give "false" end when
+                value renewable is when (host.automatic or host.realtime) and (renewable-microphone-available with child) give "true" otherwise give "false" end when
+                value script is "if (location.href !== '" plus host.document
+                    plus "' || !window.attachDictation) return false; window.attachDictation('" plus host.token plus "', "
+                    plus manual plus ", " plus live plus ", " plus conversation plus ", " plus automatic plus ", " plus renewable plus "); return true;"
+                value attached is evaluate-function with child, script
+                when attached.is-error with nothing then
+                    evaluate close-recording-host with host, "Could not authorize the recording document."
+                    give nothing
+                end when
+                set host.attach to (attached.unwrap with nothing).id
+            end when
+        end block
+        when EventKind.ScriptCompleted then begin block
+            when operation-matches with event, host.attach then
+                set host.attach to 0
+                when event.payload-json equals "true" and (show-window with child).unwrap-or with no then
+                    evaluate record-phase with host, "ready", ""
+                otherwise
+                    evaluate close-recording-host with host, "Could not show the trusted recording document."
+                end when
+            end when
+        end block
+        when EventKind.CloseRequested then evaluate begin-recording-close with host
+        when EventKind.NavigationRequested then evaluate close-recording-host with host, "The recording document changed."
+        when EventKind.InitializationFailed then evaluate close-recording-host with host, "Native recording could not initialize."
+        when EventKind.NavigationFailed then evaluate close-recording-host with host, "The recording document could not load."
+        when EventKind.ScriptFailed then evaluate close-recording-host with host, "The recording document could not start."
+        when EventKind.ProviderFailed then evaluate close-recording-host with host, "The recording window stopped responding."
+        otherwise begin block end block
+    end consider
+end paragraph
+
+public set-recording-muted receives host as Recording-host, recording as text, muted as boolean returns nothing begin paragraph
+    when not host.voice-visible or not host.conversation or not host.realtime or host.phase does not equal "recording" or
+        host.id does not equal recording or host.child.is-none with nothing then give nothing end when
+    value desired is when muted give "true" otherwise give "false" end when
+    value script is "if (location.href !== '" plus host.document plus "' || !window.setDictationMuted) return false; "
+        plus "window.setDictationMuted('" plus host.token plus "', " plus desired plus "); return true;"
+    evaluate evaluate-function with (host.child.unwrap with nothing), script
+end paragraph
+
+public advance-recording-host receives host as Recording-host, parent as Window, stamp as number returns nothing begin paragraph
+    when host.exchange equals "" then give nothing end when
+    when host.close-after does not equal 0 then
+        when stamp is at least host.close-after then evaluate close-recording-host with host, "" end when
+        give nothing
+    end when
+    when host.child.is-some with nothing then
+        when stamp is at least host.expires then
+            evaluate close-recording-host with host, "The recording window expired."
+        otherwise
+            evaluate advance-recording-window with host, (host.child.unwrap with nothing), parent
+        end when
+    end when
+    when stamp is less than host.next-check then give nothing end when
+    set host.next-check to stamp plus 45
+    value request is read-recording-request with host.exchange
+    when (request.action equals "open" or ((request.action equals "open-voice" or request.action equals "open-live-voice" or request.action equals "open-auto-voice") and host.voice-visible))
+        and request.id does not equal "" and request.id does not equal host.id
+        and stamp is less than request.expires then
+        evaluate open-recording with host, request
+        give nothing
+    end when
+    when host.child.is-none with nothing or request.id does not equal host.id then give nothing end when
+    when request.action equals "close" then evaluate begin-recording-close with host give nothing end when
+    value child is host.child.unwrap with nothing
+    when request.action equals "arm" and host.phase equals "ready" and stamp is less than request.expires then
+        set host.renewable to (host.automatic or host.realtime) and (renewable-microphone-available with child)
+        value armed is when host.renewable give (arm-renewable-session-microphone with child, host.document)
+            otherwise when host.realtime or host.automatic give (arm-session-microphone with child, host.document)
+            otherwise give (arm-microphone with child, host.document) end when
+        when armed.is-error with nothing then
+            evaluate close-recording-host with host, "Could not arm the microphone."
+            give nothing
+        end when
+        when host.automatic or host.renewable then set host.expires to stamp plus batch-capture-duration end when
+        evaluate record-phase with host, "armed", ""
+        give nothing
+    end when
+    when request.action equals "renew" and host.renewable and host.voice-visible and host.phase equals "recording"
+        and stamp is less than request.expires and request.expires is greater than host.last-renewal-request then
+        value renewed is (renew-session-microphone with child).unwrap-or with minus 1
+        when renewed does not equal 0 then set host.last-renewal-request to request.expires end when
+        when renewed equals 2 then
+            set host.expires to (request.expires minus 1000) plus batch-capture-duration
+            evaluate record-phase with host, "recording", ""
+        end when
+    end when
+    when host.phase equals "armed" or host.phase equals "recording" then
+        value status is (microphone-state with child).unwrap-or with 3
+        when status equals 2 and host.phase equals "armed" then evaluate record-phase with host, "recording", "" end when
+        when status equals 3 then evaluate close-recording-host with host, "The microphone lease ended." end when
+    end when
+end paragraph

@@ -1,0 +1,1143 @@
+book antimatter.orchestrator_service
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read random-hex from nil.std.security
+read nil.std.text
+read member-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read Confirmed-root from antimatter.workspace
+read File-tracker-issue, File-tracker-plan, normalize-state, state-listed from antimatter.orchestrator_file_tracker
+read Workflow-run-config, prepare-workflow-execution, read-file-workflow-execution, open-linear-workflow-execution,
+    workflow-configuration-current, open-linear-terminal-reconciliation, open-linear-id-reconciliation from antimatter.orchestrator_report
+read Linear-preview, Linear-reconciliation, Linear-issue-state, advance-linear-preview, stop-linear-preview,
+    advance-linear-reconciliation, stop-linear-reconciliation from antimatter.orchestrator_linear_tracker
+read Workflow-workspace, open-workflow-directory, obtain-workflow-workspace, workflow-workspace-key,
+    claim-workflow-initialization, finish-workflow-initialization, workflow-workspace-lease-current, confirm-snitch-workflow-records,
+    confirm-snitch-workflow-workspace, admit-terminal-workflow-workspace, remove-terminal-workflow-workspace from antimatter.orchestrator_workspace
+read Workflow-hook, Workflow-hook-result, start-workflow-hook, poll-workflow-hook, cancel-workflow-hook from antimatter.orchestrator_hooks
+read Snitch-workflow-target, read-snitch-workflow-plan from antimatter.orchestrator_snitch_tracker
+read Snitch-workflow-claim, Snitch-workflow-outcome, Snitch-workflow-owner, claim-snitch-workflow-with-owner,
+    start-snitch-workflow-owner, close-snitch-workflow-owner, recover-interrupted-snitch-workflow,
+    reconcile-snitch-workflow, settle-snitch-workflow from antimatter.orchestrator_snitch_claims
+read render-workflow-prompt, workflow-template-issue from antimatter.orchestrator_template
+read Local-chat, local-chat-activity, start-workflow-turn, start-readonly-workflow-turn, continue-workflow-turn, drain-workflow-turn, release-workflow-turn from antimatter.local_chat
+read Provider-session, Agent-model-target, provider-agent-model, provider-target-current from antimatter.local_provider
+
+Workflow-attempt begin record
+    field issue as File-tracker-issue
+    field workspace as Workflow-workspace
+    field request as Option of `Value`
+    field preparation as text
+    field hook as Option of Workflow-hook
+    field initialization-revision as text
+    field outcome as text
+    field outcome-problem as text
+    field turn-id as text
+    field receipt as text
+    field snitch-claim as Option of Snitch-workflow-claim
+    field final-text as text
+    field cursor as number
+    field retries as number
+    field turns as number
+    field elapsed-start as number
+    field wall-start as number
+    field last-progress as number
+    field completed-generation as number
+    field usage-round as number
+    field last-input as number
+    field last-output as number
+    field last-total as number
+end record
+
+Stopping-workflow-hook begin record
+    field hook as Workflow-hook
+    field workspace as Workflow-workspace
+    field initialization-revision as text
+end record
+
+Terminal-workflow-hook begin record
+    field issue as File-tracker-issue
+    field workspace as Workflow-workspace
+    field hook as Workflow-hook
+end record
+
+Workflow-retry begin record
+    field issue as File-tracker-issue
+    field id as text
+    field identifier as text
+    field retries as number
+    field due as number
+    field wall-due as number
+    field problem as text
+end record
+
+Running-workflow begin record
+    field config as Workflow-run-config
+    field workspaces as Confirmed-root
+    field target as Agent-model-target
+    field next-poll as number
+    field poll-generation as number
+    field poller as Option of Linear-preview
+    field linear-reconciliation as Option of Linear-reconciliation
+    field linear-startup as text
+    field linear-state-ready as boolean
+    field next-dispatch as number
+    field next-hook-check as number
+    field eligible as array of File-tracker-issue
+    field terminal-cleanups as array of File-tracker-issue
+    field cleanup-index as number
+    field cleanup-hook as Option of Terminal-workflow-hook
+    field snitch-targets as array of Snitch-workflow-target
+    field snitch-owner as Option of Snitch-workflow-owner
+    field snitch-claims as array of Snitch-workflow-claim
+    field running as array of Workflow-attempt
+    field queued as array of Workflow-retry
+end record
+
+public Orchestrator-service begin record
+    field execution as Option of Running-workflow
+    field stopping-hooks as array of Stopping-workflow-hook
+    field problem as text
+    field hook-warning as text
+    field tracker-warning as text
+    field seconds-ms as number
+    field input-tokens as number
+    field output-tokens as number
+    field total-tokens as number
+end record
+
+public make-orchestrator-service returns Orchestrator-service begin paragraph
+    give build Orchestrator-service with execution being Option.None, stopping-hooks being [], problem being "", hook-warning being "", tracker-warning being "", seconds-ms being 0,
+        input-tokens being 0, output-tokens being 0, total-tokens being 0
+end paragraph
+
+public workflow-source-id receives service as Orchestrator-service returns text begin paragraph
+    when service.execution.is-none with nothing then give "" end when
+    give (service.execution.unwrap with nothing).target.endpoint.provider-id
+end paragraph
+
+stamp returns number begin paragraph
+    give nil.std.datetime::monotonic_milliseconds with nothing
+end paragraph
+
+text-field receives item as `Value`, key as text returns text begin paragraph
+    give (text-value with (member-of with item, key)).unwrap-or with ""
+end paragraph
+
+recover-snitch-on-start receives state-root as text, config as Workflow-run-config returns nothing begin paragraph
+    value checked is read-snitch-workflow-plan with state-root, config.active, config.terminal
+    when checked.is-error with nothing then give nothing end when
+    repeat for each target in (checked.unwrap with nothing).targets
+        when not target.claimed then continue repeating end when
+        value records is confirm-snitch-workflow-records with state-root, target
+        when records.is-ok with nothing then
+            evaluate recover-interrupted-snitch-workflow with state-root, (records.unwrap with nothing), target
+        end when
+    end repeat
+end paragraph
+
+public start-workflow receives service as Orchestrator-service, providers as Provider-session, state-root as text returns Result of boolean, text begin paragraph
+    when service.execution.is-some with nothing then give Result.Ok holding yes end when
+    when (the length of service.stopping-hooks) is greater than 0 then
+        give Result.Error holding "Wait for the previous workflow hooks to stop."
+    end when
+    value prepared is prepare-workflow-execution with state-root
+    when prepared.is-error with nothing then give Result.Error holding (prepared.unwrap-error with nothing) end when
+    value config is prepared.unwrap with nothing
+    variable eligible as array of File-tracker-issue is []
+    variable terminal as array of File-tracker-issue is []
+    when config.tracker-kind equals "file" then
+        value initial is read-file-workflow-execution with state-root, config
+        when initial.is-error with nothing then give Result.Error holding (initial.unwrap-error with nothing) end when
+        set eligible to (initial.unwrap with nothing).candidates
+        set terminal to (initial.unwrap with nothing).terminal
+    end when
+    value chosen is provider-agent-model with providers, state-root, config.provider-pin, config.model-pin, ((null-value with nothing).unwrap with nothing)
+    when chosen.is-error with nothing then give Result.Error holding (chosen.unwrap-error with nothing) end when
+    value target is chosen.unwrap with nothing
+    set target.endpoint.credential to ""
+    value folder is open-workflow-directory with state-root, config.root, config.workspace-directory
+    when folder.is-error with nothing then give Result.Error holding (folder.unwrap-error with nothing) end when
+    variable snitch-owner as Option of Snitch-workflow-owner is Option.None
+    when config.tracker-kind equals "snitch" then
+        value leased is start-snitch-workflow-owner with state-root
+        when leased.is-error with nothing then give Result.Error holding (leased.unwrap-error with nothing) end when
+        set snitch-owner to Option.Some holding (leased.unwrap with nothing)
+        !!! The normal first poll starts from fresh snapshots after this explicit Start.
+        evaluate recover-snitch-on-start with state-root, config
+    end when
+    value instant is stamp with nothing
+    set service.problem to ""
+    set service.hook-warning to ""
+    set service.tracker-warning to ""
+    set service.seconds-ms to 0
+    set service.input-tokens to 0
+    set service.output-tokens to 0
+    set service.total-tokens to 0
+    value linear-startup is when config.tracker-kind equals "linear" give "discovering" otherwise give "ready" end when
+    set service.execution to Option.Some holding (build Running-workflow with config being config, workspaces being (folder.unwrap with nothing),
+        target being target, next-poll being (when config.tracker-kind equals "file" give instant plus config.interval otherwise give instant end when),
+        poller being Option.None, linear-reconciliation being Option.None, linear-startup being linear-startup,
+        linear-state-ready being no, poll-generation being 0, next-dispatch being instant, next-hook-check being instant, eligible being eligible,
+        terminal-cleanups being terminal, cleanup-index being 0, cleanup-hook being Option.None,
+        snitch-targets being [], snitch-owner being snitch-owner, snitch-claims being [], running being [], queued being [])
+    give Result.Ok holding yes
+end paragraph
+
+settle-workflow-claim receives execution as Running-workflow, state-root as text, claim as Snitch-workflow-claim, kind as text, final-text as text
+    returns Result of boolean, text begin paragraph
+    value outcome is build Snitch-workflow-outcome with kind being kind, final-text being final-text
+    value settled is settle-snitch-workflow with state-root, claim, claim.worker-generation, outcome
+    when settled.is-error with nothing then give Result.Error holding (settled.unwrap-error with nothing) end when
+    variable pending as array of Snitch-workflow-claim is []
+    repeat for each outstanding in execution.snitch-claims
+        when outstanding.id does not equal claim.id then append outstanding to pending end when
+    end repeat
+    set execution.snitch-claims to pending
+    give Result.Ok holding yes
+end paragraph
+
+public stop-workflow receives service as Orchestrator-service, chat as Local-chat, state-root as text returns nothing begin paragraph
+    when service.execution.is-none with nothing then give nothing end when
+    value execution is service.execution.unwrap with nothing
+    when execution.poller.is-some with nothing then evaluate stop-linear-preview with (execution.poller.unwrap with nothing) end when
+    when execution.linear-reconciliation.is-some with nothing then
+        evaluate stop-linear-reconciliation with (execution.linear-reconciliation.unwrap with nothing)
+    end when
+    value now-ms is stamp with nothing
+    evaluate stop-terminal-cleanup with service, execution
+    repeat for each active in execution.running
+        evaluate stop-attempt-hook with service, active
+        evaluate release-workflow-turn with chat, active.turn-id, active.receipt
+        when active.receipt does not equal "" and active.completed-generation is less than 0 then
+            set service.seconds-ms to service.seconds-ms plus now-ms minus active.elapsed-start
+        end when
+    end repeat
+    repeat for each claim in execution.snitch-claims
+        value outcome is build Snitch-workflow-outcome with kind being "interrupted", final-text being ""
+        evaluate settle-snitch-workflow with state-root, claim, claim.worker-generation, outcome
+    end repeat
+    when execution.snitch-owner.is-some with nothing then
+        evaluate close-snitch-workflow-owner with (execution.snitch-owner.unwrap with nothing)
+    end when
+    set service.execution to Option.None
+end paragraph
+
+stop-attempt-hook receives service as Orchestrator-service, active as Workflow-attempt returns nothing begin paragraph
+    when active.hook.is-none with nothing then give nothing end when
+    value job is active.hook.unwrap with nothing
+    evaluate cancel-workflow-hook with job
+    append (build Stopping-workflow-hook with hook being job, workspace being active.workspace,
+        initialization-revision being active.initialization-revision) to service.stopping-hooks
+    set active.hook to Option.None
+end paragraph
+
+public workflow-hooks-stopping receives service as Orchestrator-service returns boolean begin paragraph
+    give (the length of service.stopping-hooks) is greater than 0
+end paragraph
+
+public reap-workflow-hooks receives service as Orchestrator-service returns nothing begin paragraph
+    variable retained as array of Stopping-workflow-hook is []
+    repeat for each stopping in service.stopping-hooks
+        value polled is poll-workflow-hook with stopping.hook
+        when polled.is-none with nothing then
+            append stopping to retained
+        otherwise when stopping.initialization-revision does not equal "" then
+            value hook is polled.unwrap with nothing
+            evaluate finish-workflow-initialization with stopping.workspace, stopping.initialization-revision, (hook.status equals "complete")
+        end when
+    end repeat
+    set service.stopping-hooks to retained
+end paragraph
+
+public request-workflow-poll receives service as Orchestrator-service returns nothing begin paragraph
+    when service.execution.is-some with nothing then
+        value execution is service.execution.unwrap with nothing
+        set execution.next-poll to (stamp with nothing)
+    end when
+end paragraph
+
+issue-index receives entries as array of File-tracker-issue, id as text returns number begin paragraph
+    repeat for index from 0 to (the length of entries)
+        when (entries at index).id equals id then give index end when
+    end repeat
+    give -1
+end paragraph
+
+retry-for receives execution as Running-workflow, id as text returns Option of Workflow-retry begin paragraph
+    repeat for each item in execution.queued
+        when item.id equals id then give Option.Some holding item end when
+    end repeat
+    give Option.None
+end paragraph
+
+remove-retry receives execution as Running-workflow, id as text returns nothing begin paragraph
+    variable keep as array of Workflow-retry is []
+    repeat for each item in execution.queued
+        when item.id does not equal id then append item to keep end when
+    end repeat
+    set execution.queued to keep
+end paragraph
+
+queue-workflow-retry receives execution as Running-workflow, issue as File-tracker-issue, retries as number,
+    next as number, problem as text returns nothing begin paragraph
+    value row is build Workflow-retry with issue being issue, id being issue.id, identifier being issue.identifier, retries being retries,
+        due being ((stamp with nothing) plus next), wall-due being ((now in milliseconds) plus next), problem being problem
+    evaluate remove-retry with execution, issue.id
+    append row to execution.queued
+    set execution.next-poll to (stamp with nothing)
+end paragraph
+
+failure-delay receives count as number, maximum as number returns number begin paragraph
+    variable delay as number is 10000
+    repeat for index from 1 to count
+        when delay is at least maximum then give maximum end when
+        set delay to delay times 2
+    end repeat
+    give when delay is greater than maximum give maximum otherwise give delay end when
+end paragraph
+
+workflow-qa-stage receives issue as File-tracker-issue returns boolean begin paragraph
+    when (normalize-state with issue.state) equals "qa" then give yes end when
+    value labels is array-items with (member-of with issue.prompt-issue, "labels"), 1024
+    when labels.is-error with nothing then give no end when
+    value values is labels.unwrap with nothing
+    repeat for index from 0 to (values.length with nothing)
+        value label is (text-value with ((values.get with index).unwrap with nothing)).unwrap-or with ""
+        when (normalize-state with label) equals "stage:qa" then give yes end when
+    end repeat
+    give no
+end paragraph
+
+lookup-snitch-workflow-target receives execution as Running-workflow, id as text returns Option of Snitch-workflow-target begin paragraph
+    repeat for each candidate in execution.snitch-targets
+        when candidate.issue.id equals id then give Option.Some holding candidate end when
+    end repeat
+    give Option.None
+end paragraph
+
+start-workflow-attempt receives execution as Running-workflow, state-root as text,
+    issue as File-tracker-issue, retries as number returns Result of Workflow-attempt, text begin paragraph
+    value retry-number is when retries equals 0 give Option.None otherwise give (Option.Some holding retries) end when
+    value projected is workflow-template-issue with issue.prompt-issue
+    when projected.is-error with nothing then give Result.Error holding "The issue is too large to format a workflow prompt." end when
+    value prompt as Result of text, text is when execution.config.prompt equals "" give (Result.Ok holding
+        ("You are working on an issue from the tracker." plus newline plus newline plus issue.identifier plus ": " plus issue.title plus newline plus newline
+            plus (text-field with issue.prompt-issue, "description")))
+        otherwise give (render-workflow-prompt with execution.config.prompt, (projected.unwrap with nothing), retry-number) end when
+    when prompt.is-error with nothing then give Result.Error holding (prompt.unwrap-error with nothing) end when
+    value random is random-hex with 24
+    when random.is-error with nothing then give Result.Error holding "Could not allocate a workflow turn." end when
+    value worker-generation is random.unwrap with nothing
+    value id is "pipeline-" plus worker-generation
+    value snitch-target is lookup-snitch-workflow-target with execution, issue.id
+    when execution.config.tracker-kind equals "snitch" and snitch-target.is-none with nothing then
+        give Result.Error holding "This Snitch issue is no longer in the verified plan."
+    end when
+    value needs-initializer is (nil.std.text::trim with execution.config.after-create) does not equal ""
+    value workspace as Result of Workflow-workspace, text is when snitch-target.is-some with nothing
+        give (confirm-snitch-workflow-workspace with state-root, execution.config.root, execution.workspaces,
+            (snitch-target.unwrap with nothing), needs-initializer)
+        otherwise give (obtain-workflow-workspace with execution.workspaces, execution.config.root, issue.id, issue.identifier, needs-initializer) end when
+    when workspace.is-error with nothing then give Result.Error holding (workspace.unwrap-error with nothing) end when
+    variable snitch-claim as Option of Snitch-workflow-claim is Option.None
+    when snitch-target.is-some with nothing then
+        when execution.snitch-owner.is-none with nothing then give Result.Error holding "The Snitch workflow owner is unavailable." end when
+        value target is snitch-target.unwrap with nothing
+        value records is confirm-snitch-workflow-records with state-root, target
+        when records.is-error with nothing then give Result.Error holding (records.unwrap-error with nothing) end when
+        value claimed is claim-snitch-workflow-with-owner with state-root, (records.unwrap with nothing), target, (execution.snitch-owner.unwrap with nothing)
+        when claimed.is-error with nothing then give Result.Error holding (claimed.unwrap-error with nothing) end when
+        set target.claimed to yes
+        value claim is claimed.unwrap with nothing
+        append claim to execution.snitch-claims
+        set snitch-claim to Option.Some holding claim
+    end when
+    value message is "{" plus (json-field with "role", (json-text with "user"))
+        plus "," plus (json-field with "content", (json-text with (prompt.unwrap with nothing))) plus "}"
+    value request is (from-json with ("{" plus (json-field with "requestId", (json-text with id))
+        plus "," plus (json-field with "providerId", (json-text with execution.target.endpoint.provider-id))
+        plus "," plus (json-field with "model", (json-text with execution.target.model))
+        plus "," plus (json-field with "messages", ("[" plus message plus "]")) plus "}")).unwrap with nothing
+    value admitted is workspace.unwrap with nothing
+    value stage is when admitted.initialization does not equal "" give "after_create" otherwise give "before_run" end when
+    value started is stamp with nothing
+    give Result.Ok holding (build Workflow-attempt with issue being issue, workspace being admitted,
+        request being (Option.Some holding request), preparation being stage, hook being Option.None,
+        initialization-revision being "", outcome being "", outcome-problem being "",
+        turn-id being id, receipt being "", snitch-claim being snitch-claim, final-text being "",
+        cursor being 0, retries being retries, turns being 0, elapsed-start being started, wall-start being (now in milliseconds), last-progress being started,
+        completed-generation being -1, usage-round being 0, last-input being 0, last-output being 0, last-total being 0)
+end paragraph
+
+open-workflow-model receives active as Workflow-attempt, chat as Local-chat, providers as Provider-session,
+    state-root as text, trust-file as text, now-ms as number returns Result of boolean, text begin paragraph
+    value request is active.request.unwrap with nothing
+    value rooted is active.workspace.root
+    value opened as Result of text, text is when (workflow-qa-stage with active.issue)
+        give (start-readonly-workflow-turn with chat, providers, state-root, trust-file, rooted, request, "", 32)
+        otherwise give (start-workflow-turn with chat, providers, state-root, trust-file, rooted, request, "", 32) end when
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    value ticket is (from-json with (opened.unwrap with nothing)).unwrap with nothing
+    set active.receipt to text-field with ticket, "receipt"
+    set active.request to Option.None
+    set active.elapsed-start to now-ms
+    set active.last-progress to now-ms
+    give Result.Ok holding yes
+end paragraph
+
+metric-token-count receives metrics as `Value`, key as text, fallback as number returns number begin paragraph
+    value raw is (numeric-text with (member-of with metrics, key)).unwrap-or with ""
+    value count is (Convert.try_to_f64 with raw).unwrap-or with (fallback becomes override double)
+    give when count is at least 0.0 and count is at most 2147483647.0 give (count becomes number) otherwise give fallback end when
+end paragraph
+
+account-usage receives service as Orchestrator-service, active as Workflow-attempt, batch as `Value` returns nothing begin paragraph
+    value reports is array-items with (member-of with batch, "inferenceMetrics"), 1024
+    when reports.is-error with nothing then give nothing end when
+    value rows is reports.unwrap with nothing
+    repeat for index from 0 to (rows.length with nothing)
+        value row is (rows.get with index).unwrap with nothing
+        value round is (as-i64 with (member-of with row, "round")).unwrap-or with 0
+        when round is less than active.usage-round then continue repeating end when
+        when round is greater than active.usage-round then
+            set active.usage-round to round
+            set active.last-input to 0
+            set active.last-output to 0
+            set active.last-total to 0
+        end when
+        value metrics is member-of with row, "metrics"
+        value input is metric-token-count with metrics, "promptTokens", active.last-input
+        value output is metric-token-count with metrics, "completionTokens", active.last-output
+        value total is metric-token-count with metrics, "totalTokens", (input plus output)
+        when input is greater than active.last-input then
+            set service.input-tokens to service.input-tokens plus input minus active.last-input
+            set active.last-input to input
+        end when
+        when output is greater than active.last-output then
+            set service.output-tokens to service.output-tokens plus output minus active.last-output
+            set active.last-output to output
+        end when
+        when total is greater than active.last-total then
+            set service.total-tokens to service.total-tokens plus total minus active.last-total
+            set active.last-total to total
+        end when
+    end repeat
+end paragraph
+
+collect-snitch-workflow-answer receives active as Workflow-attempt, batch as `Value` returns boolean begin paragraph
+    when active.snitch-claim.is-none with nothing then give yes end when
+    value entries is array-items with (member-of with batch, "events"), 2048
+    when entries.is-error with nothing then give no end when
+    value items is entries.unwrap with nothing
+    repeat for index from 0 to (items.length with nothing)
+        value event is (items.get with index).unwrap with nothing
+        when (text-field with event, "kind") does not equal "content" then continue repeating end when
+        value fragment is text-field with event, "content"
+        when (the length of active.final-text) plus (the length of fragment) is greater than 524288 then give no end when
+        set active.final-text to active.final-text plus fragment
+    end repeat
+    give yes
+end paragraph
+
+hook-problem receives hook as Workflow-hook-result returns text begin paragraph
+    value suffix is consider hook.status
+        when "timeout" give " timed out."
+        when "workspace-changed" give " lost its confirmed workspace."
+        when "output-limit" give " exceeded its diagnostic output limit."
+        when "cancelled" give " was cancelled."
+        otherwise give when hook.signal is greater than 0 give (" stopped with signal " plus (hook.signal becomes text) plus ".")
+            otherwise when hook.exit-code is greater than 0 give (" exited " plus (hook.exit-code becomes text) plus ".")
+            otherwise give " failed." end when end consider
+    give hook.stage plus " hook" plus suffix
+end paragraph
+
+workflow-claim-current receives active as Workflow-attempt, state-root as text returns boolean begin paragraph
+    when active.snitch-claim.is-none with nothing then give yes end when
+    value claim is active.snitch-claim.unwrap with nothing
+    give (reconcile-snitch-workflow with state-root, claim, claim.worker-generation).is-ok with nothing
+end paragraph
+
+finish-workflow-attempt receives service as Orchestrator-service, execution as Running-workflow, active as Workflow-attempt,
+    state-root as text, now-ms as number returns boolean begin paragraph
+    when active.outcome equals "inactive" then give no end when
+    value failed is active.outcome equals "failed"
+    when active.snitch-claim.is-some with nothing then
+        value claim is active.snitch-claim.unwrap with nothing
+        value outcome is when failed give "failed" otherwise give "completed" end when
+        value settled is settle-workflow-claim with execution, state-root, claim, outcome, active.final-text
+        when settled.is-error with nothing then
+            set service.problem to settled.unwrap-error with nothing
+            give no
+        end when
+        set execution.next-poll to now-ms
+    end when
+    when failed then
+        value failures is active.retries plus 1
+        evaluate queue-workflow-retry with execution, active.issue, failures, (failure-delay with failures, execution.config.max-backoff), active.outcome-problem
+    otherwise when active.outcome equals "retry" then
+        evaluate queue-workflow-retry with execution, active.issue, 1, 1000, ""
+    end when
+    give no
+end paragraph
+
+end-workflow-session receives service as Orchestrator-service, execution as Running-workflow, chat as Local-chat,
+    active as Workflow-attempt, state-root as text, outcome as text, problem as text, now-ms as number returns boolean begin paragraph
+    evaluate release-workflow-turn with chat, active.turn-id, active.receipt
+    set active.receipt to ""
+    set active.outcome to outcome
+    set active.outcome-problem to problem
+    value script is execution.config.after-run
+    when (nil.std.text::trim with script) does not equal "" and (workflow-configuration-current with state-root, execution.config)
+        and (workflow-workspace-lease-current with active.workspace, "") and (workflow-claim-current with active, state-root) then
+        value started is start-workflow-hook with active.workspace.root, "after_run", script, execution.config.hook-timeout
+        when started.is-ok with nothing then
+            set active.hook to (started.unwrap with nothing).job
+            when active.hook.is-some with nothing then give yes end when
+        otherwise
+            set service.hook-warning to "Could not start the after_run hook in the confirmed issue workspace."
+        end when
+    end when
+    give finish-workflow-attempt with service, execution, active, state-root, now-ms
+end paragraph
+
+complete-before-hook receives service as Orchestrator-service, execution as Running-workflow, active as Workflow-attempt,
+    state-root as text, stage as text, problem as text, now-ms as number returns boolean begin paragraph
+    variable failure is problem
+    when active.initialization-revision does not equal "" then
+        value done is finish-workflow-initialization with active.workspace, active.initialization-revision, (failure equals "")
+        set active.initialization-revision to ""
+        when done.is-error with nothing then set failure to done.unwrap-error with nothing end when
+    end when
+    when failure does not equal "" then
+        set active.outcome to "failed"
+        set active.outcome-problem to failure
+        give finish-workflow-attempt with service, execution, active, state-root, now-ms
+    end when
+    set active.preparation to when stage equals "after_create" give "before_run" otherwise give "model" end when
+    give yes
+end paragraph
+
+advance-attempt-hook receives service as Orchestrator-service, execution as Running-workflow, active as Workflow-attempt,
+    state-root as text, now-ms as number returns boolean begin paragraph
+    when not (workflow-claim-current with active, state-root) then
+        evaluate stop-attempt-hook with service, active
+        give no
+    end when
+    when not (workflow-workspace-lease-current with active.workspace, active.initialization-revision) then
+        value stage is (active.hook.unwrap with nothing).stage
+        evaluate stop-attempt-hook with service, active
+        when stage equals "after_run" then
+            set service.hook-warning to "The after_run hook lost its issue workspace lease."
+            give finish-workflow-attempt with service, execution, active, state-root, now-ms
+        end when
+        set active.outcome to "failed"
+        set active.outcome-problem to "The workflow hook lost its issue workspace lease."
+        give finish-workflow-attempt with service, execution, active, state-root, now-ms
+    end when
+    value progress is poll-workflow-hook with (active.hook.unwrap with nothing)
+    when progress.is-none with nothing then give yes end when
+    set active.hook to Option.None
+    value result is progress.unwrap with nothing
+    value problem is when result.status equals "complete" give "" otherwise give (hook-problem with result) end when
+    when result.stage equals "after_run" then
+        when problem does not equal "" then set service.hook-warning to problem end when
+        give finish-workflow-attempt with service, execution, active, state-root, now-ms
+    end when
+    give complete-before-hook with service, execution, active, state-root, result.stage, problem, now-ms
+end paragraph
+
+advance-workflow-preparation receives service as Orchestrator-service, execution as Running-workflow, chat as Local-chat,
+    providers as Provider-session, active as Workflow-attempt, state-root as text, trust-file as text, can-start as boolean,
+    now-ms as number returns boolean begin paragraph
+    when not can-start then give yes end when
+    value stage is active.preparation
+    value script is when stage equals "after_create" give execution.config.after-create
+        otherwise when stage equals "before_run" give execution.config.before-run otherwise give "" end when
+    when stage equals "after_create" or active.workspace.initialization does not equal "" or
+        (nil.std.text::trim with execution.config.before-run) does not equal "" then
+        when not (workflow-configuration-current with state-root, execution.config) then
+            set service.problem to "The workflow configuration changed. Start it again after reviewing WORKFLOW.md."
+            when active.snitch-claim.is-some with nothing then
+                evaluate settle-workflow-claim with execution, state-root, (active.snitch-claim.unwrap with nothing), "interrupted", ""
+            end when
+            give no
+        end when
+        when not (workflow-workspace-lease-current with active.workspace, "") then
+            give complete-before-hook with service, execution, active, state-root, stage, "The workflow preparation lost its issue workspace lease.", now-ms
+        end when
+    end when
+    when not (workflow-claim-current with active, state-root) then give no end when
+    when stage equals "after_create" then
+        value claimed is claim-workflow-initialization with active.workspace
+        when claimed.is-error with nothing then
+            give complete-before-hook with service, execution, active, state-root, stage, (claimed.unwrap-error with nothing), now-ms
+        end when
+        set active.initialization-revision to claimed.unwrap with nothing
+    end when
+    when stage does not equal "model" then
+        value started is start-workflow-hook with active.workspace.root, stage, script, execution.config.hook-timeout
+        when started.is-error with nothing then
+            give complete-before-hook with service, execution, active, state-root, stage, (started.unwrap-error with nothing), now-ms
+        end when
+        set active.hook to (started.unwrap with nothing).job
+        when active.hook.is-some with nothing then give yes end when
+        when stage equals "after_create" then give complete-before-hook with service, execution, active, state-root, stage, "", now-ms end when
+        set active.preparation to "model"
+    end when
+    when not (provider-target-current with providers, state-root, execution.target.endpoint) then
+        set active.outcome to "failed"
+        set active.outcome-problem to "The workflow model source changed before the session."
+        give finish-workflow-attempt with service, execution, active, state-root, now-ms
+    end when
+    value opened is open-workflow-model with active, chat, providers, state-root, trust-file, now-ms
+    when opened.is-ok with nothing then give yes end when
+    give end-workflow-session with service, execution, chat, active, state-root, "failed", (opened.unwrap-error with nothing), now-ms
+end paragraph
+
+poll-workflow-attempt receives service as Orchestrator-service, execution as Running-workflow, chat as Local-chat,
+    active as Workflow-attempt, state-root as text, now-ms as number returns boolean begin paragraph
+    when active.completed-generation is at least 0 then give yes end when
+    variable problem is ""
+    variable complete as boolean is no
+    value drained is drain-workflow-turn with chat, active.turn-id, active.receipt, active.cursor
+    when drained.is-error with nothing then
+        set problem to "The workflow model response is no longer available."
+    otherwise
+        value batch is (from-json with (drained.unwrap with nothing)).unwrap with nothing
+        value next is (as-i64 with (member-of with batch, "cursor")).unwrap-or with active.cursor
+        when next is greater than active.cursor then
+            set active.cursor to next
+            set active.last-progress to now-ms
+        end when
+        evaluate account-usage with service, active, batch
+        value phase is text-field with batch, "phase"
+        set complete to phase equals "complete"
+        when phase equals "failed" or phase equals "cancelled" then set problem to "The workflow model could not finish this turn." end when
+        when not (collect-snitch-workflow-answer with active, batch) then
+            set complete to no
+            set problem to "The Snitch workflow result exceeded the available capture size."
+        end when
+    end when
+    when not complete and problem equals "" then
+        value timeout is now-ms minus active.elapsed-start is at least execution.config.turn-timeout
+        value stall is execution.config.stall-timeout is greater than 0 and now-ms minus active.last-progress is at least execution.config.stall-timeout
+        when not timeout and not stall then give yes end when
+        set problem to when timeout give "The workflow reached its turn time limit." otherwise give "The workflow stalled waiting for a model response." end when
+    end when
+    set service.seconds-ms to service.seconds-ms plus now-ms minus active.elapsed-start
+    when complete and active.snitch-claim.is-none with nothing then
+        set active.completed-generation to execution.poll-generation
+        set execution.next-poll to now-ms
+        give yes
+    end when
+    value outcome is when complete give "complete" otherwise give "failed" end when
+    give end-workflow-session with service, execution, chat, active, state-root, outcome, problem, now-ms
+end paragraph
+
+advance-completed-attempt receives service as Orchestrator-service, execution as Running-workflow, chat as Local-chat, providers as Provider-session,
+    active as Workflow-attempt, state-root as text, can-start as boolean, now-ms as number returns boolean begin paragraph
+    when active.completed-generation is less than 0 or execution.poll-generation is at most active.completed-generation then give yes end when
+    value turns is active.turns plus 1
+    when turns is at least execution.config.max-turns then
+        give end-workflow-session with service, execution, chat, active, state-root, "retry", "", now-ms
+    end when
+    when not can-start then give yes end when
+    value guidance is "Continue working " plus active.issue.identifier plus ". This is turn " plus ((turns plus 1) becomes text)
+        plus " in the same session; the task and everything you have already done are above. Check what is actually finished before doing more, then either carry on or state plainly that it is done or blocked."
+    value changed is continue-workflow-turn with chat, providers, active.turn-id, active.receipt, active.cursor, guidance
+    when changed.is-error with nothing then
+        give end-workflow-session with service, execution, chat, active, state-root, "failed", "The workflow model could not continue this turn.", now-ms
+    end when
+    value ticket is (from-json with (changed.unwrap with nothing)).unwrap with nothing
+    set active.receipt to text-field with ticket, "receipt"
+    set active.turns to turns
+    set active.cursor to 0
+    set active.elapsed-start to now-ms
+    set active.last-progress to now-ms
+    set active.completed-generation to -1
+    set active.usage-round to 0
+    set active.last-input to 0
+    set active.last-output to 0
+    set active.last-total to 0
+    give yes
+end paragraph
+
+reconcile-workflow-issues receives service as Orchestrator-service, execution as Running-workflow, chat as Local-chat,
+    plan as File-tracker-plan, state-root as text, now-ms as number returns nothing begin paragraph
+    set execution.eligible to plan.candidates
+    when execution.cleanup-index is at least (the length of execution.terminal-cleanups) then set execution.cleanup-index to 0 end when
+    set execution.terminal-cleanups to plan.terminal
+    set execution.poll-generation to execution.poll-generation plus 1
+    set execution.next-poll to now-ms plus execution.config.interval
+    variable running as array of Workflow-attempt is []
+    repeat for each active in execution.running
+        value position is issue-index with plan.candidates, active.issue.id
+        variable remains is position is at least 0
+        when remains then
+            value current is plan.candidates at position
+            when active.request.is-some with nothing then
+                set remains to (workflow-qa-stage with current) equals (workflow-qa-stage with active.issue)
+            end when
+            when remains then set active.issue.state to current.state end when
+        otherwise when execution.config.tracker-kind equals "file" then
+            value held is issue-index with plan.blocked, active.issue.id
+            when held is at least 0 then
+                value current is plan.blocked at held
+                set active.issue.state to current.state
+                set remains to yes
+            end when
+        end when
+        when active.snitch-claim.is-some with nothing then
+            value claim is active.snitch-claim.unwrap with nothing
+            set remains to (reconcile-snitch-workflow with state-root, claim, claim.worker-generation).is-ok with nothing
+        end when
+        when remains then
+            append active to running
+            continue repeating
+        end when
+        when retire-inactive-attempt with service, execution, chat, active, state-root, now-ms then append active to running end when
+    end repeat
+    set execution.running to running
+    variable queued as array of Workflow-retry is []
+    repeat for each item in execution.queued
+        when (issue-index with execution.eligible, item.id) is at least 0 then append item to queued end when
+    end repeat
+    set execution.queued to queued
+end paragraph
+
+retire-inactive-attempt receives service as Orchestrator-service, execution as Running-workflow, chat as Local-chat,
+    active as Workflow-attempt, state-root as text, now-ms as number returns boolean begin paragraph
+    when active.snitch-claim.is-none with nothing and active.outcome does not equal "" then
+        set active.outcome to "inactive"
+        give yes
+    end when
+    when active.receipt does not equal "" and active.completed-generation is less than 0 then
+        set service.seconds-ms to service.seconds-ms plus now-ms minus active.elapsed-start
+    end when
+    when active.snitch-claim.is-none with nothing and active.receipt does not equal "" then
+        give end-workflow-session with service, execution, chat, active, state-root, "inactive", "", now-ms
+    end when
+    evaluate stop-attempt-hook with service, active
+    evaluate release-workflow-turn with chat, active.turn-id, active.receipt
+    give no
+end paragraph
+
+linear-state-for receives states as array of Linear-issue-state, id as text returns text begin paragraph
+    repeat for each row in states
+        when row.id equals id then give row.state end when
+    end repeat
+    give ""
+end paragraph
+
+record-linear-terminal receives execution as Running-workflow, issue as File-tracker-issue returns nothing begin paragraph
+    when execution.cleanup-index is at least (the length of execution.terminal-cleanups) and execution.cleanup-hook.is-none with nothing then
+        set execution.cleanup-index to 0
+        set execution.terminal-cleanups to []
+    end when
+    when (issue-index with execution.terminal-cleanups, issue.id) is less than 0 then append issue to execution.terminal-cleanups end when
+end paragraph
+
+reconcile-linear-states receives service as Orchestrator-service, execution as Running-workflow, chat as Local-chat,
+    states as array of Linear-issue-state, state-root as text, now-ms as number returns nothing begin paragraph
+    set execution.poll-generation to execution.poll-generation plus 1
+    when execution.cleanup-hook.is-some with nothing then
+        value cleaning is execution.cleanup-hook.unwrap with nothing
+        value current is normalize-state with (linear-state-for with states, cleaning.issue.id)
+        when not (state-listed with current, execution.config.terminal) then evaluate stop-terminal-cleanup with service, execution end when
+    end when
+    variable running as array of Workflow-attempt is []
+    repeat for each active in execution.running
+        value observed is linear-state-for with states, active.issue.id
+        value current is normalize-state with observed
+        when state-listed with current, execution.config.terminal then
+            evaluate record-linear-terminal with execution, active.issue
+        otherwise when state-listed with current, execution.config.active then
+            set active.issue.state to observed
+            append active to running
+            continue repeating
+        end when
+        when retire-inactive-attempt with service, execution, chat, active, state-root, now-ms then append active to running end when
+    end repeat
+    set execution.running to running
+    variable queued as array of Workflow-retry is []
+    repeat for each item in execution.queued
+        value current is normalize-state with (linear-state-for with states, item.id)
+        when state-listed with current, execution.config.terminal then
+            evaluate record-linear-terminal with execution, item.issue
+        otherwise when state-listed with current, execution.config.active then
+            append item to queued
+        end when
+    end repeat
+    set execution.queued to queued
+end paragraph
+
+linear-workflow-current receives service as Orchestrator-service, execution as Running-workflow, chat as Local-chat,
+    state-root as text returns boolean begin paragraph
+    when workflow-configuration-current with state-root, execution.config then give yes end when
+    set service.problem to "The confirmed workflow changed while Linear was loading."
+    evaluate stop-workflow with service, chat, state-root
+    give no
+end paragraph
+
+start-linear-candidate-poll receives service as Orchestrator-service, execution as Running-workflow, chat as Local-chat,
+    state-root as text, trust-file as text, now-ms as number returns nothing begin paragraph
+    value opened is open-linear-workflow-execution with state-root, execution.config, trust-file
+    when opened.is-error with nothing then
+        set service.problem to opened.unwrap-error with nothing
+        set execution.next-poll to now-ms plus execution.config.interval
+        set execution.eligible to []
+        evaluate linear-workflow-current with service, execution, chat, state-root
+        give nothing
+    end when
+    set execution.poller to Option.Some holding (opened.unwrap with nothing)
+end paragraph
+
+refresh-linear-workflow receives service as Orchestrator-service, execution as Running-workflow, chat as Local-chat,
+    state-root as text, trust-file as text, now-ms as number returns boolean begin paragraph
+    when execution.linear-reconciliation.is-some with nothing then
+        value reading is execution.linear-reconciliation.unwrap with nothing
+        value polled is advance-linear-reconciliation with reading
+        when polled.is-none with nothing then give no end when
+        set execution.linear-reconciliation to Option.None
+        when not (linear-workflow-current with service, execution, chat, state-root) then give no end when
+        value result is polled.unwrap with nothing
+        set execution.linear-state-ready to result.is-ok with nothing
+        when reading.mode equals "terminal" then
+            set execution.linear-startup to "cleaning"
+            when result.is-error with nothing then
+                set service.tracker-warning to "Linear terminal workspace cleanup: " plus (result.unwrap-error with nothing)
+            otherwise
+                set execution.terminal-cleanups to (result.unwrap with nothing).terminal
+            end when
+            give yes
+        end when
+        when result.is-error with nothing then
+            set service.tracker-warning to "Linear issue state refresh: " plus (result.unwrap-error with nothing)
+        otherwise
+            set service.tracker-warning to ""
+            evaluate reconcile-linear-states with service, execution, chat, (result.unwrap with nothing).states, state-root, now-ms
+        end when
+        evaluate start-linear-candidate-poll with service, execution, chat, state-root, trust-file, now-ms
+        give no
+    end when
+    when execution.poller.is-some with nothing then
+        value reading is execution.poller.unwrap with nothing
+        value polled is advance-linear-preview with reading
+        when polled.is-none with nothing then give no end when
+        set execution.poller to Option.None
+        evaluate stop-linear-preview with reading
+        when not (linear-workflow-current with service, execution, chat, state-root) then give no end when
+        value result is polled.unwrap with nothing
+        when result.is-error with nothing then
+            set service.problem to result.unwrap-error with nothing
+            set execution.eligible to []
+            give no
+        end when
+        set service.problem to ""
+        set execution.eligible to (result.unwrap with nothing).candidates
+        give yes
+    end when
+    when execution.linear-startup equals "discovering" then
+        value opened is open-linear-terminal-reconciliation with state-root, execution.config, trust-file
+        when opened.is-error with nothing then
+            set service.tracker-warning to "Linear terminal workspace cleanup: " plus (opened.unwrap-error with nothing)
+            set execution.linear-startup to "cleaning"
+            give linear-workflow-current with service, execution, chat, state-root
+        end when
+        set execution.linear-reconciliation to Option.Some holding (opened.unwrap with nothing)
+        give no
+    end when
+    when execution.linear-startup equals "cleaning" then
+        when execution.cleanup-index is less than (the length of execution.terminal-cleanups) or execution.cleanup-hook.is-some with nothing then give yes end when
+        set execution.linear-startup to "ready"
+    end when
+    when now-ms is less than execution.next-poll then give yes end when
+    variable ids as array of text is []
+    repeat for each active in execution.running
+        append active.issue.id to ids
+    end repeat
+    repeat for each queued in execution.queued
+        append queued.id to ids
+    end repeat
+    when execution.cleanup-hook.is-some with nothing then
+        append (execution.cleanup-hook.unwrap with nothing).issue.id to ids
+    end when
+    set execution.next-poll to now-ms plus execution.config.interval
+    when (the length of ids) is greater than 0 then
+        set execution.linear-state-ready to no
+        value opened is open-linear-id-reconciliation with state-root, execution.config, trust-file, ids
+        when opened.is-ok with nothing then
+            set execution.linear-reconciliation to Option.Some holding (opened.unwrap with nothing)
+            give no
+        end when
+        set service.tracker-warning to "Linear issue state refresh: " plus (opened.unwrap-error with nothing)
+        when not (linear-workflow-current with service, execution, chat, state-root) then give no end when
+    otherwise
+        set execution.linear-state-ready to yes
+    end when
+    evaluate start-linear-candidate-poll with service, execution, chat, state-root, trust-file, now-ms
+    give no
+end paragraph
+
+refresh-workflow-tracker receives service as Orchestrator-service, execution as Running-workflow, chat as Local-chat,
+    state-root as text, trust-file as text, now-ms as number returns boolean begin paragraph
+    when execution.config.tracker-kind equals "linear" then
+        give refresh-linear-workflow with service, execution, chat, state-root, trust-file, now-ms
+    end when
+    when now-ms is less than execution.next-poll then give yes end when
+    when execution.config.tracker-kind equals "snitch" then
+        when not (workflow-configuration-current with state-root, execution.config) then
+            set service.problem to "The confirmed Snitch workflow changed."
+            evaluate stop-workflow with service, chat, state-root
+            give no
+        end when
+        value selected is read-snitch-workflow-plan with state-root, execution.config.active, execution.config.terminal
+        when selected.is-error with nothing then
+            set service.problem to selected.unwrap-error with nothing
+            set execution.next-poll to now-ms plus execution.config.interval
+            set execution.eligible to []
+            give no
+        end when
+        value next is selected.unwrap with nothing
+        set execution.snitch-targets to next.targets
+        evaluate reconcile-workflow-issues with service, execution, chat, next.plan, state-root, now-ms
+        give yes
+    end when
+    value updated is read-file-workflow-execution with state-root, execution.config
+    when updated.is-error with nothing then
+        set service.problem to updated.unwrap-error with nothing
+        evaluate stop-workflow with service, chat, state-root
+        give no
+    end when
+    evaluate reconcile-workflow-issues with service, execution, chat, (updated.unwrap with nothing), state-root, now-ms
+    give yes
+end paragraph
+
+admit-workflow-issue receives execution as Running-workflow, issue as File-tracker-issue returns boolean begin paragraph
+    when execution.config.tracker-kind equals "snitch" then
+        value snitch-target is lookup-snitch-workflow-target with execution, issue.id
+        when snitch-target.is-none with nothing or (snitch-target.unwrap with nothing).claimed then give no end when
+    end when
+    value key is workflow-workspace-key with issue.identifier
+    value state is normalize-state with issue.state
+    variable active-in-state as number is 0
+    repeat for each active in execution.running
+        when active.issue.id equals issue.id or (workflow-workspace-key with active.issue.identifier) equals key then give no end when
+        when (normalize-state with active.issue.state) equals state then set active-in-state to active-in-state plus 1 end when
+    end repeat
+    repeat for each retry in execution.queued
+        when retry.id does not equal issue.id and (workflow-workspace-key with retry.identifier) equals key then give no end when
+    end repeat
+    value maximum is (as-i64 with (member-of with execution.config.max-by-state, state)).unwrap-or with execution.config.max-concurrent
+    give maximum is less than 1 or active-in-state is less than maximum
+end paragraph
+
+stop-terminal-cleanup receives service as Orchestrator-service, execution as Running-workflow returns nothing begin paragraph
+    when execution.cleanup-hook.is-none with nothing then give nothing end when
+    value pending is execution.cleanup-hook.unwrap with nothing
+    evaluate cancel-workflow-hook with pending.hook
+    append (build Stopping-workflow-hook with hook being pending.hook, workspace being pending.workspace,
+        initialization-revision being "") to service.stopping-hooks
+    set execution.cleanup-hook to Option.None
+end paragraph
+
+remove-terminal-workspace receives service as Orchestrator-service, execution as Running-workflow,
+    issue as File-tracker-issue, workspace as Workflow-workspace returns nothing begin paragraph
+    value result is remove-terminal-workflow-workspace with execution.workspaces, issue.identifier, workspace
+    when result.is-error with nothing then set service.hook-warning to result.unwrap-error with nothing end when
+end paragraph
+
+terminal-cleanup-running receives execution as Running-workflow, key as text returns boolean begin paragraph
+    repeat for each other in execution.running
+        when (workflow-workspace-key with other.issue.identifier) equals key then give yes end when
+    end repeat
+    give no
+end paragraph
+
+terminal-cleanup-eligible receives execution as Running-workflow, key as text returns boolean begin paragraph
+    repeat for each other in execution.eligible
+        when (workflow-workspace-key with other.identifier) equals key then give yes end when
+    end repeat
+    give no
+end paragraph
+
+advance-terminal-cleanup receives service as Orchestrator-service, execution as Running-workflow, state-root as text returns nothing begin paragraph
+    when execution.cleanup-hook.is-some with nothing then
+        value pending is execution.cleanup-hook.unwrap with nothing
+        value position is issue-index with execution.terminal-cleanups, pending.issue.id
+        value key is workflow-workspace-key with pending.issue.identifier
+        when position is less than 0 or (terminal-cleanup-eligible with execution, key) or (terminal-cleanup-running with execution, key)
+            or not (workflow-workspace-lease-current with pending.workspace, "") then
+            evaluate stop-terminal-cleanup with service, execution
+            give nothing
+        end when
+        value current is execution.terminal-cleanups at position
+        when current.identifier does not equal pending.issue.identifier then
+            evaluate stop-terminal-cleanup with service, execution
+            give nothing
+        end when
+        value progress is poll-workflow-hook with pending.hook
+        when progress.is-none with nothing then give nothing end when
+        set execution.cleanup-hook to Option.None
+        when not (workflow-configuration-current with state-root, execution.config) then give nothing end when
+        value finished is progress.unwrap with nothing
+        when finished.status does not equal "complete" then set service.hook-warning to hook-problem with finished end when
+        evaluate remove-terminal-workspace with service, execution, pending.issue, pending.workspace
+        give nothing
+    end when
+    when execution.cleanup-index is at least (the length of execution.terminal-cleanups) then give nothing end when
+    value issue is execution.terminal-cleanups at execution.cleanup-index
+    value key is workflow-workspace-key with issue.identifier
+    !!! A finishing after_run hook may still be using this workspace after reconciliation.
+    when terminal-cleanup-running with execution, key then give nothing end when
+    set execution.cleanup-index to execution.cleanup-index plus 1
+    when terminal-cleanup-eligible with execution, key then give nothing end when
+    value admitted is admit-terminal-workflow-workspace with execution.workspaces, execution.config.root, issue.id, issue.identifier
+    when admitted.is-none with nothing or not (workflow-configuration-current with state-root, execution.config) then give nothing end when
+    value workspace is admitted.unwrap with nothing
+    when (nil.std.text::trim with execution.config.before-remove) does not equal "" then
+        value starting is start-workflow-hook with workspace.root, "before_remove", execution.config.before-remove, execution.config.hook-timeout
+        when starting.is-error with nothing then
+            set service.hook-warning to "Could not start the before_remove hook in the confirmed issue workspace."
+        otherwise
+            value job is (starting.unwrap with nothing).job
+            when job.is-some with nothing then
+                set execution.cleanup-hook to Option.Some holding (build Terminal-workflow-hook with issue being issue,
+                    workspace being workspace, hook being (job.unwrap with nothing))
+                give nothing
+            end when
+        end when
+    end when
+    evaluate remove-terminal-workspace with service, execution, issue, workspace
+end paragraph
+
+public advance-workflow receives service as Orchestrator-service, chat as Local-chat, providers as Provider-session, state-root as text,
+    trust-file as text, can-start as boolean returns nothing begin paragraph
+    evaluate reap-workflow-hooks with service
+    when service.execution.is-none with nothing then give nothing end when
+    value execution is service.execution.unwrap with nothing
+    value now-ms is stamp with nothing
+    value tracker-ready is refresh-workflow-tracker with service, execution, chat, state-root, trust-file, now-ms
+    when service.execution.is-none with nothing then give nothing end when
+    when now-ms is at least execution.next-hook-check then
+        set execution.next-hook-check to now-ms plus 250
+        variable running-hook is execution.cleanup-hook.is-some with nothing
+        repeat for each active in execution.running
+            when active.hook.is-some with nothing then
+                set running-hook to yes
+                stop repeating
+            end when
+        end repeat
+        when running-hook and (not (workflow-configuration-current with state-root, execution.config) or
+            not (provider-target-current with providers, state-root, execution.target.endpoint)) then
+            set service.problem to "The workflow configuration changed while a hook was running."
+            evaluate stop-workflow with service, chat, state-root
+            give nothing
+        end when
+    end when
+    variable keep as array of Workflow-attempt is []
+    repeat for each active in execution.running
+        value retained is when active.hook.is-some with nothing
+            give (advance-attempt-hook with service, execution, active, state-root, now-ms)
+            otherwise when active.request.is-some with nothing
+            give (advance-workflow-preparation with service, execution, chat, providers, active, state-root, trust-file, (tracker-ready and can-start), now-ms)
+            otherwise give ((poll-workflow-attempt with service, execution, chat, active, state-root, now-ms)
+                and (active.hook.is-some with nothing or
+                    (advance-completed-attempt with service, execution, chat, providers, active, state-root, (tracker-ready and can-start), now-ms))) end when
+        when retained then append active to keep end when
+    end repeat
+    set execution.running to keep
+    when tracker-ready and (execution.config.tracker-kind does not equal "linear" or execution.linear-state-ready)
+        and not (workflow-hooks-stopping with service) then
+        evaluate advance-terminal-cleanup with service, execution, state-root
+    end when
+    when not tracker-ready or not can-start or execution.linear-startup does not equal "ready"
+        or now-ms is less than execution.next-dispatch or (workflow-hooks-stopping with service) then give nothing end when
+    set execution.next-dispatch to now-ms plus 100
+    when not (provider-target-current with providers, state-root, execution.target.endpoint) then
+        set service.problem to "The workflow model source changed. Start it again after reviewing the current configuration."
+        evaluate stop-workflow with service, chat, state-root
+        give nothing
+    end when
+    repeat for each issue in execution.eligible
+        when (the length of execution.running) is at least execution.config.max-concurrent or (local-chat-activity with chat).running is at least 4 then stop repeating end when
+        when not (admit-workflow-issue with execution, issue) then continue repeating end when
+        value queued is retry-for with execution, issue.id
+        when queued.is-some with nothing and (queued.unwrap with nothing).due is greater than now-ms then continue repeating end when
+        value retries is when queued.is-some with nothing give (queued.unwrap with nothing).retries otherwise give 0 end when
+        value started is start-workflow-attempt with execution, state-root, issue, retries
+        when started.is-error with nothing then
+            evaluate queue-workflow-retry with execution, issue, (retries plus 1),
+                (failure-delay with (retries plus 1), execution.config.max-backoff), (started.unwrap-error with nothing)
+        otherwise
+            evaluate remove-retry with execution, issue.id
+            append (started.unwrap with nothing) to execution.running
+        end when
+    end repeat
+end paragraph
+
+encode-workflow-attempt receives active as Workflow-attempt returns text begin paragraph
+    value tries is active.retries becomes text
+    value retries is when active.retries equals 0 give "null" otherwise give tries end when
+    value turn-count is (active.turns plus 1) becomes text
+    value session-name is active.issue.identifier plus "-" plus tries plus "-" plus turn-count
+    value phase is when active.hook.is-some with nothing give (active.hook.unwrap with nothing).stage
+        otherwise when active.request.is-some with nothing give "PreparingWorkspace"
+        otherwise when active.completed-generation is at least 0 give "Finishing" otherwise give "StreamingTurn" end when
+    give "{" plus (json-field with "issueId", (json-text with active.issue.id)) plus "," plus
+        (json-field with "identifier", (json-text with active.issue.identifier)) plus "," plus
+        (json-field with "title", (json-text with active.issue.title)) plus "," plus
+        (json-field with "state", (json-text with active.issue.state)) plus "," plus
+        (json-field with "attempt", retries) plus "," plus (json-field with "phase", (json-text with phase)) plus "," plus
+        (json-field with "startedAt", (active.wall-start becomes text)) plus "," plus
+        (json-field with "turnCount", turn-count) plus "," plus (json-field with "sessionId", (json-text with session-name)) plus "}"
+end paragraph
+
+encode-workflow-retry receives item as Workflow-retry returns text begin paragraph
+    value failure is when item.problem equals "" give "null" otherwise give (json-text with item.problem) end when
+    give "{" plus (json-field with "issueId", (json-text with item.id)) plus "," plus
+        (json-field with "identifier", (json-text with item.identifier)) plus "," plus
+        (json-field with "attempt", (item.retries becomes text)) plus "," plus
+        (json-field with "dueAt", (item.wall-due becomes text)) plus "," plus (json-field with "error", failure) plus "}"
+end paragraph
+
+public workflow-snapshot receives service as Orchestrator-service returns text begin paragraph
+    value active is service.execution.is-some with nothing
+    variable interval as number is 0
+    variable maximum as number is 0
+    variable running as array of text is []
+    variable queued as array of text is []
+    variable elapsed is service.seconds-ms
+    when active then
+        value execution is service.execution.unwrap with nothing
+        value current is stamp with nothing
+        set interval to execution.config.interval
+        set maximum to execution.config.max-concurrent
+        repeat for each item in execution.running
+            append (encode-workflow-attempt with item) to running
+            when item.receipt does not equal "" and item.completed-generation is less than 0 then set elapsed to elapsed plus current minus item.elapsed-start end when
+        end repeat
+        repeat for each retry in execution.queued
+            append (encode-workflow-retry with retry) to queued
+        end repeat
+    end when
+    value totals is "{" plus (json-field with "inputTokens", (service.input-tokens becomes text)) plus "," plus
+        (json-field with "outputTokens", (service.output-tokens becomes text)) plus "," plus
+        (json-field with "totalTokens", (service.total-tokens becomes text)) plus "," plus
+        (json-field with "secondsRunning", (((elapsed becomes override double) over 1000.0) becomes text)) plus "}"
+    value problem is when service.problem does not equal "" give service.problem
+        otherwise when service.tracker-warning does not equal "" give service.tracker-warning
+        otherwise give service.hook-warning end when
+    value detail-field is when problem equals "" give "" otherwise give ("," plus (json-field with "problem", (json-text with problem))) end when
+    value stopping-count is the length of service.stopping-hooks
+    value stopping-field is when stopping-count equals 0 give "" otherwise give ("," plus (json-field with "stoppingHooks", (stopping-count becomes text))) end when
+    give "{" plus (json-field with "active", (when active give "true" otherwise give "false" end when)) plus "," plus
+        (json-field with "running", ("[" plus (nil.std.text::join with (nil.std.collections::vec-from with running), ",") plus "]")) plus stopping-field plus "," plus
+        (json-field with "retrying", ("[" plus (nil.std.text::join with (nil.std.collections::vec-from with queued), ",") plus "]")) plus "," plus
+        (json-field with "totals", totals) plus "," plus (json-field with "rateLimits", "null") plus "," plus
+        (json-field with "pollIntervalMs", (interval becomes text)) plus "," plus
+        (json-field with "maxConcurrentAgents", (maximum becomes text)) plus detail-field plus "}"
+end paragraph

@@ -1,0 +1,334 @@
+book antimatter.recovery_inference
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read nil.std.io
+read nil.std.text
+read Local-chat, start-local-turn, drain-local-turn, cancel-local-turn, start-recovery-workspace-turn, drain-workflow-turn,
+    release-workflow-turn, owns-chat-recovery-prompt from antimatter.local_chat
+read Confirmed-root, confirmed-default-workspace from antimatter.workspace
+read workflow-workspace-changed from antimatter.workflow_worker
+read read-model-selection from antimatter.model_workloads
+read member-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read Provider-session from antimatter.providers
+read recovery-model-choice from antimatter.recovery_model_choice
+read clear-recovery-file-edit from antimatter.recovery_file_edits
+
+read Recovery-mailbox, Recovery-slot, Recovery-inference-frame, Recovery-request-witness, Recovery-chat-origin,
+    read-recovery-chat-origin, command-name, frame-name, prompt-limit, invalid-mailbox,
+    member-text, valid-id, open-mailbox, read-slot, save-slot, new-frame, decode-frame from antimatter.recovery_exchange
+
+constant content-limit as number is 24000
+constant error-limit as number is 1024
+
+public Recovery-inference begin record
+    field mailbox as Option of Recovery-mailbox
+    field frame as Recovery-inference-frame
+    field receipt as text
+    field prepared as text
+    field prepared-command-sha as text
+    field workspace-turn as boolean
+    field cursor as number
+    field next-check as number
+end record
+
+public make-recovery-inference receives exchange as text returns Recovery-inference begin paragraph
+    value opened is open-mailbox with exchange
+    value mailbox is when opened.is-ok with nothing give (Option.Some holding (opened.unwrap with nothing)) otherwise give Option.None end when
+    give build Recovery-inference with mailbox being mailbox, frame being (new-frame with "", "", "", ""),
+        receipt being "", prepared being "", prepared-command-sha being "", workspace-turn being no, cursor being 0, next-check being 0
+end paragraph
+
+public recovery-inference-active receives service as Recovery-inference returns boolean begin paragraph
+    give service.frame.phase equals "running"
+end paragraph
+
+bounded-text receives content as text, limit as number returns text begin paragraph
+    when (the length of content) is at most limit then give content end when
+    variable retained is nil.std.text::substring with content, 0, (limit minus 3)
+    repeat while not (nil.std.text::is_valid_utf8 with (nil.std.text::to_bytes with retained), no)
+        set retained to nil.std.text::substring with retained, 0, ((the length of retained) minus 1)
+    end repeat
+    give retained plus "…"
+end paragraph
+
+publish-frame receives mailbox as Recovery-mailbox, slot as Recovery-slot, frame as Recovery-inference-frame
+    returns Result of boolean, text begin paragraph
+    value body is "{" plus (json-field with "id", (json-text with frame.id)) plus "," plus (json-field with "phase", (json-text with frame.phase))
+        plus "," plus (json-field with "content", (json-text with frame.content)) plus "," plus (json-field with "error", (json-text with frame.error)) plus "}"
+    give save-slot with mailbox, frame-name, slot, body
+end paragraph
+
+fail-recovery-turn receives service as Recovery-inference, failure as text returns nothing begin paragraph
+    set service.frame.phase to "failed"
+    set service.frame.error to bounded-text with failure, error-limit
+    set service.prepared to ""
+    set service.prepared-command-sha to ""
+end paragraph
+
+turn-id receives id as text returns text begin paragraph
+    give "recovery-" plus id
+end paragraph
+
+prepare-recovery-turn receives service as Recovery-inference, state-root as text, prompt as text returns text begin paragraph
+    when prompt equals "" or (the length of prompt) is greater than prompt-limit then
+        evaluate fail-recovery-turn with service, "Enter a Recovery prompt of up to 4096 bytes."
+        give ""
+    end when
+    value chosen is read-model-selection with state-root
+    when chosen.is-error with nothing then
+        evaluate fail-recovery-turn with service, (chosen.unwrap-error with nothing)
+        give ""
+    end when
+    value selection is (from-json with (chosen.unwrap with nothing)).unwrap with nothing
+    value model is member-text with selection, "modelId"
+    value provider is member-text with selection, "providerId"
+    when model equals "" or provider equals "" then
+        evaluate fail-recovery-turn with service, "No model is configured. Select a source and model in Settings."
+        give ""
+    end when
+    value id is json-text with (turn-id with service.frame.id)
+    value user-message is "{" plus (json-field with "role", (json-text with "user")) plus "," plus (json-field with "content", (json-text with prompt)) plus "}"
+    set service.prepared to "{" plus (json-field with "providerId", (json-text with provider)) plus "," plus (json-field with "model", (json-text with model))
+        plus "," plus (json-field with "requestId", id) plus "," plus (json-field with "responseMessageId", id)
+        plus "," plus (json-field with "messages", ("[" plus user-message plus "]")) plus "," plus (json-field with "useTools", "false") plus "}"
+    give provider
+end paragraph
+
+chat-recovery-command-current receives chat as Local-chat, slot as Recovery-slot, state-root as text, verify-grant as boolean returns boolean begin paragraph
+    value request is slot.payload
+    value scope is build Confirmed-root with root being (member-text with request, "workspacePath"),
+        identity being (member-text with request, "workspaceIdentity")
+    when scope.root equals "" or scope.identity equals "" or (member-text with request, "model") does not equal ""
+        or ((bool-value with (member-of with request, "reviewEdits")).unwrap-or with no) then give no end when
+    value origin is read-recovery-chat-origin with request, state-root
+    give owns-chat-recovery-prompt with chat, (member-text with request, "id"), slot.checksum, origin, scope, verify-grant
+end paragraph
+
+public start-recovery-inference receives service as Recovery-inference, chat as Local-chat,
+    providers as Provider-session, state-root as text, trust-file as text, blocked as text returns nothing begin paragraph
+    when service.prepared equals "" then give nothing end when
+    value request is (from-json with service.prepared).unwrap with nothing
+    set service.prepared to ""
+    value mailbox is service.mailbox.unwrap with nothing
+    value stored is read-slot with mailbox, command-name
+    when stored.is-error with nothing then
+        evaluate fail-recovery-turn with service, invalid-mailbox
+        give nothing
+    end when
+    value slot is stored.unwrap with nothing
+    value command is slot.payload
+    when (member-text with command, "id") does not equal service.frame.id
+        or ((bool-value with (member-of with command, "stop")).unwrap-or with no)
+        or slot.checksum does not equal service.prepared-command-sha then
+        set service.frame.phase to "cancelled"
+        give nothing
+    end when
+    when blocked does not equal "" then
+        evaluate fail-recovery-turn with service, blocked
+        give nothing
+    end when
+    value chat-owned is (member-text with command, "origin") equals "chat"
+    when chat-owned and not (chat-recovery-command-current with chat, slot, state-root, yes) then
+        evaluate fail-recovery-turn with service, "The native Recovery conversation or workspace is no longer current."
+        give nothing
+    end when
+    variable path is member-text with command, "workspacePath"
+    variable identity is member-text with command, "workspaceIdentity"
+    variable default-state-root as text is ""
+    when not chat-owned and path equals "" and identity equals "" then
+        value saved is confirmed-default-workspace with state-root
+        when saved.is-some with nothing then
+            value accepted is saved.unwrap with nothing
+            set path to accepted.root
+            set identity to accepted.identity
+            set default-state-root to state-root
+        end when
+    end when
+    value scoped is path does not equal "" or identity does not equal ""
+    variable opened as Result of text, text is Result.Error holding "The Recovery workspace could not be admitted."
+    when scoped then
+        value live is nil.std.io::inspect_rooted_directory with path
+        value profile is nil.std.io::inspect_rooted_directory with state-root
+        when live.is-error with nothing or profile.is-error with nothing then
+            evaluate fail-recovery-turn with service, "The Recovery workspace is unavailable. Choose it again."
+            give nothing
+        end when
+        value selected is live.unwrap with nothing
+        value private-root is (profile.unwrap with nothing).path
+        when selected.path does not equal path or selected.identity does not equal identity then
+            evaluate fail-recovery-turn with service, "The Recovery workspace changed. Choose it again."
+            give nothing
+        end when
+        when path equals "/" or path equals private-root or path equals mailbox.path or
+            (nil.std.text::starts_with with path, (private-root plus "/")) or (nil.std.text::starts_with with private-root, (path plus "/")) or
+            (nil.std.text::starts_with with path, (mailbox.path plus "/")) or (nil.std.text::starts_with with mailbox.path, (path plus "/")) then
+            evaluate fail-recovery-turn with service, "The Recovery workspace must be separate from the private profile."
+            give nothing
+        end when
+        value workspace is build Confirmed-root with root being path, identity being identity
+        value scoped-request is (object-remove with request, "responseMessageId").unwrap with nothing
+        value chat-witness as Option of Recovery-chat-origin is when chat-owned give (Option.Some holding (read-recovery-chat-origin with command, state-root))
+            otherwise give Option.None end when
+        value witness is build Recovery-request-witness with mailbox being mailbox, id being service.frame.id, checksum being slot.checksum,
+            default-state-root being default-state-root, root being workspace, chat-origin being chat-witness,
+            edits being (not chat-owned and ((bool-value with (member-of with command, "reviewEdits")).unwrap-or with no))
+        set opened to start-recovery-workspace-turn with chat, providers, state-root, trust-file, workspace, witness, scoped-request
+    otherwise
+        set opened to start-local-turn with chat, providers, state-root, trust-file, request, "", no
+    end when
+    when opened.is-error with nothing then
+        evaluate fail-recovery-turn with service, (opened.unwrap-error with nothing)
+        give nothing
+    end when
+    set service.workspace-turn to scoped
+    set service.receipt to member-text with ((from-json with (opened.unwrap with nothing)).unwrap with nothing), "receipt"
+end paragraph
+
+cancel-recovery-turn receives service as Recovery-inference, chat as Local-chat returns nothing begin paragraph
+    when service.receipt does not equal "" then
+        when service.workspace-turn then
+            evaluate release-workflow-turn with chat, (turn-id with service.frame.id), service.receipt
+        otherwise
+            evaluate cancel-local-turn with chat, (turn-id with service.frame.id), service.receipt
+        end when
+        set service.receipt to ""
+    end when
+    when service.mailbox.is-some with nothing then
+        evaluate clear-recovery-file-edit with (service.mailbox.unwrap with nothing), service.frame.id
+    end when
+    set service.workspace-turn to no
+    set service.prepared-command-sha to ""
+    set service.prepared to ""
+    give nothing
+end paragraph
+
+drain-recovery-turn receives service as Recovery-inference, chat as Local-chat returns nothing begin paragraph
+    when service.receipt equals "" then give nothing end when
+    value id is turn-id with service.frame.id
+    value drained is when service.workspace-turn give (drain-workflow-turn with chat, id, service.receipt, service.cursor)
+        otherwise give (drain-local-turn with chat, id, service.receipt, service.cursor) end when
+    when drained.is-error with nothing then
+        value failure is drained.unwrap-error with nothing
+        evaluate cancel-recovery-turn with service, chat
+        !!! The shell may publish Stop between sampling its command and the
+        !!! workspace worker checking the same witness. An exact current Stop
+        !!! is a cancellation even when the worker reports a revoked witness.
+        when failure equals workflow-workspace-changed and service.mailbox.is-some with nothing then
+            value requested is read-slot with (service.mailbox.unwrap with nothing), command-name
+            when requested.is-ok with nothing then
+                value command is (requested.unwrap with nothing).payload
+                when (member-text with command, "id") equals service.frame.id
+                    and ((bool-value with (member-of with command, "stop")).unwrap-or with no) then
+                    set service.frame.phase to "cancelled"
+                    give nothing
+                end when
+            end when
+        end when
+        evaluate fail-recovery-turn with service, (when failure equals workflow-workspace-changed
+            give "The Recovery workspace changed or was revoked. Choose it again." otherwise give failure end when)
+        give nothing
+    end when
+    value result is (from-json with (drained.unwrap with nothing)).unwrap with nothing
+    value events is member-of with result, "events"
+    value count is (nil.std.nildata::size with events).unwrap-or with 0
+    repeat for index from 0 to count
+        value event is ((array-get with events, index).unwrap with nothing).unwrap with nothing
+        when (member-text with event, "kind") equals "content" and (the length of service.frame.content) is less than content-limit then
+            set service.frame.content to bounded-text with (service.frame.content plus (member-text with event, "content")), content-limit
+        end when
+    end repeat
+    set service.cursor to (as-i64 with (member-of with result, "cursor")).unwrap-or with service.cursor
+    value phase is member-text with result, "phase"
+    when phase does not equal "running" then
+        when service.workspace-turn then
+            evaluate release-workflow-turn with chat, id, service.receipt
+            set service.workspace-turn to no
+        otherwise evaluate drain-local-turn with chat, id, service.receipt, service.cursor end when
+        set service.receipt to ""
+        set service.frame.phase to when phase equals "complete" give "done" otherwise give phase end when
+        set service.frame.error to bounded-text with (member-text with result, "error"), error-limit
+    end when
+    give nothing
+end paragraph
+
+public advance-recovery-inference receives service as Recovery-inference, chat as Local-chat, providers as Provider-session,
+    state-root as text returns text begin paragraph
+    value present is nil.std.datetime::monotonic_milliseconds with nothing
+    when service.mailbox.is-none with nothing or present is less than service.next-check then give "" end when
+    set service.next-check to present plus (when service.frame.phase equals "running" give 65 otherwise give 200 end when)
+    value mailbox is service.mailbox.unwrap with nothing
+    value stored is read-slot with mailbox, command-name
+    value output is read-slot with mailbox, frame-name
+    when stored.is-error with nothing or output.is-error with nothing then
+        evaluate cancel-recovery-turn with service, chat
+        evaluate fail-recovery-turn with service, invalid-mailbox
+        give ""
+    end when
+    value request is (stored.unwrap with nothing).payload
+    value slot is output.unwrap with nothing
+    value previous is decode-frame with slot.payload
+    value id is member-text with request, "id"
+    when not (valid-id with id) then
+        when service.frame.id does not equal "" then
+            evaluate cancel-recovery-turn with service, chat
+            set service.frame to new-frame with "", "", "", ""
+        end when
+        when previous.id does not equal "" then evaluate save-slot with mailbox, frame-name, slot, "{}" end when
+        give ""
+    end when
+    value stopping is (bool-value with (member-of with request, "stop")).unwrap-or with no
+    when (member-text with request, "origin") equals "chat" and (stopping or not (chat-recovery-command-current with chat, (stored.unwrap with nothing), state-root, no)) then
+        !!! Chat owns this claim. A vanished parent cannot leave the human shell busy or receive a late reply.
+        when service.frame.id equals id then
+            evaluate cancel-recovery-turn with service, chat
+            set service.frame to new-frame with "", "", "", ""
+        end when
+        when previous.id equals id then evaluate save-slot with mailbox, frame-name, slot, "{}" end when
+        evaluate save-slot with mailbox, command-name, (stored.unwrap with nothing), "{}"
+        give ""
+    end when
+    when service.frame.id does not equal id then
+        evaluate cancel-recovery-turn with service, chat
+        set service.cursor to 0
+        when previous.id equals id then
+            set service.frame to previous
+            when previous.phase equals "running" then
+                evaluate fail-recovery-turn with service, "The Recovery inference server restarted during this reply."
+            end when
+        otherwise
+            set service.frame to new-frame with id, (when stopping give "cancelled" otherwise give "running" end when), "", ""
+            value claimed is publish-frame with mailbox, slot, service.frame
+            when claimed.is-error with nothing then
+                set service.frame to new-frame with "", "", "", ""
+                give ""
+            end when
+            when not stopping then
+                value query is text-value with (member-of with request, "model")
+                when query.is-ok with nothing then
+                    value chosen is recovery-model-choice with providers, state-root, (query.unwrap with nothing)
+                    when chosen.is-error with nothing then
+                        evaluate fail-recovery-turn with service, (chosen.unwrap-error with nothing)
+                    otherwise
+                        set service.frame.content to chosen.unwrap with nothing
+                        set service.frame.phase to "done"
+                    end when
+                otherwise
+                    set service.prepared-command-sha to (stored.unwrap with nothing).checksum
+                    give prepare-recovery-turn with service, state-root, (member-text with request, "prompt")
+                end when
+            end when
+            give ""
+        end when
+    otherwise when stopping and service.frame.phase equals "running" then
+        evaluate cancel-recovery-turn with service, chat
+        set service.frame.phase to "cancelled"
+    otherwise
+        evaluate drain-recovery-turn with service, chat
+    end when
+    when previous.phase does not equal service.frame.phase or previous.content does not equal service.frame.content
+        or previous.error does not equal service.frame.error then evaluate publish-frame with mailbox, slot, service.frame end when
+    give ""
+end paragraph

@@ -1,0 +1,234 @@
+book antimatter.inference_playground
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read add-field, no-headers from nilweb.http.headers
+read Local-exchange, open-loopback-post-exchange, close-exchange, poll-exchange from antimatter.local_exchange
+read Provider-session, provider-chat-target from antimatter.local_provider
+read Local-chat, active-command-page from antimatter.local_chat
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+
+constant prompt-limit as number is 131072
+constant reply-limit as number is 1048576
+constant error-limit as number is 8192
+constant deadline-ms as number is 240000
+constant run-id-pattern is (nil.std.text::compile-pattern with "[A-Za-z0-9_-]{1,64}").unwrap with nothing
+
+Playground-run begin record
+    field owner as text
+    field page as text
+    field id as text
+    field model as text
+    field credential as text
+    field exchange as Option of Local-exchange
+    field began as number
+    field expires as number
+    field status as number
+    field chunks as array of text
+    field received as number
+    field finished as text
+end record
+
+public Inference-playground begin record
+    field run as Option of Playground-run
+end record
+
+public make-inference-playground returns Inference-playground begin paragraph
+    give build Inference-playground with run being Option.None
+end paragraph
+
+public playground-working receives service as Inference-playground returns boolean begin paragraph
+    give service.run.is-some with nothing and (service.run.unwrap with nothing).exchange.is-some with nothing
+end paragraph
+
+member-text receives node as `Value`, key as text returns text begin paragraph
+    give (text-value with (member-of with node, key)).unwrap-or with ""
+end paragraph
+
+member-count receives node as `Value`, key as text returns number begin paragraph
+    give (as-i64 with (member-of with node, key)).unwrap-or with (minus 1)
+end paragraph
+
+byte-count receives input as text returns number begin paragraph
+    give the length of (nil.std.text::to-bytes with input)
+end paragraph
+
+redact receives input as text, credential as text returns text begin paragraph
+    when credential equals "" then give input end when
+    give nil.std.text::replace with input, credential, "[redacted]"
+end paragraph
+
+close-upstream receives run as Playground-run returns nothing begin paragraph
+    when run.exchange.is-some with nothing then evaluate close-exchange with (run.exchange.unwrap with nothing) end when
+    set run.exchange to Option.None
+    set run.chunks to []
+    set run.credential to ""
+end paragraph
+
+public close-inference-playground receives service as Inference-playground returns nothing begin paragraph
+    when service.run.is-some with nothing then evaluate close-upstream with (service.run.unwrap with nothing) end when
+    set service.run to Option.None
+end paragraph
+
+public begin-playground-run receives service as Inference-playground, providers as Provider-session, state-root as text,
+    trust-file as text, owner as text, page as text, id as text, input as `Value` returns Result of text, text begin paragraph
+    when not ((nil.std.text::full-match with run-id-pattern, id).unwrap-or with Option.None).is-some with nothing then
+        give Result.Error holding "Invalid playground run ID."
+    end when
+    when service.run.is-some with nothing then give Result.Error holding "A playground run is already active." end when
+    when (shape-of with input) does not equal "object" then give Result.Error holding "Invalid inference playground request." end when
+    value source-id is member-text with input, "providerId"
+    value model is member-text with input, "modelId"
+    when source-id equals "" or (byte-count with source-id) is greater than 256
+        or model equals "" or (byte-count with model) is greater than 1024 then
+        give Result.Error holding "Select a configured source and model."
+    end when
+    value prompt is member-text with input, "prompt"
+    when prompt equals "" or (byte-count with prompt) is greater than prompt-limit then
+        give Result.Error holding "Enter a prompt of 1 to 131072 UTF-8 bytes."
+    end when
+    value maximum is member-count with input, "maxTokens"
+    when maximum is less than 1 or maximum is greater than 512 then
+        give Result.Error holding "Output limit must be a whole number from 1 to 512."
+    end when
+    value found is provider-chat-target with providers, state-root, source-id, model
+    when found.is-error with nothing then give Result.Error holding (found.unwrap-error with nothing) end when
+    value endpoint is found.unwrap with nothing
+    when endpoint.protocol does not equal "openai-chat" or (endpoint.host does not equal "127.0.0.1" and endpoint.host does not equal "localhost") then
+        give Result.Error holding "The inference playground requires a loopback Chat Completions source."
+    end when
+    value payload is "{" plus (json-field with "model", (json-text with model))
+        plus "," plus (json-field with "messages", ("[{" plus (json-field with "role", (json-text with "user"))
+            plus "," plus (json-field with "content", (json-text with prompt)) plus "}]"))
+        plus "," plus (json-field with "max_tokens", (maximum becomes text)) plus "," plus (json-field with "stream", "false") plus "}"
+    value fields is add-field with (no-headers with nothing), "Content-Type", "application/json"
+    value began is nil.std.datetime::monotonic-milliseconds with nothing
+    value opened is open-loopback-post-exchange with endpoint, "/chat/completions", fields, payload, trust-file,
+        deadline-ms, reply-limit, reply-limit
+    when opened.is-error with nothing then give Result.Error holding "Could not contact the local inference endpoint." end when
+    set service.run to Option.Some holding (build Playground-run with owner being owner, page being page, id being id,
+        model being model, credential being endpoint.credential, exchange being (Option.Some holding (opened.unwrap with nothing)),
+        began being began, expires being (began plus deadline-ms), status being 0, chunks being [], received being 0, finished being "")
+    give Result.Ok holding "true"
+end paragraph
+
+finish-run receives run as Playground-run, outcome as text returns nothing begin paragraph
+    evaluate close-upstream with run
+    set run.expires to (nil.std.datetime::monotonic-milliseconds with nothing) plus 15000
+    set run.finished to outcome
+end paragraph
+
+fail-run receives run as Playground-run, detail as text returns nothing begin paragraph
+    value safe is nil.std.text::prefix-utf16 with (redact with detail, run.credential), 512
+    evaluate finish-run with run, ("{" plus (json-field with "error", (json-text with safe)) plus "}")
+end paragraph
+
+optional-count receives payload as `Value`, input as text, output as text returns text begin paragraph
+    value count is member-count with payload, input
+    when count is less than 0 or count is greater than 9007199254740991 then give "" end when
+    give "," plus (json-field with output, (count becomes text))
+end paragraph
+
+complete-run receives run as Playground-run returns nothing begin paragraph
+    value body is nil.std.text::join with (nil.std.collections::vec-from with run.chunks), ""
+    value parsed is from-json-bounded with body, reply-limit
+    when run.status is less than 200 or run.status is greater than 299 then
+        variable detail as text is ""
+        when parsed.is-ok with nothing then
+            value error is member-of with (parsed.unwrap with nothing), "error"
+            set detail to (text-value with error).unwrap-or with (member-text with error, "message")
+        end when
+        value formatted-detail is when detail equals "" give "" otherwise give (" — " plus detail) end when
+        evaluate fail-run with run, ("Inference endpoint returned HTTP " plus (run.status becomes text) plus formatted-detail)
+        give nothing
+    end when
+    when parsed.is-error with nothing then
+        evaluate fail-run with run, "The inference endpoint returned an invalid JSON response."
+        give nothing
+    end when
+    value response is parsed.unwrap with nothing
+    value choices is member-of with response, "choices"
+    value first is (array-get with choices, 0).unwrap-or with Option.None
+    value first-choice is first.unwrap-or with ((null-value with nothing).unwrap with nothing)
+    value completion is text-value with (member-of with (member-of with first-choice, "message"), "content")
+    when completion.is-error with nothing then
+        evaluate fail-run with run, "The inference endpoint returned no text completion."
+        give nothing
+    end when
+    value usage is member-of with response, "usage"
+    value model is (text-value with (member-of with response, "model")).unwrap-or with run.model
+    value finish is member-text with first-choice, "finish_reason"
+    value elapsed is (nil.std.datetime::monotonic-milliseconds with nothing) minus run.began
+    value reason is when finish equals "" give "" otherwise give ("," plus (json-field with "finishReason", (json-text with (redact with finish, run.credential)))) end when
+    value result is "{" plus (json-field with "text", (json-text with (redact with (completion.unwrap with nothing), run.credential)))
+        plus "," plus (json-field with "model", (json-text with (redact with model, run.credential)))
+        plus "," plus (json-field with "elapsedMs", (elapsed becomes text)) plus reason
+        plus (optional-count with usage, "prompt_tokens", "promptTokens") plus (optional-count with usage, "completion_tokens", "completionTokens") plus "}"
+    when (byte-count with result) is greater than reply-limit then
+        evaluate fail-run with run, "The inference endpoint reply exceeded 1 MiB."
+    otherwise
+        evaluate finish-run with run, ("{" plus (json-field with "result", result) plus "}")
+    end when
+end paragraph
+
+public advance-inference-playground receives service as Inference-playground, chat as Local-chat returns nothing begin paragraph
+    when service.run.is-none with nothing then give nothing end when
+    value run is service.run.unwrap with nothing
+    when not (active-command-page with chat, run.page, run.owner) then
+        evaluate close-inference-playground with service
+        give nothing
+    end when
+    when (nil.std.datetime::monotonic-milliseconds with nothing) is at least run.expires then
+        when run.finished equals "" then
+            evaluate fail-run with run, "The inference endpoint did not finish in four minutes."
+        otherwise evaluate close-inference-playground with service end when
+        give nothing
+    end when
+    when run.exchange.is-none with nothing then give nothing end when
+    value exchange is run.exchange.unwrap with nothing
+    repeat for packet from 0 to 8
+        value polled is poll-exchange with exchange
+        when polled.is-error with nothing then
+            evaluate fail-run with run, "The inference endpoint request failed or its reply exceeded 1 MiB."
+            give nothing
+        end when
+        value batch is polled.unwrap with nothing
+        when batch.head-ready then set run.status to batch.status end when
+        when batch.body does not equal "" then
+            set run.received to run.received plus (byte-count with batch.body)
+            when run.status is at least 300 or run.status is less than 200 then
+                when run.received is greater than error-limit then
+                    evaluate fail-run with run, ("Inference endpoint returned HTTP " plus (run.status becomes text) plus ".")
+                    give nothing
+                end when
+            end when
+            append batch.body to run.chunks
+        end when
+        when batch.complete then
+            evaluate complete-run with run
+            give nothing
+        end when
+        when not batch.head-ready and batch.body equals "" then give nothing end when
+    end repeat
+end paragraph
+
+public poll-playground-run receives service as Inference-playground, owner as text, page as text, id as text returns Result of text, text begin paragraph
+    when service.run.is-none with nothing then give Result.Error holding "This playground run is no longer available." end when
+    value run is service.run.unwrap with nothing
+    when run.id does not equal id or run.owner does not equal owner or run.page does not equal page then
+        give Result.Error holding "This playground run is no longer available."
+    end when
+    when run.finished equals "" then give Result.Ok holding "null" end when
+    value outcome is run.finished
+    set service.run to Option.None
+    give Result.Ok holding outcome
+end paragraph
+
+public stop-playground-run receives service as Inference-playground, owner as text, page as text, id as text returns boolean begin paragraph
+    when service.run.is-none with nothing then give no end when
+    value run is service.run.unwrap with nothing
+    when run.id does not equal id or run.owner does not equal owner or run.page does not equal page or run.finished does not equal "" then give no end when
+    evaluate fail-run with run, "Inference playground run canceled."
+    give yes
+end paragraph

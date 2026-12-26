@@ -1,0 +1,413 @@
+book antimatter.code_review_jobs
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.io.file
+read nil.std.datetime
+read nil.std.process.process
+read ProcessResult from nil.std.process
+read everything from nil.std.text
+read sort-text from nil.std.core
+read new-uuid from antimatter.identifiers
+read json-field, json-text from antimatter.projects
+read Confirmed-root, workspace-root from antimatter.workspace
+read require-editor-root from antimatter.thread_workspace
+read everything from antimatter.code_review_snapshot
+read find-workspace-git, start-workspace-git from antimatter.workspace_git_process
+read publish-code-review, mutate-code-review from antimatter.code_reviews
+
+constant nul as text is from-byte with 0
+constant lf as text is from-byte with 10
+constant max-capture as number is 2097152
+constant retention as number is 30000
+
+Review-path begin record
+    field path as text
+    field object-id as text
+    field mode as text
+    field before-text as Option of text
+end record
+
+Review-job begin record
+    field receipt as text
+    field workspace as Confirmed-root
+    field input as `Value`
+    field scope as `Value`
+    field review-id as text
+    field revision as number
+    field capture-thread as text
+    field deadline as number
+    field handle as number
+    field stage as text
+    field head as text
+    field changes as array of Review-path
+    field output as Result of text, text
+end record
+
+Review-change begin record
+    field workspace as Confirmed-root
+    field generation as number
+end record
+
+public Review-jobs begin record
+    field jobs as array of Review-job
+    field git as text
+    field changes as array of Review-change
+    field next-replacement as number
+end record
+
+public make-review-jobs returns Review-jobs begin paragraph
+    give build Review-jobs with jobs being [], git being (find-workspace-git with nothing), changes being [], next-replacement being 0
+end paragraph
+
+public review-change-generation receives service as Review-jobs, workspace as Confirmed-root returns number begin paragraph
+    repeat for each entry in service.changes
+        when entry.workspace.root equals workspace.root and entry.workspace.identity equals workspace.identity then give entry.generation end when
+    end repeat
+    give 0
+end paragraph
+
+public record-review-change receives service as Review-jobs, workspace as Confirmed-root returns nothing begin paragraph
+    repeat for each entry in service.changes
+        when entry.workspace.root equals workspace.root and entry.workspace.identity equals workspace.identity then
+            set entry.generation to entry.generation plus 1
+            give nothing
+        end when
+    end repeat
+    value entry is build Review-change with workspace being workspace, generation being 1
+    when (the length of service.changes) is at least 256 then
+        set service.changes at service.next-replacement to entry
+        set service.next-replacement to (service.next-replacement plus 1) remainder 256
+    otherwise
+        append entry to service.changes
+    end when
+end paragraph
+
+ordered-paths receives changes as array of Review-path returns array of text begin paragraph
+    variable paths as array of text is []
+    repeat for each change in changes
+        append change.path to paths
+    end repeat
+    give sort-text with paths
+end paragraph
+
+find-path receives changes as array of Review-path, path as text returns number begin paragraph
+    repeat for index from 0 to (the length of changes)
+        when (changes at index).path equals path then give index end when
+    end repeat
+    give -1
+end paragraph
+
+valid-object-id receives token as text returns boolean begin paragraph
+    value width is the length of token
+    when width does not equal 40 and width does not equal 64 then give no end when
+    repeat for index from 0 to width
+        value octet is byte-at with token, index
+        when (octet is less than 48 or octet is greater than 57) and (octet is less than 97 or octet is greater than 102) then give no end when
+    end repeat
+    give yes
+end paragraph
+
+add-review-paths receives job as Review-job, output as text, raw as boolean returns Result of boolean, text begin paragraph
+    variable offset as number is 0
+    repeat while offset is less than (the length of output)
+        variable mode as text is ""
+        variable object-id as text is ""
+        when raw then
+            value boundary is index-of-from with output, nul, offset
+            when boundary is less than 0 then give Result.Error holding "Git returned an incomplete review change." end when
+            value header is substring with output, offset, (boundary minus offset)
+            when (the length of header) is less than 96 or not (starts-with with header, ":") then
+                give Result.Error holding "Git returned an invalid review change."
+            end when
+            set mode to substring with header, 1, 6
+            when mode does not equal "000000" then
+                when mode does not equal "100644" and mode does not equal "100755" then
+                    give Result.Error holding "Symlinks and submodules cannot be included in a code review."
+                end when
+                value ending is index-of-from with header, " ", 15
+                when ending is less than 0 then give Result.Error holding "Git returned an invalid review baseline." end when
+                set object-id to substring with header, 15, (ending minus 15)
+                when not (valid-object-id with object-id) then give Result.Error holding "Git returned an invalid review baseline." end when
+            end when
+            set offset to boundary plus 1
+        end when
+        value ending is index-of-from with output, nul, offset
+        when ending is less than 0 then give Result.Error holding "Git returned an incomplete review path." end when
+        value path is substring with output, offset, (ending minus offset)
+        when not (valid-review-path with path) or (string-value with path).is-error with nothing then
+            give Result.Error holding "A Git change does not name a supported UTF-8 workspace file."
+        end when
+        when (find-path with job.changes, path) is less than 0 then
+            when (the length of job.changes) is at least review-file-count then
+                give Result.Error holding "This review has more than 80 files. Review smaller groups by selecting files."
+            end when
+            append (build Review-path with path being path, object-id being object-id, mode being mode, before-text being Option.None) to job.changes
+        end when
+        set offset to ending plus 1
+    end repeat
+    give Result.Ok holding yes
+end paragraph
+
+accept-review-blobs receives job as Review-job, output as text returns Result of boolean, text begin paragraph
+    variable offset as number is 0
+    repeat for each change in job.changes
+        when change.object-id equals "" then continue repeating end when
+        value prefix is change.object-id plus " blob "
+        value boundary is index-of-from with output, lf, offset
+        when boundary is less than 0 then give Result.Error holding (change.path plus ": Git could not read the review baseline.") end when
+        value heading is substring with output, offset, (boundary minus offset)
+        when not (starts-with with heading, prefix) then give Result.Error holding (change.path plus ": Git could not read the review baseline.") end when
+        value byte-count is from-json with (remove-prefix with heading, prefix)
+        when byte-count.is-error with nothing then give Result.Error holding "Git returned an invalid review baseline size." end when
+        value length is (as-i64 with (byte-count.unwrap with nothing)).unwrap-or with -1
+        when length is less than 0 or length is greater than 524288 then give Result.Error holding (change.path plus ": the baseline exceeds the 512 KiB review file limit.") end when
+        value start is boundary plus 1
+        value ending is start plus length
+        when ending is at least (the length of output) or (byte-at with output, ending) does not equal 10 then
+            give Result.Error holding (change.path plus ": Git returned an incomplete review baseline.")
+        end when
+        value decoded is decode-review-source with (substring with output, start, length), change.path
+        when decoded.is-error with nothing then give Result.Error holding (decoded.unwrap-error with nothing) end when
+        set change.before-text to Option.Some holding (decoded.unwrap with nothing)
+        set offset to ending plus 1
+    end repeat
+    give Result.Ok holding yes
+end paragraph
+
+working-snapshot receives job as Review-job returns Result of text, text begin paragraph
+    variable encoded as text is "["
+    repeat for each path in (ordered-paths with job.changes)
+        value change is job.changes at (find-path with job.changes, path)
+        value captured is read-review-source with job.workspace, path
+        when captured.is-error with nothing then give Result.Error holding (captured.unwrap-error with nothing) end when
+        value after is captured.unwrap with nothing
+        value before is change.before-text
+        when before.is-none with nothing and after.is-none with nothing then continue repeating end when
+        variable status as text is "modified"
+        when before.is-none with nothing then set status to "added" end when
+        when after.is-none with nothing then set status to "deleted" end when
+        when encoded does not equal "[" then set encoded to encoded plus "," end when
+        set encoded to encoded plus (snapshot-file with path, status, before, change.mode, after, 1)
+        when (the length of encoded) is greater than review-payload-limit then
+            give Result.Error holding "The review exceeds the NIL snapshot size limit. Review smaller groups by selecting files."
+        end when
+    end repeat
+    when encoded equals "[" then give Result.Error holding "There are no working changes to review. Select a file to review existing code." end when
+    give Result.Ok holding (encoded plus "]")
+end paragraph
+
+advance-git receives service as Review-jobs, job as Review-job, stage as text, args as array of text, input as text returns nothing begin paragraph
+    value started is start-workspace-git with job.workspace, service.git, args, input, 15000, max-capture
+    when started.is-error with nothing then
+        set job.output to Result.Error holding (started.unwrap-error with nothing)
+        set job.stage to "complete"
+        give nothing
+    end when
+    set job.stage to stage
+    set job.handle to started.unwrap with nothing
+end paragraph
+
+finish-job receives state-root as text, job as Review-job returns nothing begin paragraph
+    set job.stage to "complete"
+    value current is workspace-root with state-root, job.workspace.root
+    when current.is-error with nothing or (current.unwrap with nothing).identity does not equal job.workspace.identity then
+        set job.output to Result.Error holding "The workspace changed during capture. Start the review again."
+        give nothing
+    end when
+    value files is working-snapshot with job
+    when files.is-error with nothing then set job.output to files give nothing end when
+    when job.capture-thread does not equal "" then
+        !!! An agent's review is published by the owning turn after rechecking its bound workspace.
+        set job.output to files
+    otherwise when job.review-id equals "" then
+        set job.output to publish-code-review with state-root, job.workspace, job.input, job.scope, (files.unwrap with nothing)
+    otherwise
+        set job.output to mutate-code-review with state-root, job.workspace, job.review-id, job.revision, job.input, (files.unwrap with nothing)
+    end when
+end paragraph
+
+continue-git receives service as Review-jobs, state-root as text, job as Review-job, completed as ProcessResult returns nothing begin paragraph
+    when completed.timed_out or completed.output_limited or completed.cancelled then
+        set job.stage to "complete"
+        set job.output to Result.Error holding "Git exceeded the review time or snapshot limit."
+        give nothing
+    end when
+    when job.capture-thread does not equal "" then
+        value current is require-editor-root with state-root, job.workspace.root, job.capture-thread, job.workspace.identity
+        when current.is-error with nothing then
+            set job.stage to "complete"
+            set job.output to Result.Error holding "The conversation’s confirmed workspace changed during review capture."
+            give nothing
+        end when
+    end when
+    when job.stage equals "head" then
+        when completed.exit_code equals 1 then
+            evaluate advance-git with service, job, "tracked", ["ls-files", "--cached", "-z", "--", "."], ""
+        otherwise when completed.exit_code equals 0 then
+            set job.head to trim with completed.stdout
+            when valid-object-id with job.head then
+                evaluate advance-git with service, job, "tracked", ["diff", "--no-ext-diff", "--no-textconv",
+                    "--no-renames", "--raw", "--no-abbrev", "-z", "--relative", job.head, "--", "."], ""
+            otherwise
+                set job.stage to "complete"
+                set job.output to Result.Error holding "The Git baseline is invalid."
+            end when
+        otherwise
+            set job.stage to "complete"
+            set job.output to Result.Error holding "Working changes require a Git repository. Select a file or initialize Git first."
+        end when
+        give nothing
+    end when
+    when completed.exit_code does not equal 0 then
+        set job.stage to "complete"
+        set job.output to Result.Error holding "Git could not read the working changes for this review."
+        give nothing
+    end when
+    value parsed is when job.stage equals "blobs" give (accept-review-blobs with job, completed.stdout)
+        otherwise give (add-review-paths with job, completed.stdout, (job.stage equals "tracked" and job.head does not equal "")) end when
+    when parsed.is-error with nothing then
+        set job.stage to "complete"
+        set job.output to Result.Error holding (parsed.unwrap-error with nothing)
+        give nothing
+    end when
+    when job.stage equals "tracked" then
+        evaluate advance-git with service, job, "untracked", ["ls-files", "--others", "--exclude-standard", "-z", "--", "."], ""
+        give nothing
+    end when
+    when job.stage equals "untracked" then
+        variable input as text is ""
+        repeat for each change in job.changes
+            when change.object-id does not equal "" then set input to input plus change.object-id plus lf end when
+        end repeat
+        when input does not equal "" then
+            evaluate advance-git with service, job, "blobs", ["cat-file", "--batch"], input
+            give nothing
+        end when
+    end when
+    evaluate finish-job with state-root, job
+end paragraph
+
+public advance-review-jobs receives service as Review-jobs, state-root as text returns nothing begin paragraph
+    value present is nil.std.datetime::monotonic_milliseconds with nothing
+    variable retained as array of Review-job is []
+    repeat for each job in service.jobs
+        when job.stage does not equal "complete" then
+            value expired is present is at least job.deadline
+            when expired then evaluate nil.std.process::cancel with job.handle end when
+            value polled is nil.std.process::poll with job.handle
+            when polled.is-error with nothing then
+                set job.stage to "complete"
+                set job.output to Result.Error holding (polled.unwrap-error with nothing)
+            otherwise
+                value completion is polled.unwrap with nothing
+                when completion.is-some with nothing then
+                    when expired then
+                        set job.stage to "complete"
+                    otherwise
+                        evaluate continue-git with service, state-root, job, (completion.unwrap with nothing)
+                    end when
+                end when
+            end when
+        end when
+        when present is less than job.deadline or job.stage does not equal "complete" then append job to retained end when
+    end repeat
+    set service.jobs to retained
+end paragraph
+
+public review-jobs-active receives service as Review-jobs returns boolean begin paragraph
+    repeat for each job in service.jobs
+        when job.stage does not equal "complete" then give yes end when
+    end repeat
+    give no
+end paragraph
+
+public start-review-job receives service as Review-jobs, workspace as Confirmed-root, input as `Value`,
+    scope as `Value`, review-id as text, revision as number returns Result of text, text begin paragraph
+    value started is begin-review-job with service, workspace, input, scope, review-id, revision, ""
+    when started.is-error with nothing then give started end when
+    give Result.Ok holding ("{" plus (json-field with "done", "false") plus "," plus (json-field with "receipt", (json-text with (started.unwrap with nothing))) plus "}")
+end paragraph
+
+public start-capture-review-job receives service as Review-jobs, workspace as Confirmed-root, thread as text returns Result of text, text begin paragraph
+    when thread equals "" then give Result.Error holding "Review capture requires a confirmed conversation." end when
+    value absent is (null-value with nothing).unwrap with nothing
+    give begin-review-job with service, workspace, absent, absent, "", 0, thread
+end paragraph
+
+begin-review-job receives service as Review-jobs, workspace as Confirmed-root, input as `Value`,
+    scope as `Value`, review-id as text, revision as number, capture-thread as text returns Result of text, text begin paragraph
+    when service.git equals "" then give Result.Error holding "Git is required to review working changes. Select a file instead." end when
+    when (review-jobs-active with service) or (the length of service.jobs) is at least 8 then
+        give Result.Error holding "Wait for the current Code Review snapshot to finish."
+    end when
+    value fresh is new-uuid with nothing
+    when fresh.is-error with nothing then give fresh end when
+    value receipt is fresh.unwrap with nothing
+    value present is nil.std.datetime::monotonic_milliseconds with nothing
+    value job is build Review-job with receipt being receipt, workspace being workspace, input being input, scope being scope,
+        review-id being review-id, revision being revision, capture-thread being capture-thread, deadline being (present plus retention), handle being 0,
+        stage being "new", head being "", changes being [], output being (Result.Error holding "Code Review capture has no result.")
+    evaluate advance-git with service, job, "head", ["rev-parse", "--verify", "--quiet", "HEAD"], ""
+    when job.stage equals "complete" then give job.output end when
+    append job to service.jobs
+    give Result.Ok holding receipt
+end paragraph
+
+matches-review-job receives job as Review-job, workspace as Confirmed-root, thread as text, receipt as text returns boolean begin paragraph
+    give job.receipt equals receipt and job.capture-thread equals thread and job.workspace.root equals workspace.root
+        and job.workspace.identity equals workspace.identity
+end paragraph
+
+public poll-review-job receives service as Review-jobs, workspace as Confirmed-root, receipt as text returns Result of text, text begin paragraph
+    variable retained as array of Review-job is []
+    variable answer as Result of text, text is Result.Error holding "This Code Review capture expired."
+    repeat for each job in service.jobs
+        when not (matches-review-job with job, workspace, "", receipt) then
+            append job to retained
+            continue repeating
+        end when
+        when job.stage does not equal "complete" then
+            append job to retained
+            set answer to Result.Ok holding ("{" plus (json-field with "done", "false") plus "}")
+        otherwise when job.output.is-error with nothing then
+            set answer to job.output
+        otherwise
+            set answer to Result.Ok holding ("{" plus (json-field with "done", "true") plus "," plus (json-field with "result", (job.output.unwrap with nothing)) plus "}")
+        end when
+    end repeat
+    set service.jobs to retained
+    give answer
+end paragraph
+
+public poll-capture-review-job receives service as Review-jobs, workspace as Confirmed-root, thread as text, receipt as text
+    returns Option of Result of text, text begin paragraph
+    value present is nil.std.datetime::monotonic_milliseconds with nothing
+    variable retained as array of Review-job is []
+    variable answer as Option of Result of text, text is Option.Some holding (Result.Error holding "This Code Review capture expired.")
+    repeat for each job in service.jobs
+        when thread equals "" or not (matches-review-job with job, workspace, thread, receipt) then
+            append job to retained
+        otherwise when present is at least job.deadline then
+            when job.stage does not equal "complete" then append job to retained end when
+        otherwise when job.stage does not equal "complete" then
+            append job to retained
+            set answer to Option.None
+        otherwise
+            set answer to Option.Some holding job.output
+        end when
+    end repeat
+    set service.jobs to retained
+    give answer
+end paragraph
+
+public cancel-capture-review-job receives service as Review-jobs, workspace as Confirmed-root, thread as text, receipt as text
+    returns nothing begin paragraph
+    when thread equals "" then give nothing end when
+    repeat for each job in service.jobs
+        when not (matches-review-job with job, workspace, thread, receipt) then continue repeating end when
+        when job.stage does not equal "complete" then evaluate nil.std.process::cancel with job.handle end when
+        set job.deadline to 0
+        give nothing
+    end repeat
+end paragraph

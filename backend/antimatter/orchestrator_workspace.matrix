@@ -1,0 +1,233 @@
+book antimatter.orchestrator_workspace
+
+read everything from nil.std.core
+read nil.std.io.file
+read nil.std.text
+read nil.std.system.environment
+read Confirmed-root, relative-to-root, workspace-root from antimatter.workspace
+read snitch-local-record-root from antimatter.snitch_local
+read Snitch-workflow-target from antimatter.orchestrator_snitch_tracker
+
+constant owner-marker as text is ".antimatter-workflow-owner"
+constant marker-limit as number is 128
+
+public Workflow-workspace begin record
+    field root as Confirmed-root
+    field witness as text
+    field initialization as text
+    field marker-sha as text
+    field marker-revision as text
+end record
+
+public workflow-workspace-key receives identifier as text returns text begin paragraph
+    variable key as text is ""
+    repeat for index from 0 to (the length of identifier)
+        value octet is nil.std.text::byte-at with identifier, index
+        value safe is (octet is at least 65 and octet is at most 90) or (octet is at least 97 and octet is at most 122)
+            or (octet is at least 48 and octet is at most 57) or octet equals 95 or octet equals 45 or octet equals 46
+        when safe then
+            set key to key plus (nil.std.text::from-byte with octet)
+        otherwise when octet is less than 128 or octet is at least 192 then
+            set key to key plus "_"
+            when octet is at least 240 then set key to key plus "_" end when
+        end when
+    end repeat
+    give when key equals "" or key equals "." or key equals ".." or key equals ".git" give "" otherwise give key end when
+end paragraph
+
+public prepare-workflow-directory receives root as Confirmed-root, directory as text returns Result of Confirmed-root, text begin paragraph
+    value names is nil.std.text::split with directory, "/"
+    variable current is root
+    repeat for index from 0 to (names.length with nothing)
+        value name is (names.get with index).unwrap with nothing
+        when name equals "" or name equals "." or name equals ".." or name equals ".git" then
+            give Result.Error holding "Choose a separate directory inside the confirmed workspace for issue workspaces."
+        end when
+        value status is nil.std.io::probe_verified_rooted_path with current.root, current.identity, name
+        when status.is-error with nothing then give Result.Error holding "The configured workflow workspace directory cannot be verified." end when
+        value inspected is when (status.unwrap with nothing) equals "missing"
+            give (nil.std.io::create_verified_rooted_private_directory with current.root, current.identity, name)
+            otherwise give (nil.std.io::inspect_verified_rooted_directory with current.root, current.identity, name) end when
+        when inspected.is-error with nothing then give Result.Error holding "Could not open the configured workflow workspace directory." end when
+        value child is inspected.unwrap with nothing
+        set current to build Confirmed-root with root being child.path, identity being child.identity
+    end repeat
+    give Result.Ok holding current
+end paragraph
+
+public open-workflow-directory receives state-root as text, root as Confirmed-root, configured as text returns Result of Confirmed-root, text begin paragraph
+    variable directory is configured
+    when nil.std.text::starts-with with directory, "$" then
+        value variable-name is nil.std.text::remove-prefix with directory, "$"
+        when variable-name equals "" or (nil.std.text::contains with variable-name, "/") then give Result.Error holding "Use a workspace path or one environment variable." end when
+        set directory to nil.std.text::trim with ((nil.std.system::get-environment-variable with variable-name).unwrap-or with "")
+        when directory equals "" then give Result.Error holding "The configured workspace folder variable is empty." end when
+    end when
+    when directory equals "~" or (nil.std.text::starts-with with directory, "~/") then
+        value base is (nil.std.system::get-environment-variable with "HOME").unwrap-or with ""
+        when base equals "" then give Result.Error holding "The home folder is unavailable for this workflow." end when
+        set directory to base plus (nil.std.text::remove-prefix with directory, "~")
+    end when
+    value relative is relative-to-root with root.root, directory, no
+    when relative.is-ok with nothing then give prepare-workflow-directory with root, (relative.unwrap with nothing) end when
+    value registered is workspace-root with state-root, directory
+    when registered.is-error with nothing then give Result.Error holding "Confirm the configured issue workspace folder before starting the workflow." end when
+    give registered
+end paragraph
+
+workflow-workspace-witness receives original as Confirmed-root, issue-id as text returns text begin paragraph
+    give (nil.std.io::sha256_hex with (nil.std.text::to-bytes with (original.identity plus newline plus issue-id))).unwrap with nothing
+end paragraph
+
+exact-workflow-workspace-witness receives original as Confirmed-root, issue-id as text, identity as text returns text begin paragraph
+    value material is (workflow-workspace-witness with original, issue-id) plus newline plus identity
+    give "2:" plus ((nil.std.io::sha256_hex with (nil.std.text::to-bytes with material)).unwrap with nothing)
+end paragraph
+
+public obtain-workflow-workspace receives parent as Confirmed-root, original as Confirmed-root, issue-id as text, identifier as text,
+    needs-initializer as boolean returns Result of Workflow-workspace, text begin paragraph
+    value key is workflow-workspace-key with identifier
+    when key equals "" then give Result.Error holding "The issue identifier cannot name a workspace directory." end when
+    value status is nil.std.io::probe_verified_rooted_path with parent.root, parent.identity, key
+    when status.is-error with nothing then give Result.Error holding "The issue workspace path cannot be verified." end when
+    value creating is (status.unwrap with nothing) equals "missing"
+    value admitted is when creating give (nil.std.io::create_verified_rooted_private_directory with parent.root, parent.identity, key)
+        otherwise give (nil.std.io::inspect_verified_rooted_directory with parent.root, parent.identity, key) end when
+    when admitted.is-error with nothing then give Result.Error holding "Could not open the issue workspace." end when
+    value child is admitted.unwrap with nothing
+    value witness is exact-workflow-workspace-witness with original, issue-id, child.identity
+    when creating then
+        value initial is when needs-initializer give (witness plus " pending") otherwise give witness end when
+        value marker is nil.std.io::create_verified_rooted_file with child.path, child.identity, owner-marker,
+            (nil.std.text::to-bytes with initial), no
+        when marker.is-error with nothing then give Result.Error holding "Could not record the new issue workspace owner." end when
+    end when
+    value stored is nil.std.io::read_versioned_rooted_snapshot with child.path, child.identity, owner-marker, marker-limit
+    when stored.is-error with nothing then
+        give Result.Error holding "This directory already belongs to a different issue or was created outside the workflow."
+    end when
+    value marker is stored.unwrap with nothing
+    value content is nil.std.text::from-bytes with marker.content
+    value legacy is content equals (workflow-workspace-witness with original, issue-id)
+    value state is when content equals witness or legacy give ""
+        otherwise when content equals witness plus " pending" or content equals witness plus " failed" give "required"
+        otherwise when content equals witness plus " running" give "interrupted"
+        otherwise give "unowned" end when
+    when state equals "unowned" then give Result.Error holding "This directory already belongs to a different issue or was created outside the workflow." end when
+    when state equals "interrupted" then
+        give Result.Error holding "The issue workspace has an unfinished initializer. Review it before using a fresh workflow workspace folder."
+    end when
+    value root is build Confirmed-root with root being child.path, identity being child.identity
+    value lease-witness is when legacy give content otherwise give witness end when
+    give Result.Ok holding (build Workflow-workspace with root being root, witness being lease-witness, initialization being state,
+        marker-sha being marker.sha256, marker-revision being marker.revision)
+end paragraph
+
+public claim-workflow-initialization receives workspace as Workflow-workspace returns Result of text, text begin paragraph
+    value running is nil.std.text::to-bytes with (workspace.witness plus " running")
+    value claimed is nil.std.io::replace_versioned_owned_rooted_file with workspace.root.root, workspace.root.identity,
+        owner-marker, workspace.marker-sha, workspace.marker-revision, running, marker-limit
+    when claimed.is-error with nothing then give Result.Error holding "The issue workspace initialization journal changed." end when
+    give claimed
+end paragraph
+
+public workflow-workspace-lease-current receives workspace as Workflow-workspace, initializing as text returns boolean begin paragraph
+    when workspace.witness equals "" then
+        value opened is nil.std.io::inspect_rooted_directory with workspace.root.root
+        when opened.is-error with nothing then give no end when
+        value current is opened.unwrap with nothing
+        give current.path equals workspace.root.root and current.identity equals workspace.root.identity
+    end when
+    value opened is nil.std.io::read_versioned_rooted_snapshot with workspace.root.root, workspace.root.identity, owner-marker, marker-limit
+    when opened.is-error with nothing then give no end when
+    value current is opened.unwrap with nothing
+    when initializing does not equal "" then
+        give current.revision equals initializing and (nil.std.text::from-bytes with current.content) equals workspace.witness plus " running"
+    end when
+    give current.revision equals workspace.marker-revision and current.sha256 equals workspace.marker-sha
+end paragraph
+
+public finish-workflow-initialization receives workspace as Workflow-workspace, revision as text, ready as boolean
+    returns Result of text, text begin paragraph
+    value current is nil.std.text::to-bytes with (workspace.witness plus " running")
+    value sha is (nil.std.io::sha256_hex with current).unwrap with nothing
+    value next is when ready give workspace.witness otherwise give (workspace.witness plus " failed") end when
+    value saved is nil.std.io::replace_versioned_owned_rooted_file with workspace.root.root, workspace.root.identity,
+        owner-marker, sha, revision, (nil.std.text::to-bytes with next), marker-limit
+    when saved.is-error with nothing then give Result.Error holding "The issue workspace initialization journal changed." end when
+    when ready then
+        set workspace.marker-revision to saved.unwrap with nothing
+        set workspace.marker-sha to (nil.std.io::sha256_hex with (nil.std.text::to-bytes with next)).unwrap with nothing
+    end when
+    give saved
+end paragraph
+
+public confirm-snitch-workflow-records receives state-root as text, target as Snitch-workflow-target returns Result of Confirmed-root, text begin paragraph
+    value admitted is when target.local give (snitch-local-record-root with state-root) otherwise give (workspace-root with state-root, target.records-root.root) end when
+    when admitted.is-error with nothing then give Result.Error holding "Confirm the Snitch records folder before starting its workflow." end when
+    value current is admitted.unwrap with nothing
+    when current.root does not equal target.records-root.root or current.identity does not equal target.records-root.identity then
+        give Result.Error holding "The confirmed Snitch records folder changed."
+    end when
+    give admitted
+end paragraph
+
+verify-snitch-borrowed-workspace receives state-root as text, candidate as Confirmed-root returns Result of Confirmed-root, text begin paragraph
+    value profile is nil.std.io::inspect_rooted_directory with state-root
+    when profile.is-error with nothing then give Result.Error holding "The private profile is unavailable." end when
+    value private-path is (profile.unwrap with nothing).path
+    when candidate.root equals private-path or (nil.std.text::starts-with with candidate.root, (private-path plus "/")) then
+        give Result.Error holding "Choose a Snitch repository outside the private Antimatter profile."
+    end when
+    give Result.Ok holding candidate
+end paragraph
+
+public confirm-snitch-workflow-workspace receives state-root as text, origin as Confirmed-root, workspaces as Confirmed-root,
+    target as Snitch-workflow-target, needs-initializer as boolean returns Result of Workflow-workspace, text begin paragraph
+    when target.repository.is-none with nothing then
+        value stable-id is target.project plus "/" plus target.item-path
+        give obtain-workflow-workspace with workspaces, origin, stable-id, target.issue.identifier, needs-initializer
+    end when
+    value repository is target.repository.unwrap with nothing
+    value selected is workspace-root with state-root, repository
+    when selected.is-ok with nothing then give borrowed-workspace with state-root, (selected.unwrap with nothing) end when
+    value within is relative-to-root with origin.root, repository, no
+    when within.is-error with nothing then give Result.Error holding "Confirm the Snitch project repository before starting its workflow." end when
+    value admitted is nil.std.io::inspect_verified_rooted_directory with origin.root, origin.identity, (within.unwrap with nothing)
+    when admitted.is-error with nothing then give Result.Error holding "The Snitch project repository is unavailable." end when
+    value workspace is admitted.unwrap with nothing
+    give borrowed-workspace with state-root, (build Confirmed-root with root being workspace.path, identity being workspace.identity)
+end paragraph
+
+borrowed-workspace receives state-root as text, root as Confirmed-root returns Result of Workflow-workspace, text begin paragraph
+    value checked is verify-snitch-borrowed-workspace with state-root, root
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    give Result.Ok holding (build Workflow-workspace with root being (checked.unwrap with nothing), witness being "",
+        initialization being "", marker-sha being "", marker-revision being "")
+end paragraph
+
+public admit-terminal-workflow-workspace receives parent as Confirmed-root, original as Confirmed-root,
+    issue-id as text, identifier as text returns Option of Workflow-workspace begin paragraph
+    value key is workflow-workspace-key with identifier
+    when key equals "" then give Option.None end when
+    value exact is nil.std.io::inspect_verified_rooted_directory with parent.root, parent.identity, key
+    when exact.is-error with nothing then give Option.None end when
+    value directory is exact.unwrap with nothing
+    value stored is nil.std.io::read_versioned_rooted_snapshot with directory.path, directory.identity, owner-marker, marker-limit
+    when stored.is-error with nothing then give Option.None end when
+    value marker is stored.unwrap with nothing
+    value expected is exact-workflow-workspace-witness with original, issue-id, directory.identity
+    when (nil.std.text::from-bytes with marker.content) does not equal expected then give Option.None end when
+    value root is build Confirmed-root with root being directory.path, identity being directory.identity
+    give Option.Some holding (build Workflow-workspace with root being root, witness being expected, initialization being "",
+        marker-sha being marker.sha256, marker-revision being marker.revision)
+end paragraph
+
+public remove-terminal-workflow-workspace receives parent as Confirmed-root, identifier as text, workspace as Workflow-workspace
+    returns Result of boolean, text begin paragraph
+    when not (workflow-workspace-lease-current with workspace, "") then give Result.Ok holding no end when
+    value key is workflow-workspace-key with identifier
+    value removed is nil.std.io::remove_owned_rooted_directory with parent.root, parent.identity, key, workspace.root.identity
+    when removed.is-error with nothing then give Result.Error holding "The terminal issue workspace could not be safely removed." end when
+    give removed
+end paragraph

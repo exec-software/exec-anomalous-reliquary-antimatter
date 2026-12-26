@@ -1,0 +1,531 @@
+book antimatter.impulse_manual
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read nil.std.io
+read nil.std.text
+read random-hex from nil.std.security
+read add-field, no-headers, field-value from nilweb.http.headers
+read everything from antimatter.impulse_beat
+read everything from antimatter.impulse_journal
+read everything from antimatter.impulse_manual_store
+read fresh-impulse-vitals, impulse-vitals-inputs from antimatter.impulse_gate
+read impulse-settings from antimatter.impulse_preferences
+read supervised-server-id from antimatter.inference_servers
+read Local-chat, local-server-busy from antimatter.local_chat
+read Local-exchange, open-bounded-post-exchange, close-exchange, poll-exchange from antimatter.local_exchange
+read Provider-session, Provider-target, provider-chat-target, provider-target-current, provider-selection-shares-origin from antimatter.local_provider
+read request-workload, workload-thinking-fields from antimatter.model_workloads
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read Vitals-sampler from antimatter.vitals
+read window-authorized from antimatter.window_exchange
+
+constant maximum-model-request as number is 262144
+constant maximum-model-response as number is 131072
+constant maximum-verdict as number is 65536
+constant scheduled-timeout as number is 30000
+constant scheduled-max-tokens as number is 256
+constant notification-freshness as number is 30000
+constant charged-reason as text is "Deliberation interrupted before a decision was saved."
+
+Impulse-manual-work begin record
+    field request as text
+    field serial as number
+    field owner as text
+    field window-exchange as text
+    field scheduled as boolean
+    field may-notify as boolean
+    field policy as text
+    field reason as text
+    field started as number
+    field timeout as number
+    field endpoint as Provider-target
+    field store as Impulse-manual-store
+    field exchange as Local-exchange
+    field body as text
+end record
+
+Impulse-speech-work begin record
+    field work as Impulse-manual-work
+    field store as Impulse-manual-store
+    field answer as Impulse-beat-reply
+    field message as text
+    field offered as boolean
+end record
+
+public Impulse-notification-request begin record
+    field owner as text
+    field id as text
+    field message as text
+    field deadline as number
+end record
+
+public Impulse-manual begin record
+    field session as Option of Impulse-beat
+    field store as Option of Impulse-manual-store
+    field active as Option of Impulse-manual-work
+    field notification as Option of Impulse-speech-work
+    field reply-owner as text
+    field reply-id as text
+    field reply as text
+    field scheduled-reply as text
+end record
+
+public make-impulse-manual returns Impulse-manual begin paragraph
+    give build Impulse-manual with session being Option.None, store being Option.None, active being Option.None, notification being Option.None,
+        reply-owner being "", reply-id being "", reply being "", scheduled-reply being ""
+end paragraph
+
+public impulse-manual-active receives manual as Impulse-manual returns boolean begin paragraph
+    give (manual.active.is-some with nothing) or (manual.notification.is-some with nothing)
+end paragraph
+
+field-text receives source as `Value`, key as text returns text begin paragraph
+    give (text-value with (member-of with source, key)).unwrap-or with ""
+end paragraph
+
+render-progress receives id as text, phase as text, reason as text, stored as text returns text begin paragraph
+    give "{" plus (json-field with "id", (json-text with id)) plus "," plus (json-field with "phase", (json-text with phase))
+        plus "," plus (json-field with "reason", (json-text with reason)) plus ","
+        plus (json-field with "decisionId", (when stored equals "" give "null" otherwise give (json-text with stored) end when)) plus "}"
+end paragraph
+
+remember-progress receives manual as Impulse-manual, scheduled as boolean, owner as text, id as text, phase as text, reason as text, stored as text returns text begin paragraph
+    value reply is render-progress with id, phase, reason, stored
+    when scheduled then
+        set manual.scheduled-reply to reply
+    otherwise
+        set manual.reply-owner to owner
+        set manual.reply-id to id
+        set manual.reply to reply
+    end when
+    give reply
+end paragraph
+
+public poll-impulse-manual-beat receives manual as Impulse-manual, owner as text, id as text returns Result of text, text begin paragraph
+    when owner does not equal manual.reply-owner or id equals "" or id does not equal manual.reply-id then
+        give Result.Error holding "This Impulse beat is no longer available."
+    end when
+    give Result.Ok holding manual.reply
+end paragraph
+
+local-label receives stamp as number returns text begin paragraph
+    value local is nil.std.datetime::calendar-fields with stamp, yes
+    when local.is-error with nothing then give (nil.std.datetime::format-utc-iso8601 with stamp).unwrap-or with "" end when
+    value clock is local.unwrap with nothing
+    value hours is clock.hour remainder 12
+    value hour-label is when hours equals 0 give "12" otherwise give (hours becomes text) end when
+    value minute is nil.std.text::pad-left-char with (clock.minute becomes text), 2, "0"
+    value second is nil.std.text::pad-left-char with (clock.second becomes text), 2, "0"
+    give (clock.month becomes text) plus "/" plus (clock.day becomes text) plus "/" plus (clock.year becomes text) plus ", "
+        plus hour-label plus ":" plus minute plus ":" plus second plus (when clock.hour is less than 12 give " AM" otherwise give " PM" end when)
+end paragraph
+
+public loopback-impulse-model receives providers as Provider-session, state-root as text, saved as `Value`, application-port as number
+    returns Result of Provider-target, text begin paragraph
+    value provider-id is field-text with saved, "gateProvider"
+    value model-id is field-text with saved, "gateModel"
+    value choose is "Choose a saved local OpenAI Chat source and a model in Impulse settings."
+    when provider-id equals "" or model-id equals "" then give Result.Error holding choose end when
+    value configured is provider-chat-target with providers, state-root, provider-id, model-id
+    when configured.is-error with nothing then give Result.Error holding choose end when
+    value endpoint is configured.unwrap with nothing
+    when endpoint.host does not equal "127.0.0.1" or endpoint.secure or endpoint.scheme does not equal "http"
+        or endpoint.protocol does not equal "openai-chat" or endpoint.port equals application-port or endpoint.credential does not equal ""
+        or endpoint.credential-ref does not equal "" then give Result.Error holding choose end when
+    give configured
+end paragraph
+
+public impulse-model-binding receives endpoint as Provider-target, saved as `Value` returns text begin paragraph
+    value model is json-text with (field-text with saved, "gateModel")
+    value material is model plus newline plus endpoint.source-snapshot
+    give (nil.std.io::sha256-hex with (nil.std.text::to-bytes with material)).unwrap-or with ""
+end paragraph
+
+occupied-model receives chat as Local-chat, endpoint as Provider-target returns boolean begin paragraph
+    value origin is "http://127.0.0.1:" plus (endpoint.port becomes text)
+    give (local-server-busy with chat, endpoint.base-url) or (local-server-busy with chat, origin)
+        or (local-server-busy with chat, (origin plus "/v1"))
+end paragraph
+
+scheduled-source-deferral receives state-root as text, gate as Provider-target returns text begin paragraph
+    when gate.provider-id equals supervised-server-id then give "Choose an independently running source for Impulse." end when
+    value shared-origin is provider-selection-shares-origin with state-root, gate
+    when shared-origin.is-error with nothing then give "Waiting to read the current Chat model." end when
+    when shared-origin.unwrap with nothing then
+        give "Choose an Impulse source on a different endpoint from the Chat model."
+    end when
+    give ""
+end paragraph
+
+prepare-inputs receives vitals as Vitals-sampler, elapsed-now as number, id as text returns Result of array of Impulse-beat-signal, text begin paragraph
+    value latest is fresh-impulse-vitals with vitals.snapshot, vitals.sampled, elapsed-now
+    when latest.is-error with nothing then give Result.Error holding (latest.unwrap-error with nothing) end when
+    value offers is impulse-vitals-inputs with (latest.unwrap with nothing)
+    when offers.is-error with nothing then give Result.Error holding (offers.unwrap-error with nothing) end when
+    variable signals as array of Impulse-beat-signal is []
+    variable serial as number is 0
+    repeat for each offered in (offers.unwrap with nothing)
+        set serial to serial plus 1
+        append (build Impulse-beat-signal with id being (id plus "-" plus (serial becomes text)), reading being offered) to signals
+    end repeat
+    give Result.Ok holding signals
+end paragraph
+
+bound-beat receives manual as Impulse-manual, owner as text, store as Impulse-manual-store returns Impulse-beat begin paragraph
+    when manual.session.is-some with nothing and manual.store.is-some with nothing then
+        value held is manual.session.unwrap with nothing
+        value prior is manual.store.unwrap with nothing
+        when held.owner equals owner and prior.folder.path equals store.folder.path and prior.folder.identity equals store.folder.identity
+            and prior.revision equals store.revision and prior.sha equals store.sha then give held end when
+    end when
+    give make-impulse-beat with owner, store.journal
+end paragraph
+
+payload-for receives requested as Impulse-beat-request, model as text, maximum as number, thinking as text returns text begin paragraph
+    value system is "{" plus (json-field with "role", (json-text with "system")) plus ","
+        plus (json-field with "content", (json-text with requested.prompt.system)) plus "}"
+    value user is "{" plus (json-field with "role", (json-text with "user")) plus ","
+        plus (json-field with "content", (json-text with requested.prompt.user)) plus "}"
+    give "{" plus (json-field with "model", (json-text with model)) plus ","
+        plus (json-field with "messages", ("[" plus system plus "," plus user plus "]")) plus ","
+        plus (json-field with "stream", "false") plus "," plus (json-field with "max_tokens", (maximum becomes text)) plus ","
+        plus (json-field with "temperature", "0.4") plus thinking plus "}"
+end paragraph
+
+reserve-deliberation receives store as Impulse-manual-store, beat as Impulse-beat, id as text, stamp as number, window-exchange as text, owner as text
+    returns Result of Impulse-manual-store, text begin paragraph
+    value current is beat.journal
+    value reserved is build Impulse-journal with drives being current.drives, concerns being current.concerns,
+        decisions being current.decisions, contact-at being current.contact-at
+    value row is build Impulse-journal-decision with id being id, timestamp being stamp, signals being [], drives being current.drives,
+        deliberated being yes, action being "sleep", intended being Option.None, reason being charged-reason,
+        task-id being Option.None, tokens being Option.None, memory being Option.None
+    value charged is record-impulse-decision with reserved, row, id
+    when charged.is-error with nothing then give Result.Error holding (charged.unwrap-error with nothing) end when
+    give publish-impulse-manual-store with store, reserved, window-exchange, owner
+end paragraph
+
+stopped-progress receives manual as Impulse-manual, scheduled as boolean, owner as text, id as text returns text begin paragraph
+    set manual.session to Option.None
+    set manual.store to Option.None
+    give remember-progress with manual, scheduled, owner, id, "failed", impulse-owner-revoked, id
+end paragraph
+
+finish-manual-beat receives manual as Impulse-manual, scheduled as boolean, window-exchange as text, owner as text, id as text, serial as number,
+    policy as text, lease as Impulse-manual-store, elapsed-now as number, response as Impulse-beat-reply returns text begin paragraph
+    value beat is manual.session.unwrap with nothing
+    value settled is settle-impulse-beat with beat, owner, serial, policy, elapsed-now, response
+    when settled.is-error with nothing then
+        set manual.session to Option.None
+        set manual.store to Option.None
+        give remember-progress with manual, scheduled, owner, id, "failed", "The charged beat could not save its final decision.", id
+    end when
+    value updated is publish-impulse-manual-store with lease, beat.journal, window-exchange, owner
+    when updated.is-error with nothing then
+        value failure is updated.unwrap-error with nothing
+        when failure equals impulse-owner-revoked then give stopped-progress with manual, scheduled, owner, id end when
+        set manual.session to Option.None
+        set manual.store to Option.None
+        give remember-progress with manual, scheduled, owner, id, "failed", failure, ""
+    end when
+    set manual.store to Option.Some holding (updated.unwrap with nothing)
+    when beat.failure does not equal "" then give remember-progress with manual, scheduled, owner, id, "failed",
+        "The local model did not return a usable Impulse decision. The attempt was recorded.", id end when
+    give remember-progress with manual, scheduled, owner, id, "recorded", "Saved one Impulse decision.", id
+end paragraph
+
+failed-reply receives reason as text returns Impulse-beat-reply begin paragraph
+    give build Impulse-beat-reply with body being "", failure being reason, tokens being Option.None, delivery being Impulse-delivery.Offline
+end paragraph
+
+public start-local-impulse-beat receives manual as Impulse-manual, state-root as text, window-exchange as text, owner as text, providers as Provider-session,
+    chat as Local-chat, vitals as Vitals-sampler, application-port as number, stamp as number, elapsed-now as number, binding as text, may-notify as boolean returns Result of text, text begin paragraph
+    value scheduled is binding does not equal ""
+    when not (window-authorized with window-exchange, owner) then give Result.Error holding "Impulse requires the trusted Antimatter window." end when
+    when impulse-manual-active with manual then give Result.Error holding "An Impulse beat is already running." end when
+    value settings is impulse-settings with state-root
+    when settings.is-error with nothing then give settings end when
+    value policy-text is settings.unwrap with nothing
+    value saved is (from-json with policy-text).unwrap with nothing
+    when not ((bool-value with (member-of with saved, "enabled")).unwrap-or with no) then
+        give Result.Error holding "Enable the Impulse preference before running a beat."
+    end when
+    value configured is loopback-impulse-model with providers, state-root, saved, application-port
+    when configured.is-error with nothing then give Result.Error holding (configured.unwrap-error with nothing) end when
+    value endpoint is configured.unwrap with nothing
+    when scheduled and binding does not equal (impulse-model-binding with endpoint, saved) then
+        give Result.Error holding "The scheduled Impulse source changed."
+    end when
+    when scheduled then
+        value deferred is scheduled-source-deferral with state-root, endpoint
+        when deferred does not equal "" then give Result.Ok holding (render-progress with "", "paused", deferred, "") end when
+    end when
+    when occupied-model with chat, endpoint then give Result.Error holding "The selected local server is busy with Chat." end when
+    value receipt is random-hex with 16
+    when receipt.is-error with nothing then give Result.Error holding "Could not start the Impulse beat." end when
+    value id is "impulse-" plus (receipt.unwrap with nothing)
+    value inputs is prepare-inputs with vitals, elapsed-now, id
+    when inputs.is-error with nothing then give Result.Error holding (inputs.unwrap-error with nothing) end when
+    value opened is open-impulse-manual-store with state-root, stamp
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    value store is opened.unwrap with nothing
+    value beat is bound-beat with manual, owner, store
+    value budget is member-of with saved, "budget"
+    value thoughts is (as-i64 with (member-of with budget, "deliberationsPerHour")).unwrap-or with 0
+    value speech is (as-i64 with (member-of with budget, "speechPerHour")).unwrap-or with 0
+    value notify is scheduled and may-notify
+    value policy is build Impulse-beat-policy with revision being policy-text, enabled being yes, deliberations-per-hour being thoughts,
+        may-act being no, acts-per-hour being 0, may-speak being notify, speech-per-hour being speech, nominated-agent being ""
+    value prepared is prepare-impulse-beat with beat, owner, policy, (inputs.unwrap with nothing), stamp, elapsed-now, (local-label with stamp), id
+    when prepared.is-error with nothing then give Result.Error holding (prepared.unwrap-error with nothing) end when
+    value action is prepared.unwrap with nothing
+    when action.request.is-none with nothing then
+        value kept is publish-impulse-manual-store with store, beat.journal, window-exchange, owner
+        when kept.is-error with nothing then
+            set manual.session to Option.None
+            set manual.store to Option.None
+            give Result.Error holding (kept.unwrap-error with nothing)
+        end when
+        set manual.session to Option.Some holding beat
+        set manual.store to Option.Some holding (kept.unwrap with nothing)
+        give Result.Ok holding (remember-progress with manual, scheduled, owner, id, "quiet", action.reason, "")
+    end when
+    value requested is action.request.unwrap with nothing
+    value model is field-text with saved, "gateModel"
+    variable maximum as number is 1024
+    variable thinking as text is ""
+    value timeout is when scheduled give scheduled-timeout otherwise give impulse-beat-timeout-ms end when
+    when scheduled then
+        value source is (from-json with endpoint.source-snapshot).unwrap with nothing
+        value profile is request-workload with state-root, endpoint.provider-id, model, source, ""
+        set maximum to when profile.reply-cap is greater than 0 and profile.reply-cap is less than scheduled-max-tokens
+            give profile.reply-cap otherwise give scheduled-max-tokens end when
+        set thinking to workload-thinking-fields with (field-text with source, "kind"), model, "off", maximum
+    end when
+    value payload is payload-for with requested, model, maximum, thinking
+    when (the length of payload) is greater than maximum-model-request then
+        evaluate reset-impulse-beat with beat, owner, owner
+        set manual.session to Option.None
+        set manual.store to Option.None
+        give Result.Error holding "The Impulse context exceeds its local model request limit."
+    end when
+    value advanced is reserve-deliberation with store, beat, id, stamp, window-exchange, owner
+    when advanced.is-error with nothing then
+        set manual.session to Option.None
+        set manual.store to Option.None
+        give Result.Error holding (advanced.unwrap-error with nothing)
+    end when
+    value charged is advanced.unwrap with nothing
+    set manual.session to Option.Some holding beat
+    set manual.store to Option.Some holding charged
+    when not (window-authorized with window-exchange, owner)
+        or ((impulse-settings with state-root).unwrap-or with "") does not equal policy-text
+        or not (provider-target-current with providers, state-root, endpoint) then
+        set manual.session to Option.None
+        set manual.store to Option.None
+        give Result.Error holding "The Impulse window or source changed before the request was sent."
+    end when
+    variable headers is no-headers with nothing
+    set headers to add-field with headers, "Content-Type", "application/json"
+    set headers to add-field with headers, "Accept", "application/json"
+    value exchange is open-bounded-post-exchange with endpoint, "/chat/completions", headers, payload, "", timeout,
+        maximum-model-response, maximum-model-request
+    when exchange.is-error with nothing then
+        value result is finish-manual-beat with manual, scheduled, window-exchange, owner, id, requested.serial, policy-text, charged, elapsed-now,
+            (failed-reply with "could not reach the selected local model")
+        give Result.Ok holding result
+    end when
+    set manual.active to Option.Some holding (build Impulse-manual-work with request being id, serial being requested.serial, owner being owner,
+        window-exchange being window-exchange, scheduled being scheduled, may-notify being notify, policy being policy-text,
+        reason being action.reason, started being elapsed-now, timeout being timeout, endpoint being endpoint, store being charged,
+        exchange being (exchange.unwrap with nothing), body being "")
+    give Result.Ok holding (remember-progress with manual, scheduled, owner, id, "pending", action.reason, "")
+end paragraph
+
+completion-tokens receives document as `Value` returns Option of number begin paragraph
+    value usage is member-of with document, "usage"
+    value supplied is as-i64 with (member-of with usage, "total_tokens")
+    when supplied.is-ok with nothing and (supplied.unwrap with nothing) is at least 0 and (supplied.unwrap with nothing) is at most 4194304 then
+        give Option.Some holding (supplied.unwrap with nothing)
+    end when
+    value before is as-i64 with (member-of with usage, "prompt_tokens")
+    value after is as-i64 with (member-of with usage, "completion_tokens")
+    when before.is-error with nothing and after.is-error with nothing then give Option.None end when
+    value prompt is before.unwrap-or with 0
+    value completion is after.unwrap-or with 0
+    when prompt is less than 0 or prompt is greater than 4194304 or completion is less than 0 or completion is greater than 4194304 then give Option.None end when
+    give Option.Some holding (prompt plus completion)
+end paragraph
+
+model-reply receives body as text returns Impulse-beat-reply begin paragraph
+    value unavailable is "the selected local model returned no text decision"
+    value parsed is from-json-bounded with body, maximum-model-response
+    when parsed.is-error with nothing then give failed-reply with unavailable end when
+    value document is parsed.unwrap with nothing
+    value choices is array-items-bounded with (member-of with document, "choices"), 2, maximum-model-response
+    when choices.is-error with nothing or (choices.unwrap with nothing).total-length does not equal 1 then give failed-reply with unavailable end when
+    value first is ((choices.unwrap with nothing).get with 0).unwrap with nothing
+    value reason is field-text with first, "finish_reason"
+    value message is member-of with first, "message"
+    value unsolicited is member-of with message, "tool_calls"
+    when (shape-of with unsolicited) does not equal "null" then
+        value calls is array-items-bounded with unsolicited, 1, maximum-model-response
+        when calls.is-error with nothing or (calls.unwrap with nothing).total-length does not equal 0 then
+            give failed-reply with unavailable
+        end when
+    end when
+    value content is field-text with message, "content"
+    when (reason does not equal "" and reason does not equal "stop") or content equals "" or (the length of content) is greater than maximum-verdict then
+        give failed-reply with unavailable
+    end when
+    give build Impulse-beat-reply with body being content, failure being "", tokens being (completion-tokens with document), delivery being Impulse-delivery.Offline
+end paragraph
+
+!!! A staged or revoked speech decision needs no further settlement here.
+prepare-notification receives manual as Impulse-manual, work as Impulse-manual-work, elapsed-now as number, answer as Impulse-beat-reply
+    returns boolean begin paragraph
+    when not work.may-notify or elapsed-now minus work.started is at least notification-freshness then give no end when
+    value beat is manual.session.unwrap with nothing
+    value planned is plan-impulse-speech with beat, work.owner, work.serial, work.policy, elapsed-now, answer
+    when planned.is-none with nothing then give no end when
+    value speech is planned.unwrap with nothing
+    value current is beat.journal
+    value staged is build Impulse-journal with drives being current.drives, concerns being current.concerns,
+        decisions being current.decisions, contact-at being current.contact-at
+    value recorded is record-impulse-decision with staged, speech.entry, work.request
+    when recorded.is-error with nothing then give no end when
+    value published is publish-impulse-manual-store with work.store, staged, work.window-exchange, work.owner
+    when published.is-error with nothing then
+        when (published.unwrap-error with nothing) does not equal impulse-owner-revoked then give no end when
+        evaluate stopped-progress with manual, work.scheduled, work.owner, work.request
+        give yes
+    end when
+    set manual.notification to Option.Some holding (build Impulse-speech-work with work being work,
+        store being (published.unwrap with nothing), answer being answer, message being speech.message, offered being no)
+    give yes
+end paragraph
+
+finish-active receives manual as Impulse-manual, work as Impulse-manual-work, elapsed-now as number, answer as Impulse-beat-reply returns nothing begin paragraph
+    evaluate close-exchange with work.exchange
+    set manual.active to Option.None
+    when prepare-notification with manual, work, elapsed-now, answer then give nothing end when
+    evaluate finish-manual-beat with manual, work.scheduled, work.window-exchange, work.owner, work.request, work.serial, work.policy, work.store, elapsed-now, answer
+end paragraph
+
+public take-impulse-notification receives manual as Impulse-manual returns Option of Impulse-notification-request begin paragraph
+    when manual.notification.is-none with nothing then give Option.None end when
+    value speech is manual.notification.unwrap with nothing
+    when speech.offered then give Option.None end when
+    set speech.offered to yes
+    give Option.Some holding (build Impulse-notification-request with owner being speech.work.owner, id being speech.work.request,
+        message being speech.message, deadline being (speech.work.started plus notification-freshness))
+end paragraph
+
+public impulse-notification-current receives manual as Impulse-manual, id as text returns boolean begin paragraph
+    give (manual.notification.is-some with nothing) and (manual.notification.unwrap with nothing).work.request equals id
+end paragraph
+
+public impulse-notification-durable receives manual as Impulse-manual, id as text, state-root as text returns boolean begin paragraph
+    when not (impulse-notification-current with manual, id) then give no end when
+    value notice is manual.notification.unwrap with nothing
+    value loaded is open-impulse-manual-store with state-root, (nil.std.datetime::now with nothing)
+    when loaded.is-error with nothing then give no end when
+    value current is loaded.unwrap with nothing
+    value staged is notice.store
+    give current.folder.path equals staged.folder.path and current.folder.identity equals staged.folder.identity
+        and current.revision equals staged.revision and current.sha equals staged.sha
+end paragraph
+
+public finish-impulse-notification receives manual as Impulse-manual, id as text, failure as text, elapsed-now as number returns nothing begin paragraph
+    when not (impulse-notification-current with manual, id) then give nothing end when
+    value speech is manual.notification.unwrap with nothing
+    set manual.notification to Option.None
+    value answer is speech.answer
+    set answer.delivery to when failure equals "" give Impulse-delivery.Spoke otherwise give (Impulse-delivery.SpeechFailed holding failure) end when
+    value work is speech.work
+    evaluate finish-manual-beat with manual, yes, work.window-exchange, work.owner, id, work.serial, work.policy, speech.store, elapsed-now, answer
+end paragraph
+
+public revoke-impulse-notification receives manual as Impulse-manual, elapsed-now as number returns nothing begin paragraph
+    when manual.active.is-some with nothing then
+        value work is manual.active.unwrap with nothing
+        set work.may-notify to no
+    end when
+    when manual.notification.is-some with nothing then
+        value speech is manual.notification.unwrap with nothing
+        evaluate finish-impulse-notification with manual, speech.work.request, "Impulse notifications were turned off", elapsed-now
+    end when
+end paragraph
+
+!!! A revoked owner or changed source cannot replace the already paid entry.
+public cancel-impulse-manual-beat receives manual as Impulse-manual returns nothing begin paragraph
+    when not (impulse-manual-active with manual) then give nothing end when
+    variable stopped as Option of Impulse-manual-work is manual.active
+    when manual.notification.is-some with nothing then
+        set stopped to Option.Some holding (manual.notification.unwrap with nothing).work
+    end when
+    value work is stopped.unwrap with nothing
+    when manual.active.is-some with nothing then evaluate close-exchange with work.exchange end when
+    set manual.active to Option.None
+    set manual.notification to Option.None
+    evaluate stopped-progress with manual, work.scheduled, work.owner, work.request
+end paragraph
+
+public scheduled-impulse-active receives manual as Impulse-manual returns boolean begin paragraph
+    give (manual.notification.is-some with nothing) or ((manual.active.is-some with nothing) and (manual.active.unwrap with nothing).scheduled)
+end paragraph
+
+public cancel-scheduled-impulse-beat receives manual as Impulse-manual returns nothing begin paragraph
+    when scheduled-impulse-active with manual then evaluate cancel-impulse-manual-beat with manual end when
+end paragraph
+
+public advance-impulse-manual receives manual as Impulse-manual, providers as Provider-session, chat as Local-chat, state-root as text,
+    window-exchange as text, elapsed-now as number returns nothing begin paragraph
+    when not (impulse-manual-active with manual) then give nothing end when
+    value work is when manual.notification.is-some with nothing give (manual.notification.unwrap with nothing).work
+        otherwise give (manual.active.unwrap with nothing) end when
+    when not (window-authorized with window-exchange, work.owner)
+        or ((impulse-settings with state-root).unwrap-or with "") does not equal work.policy
+        or not (provider-target-current with providers, state-root, work.endpoint)
+        or (occupied-model with chat, work.endpoint) then
+        evaluate cancel-impulse-manual-beat with manual
+        give nothing
+    end when
+    when work.scheduled then
+        value deferred is scheduled-source-deferral with state-root, work.endpoint
+        when deferred does not equal "" then
+            evaluate cancel-impulse-manual-beat with manual
+            set manual.scheduled-reply to render-progress with work.request, "paused", deferred, work.request
+            give nothing
+        end when
+    end when
+    when manual.notification.is-some with nothing then
+        when elapsed-now minus work.started is at least notification-freshness then
+            evaluate finish-impulse-notification with manual, work.request, "the decision expired", elapsed-now
+        end when
+        give nothing
+    end when
+    when elapsed-now minus work.started is at least work.timeout then
+        evaluate finish-active with manual, work, elapsed-now, (failed-reply with "the local model timed out")
+        give nothing
+    end when
+    value batch is poll-exchange with work.exchange
+    when batch.is-error with nothing then
+        evaluate finish-active with manual, work, elapsed-now, (failed-reply with "the local model response could not be read")
+        give nothing
+    end when
+    value received is batch.unwrap with nothing
+    when received.head-ready then
+        value media is nil.std.text::to-lower with (field-value with received.fields, "Content-Type")
+        when received.status does not equal 200
+            or (media does not equal "application/json" and not (nil.std.text::starts-with with media, "application/json;")) then
+            evaluate finish-active with manual, work, elapsed-now, (failed-reply with "the local model did not accept the text request")
+            give nothing
+        end when
+    end when
+    set work.body to work.body plus received.body
+    when received.complete then evaluate finish-active with manual, work, elapsed-now, (model-reply with work.body) end when
+end paragraph

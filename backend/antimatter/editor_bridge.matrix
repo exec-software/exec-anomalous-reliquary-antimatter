@@ -1,0 +1,759 @@
+book antimatter.editor_bridge
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read chat-member from antimatter.chat_json
+read nil.std.datetime
+read create_verified_rooted_file from nil.std.io
+read nil.std.text
+read random-hex from nil.std.security
+read workspace-thread, workspace-revision, bind-workspace from antimatter.threads
+read has-workspace-binding, require-editor-root from antimatter.thread_workspace
+read Local-chat, local-thread-busy from antimatter.local_chat
+read store-state from antimatter.state
+read everything from antimatter.folder_handoff
+read everything from antimatter.workspace
+
+constant picker-lifetime-ms as number is 300000
+constant project-parent-lifetime-ms as number is 30000
+constant save-lifetime-ms as number is 60000
+constant maximum-save-bytes as number is 4194304
+constant code-folder-purpose as text is "default-code-folder"
+constant no-pick-result as text is begin text
+    {"done":false,"path":null}
+end text
+
+public Editor-session begin record
+    field exchange as text
+    field receipt as text
+    field thread as text
+    field revision as number
+    field expires as number
+    field purpose as text
+    field sound-owner as text
+    field code-folder-owner as text
+    field import-owner as text
+    field import-source as text
+    field project-parent as Option of Project-parent-selection
+    field upload as Option of Editor-upload
+end record
+
+Project-parent-selection begin record
+    field receipt as text
+    field folder as Confirmed-root
+    field expires as number
+end record
+
+Editor-upload begin record
+    field receipt as text
+    field root as text
+    field identity as text
+    field thread as text
+    field path as text
+    field expected as `Value`
+    field content as text
+    field size as number
+    field received as number
+    field expires as number
+end record
+
+public make-editor-session receives exchange as text returns Editor-session begin paragraph
+    give build Editor-session with exchange being exchange, receipt being "", thread being "", revision being 0, expires being 0,
+        purpose being "", sound-owner being "", code-folder-owner being "", import-owner being "", import-source being "",
+        project-parent being Option.None, upload being Option.None
+end paragraph
+
+member receives node as `Value`, key as text returns `Value` begin paragraph
+    value nothing-node is (null-value with nothing).unwrap with nothing
+    value found is object-get with node, key
+    when found.is-error with nothing then give nothing-node end when
+    give (found.unwrap with nothing).unwrap-or with nothing-node
+end paragraph
+
+string-or-empty receives node as `Value` returns text begin paragraph
+    give (text-value with node).unwrap-or with ""
+end paragraph
+
+text-member receives node as `Value`, key as text returns text begin paragraph
+    give string-or-empty with (member with node, key)
+end paragraph
+
+encode-path receives path as text returns Result of text, text begin paragraph
+    value encoded is string-value with path
+    when encoded.is-error with nothing then give Result.Error holding (encoded.unwrap-error with nothing) end when
+    give to-json with (encoded.unwrap with nothing)
+end paragraph
+
+save-default-folder receives state-root as text, folder as Confirmed-root returns Result of boolean, text begin paragraph
+    value path-json is encode-path with folder.root
+    when path-json.is-error with nothing then give Result.Error holding (path-json.unwrap-error with nothing) end when
+    value identity-json is encode-path with folder.identity
+    when identity-json.is-error with nothing then give Result.Error holding (identity-json.unwrap-error with nothing) end when
+    give store-state with state-root, "default-workspace", ("{" plus quote plus "path" plus quote plus ":" plus (path-json.unwrap with nothing)
+        plus "," plus quote plus "identity" plus quote plus ":" plus (identity-json.unwrap with nothing) plus "}")
+end paragraph
+
+workspace-state receives state-root as text, identifier as text returns Result of text, text begin paragraph
+    when identifier equals "" then
+        value default is default-workspace-record with state-root
+        when default.is-error with nothing then give Result.Error holding (default.unwrap-error with nothing) end when
+        value folder is default.unwrap with nothing
+        give workspace-status-for with state-root, folder.root, (folder.identity does not equal ""), folder.identity
+    end when
+    value thread is workspace-thread with state-root, identifier
+    when thread.is-error with nothing then give Result.Error holding (thread.unwrap-error with nothing) end when
+    value node is thread.unwrap with nothing
+    value folder is string-or-empty with (chat-member with node, "directory")
+    value binding is chat-member with node, "workspaceBinding"
+    give workspace-status-for with state-root, folder, (has-workspace-binding with node), (text-member with binding, "identity")
+end paragraph
+
+confirm-conversation-folder receives state-root as text, chat as Local-chat, identifier as text, expected-path as text returns Result of text, text begin paragraph
+    when local-thread-busy with chat, identifier then
+        give Result.Error holding "Stop this conversation’s active turn before confirming its folder."
+    end when
+    value stored is workspace-thread with state-root, identifier
+    when stored.is-error with nothing then give Result.Error holding (stored.unwrap-error with nothing) end when
+    value node is stored.unwrap with nothing
+    when (text-member with node, "directory") does not equal expected-path then
+        give Result.Error holding "This conversation’s workspace changed. Review its folder before confirming it."
+    end when
+    value approved is workspace-root with state-root, expected-path
+    when approved.is-error with nothing then give Result.Error holding (approved.unwrap-error with nothing) end when
+    value folder is approved.unwrap with nothing
+    when folder.root does not equal expected-path then
+        give Result.Error holding "Choose the physical workspace folder before confirming it."
+    end when
+    value bound is bind-workspace with state-root, identifier, folder.root, folder.identity, (workspace-revision with node)
+    when bound.is-error with nothing then give bound end when
+    give workspace-status-for with state-root, folder.root, yes, folder.identity
+end paragraph
+
+public editor-root receives state-root as text, root as text, identifier as text, opened-identity as text returns Result of Confirmed-root, text begin paragraph
+    give require-editor-root with state-root, root, identifier, opened-identity
+end paragraph
+
+finish-pick receives editor as Editor-session, state-root as text, chat as Local-chat, path as text returns Result of text, text begin paragraph
+    value receipt is editor.receipt
+    set editor.receipt to ""
+    when path equals "" then give Result.Ok holding "null" end when
+    when editor.purpose equals "project" or (editor.purpose equals "" and editor.thread equals "") then
+        value directory is inspect-workspace-folder with path
+        when directory.is-error with nothing then give Result.Error holding (directory.unwrap-error with nothing) end when
+        value folder is directory.unwrap with nothing
+        when editor.purpose equals "project" then
+            value stamp is nil.std.datetime::monotonic_milliseconds with nothing
+            set editor.project-parent to Option.Some holding (build Project-parent-selection with receipt being receipt,
+                folder being folder, expires being (stamp plus project-parent-lifetime-ms))
+        end when
+        give encode-path with folder.root
+    end when
+    value identifier is editor.thread
+    when identifier does not equal "" then
+        when local-thread-busy with chat, identifier then
+            give Result.Error holding "Stop this conversation’s active turn before changing its folder."
+        end when
+        value thread is workspace-thread with state-root, identifier
+        when thread.is-error with nothing then give Result.Error holding (thread.unwrap-error with nothing) end when
+        when (workspace-revision with (thread.unwrap with nothing)) does not equal editor.revision then
+            give Result.Error holding "This chat changed while choosing its folder. Try again."
+        end when
+    end when
+    value admitted is workspace-admit with state-root, path
+    when admitted.is-error with nothing then give admitted end when
+    value selected is admitted.unwrap with nothing
+    when identifier does not equal "" then
+        value access is workspace-root with state-root, selected
+        when access.is-error with nothing then give Result.Error holding (access.unwrap-error with nothing) end when
+        value live is access.unwrap with nothing
+        value bound is bind-workspace with state-root, identifier, selected, live.identity, editor.revision
+        when bound.is-error with nothing then give bound end when
+    end when
+    give encode-path with selected
+end paragraph
+
+start-pick receives editor as Editor-session, state-root as text, chat as Local-chat, identifier as text, purpose as text returns Result of text, text begin paragraph
+    value current-time is nil.std.datetime::monotonic_milliseconds with nothing
+    when editor.receipt does not equal "" and current-time is less than editor.expires then
+        give Result.Error holding "A folder chooser is already open."
+    end when
+    variable revision as number is 0
+    when identifier does not equal "" then
+        when local-thread-busy with chat, identifier then
+            give Result.Error holding "Stop this conversation’s active turn before changing its folder."
+        end when
+        value thread is workspace-thread with state-root, identifier
+        when thread.is-error with nothing then give Result.Error holding (thread.unwrap-error with nothing) end when
+        set revision to workspace-revision with (thread.unwrap with nothing)
+    end when
+    value receipt is random-hex with 24
+    when receipt.is-error with nothing then give Result.Error holding (receipt.unwrap-error with nothing) end when
+    value id is receipt.unwrap with nothing
+    variable mode is "path"
+    when editor.exchange does not equal "" then
+        value title is when purpose equals "project" give "Choose parent folder for the new NIL Framework project" otherwise give "Choose working directory" end when
+        value sent is request-folder with editor.exchange, id, title
+        when sent.is-error with nothing then give Result.Error holding (sent.unwrap-error with nothing) end when
+        set mode to "native"
+    end when
+    set editor.receipt to id
+    set editor.thread to identifier
+    set editor.revision to revision
+    set editor.expires to current-time plus picker-lifetime-ms
+    set editor.purpose to purpose
+    set editor.project-parent to Option.None
+    give Result.Ok holding ("{" plus quote plus "mode" plus quote plus ":" plus quote plus mode plus quote plus "," plus
+        quote plus "id" plus quote plus ":" plus quote plus id plus quote plus "}")
+end paragraph
+
+!!! A completed project picker authorizes one creation. It never admits its parent into Code.
+public consume-project-parent receives editor as Editor-session, receipt as text returns Result of Confirmed-root, text begin paragraph
+    value selected is editor.project-parent
+    when selected.is-none with nothing then give Result.Error holding "Choose a parent folder for this project." end when
+    value pending is selected.unwrap with nothing
+    when receipt does not equal pending.receipt or (nil.std.datetime::monotonic_milliseconds with nothing) is at least pending.expires then
+        give Result.Error holding "This project folder selection has expired."
+    end when
+    set editor.project-parent to Option.None
+    give Result.Ok holding pending.folder
+end paragraph
+
+check-pick receives editor as Editor-session, id as text returns boolean begin paragraph
+    give id does not equal "" and id equals editor.receipt and (nil.std.datetime::monotonic_milliseconds with nothing) is less than editor.expires
+end paragraph
+
+public start-file-pick receives editor as Editor-session, options as `Value` returns Result of text, text begin paragraph
+    value shape is (kind with options).unwrap-or with ""
+    value title-node is member with options, "title"
+    value title is (text-value with title-node).unwrap-or with "Choose a file"
+    when (shape does not equal "object" and shape does not equal "null") or not (text-or-null with title-node)
+        or (nil.std.text::length with title) is greater than 256 then
+        give Result.Error holding "Expected file chooser options with a title of at most 256 bytes."
+    end when
+    value filters-node is member with options, "filters"
+    value filter-kind is (kind with filters-node).unwrap-or with ""
+    value filters is when filter-kind equals "null" give "[]" otherwise give filters-node.encoded end when
+    when (filter-kind does not equal "array" and filter-kind does not equal "null")
+        or (nil.std.text::length with filters) is greater than 16384 then
+        give Result.Error holding "Expected a bounded array of file filters."
+    end when
+    when filter-kind equals "array" and ((size with filters-node).unwrap-or with 17) is greater than 16 then
+        give Result.Error holding "Choose at most 16 file filters."
+    end when
+    value started is start-native-file-pick with editor, title, filters, "", "file"
+    when started.is-error with nothing then give started end when
+    give encode-path with (started.unwrap with nothing)
+end paragraph
+
+start-native-file-pick receives editor as Editor-session, title as text, filters as text, suggested-name as text,
+    purpose as text returns Result of text, text begin paragraph
+    give start-native-pick with editor, title, filters, suggested-name, purpose, no, ""
+end paragraph
+
+public start-native-directory-pick receives editor as Editor-session, title as text, purpose as text returns Result of text, text begin paragraph
+    give start-native-pick with editor, title, "", "", purpose, yes, ""
+end paragraph
+
+start-native-pick receives editor as Editor-session, title as text, filters as text, suggested-name as text,
+    purpose as text, directory as boolean, import-owner as text returns Result of text, text begin paragraph
+    when editor.exchange equals "" then give Result.Error holding "Native file selection is available in the desktop window." end when
+    value current-time is nil.std.datetime::monotonic_milliseconds with nothing
+    when editor.receipt does not equal "" and current-time is less than editor.expires then
+        give Result.Error holding "A file or folder chooser is already open."
+    end when
+    value receipt is random-hex with 24
+    when receipt.is-error with nothing then give receipt end when
+    value id is receipt.unwrap with nothing
+    value sent is when import-owner does not equal "" give (request-import-folder with editor.exchange, id, title, import-owner)
+        otherwise when directory give (request-verified-directory with editor.exchange, id, title)
+        otherwise when suggested-name equals "" give (request-file with editor.exchange, id, title, filters)
+        otherwise give (request-save-file with editor.exchange, id, title, suggested-name, filters) end when
+    when sent.is-error with nothing then give Result.Error holding (sent.unwrap-error with nothing) end when
+    set editor.receipt to id
+    set editor.expires to current-time plus picker-lifetime-ms
+    set editor.purpose to purpose
+    set editor.import-owner to import-owner
+    set editor.import-source to ""
+    give receipt
+end paragraph
+
+public start-import-folder-pick receives editor as Editor-session, owner as text, source as text returns Result of text, text begin paragraph
+    value title is consider source
+        when "antimatter" give "Choose an Antimatter v55 profile folder"
+        when "claude" give "Choose a Claude Code session folder"
+        when "codex" give "Choose a Codex session folder"
+        when "opencode" give "Choose an OpenCode export folder"
+        otherwise give ""
+    end consider
+    when title equals "" then give Result.Error holding "Choose a supported chat import source." end when
+    value started is start-native-pick with editor, title, "", "", "import-folder", no, owner
+    when started.is-error with nothing then give started end when
+    set editor.import-source to source
+    give encode-path with (started.unwrap with nothing)
+end paragraph
+
+public retire-import-folder-pick receives editor as Editor-session, owner as text returns nothing begin paragraph
+    when editor.purpose equals "import-folder" and editor.import-owner equals owner then
+        set editor.receipt to ""
+        set editor.import-owner to ""
+        set editor.import-source to ""
+    end when
+end paragraph
+
+public Import-folder-pick begin record
+    field problem as text
+    field path as Option of text
+    field source as text
+end record
+
+import-folder-pick-error receives problem as text returns Import-folder-pick begin paragraph
+    give build Import-folder-pick with problem being problem, path being Option.None, source being ""
+end paragraph
+
+!!! The path remains absent while pending and becomes empty after native cancellation.
+public consume-import-folder-pick receives editor as Editor-session, id as text, owner as text
+    returns Import-folder-pick begin paragraph
+    when editor.exchange equals "" or editor.purpose does not equal "import-folder" or editor.import-owner does not equal owner
+        or not (check-pick with editor, id) then
+        give import-folder-pick-error with "This import folder selection receipt is invalid or expired."
+    end when
+    value reply is folder-reply with editor.exchange
+    when reply.is-error with nothing then give import-folder-pick-error with (reply.unwrap-error with nothing) end when
+    value pending is build Import-folder-pick with problem being "", path being Option.None, source being ""
+    when (reply.unwrap with nothing) equals "" then give pending end when
+    value parsed is from-json with (reply.unwrap with nothing)
+    when parsed.is-error with nothing then give import-folder-pick-error with "The desktop chooser returned an invalid reply." end when
+    value node is parsed.unwrap with nothing
+    when (text-member with node, "id") does not equal id then give pending end when
+    value source is editor.import-source
+    evaluate retire-import-folder-pick with editor, owner
+    when (text-member with node, "kind") does not equal "import-folder" or (text-member with node, "owner") does not equal owner then
+        give import-folder-pick-error with "The desktop chooser returned an unexpected reply."
+    end when
+    value failure is text-member with node, "error"
+    when failure does not equal "" then give import-folder-pick-error with failure end when
+    value path is member with node, "path"
+    when ((kind with path).unwrap-or with "") equals "null" then
+        give build Import-folder-pick with problem being "", path being (Option.Some holding ""), source being source
+    end when
+    value selected is string-or-empty with path
+    when not (nil.std.text::starts_with with selected, "/") then
+        give import-folder-pick-error with "The chooser did not return an absolute local folder path."
+    end when
+    give build Import-folder-pick with problem being "", path being (Option.Some holding selected), source being source
+end paragraph
+
+public directory-pick-pending receives editor as Editor-session, purpose as text returns boolean begin paragraph
+    give (check-pick with editor, editor.receipt) and editor.purpose equals purpose
+end paragraph
+
+public Directory-pick-response begin record
+    field problem as text
+    field folder as Option of Confirmed-root
+end record
+
+directory-pick-error receives problem as text returns Directory-pick-response begin paragraph
+    give build Directory-pick-response with problem being problem, folder being Option.None
+end paragraph
+
+public poll-native-directory-pick receives editor as Editor-session, id as text, purpose as text returns Directory-pick-response begin paragraph
+    when editor.exchange equals "" or not (check-pick with editor, id) or editor.purpose does not equal purpose then
+        give directory-pick-error with "This folder selection receipt is invalid or expired."
+    end when
+    value reply is folder-reply with editor.exchange
+    when reply.is-error with nothing then give directory-pick-error with (reply.unwrap-error with nothing) end when
+    value waiting is build Directory-pick-response with problem being "", folder being Option.None
+    when (reply.unwrap with nothing) equals "" then give waiting end when
+    value parsed is from-json with (reply.unwrap with nothing)
+    when parsed.is-error with nothing then give directory-pick-error with "The desktop chooser returned an invalid reply." end when
+    value node is parsed.unwrap with nothing
+    when (text-member with node, "id") does not equal id then give waiting end when
+    set editor.receipt to ""
+    when (text-member with node, "kind") does not equal "verified-directory" then
+        give directory-pick-error with "The desktop chooser returned an unexpected reply type."
+    end when
+    value failure is text-member with node, "error"
+    when failure does not equal "" then give directory-pick-error with failure end when
+    value path is member with node, "path"
+    when ((kind with path).unwrap-or with "") equals "null" then
+        value cancelled is build Confirmed-root with root being "", identity being ""
+        give build Directory-pick-response with problem being "", folder being (Option.Some holding cancelled)
+    end when
+    value selected is inspect-workspace-folder with (string-or-empty with path)
+    when selected.is-error with nothing or (selected.unwrap with nothing).root does not equal (string-or-empty with path)
+        or (selected.unwrap with nothing).identity does not equal (text-member with node, "identity") then
+        give directory-pick-error with "The selected folder changed. Choose it again."
+    end when
+    give build Directory-pick-response with problem being "", folder being (Option.Some holding (selected.unwrap with nothing))
+end paragraph
+
+public start-code-folder-pick receives editor as Editor-session, owner as text returns Result of text, text begin paragraph
+    value started is start-native-directory-pick with editor, "Choose working directory", code-folder-purpose
+    when started.is-error with nothing then give started end when
+    set editor.code-folder-owner to owner
+    value receipt is (encode-path with (started.unwrap with nothing)).unwrap with nothing
+    give Result.Ok holding ("{" plus quote plus "mode" plus quote plus ":" plus quote plus "native" plus quote
+        plus "," plus quote plus "id" plus quote plus ":" plus receipt plus "}")
+end paragraph
+
+public poll-code-folder-pick receives editor as Editor-session, state-root as text, id as text, owner as text returns Result of text, text begin paragraph
+    when editor.code-folder-owner does not equal owner then give Result.Error holding "This Code folder selection belongs to another window." end when
+    value reply is poll-native-directory-pick with editor, id, code-folder-purpose
+    when editor.receipt equals "" then set editor.code-folder-owner to "" end when
+    when reply.problem does not equal "" then give Result.Error holding reply.problem end when
+    when reply.folder.is-none with nothing then give Result.Ok holding no-pick-result end when
+    value folder is reply.folder.unwrap with nothing
+    variable path as text is "null"
+    when folder.root does not equal "" then
+        value admitted is workspace-admit-expected with state-root, folder.root, folder.identity
+        when admitted.is-error with nothing then give admitted end when
+        set path to (encode-path with (admitted.unwrap with nothing)).unwrap with nothing
+    end when
+    give Result.Ok holding ("{" plus quote plus "done" plus quote plus ":true," plus quote plus "path" plus quote plus ":" plus path plus "}")
+end paragraph
+
+public retire-code-folder-pick receives editor as Editor-session, owner as text returns nothing begin paragraph
+    when editor.purpose equals code-folder-purpose and editor.code-folder-owner equals owner then
+        set editor.receipt to ""
+        set editor.code-folder-owner to ""
+    end when
+end paragraph
+
+public start-native-open-pick receives editor as Editor-session, title as text, filters as text, purpose as text returns Result of text, text begin paragraph
+    give start-native-file-pick with editor, title, filters, "", purpose
+end paragraph
+
+public poll-native-open-pick receives editor as Editor-session, state-root as text, chat as Local-chat, id as text, purpose as text
+    returns Result of text, text begin paragraph
+    give poll-selection with editor, state-root, chat, id, purpose
+end paragraph
+
+public start-native-save-pick receives editor as Editor-session, title as text, filename as text, filters as text, purpose as text
+    returns Result of text, text begin paragraph
+    give start-native-file-pick with editor, title, filters, filename, purpose
+end paragraph
+
+public Save-pick-response begin record
+    field problem as text
+    field target as Option of Save-target
+end record
+
+public read-native-save-pick receives editor as Editor-session, id as text, purpose as text, invalid-receipt as text
+    returns Save-pick-response begin paragraph
+    when editor.exchange equals "" or not (check-pick with editor, id) or editor.purpose does not equal purpose then
+        give build Save-pick-response with problem being invalid-receipt, target being Option.None
+    end when
+    value reply is folder-reply with editor.exchange
+    when reply.is-error with nothing then give build Save-pick-response with problem being (reply.unwrap-error with nothing), target being Option.None end when
+    value waiting is build Save-pick-response with problem being "", target being Option.None
+    when (reply.unwrap with nothing) equals "" then give waiting end when
+    value parsed is from-json with (reply.unwrap with nothing)
+    when parsed.is-error with nothing then
+        give build Save-pick-response with problem being "The desktop chooser returned an invalid reply.", target being Option.None
+    end when
+    value node is parsed.unwrap with nothing
+    when (text-member with node, "id") does not equal id then give waiting end when
+    set editor.receipt to ""
+    when (text-member with node, "kind") does not equal "save" then
+        give build Save-pick-response with problem being "The desktop chooser returned an unexpected reply type.", target being Option.None
+    end when
+    value failure is text-member with node, "error"
+    when failure does not equal "" then give build Save-pick-response with problem being failure, target being Option.None end when
+    value path is member with node, "path"
+    when ((kind with path).unwrap-or with "") equals "null" then
+        value cancelled is build Save-target with path being "", directory being "", identity being "", name being ""
+        give build Save-pick-response with problem being "", target being (Option.Some holding cancelled)
+    end when
+    value target is inspect-save-path with (string-or-empty with path)
+    when target.is-error with nothing then
+        give build Save-pick-response with problem being (target.unwrap-error with nothing), target being Option.None
+    end when
+    value selection is target.unwrap with nothing
+    when selection.identity does not equal (text-member with node, "parentIdentity") then
+        give build Save-pick-response with problem being "The selected destination folder changed. Choose it again.", target being Option.None
+    end when
+    give build Save-pick-response with problem being "", target being (Option.Some holding selection)
+end paragraph
+
+public poll-native-save-pick receives editor as Editor-session, id as text, purpose as text, invalid-receipt as text
+    returns Result of Option of Save-target, text begin paragraph
+    value reply is read-native-save-pick with editor, id, purpose, invalid-receipt
+    when reply.problem does not equal "" then give Result.Error holding reply.problem end when
+    give Result.Ok holding reply.target
+end paragraph
+
+public write-native-save-target receives target as Save-target, contents as text returns Result of text, text begin paragraph
+    give write-native-save-bytes with target, (nil.std.text::to_bytes with contents)
+end paragraph
+
+public write-native-save-bytes receives target as Save-target, bytes as array of override byte returns Result of text, text begin paragraph
+    value written is create-verified-rooted-file with target.directory, target.identity, target.name, bytes, no
+    when written.is-error with nothing then
+        value failure is written.unwrap-error with nothing
+        when nil.std.text::contains with failure, "destination already exists" then
+            give Result.Error holding "The destination already exists. Choose a new filename."
+        end when
+        give Result.Error holding failure
+    end when
+    give Result.Ok holding target.path
+end paragraph
+
+public start-sound-pick receives editor as Editor-session, authority as text returns Result of text, text begin paragraph
+    value options as text is begin text
+        {"title":"Choose a notification sound","filters":[{"name":"Sounds","extensions":["wav","mp3","ogg","oga","opus","flac","m4a"]},{"name":"All files","extensions":["*"]}]}
+    end text
+    value started is start-file-pick with editor, ((from-json with options).unwrap with nothing)
+    when started.is-ok with nothing then
+        set editor.purpose to "sound"
+        set editor.sound-owner to authority
+    end when
+    give started
+end paragraph
+
+public poll-pick receives editor as Editor-session, state-root as text, chat as Local-chat, id as text, file as boolean returns Result of text, text begin paragraph
+    give poll-selection with editor, state-root, chat, id, (when file give "file" otherwise give "" end when)
+end paragraph
+
+public poll-sound-pick receives editor as Editor-session, state-root as text, chat as Local-chat, id as text, authority as text returns Result of text, text begin paragraph
+    when authority does not equal editor.sound-owner then give Result.Error holding "This selection receipt is invalid or expired." end when
+    value reply is poll-selection with editor, state-root, chat, id, "sound"
+    when editor.receipt equals "" then set editor.sound-owner to "" end when
+    give reply
+end paragraph
+
+poll-selection receives editor as Editor-session, state-root as text, chat as Local-chat, id as text, purpose as text returns Result of text, text begin paragraph
+    value allowed is when purpose equals "" give (editor.purpose equals "" or editor.purpose equals "project")
+        otherwise give editor.purpose equals purpose end when
+    when editor.exchange equals "" or not (check-pick with editor, id) or not allowed then
+        give Result.Error holding "This selection receipt is invalid or expired."
+    end when
+    value reply is folder-reply with editor.exchange
+    when reply.is-error with nothing then give reply end when
+    when (reply.unwrap with nothing) equals "" then give Result.Ok holding no-pick-result end when
+    value parsed is from-json with (reply.unwrap with nothing)
+    when parsed.is-error with nothing then give Result.Error holding "The desktop chooser returned an invalid reply." end when
+    value node is parsed.unwrap with nothing
+    when (text-member with node, "id") does not equal id then give Result.Ok holding no-pick-result end when
+    value failure is text-member with node, "error"
+    when failure does not equal "" then
+        set editor.receipt to ""
+        give Result.Error holding failure
+    end when
+    when purpose does not equal "" then
+        set editor.receipt to ""
+        value reply-kind is text-member with node, "kind"
+        when reply-kind does not equal "" and reply-kind does not equal "file" then
+            give Result.Error holding "The desktop chooser returned an unexpected reply type."
+        end when
+        value picked is member with node, "path"
+        when ((kind with picked).unwrap-or with "") does not equal "null"
+            and not (nil.std.text::starts_with with (string-or-empty with picked), "/") then
+            give Result.Error holding "The chooser did not return an absolute local file path."
+        end when
+        give Result.Ok holding ("{" plus quote plus "done" plus quote plus ":true," plus quote plus "path" plus quote plus ":" plus picked.encoded plus "}")
+    end when
+    value selection is finish-pick with editor, state-root, chat, (text-member with node, "path")
+    when selection.is-error with nothing then give selection end when
+    give Result.Ok holding ("{" plus quote plus "done" plus quote plus ":true," plus quote plus "path" plus quote plus ":" plus (selection.unwrap with nothing) plus "}")
+end paragraph
+
+arg receives args as `Value`, offset as number returns `Value` begin paragraph
+    value nothing-node is (null-value with nothing).unwrap with nothing
+    give ((array-get with args, offset).unwrap-or with Option.None).unwrap-or with nothing-node
+end paragraph
+
+text-or-null receives node as `Value` returns boolean begin paragraph
+    value shape is (kind with node).unwrap-or with ""
+    give shape equals "null" or (text-value with node).is-ok with nothing
+end paragraph
+
+start-save receives editor as Editor-session, root as Confirmed-root, identifier as text, path as text, expected as `Value`, size as number returns Result of text, text begin paragraph
+    when size is less than 1 or size is greater than maximum-save-bytes then
+        give Result.Error holding "Code saves require UTF-8 text no larger than 4 MiB."
+    end when
+    value stamp is nil.std.datetime::monotonic_milliseconds with nothing
+    consider editor.upload
+        when Option.Some holding pending then begin block
+            when pending.expires is greater than stamp then give Result.Error holding "Another large file save is in progress." end when
+        end block
+        otherwise begin block end block
+    end consider
+    value receipt is random-hex with 24
+    when receipt.is-error with nothing then give Result.Error holding (receipt.unwrap-error with nothing) end when
+    value id is receipt.unwrap with nothing
+    set editor.upload to Option.Some holding (build Editor-upload with receipt being id, root being root.root, identity being root.identity, thread being identifier,
+        path being path, expected being expected, content being "", size being size, received being 0, expires being (stamp plus save-lifetime-ms))
+    give encode-path with id
+end paragraph
+
+save-operation receives editor as Editor-session, channel as text, id as text, args as `Value`, count as number, state-root as text returns Result of text, text begin paragraph
+    value stamp is nil.std.datetime::monotonic_milliseconds with nothing
+    value active is editor.upload
+    when active.is-none with nothing then give Result.Error holding "This file save has expired." end when
+    value pending is active.unwrap with nothing
+    when id does not equal pending.receipt or stamp is at least pending.expires then
+        give Result.Error holding "This file save has expired."
+    end when
+    when channel equals "env:write-chunk" then
+        value offset is as-i64 with (arg with args, 1)
+        value chunk is text-value with (arg with args, 2)
+        when count does not equal 3 or (chunk.is-error with nothing) or (offset.is-error with nothing) then
+            give Result.Error holding "Expected a file text chunk and byte offset."
+        end when
+        when (offset.unwrap with nothing) does not equal pending.received then give Result.Error holding "File text chunks must be sent in order." end when
+        value part is chunk.unwrap with nothing
+        value width is nil.std.text::length with part
+        when width is less than 1 or width is greater than 262144 or width plus pending.received is greater than pending.size then
+            give Result.Error holding "The text chunk exceeds the declared file size."
+        end when
+        set pending.content to pending.content plus part
+        set pending.received to pending.received plus width
+        set pending.expires to stamp plus save-lifetime-ms
+        give Result.Ok holding "null"
+    end when
+    when count does not equal 1 then give Result.Error holding "Expected a file save receipt." end when
+    set editor.upload to Option.None
+    when channel equals "env:write-cancel" then give Result.Ok holding "null" end when
+    when pending.received does not equal pending.size then give Result.Error holding "The file save is incomplete. Send the file again." end when
+    value allowed is editor-root with state-root, pending.root, pending.thread, pending.identity
+    when allowed.is-error with nothing then give Result.Error holding (allowed.unwrap-error with nothing) end when
+    give workspace-write with state-root, (allowed.unwrap with nothing).root, pending.path, pending.content, pending.expected
+end paragraph
+
+public editor-operation receives channel as text, args as `Value`, count as number, state-root as text,
+    editor as Editor-session, chat as Local-chat returns Result of text, text begin paragraph
+    value first is arg with args, 0
+    value second is arg with args, 1
+    value primary-arg is string-or-empty with first
+    value secondary-arg is string-or-empty with second
+    consider channel
+        when "mcp:workspace" then begin block
+            when count does not equal 0 then give Result.Error holding "Expected no workspace arguments." end when
+            value folder is default-workspace-record with state-root
+            when folder.is-error with nothing then give Result.Error holding (folder.unwrap-error with nothing) end when
+            give encode-path with (folder.unwrap with nothing).root
+        end block
+        when "mcp:workspaceState" then begin block
+            when count is greater than 1 or not (text-or-null with first) then give Result.Error holding "Expected a conversation ID." end when
+            give workspace-state with state-root, primary-arg
+        end block
+        when "mcp:confirmWorkspace" then begin block
+            when count does not equal 2 or primary-arg equals "" or secondary-arg equals "" then
+                give Result.Error holding "Expected a conversation ID and its current folder."
+            end when
+            give confirm-conversation-folder with state-root, chat, primary-arg, secondary-arg
+        end block
+        when "workspace:begin-pick" then begin block
+            when count is greater than 2 or not (text-or-null with first) or not (text-or-null with second)
+                or (secondary-arg does not equal "" and secondary-arg does not equal "code" and secondary-arg does not equal "project")
+                or (secondary-arg equals "project" and primary-arg does not equal "") then
+                give Result.Error holding "Expected a conversation ID and folder picker purpose."
+            end when
+            give start-pick with editor, state-root, chat, primary-arg, secondary-arg
+        end block
+        when "workspace:poll-pick" then begin block
+            when count does not equal 1 then give Result.Error holding "Expected a folder chooser receipt." end when
+            give poll-pick with editor, state-root, chat, primary-arg, no
+        end block
+        when "workspace:finish-pick" then begin block
+            when count does not equal 2 or not (text-or-null with second) then give Result.Error holding "Expected a selected folder or cancellation." end when
+            when editor.exchange does not equal "" or not (check-pick with editor, primary-arg) then
+                give Result.Error holding "This folder chooser cannot accept a path."
+            end when
+            give finish-pick with editor, state-root, chat, secondary-arg
+        end block
+        when "workspace:set-directory" then begin block
+            when count does not equal 2 or primary-arg equals "" or secondary-arg equals "" then give Result.Error holding "Choose a valid chat and folder." end when
+            when local-thread-busy with chat, primary-arg then give Result.Error holding "Stop this conversation’s active turn before changing its folder." end when
+            value admitted is workspace-root with state-root, secondary-arg
+            when admitted.is-error with nothing then give Result.Error holding (admitted.unwrap-error with nothing) end when
+            value live is admitted.unwrap with nothing
+            value bound is bind-workspace with state-root, primary-arg, live.root, live.identity, (minus 1)
+            when bound.is-error with nothing then give bound end when
+            give encode-path with (bound.unwrap with nothing)
+        end block
+        when "env:open" then begin block
+            when count is less than 1 or count is greater than 2 or not (text-or-null with first) or not (text-or-null with second) then
+                give Result.Error holding "Choose a Code folder."
+            end when
+            variable path is primary-arg
+            variable default-identity as text is ""
+            when path equals "" and secondary-arg equals "" then
+                value previous is default-workspace-record with state-root
+                when previous.is-error with nothing then give Result.Error holding (previous.unwrap-error with nothing) end when
+                value folder is previous.unwrap with nothing
+                set path to folder.root
+                set default-identity to folder.identity
+            end when
+            value chosen is editor-root with state-root, path, secondary-arg, default-identity
+            when chosen.is-error with nothing then give Result.Error holding (chosen.unwrap-error with nothing) end when
+            value folder is chosen.unwrap with nothing
+            value initial is workspace-open with state-root, folder.root
+            when initial.is-error with nothing then give initial end when
+            when secondary-arg equals "" and primary-arg does not equal "" then
+                value previous is default-workspace-record with state-root
+                when previous.is-error with nothing then give Result.Error holding (previous.unwrap-error with nothing) end when
+                value old is previous.unwrap with nothing
+                when old.root does not equal folder.root or old.identity does not equal folder.identity then
+                    value stored is save-default-folder with state-root, folder
+                    when stored.is-error with nothing then give Result.Error holding (stored.unwrap-error with nothing) end when
+                end when
+            end when
+            give initial
+        end block
+        when "env:write-chunk" then give save-operation with editor, channel, primary-arg, args, count, state-root
+        when "env:write-cancel" then give save-operation with editor, channel, primary-arg, args, count, state-root
+        when "env:write-commit" then give save-operation with editor, channel, primary-arg, args, count, state-root
+        otherwise begin block end block
+    end consider
+
+    value thread is arg with args, 2
+    value identity is string-or-empty with (arg with args, 3)
+    when count is less than 4 or secondary-arg equals "" or identity equals "" or not (text-or-null with thread) or (text-value with first).is-error with nothing then
+        give Result.Error holding "Expected a file path and an opened workspace."
+    end when
+    value allowed is editor-root with state-root, secondary-arg, (string-or-empty with thread), identity
+    when allowed.is-error with nothing then give Result.Error holding (allowed.unwrap-error with nothing) end when
+    value live is allowed.unwrap with nothing
+    value root is live.root
+    consider channel
+        when "env:list" then give workspace-list with state-root, root, primary-arg
+        when "env:read" then give workspace-read with state-root, root, primary-arg
+        when "env:create" then begin block
+            value entry-kind is text-value with (arg with args, 4)
+            when count does not equal 5 or (entry-kind.is-error with nothing) then
+                give Result.Error holding "Expected a workspace entry type."
+            end when
+            give workspace-create with state-root, root, primary-arg, (entry-kind.unwrap with nothing)
+        end block
+        when "env:rename" then begin block
+            value destination is text-value with (arg with args, 4)
+            when count does not equal 5 or (destination.is-error with nothing) then
+                give Result.Error holding "Expected a destination path."
+            end when
+            give workspace-rename with state-root, root, primary-arg, (destination.unwrap with nothing)
+        end block
+        when "env:delete" then begin block
+            when count does not equal 4 then give Result.Error holding "Expected one workspace path." end when
+            give workspace-remove with state-root, root, primary-arg
+        end block
+        when "env:write-start" then begin block
+            value width is as-i64 with (arg with args, 5)
+            when count does not equal 6 or (width.is-error with nothing) then give Result.Error holding "Expected an opened file revision and byte count." end when
+            give start-save with editor, live, (string-or-empty with thread), primary-arg, (arg with args, 4), (width.unwrap with nothing)
+        end block
+        when "env:write" then begin block
+            value content is text-value with (arg with args, 4)
+            when count does not equal 6 or (content.is-error with nothing) then
+                give Result.Error holding "Expected text and its opened file revision."
+            end when
+            give workspace-write with state-root, root, primary-arg, (content.unwrap with nothing), (arg with args, 5)
+        end block
+        when "env:unchanged" then begin block
+            value stamp is as-i64 with (arg with args, 4)
+            when count does not equal 5 or stamp.is-error with nothing then give Result.Error holding "Expected a file modification time." end when
+            give workspace-unchanged with state-root, root, primary-arg, (stamp.unwrap with nothing)
+        end block
+    end consider
+    give Result.Error holding "Unknown workspace operation."
+end paragraph

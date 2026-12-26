@@ -1,0 +1,309 @@
+book antimatter.movie_comfy_workflow
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.collections
+read nil.std.math
+read nil.std.text
+
+public constant wan-comfy-generator-id as text is "wan-2-2-comfy"
+public constant comfy-workflow-byte-limit as number is 1048576
+constant prepared-workflow-byte-limit as number is 8388608
+constant json-field-limit as number is 1024
+constant json-item-limit as number is 65536
+constant workflow-format-error as text is "This is not valid ComfyUI API workflow JSON. Use ComfyUI's Save (API format)."
+
+public Comfy-workflow-request begin record
+    field generator-id as text
+    field prompt as text
+    field negative-prompt as text
+    field width as number
+    field height as number
+    field seconds as floating
+    field fps as number
+    field seed as number
+    field model as text
+end record
+
+public Comfy-workflow-inputs begin record
+    field prompt as boolean
+    field negative-prompt as boolean
+    field width as boolean
+    field height as boolean
+    field frames as boolean
+    field fps as boolean
+    field seconds as boolean
+    field seed as boolean
+    field model as boolean
+end record
+
+public Prepared-comfy-workflow begin record
+    field graph as `Value`
+    field inputs as Comfy-workflow-inputs
+    field notes as array of text
+    field actual-seed as Option of number
+end record
+
+Workflow-writer begin record
+    field pieces as array of text
+    field remaining as number
+    field whole-values as array of text
+    field embedded-values as array of text
+    field found-inputs as array of boolean
+end record
+
+Workflow-token begin record
+    field first as number
+    field finish as number
+    field slot as number
+end record
+
+token-slot receives name as text returns number begin paragraph
+    when name equals "prompt" then give 0 end when
+    when name equals "negative" then give 1 end when
+    when name equals "width" then give 2 end when
+    when name equals "height" then give 3 end when
+    when name equals "frames" then give 4 end when
+    when name equals "fps" then give 5 end when
+    when name equals "seconds" then give 6 end when
+    when name equals "seed" then give 7 end when
+    when name equals "model" then give 8 end when
+    give -1
+end paragraph
+
+!!! Match source %letters% left to right. Even an unknown token consumes its
+!!! closing percent, as it did in the v55 global match. Insertions are never scanned.
+next-token receives source as text, offset as number returns Option of Workflow-token begin paragraph
+    variable cursor is offset
+    repeat while cursor is less than (nil.std.text::length with source)
+        value beginning is nil.std.text::index_of_from with source, "%", cursor
+        when beginning is less than 0 then give Option.None end when
+        value name-start is beginning plus 1
+        variable name-end is name-start
+        repeat forever
+            value current is nil.std.text::byte_at with source, name-end
+            when current is less than 97 or current is greater than 122 then stop repeating end when
+            set name-end to name-end plus 1
+        end repeat
+        value count is name-end minus name-start
+        when count is greater than 0 and (nil.std.text::byte_at with source, name-end) equals 37 then
+            value slot is when count is at most 8
+                give (token-slot with (nil.std.text::substring with source, name-start, count)) otherwise give -1 end when
+            give Option.Some holding (build Workflow-token with first being beginning, finish being (name-end plus 1), slot being slot)
+        end when
+        set cursor to name-end
+    end repeat
+    give Option.None
+end paragraph
+
+emit-piece receives writer as Workflow-writer, part as text returns boolean begin paragraph
+    value bytes is nil.std.text::length with part
+    when bytes is greater than writer.remaining then
+        set writer.remaining to -1
+        give no
+    end when
+    when bytes is greater than 0 then append part to writer.pieces end when
+    set writer.remaining to writer.remaining minus bytes
+    give yes
+end paragraph
+
+inside-string receives encoded as text returns text begin paragraph
+    give nil.std.text::substring with encoded, 1, ((nil.std.text::length with encoded) minus 2)
+end paragraph
+
+emit-string-fragment receives writer as Workflow-writer, source as text, start as number, finish as number returns boolean begin paragraph
+    when finish equals start then give yes end when
+    value encoded is string-value with (nil.std.text::substring with source, start, (finish minus start))
+    when encoded.is-error with nothing then give no end when
+    give emit-piece with writer, (inside-string with (encoded.unwrap with nothing).encoded)
+end paragraph
+
+write-string receives writer as Workflow-writer, source as text, counts as boolean returns boolean begin paragraph
+    value length is nil.std.text::length with source
+    variable pending is next-token with source, 0
+    when pending.is-some with nothing then
+        value token is pending.unwrap with nothing
+        when token.first equals 0 and token.finish equals length and token.slot is at least 0 then
+            when counts then set writer.found-inputs at token.slot to yes end when
+            give emit-piece with writer, (writer.whole-values at token.slot)
+        end when
+    end when
+    when not (emit-piece with writer, quote) then give no end when
+    variable kept-from as number is 0
+    repeat while pending.is-some with nothing
+        value token is pending.unwrap with nothing
+        when token.slot is at least 0 then
+            when counts then set writer.found-inputs at token.slot to yes end when
+            when not (emit-string-fragment with writer, source, kept-from, token.first) or
+                not (emit-piece with writer, (writer.embedded-values at token.slot)) then give no end when
+            set kept-from to token.finish
+        end when
+        set pending to next-token with source, token.finish
+    end repeat
+    give (emit-string-fragment with writer, source, kept-from, length) and (emit-piece with writer, quote)
+end paragraph
+
+!!! Field extraction decodes keys and direct strings. All other contents
+!!! retain their JSON spelling. Keys are encoded independently of the values.
+emit-key receives writer as Workflow-writer, name as text, index as number returns boolean begin paragraph
+    value key is string-value with name
+    when key.is-error with nothing then give no end when
+    value separator is when index equals 0 give "" otherwise give "," end when
+    give emit-piece with writer, (separator plus (key.unwrap with nothing).encoded plus ":")
+end paragraph
+
+write-field-value receives writer as Workflow-writer, item as JsonObjectField, counts as boolean returns boolean begin paragraph
+    when item.kind equals "string" then give write-string with writer, item.contents, counts end when
+    give write-value with writer, item.contents, counts
+end paragraph
+
+write-object receives writer as Workflow-writer, fields as JsonObjectFields, counts as boolean, declared-node as boolean returns boolean begin paragraph
+    when not (emit-piece with writer, "{") then give no end when
+    repeat for index from 0 to (fields.length with nothing)
+        value item is (fields.get with index).unwrap with nothing
+        when not (emit-key with writer, item.name, index) then give no end when
+        value in-inputs is counts or (declared-node and item.name equals "inputs" and item.kind equals "object")
+        when not (write-field-value with writer, item, in-inputs) then give no end when
+    end repeat
+    give emit-piece with writer, "}"
+end paragraph
+
+write-value receives writer as Workflow-writer, encoded as text, counts as boolean returns boolean begin paragraph
+    value lead is nil.std.text::byte_at with encoded, 0
+    when lead equals 123 then
+        value fields is nil.std.nildata::json_object_fields with encoded, comfy-workflow-byte-limit, json-field-limit
+        when fields.is-error with nothing then give no end when
+        give write-object with writer, (fields.unwrap with nothing), counts, no
+    end when
+    when lead equals 91 then
+        value values is array-items with (build `Value` with encoded being encoded), json-item-limit
+        when values.is-error with nothing then give no end when
+        value items is values.unwrap with nothing
+        when items.total-length is greater than json-item-limit or not (emit-piece with writer, "[") then give no end when
+        repeat for index from 0 to items.total-length
+            when index is greater than 0 and not (emit-piece with writer, ",") then give no end when
+            value item is (items.get with index).unwrap with nothing
+            when not (write-value with writer, item.encoded, counts) then give no end when
+        end repeat
+        give emit-piece with writer, "]"
+    end when
+    when lead equals 34 then
+        value source is text-value with (build `Value` with encoded being encoded)
+        when source.is-error with nothing then give no end when
+        give write-string with writer, (source.unwrap with nothing), counts
+    end when
+    give emit-piece with writer, encoded
+end paragraph
+
+write-node receives writer as Workflow-writer, encoded as text returns boolean begin paragraph
+    value fields is nil.std.nildata::json_object_fields with encoded, comfy-workflow-byte-limit, json-field-limit
+    when fields.is-error with nothing then give no end when
+    value node is fields.unwrap with nothing
+    variable declared as boolean is no
+    repeat for index from 0 to (node.length with nothing)
+        value item is (node.get with index).unwrap with nothing
+        when item.name equals "class_type" and item.kind equals "string" and (nil.std.text::trim with item.contents) does not equal "" then
+            set declared to yes
+            stop repeating
+        end when
+    end repeat
+    give write-object with writer, node, no, declared
+end paragraph
+
+write-graph receives writer as Workflow-writer, fields as JsonObjectFields returns boolean begin paragraph
+    when not (emit-piece with writer, "{") then give no end when
+    repeat for index from 0 to (fields.length with nothing)
+        value item is (fields.get with index).unwrap with nothing
+        when not (emit-key with writer, item.name, index) then give no end when
+        value written is when item.kind equals "object" give (write-node with writer, item.contents)
+            otherwise give (write-field-value with writer, item, no) end when
+        when not written then give no end when
+    end repeat
+    give emit-piece with writer, "}"
+end paragraph
+
+workflow-notes receives inputs as Comfy-workflow-inputs, negative-prompt as text returns array of text begin paragraph
+    variable notes as array of text is []
+    when not inputs.seed then
+        append "This workflow has no %seed% input. Its seed is unknown; any requested seed was not applied." to notes
+    end when
+    when negative-prompt does not equal "" and not inputs.negative-prompt then
+        append "This workflow has no %negative% input. The requested negative prompt was not applied." to notes
+    end when
+    variable unbound as array of text is []
+    when not inputs.width then append "width" to unbound end when
+    when not inputs.height then append "height" to unbound end when
+    when not inputs.seconds and not inputs.frames then append "duration" to unbound end when
+    when not inputs.fps then append "frame rate" to unbound end when
+    when (the length of unbound) is greater than 0 then
+        value fields is nil.std.text::join with (nil.std.collections::vec_from with unbound), ", "
+        append ("The workflow controls " plus fields plus "; those requested settings were not applied.") to notes
+    end when
+    give notes
+end paragraph
+
+public prepare-comfy-workflow receives source as text, request as Comfy-workflow-request
+    returns Result of Prepared-comfy-workflow, text begin paragraph
+    when source equals "" then give Result.Error holding "This generator has no ComfyUI workflow configured." end when
+    when (nil.std.text::length with source) is greater than comfy-workflow-byte-limit then
+        give Result.Error holding "The ComfyUI API workflow exceeds 1 MiB."
+    end when
+    value parsed is from-json with source
+    when parsed.is-error with nothing then give Result.Error holding workflow-format-error end when
+    value graph is parsed.unwrap with nothing
+    when not (nil.std.text::starts_with with graph.encoded, "{") then
+        give Result.Error holding "This does not contain a ComfyUI API workflow."
+    end when
+    value inspected is nil.std.nildata::json_object_fields with graph.encoded, comfy-workflow-byte-limit, json-field-limit
+    when inspected.is-error with nothing then give Result.Error holding workflow-format-error end when
+    value fields is inspected.unwrap with nothing
+    when (fields.length with nothing) equals 0 then give Result.Error holding "This does not contain a ComfyUI API workflow." end when
+    repeat for index from 0 to (fields.length with nothing)
+        value item is (fields.get with index).unwrap with nothing
+        when item.name equals "nodes" and item.kind equals "array" then
+            give Result.Error holding "This is a ComfyUI editor workflow. Re-export it with Save (API format)."
+        end when
+    end repeat
+
+    when request.width is less than 1 or request.width is greater than 4096 or request.height is less than 1 or request.height is greater than 4096 or
+        request.fps is less than 1 or request.fps is greater than 120 or request.seed is less than 0 or request.seed is greater than 4294967295 or
+        not (nil.std.math::is-finite with request.seconds) or request.seconds is at most 0.0 or request.seconds is greater than 120.0 then
+        give Result.Error holding "The ComfyUI render settings are invalid."
+    end when
+    value prompt is string-value with request.prompt
+    value negative-text is string-value with request.negative-prompt
+    value model is string-value with request.model
+    when prompt.is-error with nothing or negative-text.is-error with nothing or model.is-error with nothing then
+        give Result.Error holding "The ComfyUI render text is invalid."
+    end when
+    value seconds is Convert.f64_to_text with request.seconds
+    value rounded is (nil.std.math::floor with ((request.seconds times (request.fps becomes floating)) plus 0.5)) becomes number
+    value requested-frames is when rounded is at least 1 give rounded otherwise give 1 end when
+    value frames is when request.generator-id equals wan-comfy-generator-id give ((((requested-frames plus 1) over 4) times 4) plus 1)
+        otherwise give requested-frames end when
+    value prompt-json is (prompt.unwrap with nothing).encoded
+    value negative-json is (negative-text.unwrap with nothing).encoded
+    value model-json is (model.unwrap with nothing).encoded
+    value values as array of text is [prompt-json, negative-json, (request.width becomes text), (request.height becomes text),
+        (frames becomes text), (request.fps becomes text), seconds, (request.seed becomes text), model-json]
+    value embedded as array of text is [(inside-string with prompt-json), (inside-string with negative-json), (values at 2), (values at 3),
+        (values at 4), (values at 5), seconds, (values at 7), (inside-string with model-json)]
+    value writer is build Workflow-writer with pieces being [], remaining being prepared-workflow-byte-limit,
+        whole-values being values, embedded-values being embedded, found-inputs being [no, no, no, no, no, no, no, no, no]
+    when not (write-graph with writer, fields) then
+        when writer.remaining is less than 0 then give Result.Error holding "The prepared ComfyUI workflow exceeds 8 MiB." end when
+        give Result.Error holding workflow-format-error
+    end when
+    value seen is writer.found-inputs
+    when not (seen at 0) then
+        give Result.Error holding "This ComfyUI workflow does not use the Movie prompt. Add %prompt% to a prompt node’s input text, then export it in API format. A title or _meta label does not count."
+    end when
+    value prepared is from-json-bounded with
+        (nil.std.text::join with (nil.std.collections::vec_from with writer.pieces), ""), prepared-workflow-byte-limit
+    when prepared.is-error with nothing then give Result.Error holding workflow-format-error end when
+    value inputs is build Comfy-workflow-inputs with prompt being yes, negative-prompt being (seen at 1), width being (seen at 2), height being (seen at 3),
+        frames being (seen at 4), fps being (seen at 5), seconds being (seen at 6), seed being (seen at 7), model being (seen at 8)
+    value actual-seed as Option of number is when inputs.seed give (Option.Some holding request.seed) otherwise give Option.None end when
+    give Result.Ok holding (build Prepared-comfy-workflow with graph being (prepared.unwrap with nothing), inputs being inputs,
+        notes being (workflow-notes with inputs, request.negative-prompt), actual-seed being actual-seed)
+end paragraph

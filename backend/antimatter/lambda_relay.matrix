@@ -1,0 +1,198 @@
+book antimatter.lambda_relay
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.io
+read nil.std.net.socket
+read nil.std.datetime
+read nil.std.text
+read random-hex from nil.std.security
+read json-field, json-text from antimatter.projects
+read string-member from antimatter.chat_protocol
+read member-of from antimatter.preferences
+
+constant endpoint as text is "antimatter-lambda.sock"
+constant maximum-line as number is 65536
+constant pending-limit as number is 262144
+
+Relay-peer begin record
+    field handle as number
+    field input as text
+    field output as text
+    field offset as number
+end record
+
+public Lambda-relay begin record
+    field root as text
+    field identity as text
+    field instance as text
+    field listener as number
+    field clients as array of Relay-peer
+    field received as text
+    field retry-at as number
+    field trouble as text
+    field requested as boolean
+end record
+
+public make-lambda-relay receives directory as text returns Lambda-relay begin paragraph
+    value id is random-hex with 8
+    value relay is build Lambda-relay with root being "", identity being "", instance being ("i-" plus (id.unwrap-or with "")),
+        listener being 0, clients being [], received being "", retry-at being 0,
+        trouble being "A private desktop runtime directory is required.", requested being no
+    when directory equals "" or id.is-error with nothing then give relay end when
+    when not ((nil.std.io::is_private_directory with directory).unwrap-or with no) then give relay end when
+    value found is nil.std.io::inspect_rooted_directory with directory
+    when found.is-error with nothing then give relay end when
+    set relay.root to (found.unwrap with nothing).path
+    set relay.identity to (found.unwrap with nothing).identity
+    set relay.trouble to ""
+    give relay
+end paragraph
+
+public stop-lambda-relay receives relay as Lambda-relay returns nothing begin paragraph
+    repeat for each peer in relay.clients
+        evaluate nil.std.net::close with peer.handle
+    end repeat
+    when relay.listener does not equal 0 then evaluate nil.std.net::close with relay.listener end when
+    set relay.listener to 0
+    set relay.clients to []
+    set relay.requested to no
+end paragraph
+
+new-peer receives handle as number returns Relay-peer begin paragraph
+    give build Relay-peer with handle being handle, input being "", output being "", offset being 0
+end paragraph
+
+join-relay receives relay as Lambda-relay, stamp as number returns nothing begin paragraph
+    when relay.root equals "" or stamp is less than relay.retry-at then give nothing end when
+    set relay.retry-at to stamp plus 1000
+    value server is nil.std.net::listen_private_unix with relay.root, relay.identity, endpoint, 16
+    when server.is-ok with nothing then
+        set relay.listener to server.unwrap with nothing
+        set relay.trouble to ""
+        give nothing
+    end when
+    value client is nil.std.net::connect_private_unix with relay.root, relay.identity, endpoint
+    when client.is-ok with nothing then
+        set relay.clients to [(new-peer with (client.unwrap with nothing))]
+        set relay.trouble to ""
+    otherwise
+        set relay.trouble to "Could not join the private desktop relay."
+    end when
+end paragraph
+
+relay-line receives item as `Value`, instance as text returns text begin paragraph
+    value channel is string-member with item, "channel"
+    value sender is string-member with item, "from"
+    value stamp is as-i64 with (member-of with item, "at")
+    when channel equals "" or (the length of channel) is greater than 256 or sender equals ""
+        or (the length of sender) is greater than 256 or stamp.is-error with nothing or instance equals ""
+        or (the length of instance) is greater than 128 then give "" end when
+    value line is "{" plus (json-field with "channel", (json-text with channel)) plus "," plus
+        (json-field with "origin", (json-text with instance)) plus "," plus (json-field with "from", (json-text with sender)) plus "," plus
+        (json-field with "at", ((stamp.unwrap with nothing) becomes text)) plus "," plus
+        (json-field with "value", (member-of with item, "value").encoded) plus "}"
+    when (the length of line) is greater than maximum-line then give "" end when
+    give line
+end paragraph
+
+forward-line receives relay as Lambda-relay, line as text, omit as number returns nothing begin paragraph
+    repeat for each target in relay.clients
+        when target.handle does not equal omit and ((the length of target.output) plus (the length of line)) is less than pending-limit then
+            set target.output to target.output plus line plus newline
+        end when
+    end repeat
+end paragraph
+
+pump-peer receives relay as Lambda-relay, peer as Relay-peer returns boolean begin paragraph
+    when peer.output does not equal "" then
+        value sent is nil.std.net::send_some with peer.handle, peer.output, peer.offset
+        when sent.is-error with nothing then give no end when
+        when (sent.unwrap with nothing) is greater than 0 then set peer.offset to peer.offset plus (sent.unwrap with nothing) end when
+        when peer.offset is at least (the length of peer.output) then
+            set peer.output to ""
+            set peer.offset to 0
+        end when
+    end when
+    value count is (nil.std.net::receive with peer.handle, 16384).unwrap-or with 0
+    when count equals 0 then give no end when
+    when count is greater than 0 then
+        value data is nil.std.net::received with nothing
+        when data.is-error with nothing then give no end when
+        set peer.input to peer.input plus (data.unwrap with nothing)
+    end when
+    variable lines as number is 0
+    repeat while lines is less than 16
+        set lines to lines plus 1
+        value boundary is nil.std.text::index_of with peer.input, newline
+        when boundary is less than 0 then give (the length of peer.input) is at most maximum-line end when
+        when boundary is greater than maximum-line then give no end when
+        value encoded is nil.std.text::substring with peer.input, 0, boundary
+        set peer.input to nil.std.text::substring with peer.input, (boundary plus 1), ((the length of peer.input) minus boundary minus 1)
+        value parsed is from-json with encoded
+        when parsed.is-error with nothing then continue repeating end when
+        value item is parsed.unwrap with nothing
+        value origin is string-member with item, "origin"
+        when origin equals relay.instance then continue repeating end when
+        value line is relay-line with item, origin
+        when line equals "" then continue repeating end when
+        when relay.listener does not equal 0 then evaluate forward-line with relay, line, peer.handle end when
+        when ((the length of relay.received) plus (the length of line)) is less than pending-limit then
+            when relay.received does not equal "" then set relay.received to relay.received plus "," end when
+            set relay.received to relay.received plus line
+        end when
+    end repeat
+    give (the length of peer.input) is at most pending-limit
+end paragraph
+
+public advance-lambda-relay receives relay as Lambda-relay returns nothing begin paragraph
+    when not relay.requested then give nothing end when
+    when relay.listener equals 0 and (the length of relay.clients) equals 0 then
+        evaluate join-relay with relay, (nil.std.datetime::monotonic_milliseconds with nothing)
+    end when
+    variable active as array of Relay-peer is []
+    repeat for each peer in relay.clients
+        when pump-peer with relay, peer then append peer to active otherwise evaluate nil.std.net::close with peer.handle end when
+    end repeat
+    when relay.listener does not equal 0 then
+        variable remaining as number is 4
+        repeat while remaining is greater than 0
+            set remaining to remaining minus 1
+            value accepted is nil.std.net::accept with relay.listener
+            when accepted.is-error with nothing then
+                evaluate nil.std.net::close with relay.listener
+                set relay.listener to 0
+                stop repeating
+            end when
+            value handle is accepted.unwrap with nothing
+            when handle equals 0 then stop repeating end when
+            when (the length of active) is at least 16 or (nil.std.net::set_blocking with handle, no).is-error with nothing then
+                evaluate nil.std.net::close with handle
+            otherwise
+                append (new-peer with handle) to active
+            end when
+        end repeat
+    end when
+    set relay.clients to active
+end paragraph
+
+public lambda-relay-request receives relay as Lambda-relay, channel as text, input as `Value` returns Result of text, text begin paragraph
+    set relay.requested to yes
+    evaluate advance-lambda-relay with relay
+    when channel equals "lambda-relay:receive" then
+        value payload is "[" plus relay.received plus "]"
+        set relay.received to ""
+        give Result.Ok holding payload
+    end when
+    when channel equals "lambda-relay:send" then
+        value line is relay-line with input, relay.instance
+        when line equals "" then give Result.Error holding "The carried value is invalid or over 64 KiB." end when
+        evaluate forward-line with relay, line, 0
+        give Result.Ok holding "null"
+    end when
+    value role is when relay.listener does not equal 0 give "hub" otherwise when (the length of relay.clients) is greater than 0 give "client" otherwise give "alone" end when
+    value peers is when role equals "hub" give (the length of relay.clients) otherwise give 0 end when
+    give Result.Ok holding ("{" plus (json-field with "instance", (json-text with relay.instance)) plus "," plus
+        (json-field with "role", (json-text with role)) plus "," plus (json-field with "peers", (peers becomes text)) plus "," plus
+        (json-field with "trouble", (json-text with relay.trouble)) plus "}")
+end paragraph

@@ -1,0 +1,614 @@
+book antimatter.chat_imports
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read nil.std.collections
+read nil.std.text
+read RootedDirectory from nil.std.io
+read antimatter.threads
+read Imported-thread, read-conversation-state from antimatter.threads
+read chat-member, chat-json-items from antimatter.chat_json
+read chat-snapshot-byte-limit from antimatter.chat_json
+read sidebar-read, Sidebar-import-key, Sidebar-import-row, Sidebar-import-plan, validate-sidebar-import,
+    plan-sidebar-import, stage-sidebar-import, finish-sidebar-import from antimatter.sidebar
+read member-of, shape-of from antimatter.preferences
+read bounded-text, json-field, json-text from antimatter.projects
+read new-uuid from antimatter.identifiers
+read Confirmed-root from antimatter.workspace
+read Import-conversation, Import-report, parse-chat-import, parse-native-legacy-profile, import-id-valid, import-file-byte-limit, imported-payload-bytes,
+    imported-tool-count, imported-thread-json, imported-pin-json, imported-pin-id from antimatter.chat_import_parser
+
+constant lifetime as number is 900000
+constant file-limit as number is 200
+constant file-byte-limit as number is 393216
+constant raw-batch-byte-limit as number is 67108864
+constant chunk-byte-limit as number is 163840
+constant chunk-limit as number is 1024
+constant preview-limit as number is 4
+constant expired as text is "This import preview expired. Choose the files again."
+
+Preview-row begin record
+    field id as text
+    field conversation as Import-conversation
+end record
+
+Import-upload begin record
+    field filename as text
+    field expected as number
+    field received as number
+    field chunks as array of text
+end record
+
+Preview-job begin record
+    field id as text
+    field source as text
+    field mode as text
+    field ends-at as number
+    field expires-at as number
+    field sealed as boolean
+    field bytes as number
+    field projected-bytes as number
+    field upload as Option of Import-upload
+    field files as number
+    field capacity as number
+    field sidebar-file as text
+    field sidebar-ready as boolean
+    field candidates as array of Preview-row
+    field warnings as array of text
+end record
+
+public Chat-imports begin record
+    field batches as array of Preview-job
+end record
+
+public make-chat-imports returns Chat-imports begin paragraph
+    give build Chat-imports with batches being []
+end paragraph
+
+stamp returns number begin paragraph
+    give nil.std.datetime::monotonic_milliseconds with nothing
+end paragraph
+
+public reap-imports receives service as Chat-imports returns nothing begin paragraph
+    when (the length of service.batches) equals 0 then give nothing end when
+    value clock is stamp with nothing
+    variable live as array of Preview-job is []
+    repeat for each job in service.batches
+        when clock is less than job.ends-at then append job to live end when
+    end repeat
+    set service.batches to live
+end paragraph
+
+batch-for receives service as Chat-imports, id as text returns Option of Preview-job begin paragraph
+    value clock is stamp with nothing
+    repeat for each job in service.batches
+        when clock is less than job.ends-at and job.id equals id then give Option.Some holding job end when
+    end repeat
+    give Option.None
+end paragraph
+
+public discard-import receives service as Chat-imports, id as text returns Result of text, text begin paragraph
+    when (the length of id) does not equal 36 then give nil.std.core::Result.Error holding "Invalid import preview." end when
+    variable live as array of Preview-job is []
+    repeat for each job in service.batches
+        when job.id does not equal id then append job to live end when
+    end repeat
+    set service.batches to live
+    give nil.std.core::Result.Ok holding "null"
+end paragraph
+
+member-text receives node as `Value`, key as text returns text begin paragraph
+    give (text-value with (member-of with node, key)).unwrap-or with ""
+end paragraph
+
+public begin-import receives service as Chat-imports, options as `Value` returns Result of text, text begin paragraph
+    value source is member-text with options, "source"
+    value mode is member-text with options, "mode"
+    value count is (as-i64 with (member-of with options, "fileCount")).unwrap-or with 0
+    value staged is begin-import-batch with service, source, mode, count
+    when staged.is-error with nothing then give staged end when
+    give Result.Ok holding (json-text with (staged.unwrap with nothing))
+end paragraph
+
+begin-import-batch receives service as Chat-imports, source as text, mode as text, count as number returns Result of text, text begin paragraph
+    when (source does not equal "claude" and source does not equal "codex" and source does not equal "opencode" and source does not equal "antimatter")
+        or (mode does not equal "files" and mode does not equal "folder") or count is less than 1 or count is greater than file-limit then
+        give nil.std.core::Result.Error holding "Choose between 1 and 200 local chat files in the matching import section."
+    end when
+    when source equals "antimatter" and mode does not equal "files" then
+        give nil.std.core::Result.Error holding "Choose an Antimatter conversations.json file."
+    end when
+    evaluate reap-imports with service
+    when (the length of service.batches) is at least preview-limit then
+        give nil.std.core::Result.Error holding "Too many chat previews are open. Close an existing preview and try again."
+    end when
+    value generated is new-uuid with nothing
+    when generated.is-error with nothing then give generated end when
+    value id is generated.unwrap with nothing
+    append (build Preview-job with id being id, source being source, mode being mode, ends-at being ((stamp with nothing) plus lifetime),
+        expires-at being ((now in milliseconds) plus lifetime), bytes being 0, projected-bytes being 0,
+        upload being Option.None, files being 0, sealed being no, capacity being count,
+        sidebar-file being "", sidebar-ready being no, candidates being [], warnings being []) to service.batches
+    give Result.Ok holding id
+end paragraph
+
+add-warning receives job as Preview-job, filename as text, warning as text returns nothing begin paragraph
+    when (the length of job.warnings) is at least 100 then give nothing end when
+    value clean-name is bounded-text with filename, 240
+    value line is clean-name plus ": " plus warning
+    repeat for each known in job.warnings
+        when known equals line then give nothing end when
+    end repeat
+    append line to job.warnings
+end paragraph
+
+matches-origin receives candidate as Import-conversation, origin as `Value` returns boolean begin paragraph
+    give candidate.source equals (member-text with origin, "source") and candidate.format equals (member-text with origin, "format")
+        and candidate.external-id equals (member-text with origin, "externalId")
+end paragraph
+
+received-before receives job as Preview-job, candidate as Import-conversation returns boolean begin paragraph
+    repeat for each row in job.candidates
+        value item is row.conversation
+        when item.source equals candidate.source and item.format equals candidate.format and item.external-id equals candidate.external-id then
+            give yes
+        end when
+    end repeat
+    give no
+end paragraph
+
+valid-filename receives filename as text returns boolean begin paragraph
+    give (import-id-valid with filename) and not (nil.std.text::contains with filename, "/")
+        and not (nil.std.text::contains with filename, (nil.std.text::from_byte with 92))
+end paragraph
+
+ingest-import-file receives job as Preview-job, filename as text, source as text, issue as text returns Result of text, text begin paragraph
+    value lower is nil.std.text::to_lower with filename
+    value json-file is nil.std.text::ends_with with lower, ".json"
+    value json-lines is nil.std.text::ends_with with lower, ".jsonl"
+    value accepted is when job.source equals "opencode" or job.source equals "antimatter" give json-file
+        otherwise when job.mode equals "folder" give json-lines
+        otherwise give (json-file or json-lines) end when
+    value width is the length of source
+    when accepted and issue equals "" and job.bytes plus width is greater than raw-batch-byte-limit then
+        give Result.Error holding "This batch exceeds 64 MiB. Choose fewer chat files."
+    end when
+    set job.files to job.files plus 1
+    when not accepted then
+        evaluate add-warning with job, filename, "Choose an extracted JSON export or a matching JSONL session file."
+        give nil.std.core::Result.Ok holding "null"
+    end when
+    when issue equals "oversized" then
+        evaluate add-warning with job, filename, "The selected file exceeds the 32 MiB import limit."
+        give nil.std.core::Result.Ok holding "null"
+    end when
+    when issue equals "unreadable" then
+        evaluate add-warning with job, filename, "The selected file could not be read as UTF-8."
+        give nil.std.core::Result.Ok holding "null"
+    end when
+    set job.bytes to job.bytes plus width
+    value parsed is parse-chat-import with source
+    when parsed.is-error with nothing then
+        evaluate add-warning with job, filename, (parsed.unwrap-error with nothing)
+        give nil.std.core::Result.Ok holding "null"
+    end when
+    give add-import-report with job, filename, (parsed.unwrap with nothing)
+end paragraph
+
+add-import-report receives job as Preview-job, filename as text, report as Import-report returns Result of text, text begin paragraph
+    repeat for each warning in report.warnings
+        evaluate add-warning with job, filename, warning
+    end repeat
+    repeat for each candidate in report.conversations
+        when candidate.source does not equal job.source then
+            evaluate add-warning with job, filename, "A different source was detected. Use the matching import section."
+            continue repeating
+        end when
+        when received-before with job, candidate then
+            evaluate add-warning with job, filename, "A duplicate chat in this batch was skipped."
+            continue repeating
+        end when
+        when (the length of job.candidates) is at least 200 then
+            give nil.std.core::Result.Error holding "This import contains more than 200 chats. Choose a smaller batch."
+        end when
+        value projected is imported-payload-bytes with candidate
+        when job.projected-bytes plus projected is greater than chat-snapshot-byte-limit then
+            evaluate add-warning with job, filename, "Some conversations exceed the 24 MiB total preview limit for imported history."
+            continue repeating
+        end when
+        value generated is new-uuid with nothing
+        when generated.is-error with nothing then give generated end when
+        set job.projected-bytes to job.projected-bytes plus projected
+        append (build Preview-row with id being (generated.unwrap with nothing), conversation being candidate) to job.candidates
+    end repeat
+    give nil.std.core::Result.Ok holding "null"
+end paragraph
+
+public add-import-file receives service as Chat-imports, id as text, filename as text, source as text, issue as text returns Result of text, text begin paragraph
+    value matching is batch-for with service, id
+    when matching.is-none with nothing then give Result.Error holding expired end when
+    value job is matching.unwrap with nothing
+    when job.sealed or job.files is at least job.capacity then give Result.Error holding "This import preview is already complete." end when
+    when not (valid-filename with filename) then give Result.Error holding "An import file name is invalid." end when
+    when issue does not equal "" and issue does not equal "oversized" and issue does not equal "unreadable" then
+        give Result.Error holding "Invalid import file status."
+    end when
+    when job.upload.is-some with nothing then
+        when issue does not equal "unreadable" or source does not equal "" or filename does not equal (job.upload.unwrap with nothing).filename then
+            give Result.Error holding "Finish or discard the current chat file first."
+        end when
+        set job.upload to Option.None
+    end when
+    when (the length of source) is greater than file-byte-limit then
+        give Result.Error holding "Use the chunked transfer to import chat files over 384 KiB."
+    end when
+    give ingest-import-file with job, filename, source, issue
+end paragraph
+
+public add-import-chunk receives service as Chat-imports, options as `Value` returns Result of text, text begin paragraph
+    value found is batch-for with service, (member-text with options, "batchId")
+    when found.is-none with nothing then give Result.Error holding expired end when
+    value job is found.unwrap with nothing
+    when job.sealed or job.files is at least job.capacity then
+        give Result.Error holding "This import preview cannot accept another chat file."
+    end when
+    value filename is member-text with options, "filename"
+    value expected is (as-i64 with (member-of with options, "bytes")).unwrap-or with 0
+    value offset is (as-i64 with (member-of with options, "offset")).unwrap-or with (minus 1)
+    value chunk is member-text with options, "contents"
+    value width is the length of chunk
+    when not (valid-filename with filename) or expected is less than 1 or expected is greater than import-file-byte-limit
+        or offset is less than 0 or offset is greater than expected or width is less than 1 or width is greater than chunk-byte-limit
+        or offset plus width is greater than expected then
+        give Result.Error holding "Invalid chat file transfer."
+    end when
+    when job.bytes plus expected is greater than raw-batch-byte-limit then
+        give Result.Error holding "This batch exceeds 64 MiB. Choose fewer chat files."
+    end when
+    when job.upload.is-none with nothing then
+        when offset does not equal 0 then give Result.Error holding "Invalid chat file transfer offset." end when
+        set job.upload to Option.Some holding (build Import-upload with filename being filename,
+            expected being expected, received being 0, chunks being [])
+    end when
+    value upload is job.upload.unwrap with nothing
+    when upload.filename does not equal filename or upload.expected does not equal expected or upload.received does not equal offset
+        or (the length of upload.chunks) is at least chunk-limit then give Result.Error holding "Invalid chat file transfer." end when
+    append chunk to upload.chunks
+    set upload.received to offset plus width
+    when upload.received is less than expected then give Result.Ok holding "null" end when
+    set job.upload to Option.None
+    value source is nil.std.text::join with (nil.std.collections::vec-from with upload.chunks), ""
+    give ingest-import-file with job, filename, source, ""
+end paragraph
+
+Stored-imports begin record
+    field ids as array of `Value`
+    field thread-count as number
+end record
+
+known-imports receives state-root as text returns Result of Stored-imports, text begin paragraph
+    value loaded is read-conversation-state with state-root
+    when loaded.is-error with nothing then give nil.std.core::Result.Error holding (loaded.unwrap-error with nothing) end when
+    value pending is chat-json-items with (chat-member with (loaded.unwrap with nothing), "threads"), 200
+    when pending.is-error with nothing then give nil.std.core::Result.Error holding "The saved conversations could not be read." end when
+    value rows is pending.unwrap with nothing
+    when rows.total-length is greater than 200 then give nil.std.core::Result.Error holding "The conversation store is already full." end when
+    variable origins as array of `Value` is []
+    repeat for offset from 0 to (rows.length with nothing)
+        value row is (rows.get with offset).unwrap with nothing
+        value origin is chat-member with row, "importedFrom"
+        when (shape-of with origin) equals "object" then append origin to origins end when
+    end repeat
+    give nil.std.core::Result.Ok holding (build Stored-imports with ids being origins, thread-count being rows.total-length)
+end paragraph
+
+already-imported receives origins as Stored-imports, item as Import-conversation returns boolean begin paragraph
+    repeat for each origin in origins.ids
+        when matches-origin with item, origin then give yes end when
+    end repeat
+    give no
+end paragraph
+
+joined receives entries as array of text returns text begin paragraph
+    variable output as text is ""
+    repeat for each item in entries
+        when output does not equal "" then set output to output plus "," end when
+        set output to output plus item
+    end repeat
+    give "[" plus output plus "]"
+end paragraph
+
+preview-row-json receives row as Preview-row, origins as Stored-imports returns text begin paragraph
+    value chat is row.conversation
+    value imported is when already-imported with origins, chat give "true" otherwise give "false" end when
+    value draft-label is when chat.draft-text does not equal "" give ("," plus (json-field with "hasTextDraft", "true")) otherwise give "" end when
+    value pinned-label is when chat.pinned-at is at least 0 give ("," plus (json-field with "pinned", "true")) otherwise give "" end when
+    value pins is the length of chat.pins
+    value pin-label is when pins is greater than 0 give ("," plus (json-field with "messagePinCount", (pins becomes text))) otherwise give "" end when
+    give "{" plus (json-field with "id", (json-text with row.id))
+        plus "," plus (json-field with "source", (json-text with chat.source))
+        plus "," plus (json-field with "format", (json-text with chat.format))
+        plus "," plus (json-field with "title", (json-text with chat.title))
+        plus "," plus (json-field with "createdAt", (chat.created becomes text))
+        plus "," plus (json-field with "messageCount", ((the length of chat.messages) becomes text))
+        plus "," plus (json-field with "toolCount", ((imported-tool-count with chat) becomes text))
+        plus draft-label plus pinned-label plus pin-label
+        plus "," plus (json-field with "alreadyImported", imported) plus "}"
+end paragraph
+
+public seal-import receives service as Chat-imports, state-root as text, receipt as text returns Result of text, text begin paragraph
+    value found is batch-for with service, receipt
+    when found.is-none with nothing then give nil.std.core::Result.Error holding expired end when
+    value job is found.unwrap with nothing
+    when job.files does not equal job.capacity then give nil.std.core::Result.Error holding "This import has incomplete files." end when
+    value stored is known-imports with state-root
+    when stored.is-error with nothing then give nil.std.core::Result.Error holding (stored.unwrap-error with nothing) end when
+    value origins is stored.unwrap with nothing
+    variable candidates as array of text is []
+    variable warnings as array of text is []
+    repeat for each row in job.candidates
+        append (preview-row-json with row, origins) to candidates
+    end repeat
+    repeat for each warning in job.warnings
+        append (json-text with warning) to warnings
+    end repeat
+    set job.sealed to yes
+    give nil.std.core::Result.Ok holding ("{" plus (json-field with "batchId", (json-text with receipt))
+        plus "," plus (json-field with "expiresAt", (job.expires-at becomes text))
+        plus "," plus (json-field with "fileCount", (job.files becomes text))
+        plus "," plus (json-field with "warnings", (joined with warnings))
+        plus "," plus (json-field with "candidates", (joined with candidates)) plus "}")
+end paragraph
+
+public import-native-legacy-profile receives service as Chat-imports, state-root as text, folder as text returns Result of text, text begin paragraph
+    give start-native-legacy-import with service, state-root, folder, ""
+end paragraph
+
+public review-confirmed-legacy-chats receives service as Chat-imports, state-root as text, folder as Confirmed-root
+    returns Result of text, text begin paragraph
+    give start-native-legacy-import with service, state-root, folder.root, folder.identity
+end paragraph
+
+start-native-legacy-import receives service as Chat-imports, state-root as text, folder as text, identity as text
+    returns Result of text, text begin paragraph
+    value staged is begin-import-batch with service, "antimatter", "files", 1
+    when staged.is-error with nothing then give staged end when
+    value receipt is staged.unwrap with nothing
+    value parsed is parse-native-legacy-profile with folder, identity
+    when parsed.is-error with nothing then
+        evaluate discard-import with service, receipt
+        give Result.Error holding (parsed.unwrap-error with nothing)
+    end when
+    value batch is batch-for with service, receipt
+    when batch.is-none with nothing then give Result.Error holding expired end when
+    value job is batch.unwrap with nothing
+    value loaded is add-import-report with job, "conversations.json", (parsed.unwrap with nothing)
+    when loaded.is-error with nothing then
+        evaluate discard-import with service, receipt
+        give loaded
+    end when
+    set job.files to 1
+    value preview is seal-import with service, state-root, receipt
+    when preview.is-error with nothing then evaluate discard-import with service, receipt end when
+    give preview
+end paragraph
+
+ingest-native-export receives job as Preview-job, root as RootedDirectory, relative as text returns Result of text, text begin paragraph
+    value filename is nil.std.io::basename with relative
+    when not (valid-filename with filename) then
+        set job.files to job.files plus 1
+        evaluate add-warning with job, "Chat export", "An invalid filename was skipped."
+        give Result.Ok holding "null"
+    end when
+    value facts is nil.std.io::stat-verified-rooted-path with root.path, root.identity, relative
+    when facts.is-error with nothing then give ingest-import-file with job, filename, "", "unreadable" end when
+    value details is facts.unwrap with nothing
+    when details.size is greater than import-file-byte-limit then give ingest-import-file with job, filename, "", "oversized" end when
+    when job.bytes plus details.size is greater than raw-batch-byte-limit then
+        give Result.Error holding "This batch exceeds 64 MiB. Choose fewer chat files."
+    end when
+    value loaded is nil.std.io::read-verified-rooted-snapshot with root.path, root.identity, relative, import-file-byte-limit
+    when loaded.is-error with nothing then give ingest-import-file with job, filename, "", "unreadable" end when
+    value decoded is nil.std.text::decode-utf8 with (loaded.unwrap with nothing).content, no
+    when decoded.is-error with nothing then give ingest-import-file with job, filename, "", "unreadable" end when
+    give ingest-import-file with job, filename, (decoded.unwrap with nothing), ""
+end paragraph
+
+public import-native-export-folder receives service as Chat-imports, state-root as text, folder as text, source as text
+    returns Result of text, text begin paragraph
+    when source does not equal "claude" and source does not equal "codex" and source does not equal "opencode" then
+        give Result.Error holding "Choose a supported chat import source."
+    end when
+    value message is "Choose a readable session or export folder with at most 200 matching chat files."
+    value opened is nil.std.io::inspect-rooted-directory with folder
+    when opened.is-error with nothing then give Result.Error holding message end when
+    value root is opened.unwrap with nothing
+    value pattern is when source equals "opencode" give "**/*.json" otherwise give "**/*.jsonl" end when
+    value listed is nil.std.io::discover-verified-rooted-files with root.path, root.identity, pattern,
+        [".git", "node_modules"], [], yes, no, file-limit, 20000
+    when listed.is-error with nothing then give Result.Error holding message end when
+    value found is listed.unwrap with nothing
+    when found.truncated then give Result.Error holding message end when
+    when (the length of found.paths) equals 0 then
+        give Result.Error holding (when source equals "opencode" give "No OpenCode JSON exports were found in that folder."
+            otherwise give "No JSONL session files were found in that folder." end when)
+    end when
+    value started is begin-import-batch with service, source, "folder", (the length of found.paths)
+    when started.is-error with nothing then give started end when
+    value receipt is started.unwrap with nothing
+    value batch is batch-for with service, receipt
+    when batch.is-none with nothing then give Result.Error holding expired end when
+    value job is batch.unwrap with nothing
+    repeat for each relative in found.paths
+        value ingested is ingest-native-export with job, root, relative
+        when ingested.is-error with nothing then
+            evaluate discard-import with service, receipt
+            give ingested
+        end when
+    end repeat
+    value preview is seal-import with service, state-root, receipt
+    when preview.is-error with nothing then evaluate discard-import with service, receipt end when
+    give preview
+end paragraph
+
+public add-import-sidebar receives service as Chat-imports, options as `Value` returns Result of text, text begin paragraph
+    value found is batch-for with service, (member-text with options, "batchId")
+    when found.is-none with nothing then give Result.Error holding expired end when
+    value job is found.unwrap with nothing
+    when job.source does not equal "antimatter" or not job.sealed then
+        give Result.Error holding "Choose an Antimatter v55 conversation file first."
+    end when
+    value offset is (as-i64 with (member-of with options, "offset")).unwrap-or with (minus 1)
+    value content is text-value with (member-of with options, "contents")
+    value complete is bool-value with (member-of with options, "complete")
+    when content.is-error with nothing or complete.is-error with nothing or offset is less than 0 then
+        give Result.Error holding "Invalid sidebar file transfer."
+    end when
+    value chunk is content.unwrap with nothing
+    when (the length of chunk) equals 0 or (the length of chunk) is greater than 262144 then
+        give Result.Error holding "Invalid sidebar file transfer."
+    end when
+    when offset equals 0 then
+        set job.sidebar-file to ""
+        set job.sidebar-ready to no
+    end when
+    when job.sidebar-ready or offset does not equal (the length of job.sidebar-file) or
+        offset plus (the length of chunk) is greater than 1048576 then
+        give Result.Error holding "Invalid sidebar file transfer."
+    end when
+    set job.sidebar-file to job.sidebar-file plus chunk
+    when complete.unwrap with nothing then
+        value validated is validate-sidebar-import with job.sidebar-file
+        when validated.is-error with nothing then give Result.Error holding (validated.unwrap-error with nothing) end when
+        set job.sidebar-ready to yes
+    end when
+    give Result.Ok holding "null"
+end paragraph
+
+public review-confirmed-legacy-sidebar receives service as Chat-imports, batch-id as text, folder as Confirmed-root
+    returns Result of text, text begin paragraph
+    value found is batch-for with service, batch-id
+    when found.is-none with nothing then give Result.Error holding expired end when
+    value job is found.unwrap with nothing
+    when job.source does not equal "antimatter" or not job.sealed then
+        give Result.Error holding "Review the Antimatter conversations before restoring project groups."
+    end when
+    value file is nil.std.io::read-verified-rooted-snapshot with folder.root, folder.identity, "sidebar.json", 1048576
+    when file.is-error with nothing then give Result.Error holding "The selected profile has no readable sidebar.json file." end when
+    value content is nil.std.text::decode-utf8 with (file.unwrap with nothing).content, no
+    when content.is-error with nothing then give Result.Error holding "The selected sidebar file is not valid UTF-8." end when
+    value parsed is validate-sidebar-import with (content.unwrap with nothing)
+    when parsed.is-error with nothing then give Result.Error holding (parsed.unwrap-error with nothing) end when
+    set job.sidebar-file to content.unwrap with nothing
+    set job.sidebar-ready to yes
+    give Result.Ok holding "true"
+end paragraph
+
+valid-destination receives state-root as text, identifier as text returns boolean begin paragraph
+    when identifier equals "@ungrouped" then give yes end when
+    when not (import-id-valid with identifier) then give no end when
+    value loaded is sidebar-read with state-root
+    when loaded.is-error with nothing then give no end when
+    value parsed is (from-json with (loaded.unwrap with nothing)).unwrap with nothing
+    value selected is array-items with (member-of with parsed, "projects"), 1000
+    when selected.is-error with nothing then give no end when
+    value items is selected.unwrap with nothing
+    repeat for offset from 0 to (items.length with nothing)
+        when (member-text with ((items.get with offset).unwrap with nothing), "id") equals identifier then give yes end when
+    end repeat
+    give no
+end paragraph
+
+find-candidate receives job as Preview-job, id as text returns Option of Preview-row begin paragraph
+    repeat for each row in job.candidates
+        when id equals row.id then give Option.Some holding row end when
+    end repeat
+    give Option.None
+end paragraph
+
+public commit-import receives service as Chat-imports, state-root as text, options as `Value` returns Result of text, text begin paragraph
+    value receipt is member-text with options, "batchId"
+    value found is batch-for with service, receipt
+    when found.is-none with nothing then give nil.std.core::Result.Error holding expired end when
+    value job is found.unwrap with nothing
+    when not job.sealed then give nil.std.core::Result.Error holding "Review the import preview before importing." end when
+    value restore-groups is (bool-value with (member-of with options, "restoreProjectGroups")).unwrap-or with no
+    when restore-groups and (job.source does not equal "antimatter" or not job.sidebar-ready) then
+        give Result.Error holding "Choose a valid Antimatter v55 sidebar file first."
+    end when
+    value destination is when restore-groups give "@ungrouped" otherwise give (member-text with options, "projectId") end when
+    when not (valid-destination with state-root, destination) then give nil.std.core::Result.Error holding "Choose a valid destination project." end when
+    value request is array-items with (member-of with options, "ids"), 200
+    when request.is-error with nothing then give nil.std.core::Result.Error holding "Choose between 1 and 200 chats from this preview." end when
+    value ids is request.unwrap with nothing
+    when ids.total-length is less than 1 or ids.total-length is greater than 200 then
+        give nil.std.core::Result.Error holding "Choose between 1 and 200 chats from this preview."
+    end when
+    value recorded is known-imports with state-root
+    when recorded.is-error with nothing then give nil.std.core::Result.Error holding (recorded.unwrap-error with nothing) end when
+    value origins is recorded.unwrap with nothing
+    value now-time is now in milliseconds
+    variable incoming as array of Imported-thread is []
+    variable requested as array of text is []
+    variable imported-ids as array of text is []
+    variable sidebar-rows as array of Sidebar-import-row is []
+    variable sidebar-keys as array of Sidebar-import-key is []
+    variable skipped as number is 0
+    repeat for offset from 0 to (ids.length with nothing)
+        value node is (ids.get with offset).unwrap with nothing
+        value identifier is (text-value with node).unwrap-or with ""
+        repeat for each previous-id in requested
+            when identifier equals previous-id then give nil.std.core::Result.Error holding "A chat was selected more than once." end when
+        end repeat
+        append identifier to requested
+        value selected is find-candidate with job, identifier
+        when selected.is-none with nothing then give nil.std.core::Result.Error holding "Choose chats from this import preview." end when
+        value item is (selected.unwrap with nothing).conversation
+        when already-imported with origins, item then
+            set skipped to skipped plus 1
+            continue repeating
+        end when
+        value generated is new-uuid with nothing
+        when generated.is-error with nothing then give generated end when
+        value imported is generated.unwrap with nothing
+        value encoded is imported-thread-json with item, imported, destination, now-time
+        when encoded.is-error with nothing then give encoded end when
+        append (build Imported-thread with identifier being imported, document being (encoded.unwrap with nothing),
+            draft-text being item.draft-text, pins being (imported-pin-json with item, imported)) to incoming
+        append (json-text with imported) to imported-ids
+        when restore-groups then
+            append (build Sidebar-import-row with source-id being item.external-id, target-id being imported,
+                fallback-project being item.legacy-project) to sidebar-rows
+            append (build Sidebar-import-key with source-id being ("thread:" plus item.external-id),
+                target-id being ("thread:" plus imported)) to sidebar-keys
+            repeat for each pin in item.pins
+                append (build Sidebar-import-key with source-id being ("message:" plus pin.source-id),
+                    target-id being ("message:" plus (imported-pin-id with imported, pin.message-offset))) to sidebar-keys
+            end repeat
+        end when
+    end repeat
+    when origins.thread-count plus (the length of incoming) is greater than 200 then
+        give nil.std.core::Result.Error holding "Import would exceed the 200-conversation capacity. Existing conversations were preserved."
+    end when
+    variable sidebar-revision as number is 0
+    when restore-groups and (the length of incoming) is greater than 0 then
+        value plan is plan-sidebar-import with state-root, job.sidebar-file, sidebar-rows, sidebar-keys
+        when plan.is-error with nothing then give Result.Error holding (plan.unwrap-error with nothing) end when
+        value prepared is plan.unwrap with nothing
+        value staged is stage-sidebar-import with state-root, prepared, (joined with imported-ids)
+        when staged.is-error with nothing then give Result.Error holding (staged.unwrap-error with nothing) end when
+        set sidebar-revision to prepared.revision
+    end when
+    value saved is antimatter.threads::append-imported-threads with state-root, incoming
+    when saved.is-error with nothing then give saved end when
+    variable sidebar-receipt as text is ""
+    when sidebar-revision is greater than 0 then
+        value restored is finish-sidebar-import with state-root
+        set sidebar-receipt to when restored.is-ok with nothing give ("," plus (json-field with "sidebarRevision", (sidebar-revision becomes text)))
+            otherwise give ("," plus (json-field with "sidebarPending", "true")) end when
+    end when
+    evaluate discard-import with service, receipt
+    give nil.std.core::Result.Ok holding ("{" plus (json-field with "importedThreadIds", (joined with imported-ids))
+        plus "," plus (json-field with "skipped", (skipped becomes text)) plus sidebar-receipt plus "}")
+end paragraph

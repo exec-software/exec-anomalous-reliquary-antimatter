@@ -1,0 +1,327 @@
+book antimatter.vault_settings
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.io
+read RootedDirectory from nil.std.io
+read nil.std.security
+read json-field, json-text from antimatter.projects
+read everything from antimatter.vault_store
+
+constant unavailable as text is "The Vault needs an unlocked operating-system keyring."
+constant operation-error as text is "The Vault could not save the credential in the operating-system keyring."
+constant registry-error as text is "The private Vault registry is unavailable."
+
+Vault-write begin record
+    field owner as text
+    field receipt as text
+    field store as Vault-registry
+    field lock as number
+    field ticket as number
+    field entry as Vault-entry
+    field index as number
+end record
+
+Vault-cleanup begin record
+    field store as Vault-registry
+    field lock as number
+    field ticket as number
+    field key-reference as text
+end record
+
+Vault-reply begin record
+    field owner as text
+    field receipt as text
+    field status as text
+    field complaint as text
+    field expires as number
+end record
+
+public Vault-settings begin record
+    field keyring-enabled as boolean
+    field available as boolean
+    field availability-ticket as number
+    field probe-after as number
+    field cleanup-after as number
+    field active as Option of Vault-write
+    field cleanup as Option of Vault-cleanup
+    field reply as Option of Vault-reply
+end record
+
+public make-vault-settings receives keyring-enabled as boolean, present as number returns Vault-settings begin paragraph
+    give build Vault-settings with keyring-enabled being keyring-enabled, available being no, availability-ticket being 0,
+        probe-after being 0, cleanup-after being (present plus 6000), active being Option.None, cleanup being Option.None, reply being Option.None
+end paragraph
+
+public vault-writing receives settings as Vault-settings returns boolean begin paragraph
+    give settings.active.is-some with nothing
+end paragraph
+
+registry-root receives state-root as text returns Result of RootedDirectory, text begin paragraph
+    value root is nil.std.io::inspect_rooted_directory with state-root
+    when root.is-error with nothing then give Result.Error holding registry-error end when
+    give root
+end paragraph
+
+public read-vault-status receives settings as Vault-settings, state-root as text returns Result of text, text begin paragraph
+    value root is registry-root with state-root
+    when root.is-error with nothing then give Result.Error holding (root.unwrap-error with nothing) end when
+    value opened is open-vault-registry with (root.unwrap with nothing)
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    value checking is settings.keyring-enabled and (settings.probe-after equals 0 or settings.availability-ticket does not equal 0)
+    give Result.Ok holding (vault-registry-status with (opened.unwrap with nothing), settings.available, checking)
+end paragraph
+
+public set-vault-catalog receives settings as Vault-settings, state-root as text, enabled as boolean returns Result of text, text begin paragraph
+    when enabled and not settings.available then give Result.Error holding unavailable end when
+    when settings.active.is-some with nothing or settings.cleanup.is-some with nothing then
+        give Result.Error holding "Another Vault operation is in progress. Try again shortly."
+    end when
+    value root is registry-root with state-root
+    when root.is-error with nothing then give Result.Error holding (root.unwrap-error with nothing) end when
+    value folder is root.unwrap with nothing
+    value acquired is lock-vault-registry with folder
+    when acquired.is-error with nothing then give Result.Error holding (acquired.unwrap-error with nothing) end when
+    value lock is acquired.unwrap with nothing
+    value opened is open-vault-registry with folder
+    when opened.is-error with nothing then
+        evaluate nil.std.io::release_file_lock with lock
+        give Result.Error holding (opened.unwrap-error with nothing)
+    end when
+    value registry is opened.unwrap with nothing
+    variable changed as Result of boolean, text is Result.Ok holding yes
+    when registry.enabled does not equal enabled then
+        set registry.enabled to enabled
+        set changed to save-vault-registry with registry, lock
+    end when
+    evaluate nil.std.io::release_file_lock with lock
+    when changed.is-error with nothing then give Result.Error holding (changed.unwrap-error with nothing) end when
+    give Result.Ok holding (vault-registry-status with registry, settings.available, no)
+end paragraph
+
+write-envelope receives receipt as text, status as text returns text begin paragraph
+    value id is when receipt equals "" give "null" otherwise give (json-text with receipt) end when
+    give "{" plus (json-field with "receipt", id) plus "," plus (json-field with "status", status) plus "}"
+end paragraph
+
+publish-vault-entry receives store as Vault-registry, entry as Vault-entry, index as number, lock as number returns Result of boolean, text begin paragraph
+    when index is less than 0 then
+        append entry to store.entries
+    otherwise
+        value previous is store.entries at index
+        when previous.key-reference does not equal entry.key-reference then append previous.key-reference to store.retired end when
+        set store.entries at index to entry
+    end when
+    evaluate forget-retired-vault-reference with store, entry.key-reference
+    give save-vault-registry with store, lock
+end paragraph
+
+save-with-lock receives settings as Vault-settings, store as Vault-registry, owner as text, lock as number, input as `Value`
+    returns Result of text, text begin paragraph
+    value checked is prepare-vault-input with store, input
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    value request is checked.unwrap with nothing
+    value entry is request.entry
+    value index is vault-index with store, entry.tag
+    when request.secret equals "" then
+        value saved is publish-vault-entry with store, entry, index, lock
+        when saved.is-error with nothing then give Result.Error holding (saved.unwrap-error with nothing) end when
+        give Result.Ok holding (write-envelope with "", (vault-registry-status with store, yes, no))
+    end when
+    value key-reference is nil.std.security::random_hex with 24
+    value receipt is nil.std.security::random_hex with 24
+    when key-reference.is-error with nothing or receipt.is-error with nothing then give Result.Error holding operation-error end when
+    set entry.key-reference to key-reference.unwrap with nothing
+    value account is vault-account with store.root, entry.key-reference
+    when account equals "" then give Result.Error holding operation-error end when
+    !!! Journal the generation before starting the asynchronous keyring write.
+    !!! After a crash, only committed rows can name an active secret.
+    append entry.key-reference to store.retired
+    value staged is save-vault-registry with store, lock
+    when staged.is-error with nothing then give Result.Error holding (staged.unwrap-error with nothing) end when
+    value ticket is nil.std.security::keyring_store_begin with vault-application, account, request.secret
+    when ticket.is-error with nothing then give Result.Error holding operation-error end when
+    set settings.active to Option.Some holding (build Vault-write with owner being owner, receipt being (receipt.unwrap with nothing),
+        store being store, lock being lock, ticket being (ticket.unwrap with nothing), entry being entry, index being index)
+    give Result.Ok holding (write-envelope with (receipt.unwrap with nothing), "null")
+end paragraph
+
+public begin-vault-save receives settings as Vault-settings, state-root as text, owner as text, input as `Value` returns Result of text, text begin paragraph
+    when not settings.available then give Result.Error holding unavailable end when
+    when settings.active.is-some with nothing or settings.cleanup.is-some with nothing then
+        give Result.Error holding "Another Vault operation is in progress. Try again shortly."
+    end when
+    value root is registry-root with state-root
+    when root.is-error with nothing then give Result.Error holding (root.unwrap-error with nothing) end when
+    value acquired is lock-vault-registry with (root.unwrap with nothing)
+    when acquired.is-error with nothing then give Result.Error holding (acquired.unwrap-error with nothing) end when
+    value lock is acquired.unwrap with nothing
+    value opened is open-vault-registry with (root.unwrap with nothing)
+    variable result as Result of text, text is Result.Error holding registry-error
+    when opened.is-ok with nothing then
+        set result to save-with-lock with settings, (opened.unwrap with nothing), owner, lock, input
+    end when
+    when settings.active.is-none with nothing then evaluate nil.std.io::release_file_lock with lock end when
+    give result
+end paragraph
+
+remove-with-lock receives store as Vault-registry, tag as text, lock as number returns Result of boolean, text begin paragraph
+    value index is vault-index with store, tag
+    when index is less than 0 then give Result.Ok holding yes end when
+    value retiring is store.entries at index
+    append retiring.key-reference to store.retired
+    variable retained as array of Vault-entry is []
+    repeat for each entry in store.entries
+        when entry.tag does not equal tag then append entry to retained end when
+    end repeat
+    set store.entries to retained
+    give save-vault-registry with store, lock
+end paragraph
+
+public delete-vault-entry receives settings as Vault-settings, state-root as text, tag as text returns Result of text, text begin paragraph
+    value requested is vault-tag with tag
+    when requested equals "" then give Result.Error holding "Choose a Vault credential to delete." end when
+    when settings.active.is-some with nothing or settings.cleanup.is-some with nothing then
+        give Result.Error holding "Another Vault operation is in progress. Try again shortly."
+    end when
+    value root is registry-root with state-root
+    when root.is-error with nothing then give Result.Error holding (root.unwrap-error with nothing) end when
+    value acquired is lock-vault-registry with (root.unwrap with nothing)
+    when acquired.is-error with nothing then give Result.Error holding (acquired.unwrap-error with nothing) end when
+    value lock is acquired.unwrap with nothing
+    value opened is open-vault-registry with (root.unwrap with nothing)
+    variable result as Result of boolean, text is Result.Error holding registry-error
+    when opened.is-ok with nothing then set result to remove-with-lock with (opened.unwrap with nothing), requested, lock end when
+    evaluate nil.std.io::release_file_lock with lock
+    when result.is-error with nothing then give Result.Error holding (result.unwrap-error with nothing) end when
+    give Result.Ok holding (vault-registry-status with (opened.unwrap with nothing), settings.available, no)
+end paragraph
+
+public poll-vault-save receives settings as Vault-settings, owner as text, receipt as text returns Result of text, text begin paragraph
+    when settings.active.is-some with nothing then
+        value active is settings.active.unwrap with nothing
+        when active.owner equals owner and active.receipt equals receipt then give Result.Ok holding "null" end when
+    end when
+    when settings.reply.is-some with nothing then
+        value finished is settings.reply.unwrap with nothing
+        when finished.owner equals owner and finished.receipt equals receipt then
+            set settings.reply to Option.None
+            when finished.complaint does not equal "" then give Result.Error holding finished.complaint end when
+            give Result.Ok holding finished.status
+        end when
+    end when
+    give Result.Error holding "That Vault operation is no longer available."
+end paragraph
+
+finish-vault-write receives settings as Vault-settings, active as Vault-write, present as number returns nothing begin paragraph
+    value polled is nil.std.security::keyring_poll with active.ticket
+    value phase is when polled.is-ok with nothing give (polled.unwrap with nothing).status otherwise give "error" end when
+    when phase equals "pending" then give nothing end when
+    variable reply as text is ""
+    variable complaint is operation-error
+    when phase equals "ready" then
+        value updated is publish-vault-entry with active.store, active.entry, active.index, active.lock
+        when updated.is-ok with nothing then
+            set reply to vault-registry-status with active.store, yes, no
+            set complaint to ""
+        otherwise
+            set complaint to updated.unwrap-error with nothing
+        end when
+    otherwise
+        set settings.cleanup-after to present plus 6000
+        set settings.probe-after to present
+    end when
+    evaluate nil.std.io::release_file_lock with active.lock
+    set settings.active to Option.None
+    when complaint does not equal "" then set settings.cleanup-after to present plus 6000 end when
+    set settings.reply to Option.Some holding (build Vault-reply with owner being active.owner, receipt being active.receipt,
+        status being reply, complaint being complaint, expires being (present plus 60000))
+end paragraph
+
+begin-vault-cleanup receives settings as Vault-settings, state-root as text, present as number returns nothing begin paragraph
+    set settings.cleanup-after to present plus 1500
+    value root is registry-root with state-root
+    when root.is-error with nothing then give nothing end when
+    value registry is open-vault-registry with (root.unwrap with nothing)
+    when registry.is-error with nothing or (the length of (registry.unwrap with nothing).retired) equals 0 then give nothing end when
+    value acquired is lock-vault-registry with (root.unwrap with nothing)
+    when acquired.is-error with nothing then give nothing end when
+    value lock is acquired.unwrap with nothing
+    value opened is open-vault-registry with (root.unwrap with nothing)
+    when opened.is-error with nothing or (the length of (opened.unwrap with nothing).retired) equals 0 then
+        evaluate nil.std.io::release_file_lock with lock
+        give nothing
+    end when
+    value store is opened.unwrap with nothing
+    value key-reference is store.retired at 0
+    value account is vault-account with store.root, key-reference
+    value initiated is nil.std.security::keyring_remove_begin with vault-application, account
+    when initiated.is-error with nothing then
+        evaluate nil.std.io::release_file_lock with lock
+        give nothing
+    end when
+    set settings.cleanup to Option.Some holding (build Vault-cleanup with store being store, lock being lock,
+        ticket being (initiated.unwrap with nothing), key-reference being key-reference)
+end paragraph
+
+finish-vault-cleanup receives settings as Vault-settings, cleanup as Vault-cleanup returns nothing begin paragraph
+    value polled is nil.std.security::keyring_poll with cleanup.ticket
+    value phase is when polled.is-ok with nothing give (polled.unwrap with nothing).status otherwise give "error" end when
+    when phase equals "pending" then give nothing end when
+    when phase equals "ready" or phase equals "missing" then
+        evaluate forget-retired-vault-reference with cleanup.store, cleanup.key-reference
+        evaluate save-vault-registry with cleanup.store, cleanup.lock
+    end when
+    evaluate nil.std.io::release_file_lock with cleanup.lock
+    set settings.cleanup to Option.None
+end paragraph
+
+public advance-vault-settings receives settings as Vault-settings, state-root as text, present as number returns nothing begin paragraph
+    when not settings.keyring-enabled then give nothing end when
+    when settings.reply.is-some with nothing and present is at least (settings.reply.unwrap with nothing).expires then
+        set settings.reply to Option.None
+    end when
+    when settings.active.is-some with nothing then
+        evaluate finish-vault-write with settings, (settings.active.unwrap with nothing), present
+        give nothing
+    end when
+    when settings.cleanup.is-some with nothing then
+        evaluate finish-vault-cleanup with settings, (settings.cleanup.unwrap with nothing)
+        give nothing
+    end when
+    when settings.availability-ticket does not equal 0 then
+        value polled is nil.std.security::keyring_poll with settings.availability-ticket
+        value phase is when polled.is-ok with nothing give (polled.unwrap with nothing).status otherwise give "error" end when
+        when phase equals "pending" then give nothing end when
+        set settings.availability-ticket to 0
+        set settings.available to phase equals "ready"
+        set settings.probe-after to present plus 10000
+    otherwise when present is at least settings.probe-after then
+        value started is nil.std.security::keyring_available_begin with nothing
+        set settings.availability-ticket to started.unwrap-or with 0
+        set settings.probe-after to present plus 10000
+        when started.is-error with nothing then set settings.available to no end when
+    end when
+    when settings.available and present is at least settings.cleanup-after then
+        evaluate begin-vault-cleanup with settings, state-root, present
+    end when
+end paragraph
+
+public stop-vault-settings receives settings as Vault-settings returns nothing begin paragraph
+    when settings.availability-ticket does not equal 0 then
+        evaluate nil.std.security::keyring_cancel with settings.availability-ticket
+    end when
+    when settings.active.is-some with nothing then
+        value active is settings.active.unwrap with nothing
+        evaluate nil.std.security::keyring_cancel with active.ticket
+        evaluate nil.std.io::release_file_lock with active.lock
+    end when
+    when settings.cleanup.is-some with nothing then
+        value cleanup is settings.cleanup.unwrap with nothing
+        evaluate nil.std.security::keyring_cancel with cleanup.ticket
+        evaluate nil.std.io::release_file_lock with cleanup.lock
+    end when
+    set settings.active to Option.None
+    set settings.cleanup to Option.None
+    set settings.reply to Option.None
+end paragraph

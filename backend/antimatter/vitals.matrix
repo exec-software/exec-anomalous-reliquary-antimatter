@@ -1,0 +1,360 @@
+book antimatter.vitals
+
+read everything from nil.std.core
+read map from nil.std.collections
+read nil.std.datetime
+read nil.std.io.file
+read nil.std.text
+read json-field, json-text from antimatter.projects
+read Hardware-sampler, make-hardware, refresh-hardware, read-kernel-text, device-memory-json from antimatter.vitals_hardware
+read vital-mounts, vital-mounts-json from antimatter.vitals_mounts
+read Vital-process-sampler, make-vital-process-sampler, request-vital-process-sample,
+    advance-vital-process-sample, vital-process-sampling from antimatter.vitals_processes
+read Gpu-clients, make-gpu-clients, request-gpu-clients, advance-gpu-clients from antimatter.vitals_gpu_clients
+read Nvidia-vitals, make-nvidia-vitals, request-nvidia-vitals, advance-nvidia-vitals,
+    nvidia-vitals-sampling, shutdown-nvidia-vitals from antimatter.vitals_nvidia
+
+constant line-feed as text is nil.std.text::from_byte with 10
+constant tab-code as text is nil.std.text::from_byte with 9
+constant virtual-disk is (nil.std.text::compile_pattern with "^(loop|ram|dm-|zram|sr)").unwrap with nothing
+constant partition-disk is (nil.std.text::compile_pattern with "^((sd|hd|vd)[a-z]+[0-9]+|nvme[0-9]+n[0-9]+p[0-9]+|mmcblk[0-9]+p[0-9]+)$").unwrap with nothing
+
+Counter-pair begin record
+    field first as number
+    field second as number
+end record
+
+Named-counter begin record
+    field name as text
+    field values as Counter-pair
+end record
+
+Cpu-identity begin record
+    field model as text
+    field speed as text
+end record
+
+public Vitals-sampler begin record
+    field sampled as number
+    field snapshot as text
+    field previous-cpu as map of text, Counter-pair
+    field previous-network as map of text, Counter-pair
+    field previous-disk as Option of Counter-pair
+    field identity as Cpu-identity
+    field hardware as Hardware-sampler
+    field nvidia as Nvidia-vitals
+    field process-sampler as Vital-process-sampler
+    field clients as Gpu-clients
+    field mounted-at as number
+    field mounts as text
+end record
+
+public make-vitals receives state-root as text returns Vitals-sampler begin paragraph
+    value cpu as map of text, Counter-pair is map.new with nothing
+    value network as map of text, Counter-pair is map.new with nothing
+    give build Vitals-sampler with sampled being 0, snapshot being "", previous-cpu being cpu,
+        previous-network being network, previous-disk being Option.None,
+        identity being (build Cpu-identity with model being "Unknown CPU", speed being "null"),
+        hardware being (make-hardware with nothing), nvidia being (make-nvidia-vitals with state-root),
+        process-sampler being (make-vital-process-sampler with nothing),
+        clients being (make-gpu-clients with "/proc"), mounted-at being 0, mounts being "[]"
+end paragraph
+
+tokens-in receives line as text returns array of text begin paragraph
+    value parts is nil.std.text::split with (nil.std.text::replace with line, tab-code, " "), " "
+    variable words as array of text is []
+    repeat for offset from 0 to (parts.length with nothing)
+        value word is (parts.get with offset).unwrap with nothing
+        when word does not equal "" then append word to words end when
+    end repeat
+    give words
+end paragraph
+
+count-at receives words as array of text, index as number returns number begin paragraph
+    when index is at least (the length of words) then give -1 end when
+    give (Convert.try_to_i64 with (words at index)).unwrap-or with -1
+end paragraph
+
+number-json receives reading as floating returns text begin paragraph
+    give Convert.f64_to_text with reading
+end paragraph
+
+fraction-json receives token as text returns text begin paragraph
+    value decoded is Convert.try_to_f64 with token
+    when decoded.is-error with nothing then give "null" end when
+    give number-json with (decoded.unwrap with nothing)
+end paragraph
+
+pair receives first as number, second as number returns Counter-pair begin paragraph
+    give build Counter-pair with first being first, second being second
+end paragraph
+
+positive-change receives current as number, before as number returns number begin paragraph
+    give when current is greater than before give (current minus before) otherwise give 0 end when
+end paragraph
+
+scaled-rate receives current as number, before as number, elapsed as number returns floating begin paragraph
+    value delta is positive-change with current, before
+    give (delta becomes floating) times 1000.0 over (elapsed becomes floating)
+end paragraph
+
+append-json receives members as text, item as text returns text begin paragraph
+    give when members equals "" give item otherwise give (members plus "," plus item) end when
+end paragraph
+
+cpu-rows receives raw as text returns array of Named-counter begin paragraph
+    variable rows as array of Named-counter is []
+    value lines is nil.std.text::split with raw, line-feed
+    repeat for offset from 1 to (lines.length with nothing)
+        value line is (lines.get with offset).unwrap with nothing
+        when not (nil.std.text::starts_with with line, "cpu") then stop repeating end when
+        value words is tokens-in with line
+        when (the length of words) is less than 7 then continue repeating end when
+        value user-ticks is count-at with words, 1
+        value nice-ticks is count-at with words, 2
+        value system-ticks is count-at with words, 3
+        value idle-ticks is count-at with words, 4
+        value interrupt-ticks is count-at with words, 6
+        when user-ticks is less than 0 or nice-ticks is less than 0 or system-ticks is less than 0
+            or idle-ticks is less than 0 or interrupt-ticks is less than 0 then continue repeating end when
+        value busy is user-ticks plus nice-ticks plus system-ticks plus interrupt-ticks
+        append (build Named-counter with name being (words at 0), values being (pair with busy, (busy plus idle-ticks))) to rows
+    end repeat
+    give rows
+end paragraph
+
+read-cpu-identity receives fallback as Cpu-identity returns Cpu-identity begin paragraph
+    value raw is read-kernel-text with "/proc/cpuinfo", 2097152
+    value lines is nil.std.text::split with raw, line-feed
+    variable model as text is fallback.model
+    variable speed as text is fallback.speed
+    repeat for offset from 0 to (lines.length with nothing)
+        value line is (lines.get with offset).unwrap with nothing
+        when line equals "" then stop repeating end when
+        value fields is nil.std.text::split with line, ":"
+        when (fields.length with nothing) is less than 2 then continue repeating end when
+        value key is nil.std.text::trim with ((fields.get with 0).unwrap with nothing)
+        value reading is nil.std.text::trim with ((fields.get with 1).unwrap with nothing)
+        when key equals "model name" and reading does not equal "" then set model to reading end when
+        when key equals "cpu MHz" then set speed to fraction-json with reading end when
+    end repeat
+    give build Cpu-identity with model being model, speed being speed
+end paragraph
+
+load-json receives tokens as array of text returns text begin paragraph
+    when (the length of tokens) is less than 3 then give "null" end when
+    value one is fraction-json with (tokens at 0)
+    value five is fraction-json with (tokens at 1)
+    value fifteen is fraction-json with (tokens at 2)
+    when one equals "null" or five equals "null" or fifteen equals "null" then give "null" end when
+    give "[" plus one plus "," plus five plus "," plus fifteen plus "]"
+end paragraph
+
+cpu-json receives sampler as Vitals-sampler, rows as array of Named-counter returns text begin paragraph
+    variable per-core as text is ""
+    variable sum as floating is 0.0
+    value current as map of text, Counter-pair is map.new with nothing
+    repeat for each row in rows
+        value before is sampler.previous-cpu.get with row.name
+        variable usage as floating is 0.0
+        when before.is-some with nothing then
+            value old is before.unwrap with nothing
+            value elapsed is row.values.second minus old.second
+            when elapsed is greater than 0 then
+                value busy is positive-change with row.values.first, old.first
+                set usage to when busy is greater than elapsed give 1.0 otherwise give ((busy becomes floating) over (elapsed becomes floating)) end when
+            end when
+        end when
+        set per-core to append-json with per-core, (number-json with usage)
+        set sum to sum plus usage
+        evaluate current.insert with row.name, row.values
+    end repeat
+    set sampler.previous-cpu to current
+    value cores is the length of rows
+    value usage is when cores equals 0 give 0.0 otherwise give (sum over (cores becomes floating)) end when
+    value load is load-json with (tokens-in with (read-kernel-text with "/proc/loadavg", 4096))
+    give "{" plus (json-field with "model", (json-text with sampler.identity.model))
+        plus "," plus (json-field with "cores", (cores becomes text))
+        plus "," plus (json-field with "usage", (number-json with usage))
+        plus "," plus (json-field with "perCore", ("[" plus per-core plus "]"))
+        plus "," plus (json-field with "load", load)
+        plus "," plus (json-field with "speedMhz", sampler.identity.speed) plus "}"
+end paragraph
+
+memory-json receives raw as text returns text begin paragraph
+    value lines is nil.std.text::split with raw, line-feed
+    value counters as map of text, number is map.new with nothing
+    repeat for offset from 0 to (lines.length with nothing)
+        value words is tokens-in with ((lines.get with offset).unwrap with nothing)
+        when (the length of words) is less than 3 or (words at 2) does not equal "kB" then continue repeating end when
+        value kibibytes is count-at with words, 1
+        when kibibytes is at least 0 then evaluate counters.insert with (words at 0), (kibibytes times 1024) end when
+    end repeat
+    value total is (counters.get with "MemTotal:").unwrap-or with 0
+    value available is (counters.get with "MemAvailable:").unwrap-or with ((counters.get with "MemFree:").unwrap-or with 0)
+    value swap-total is (counters.get with "SwapTotal:").unwrap-or with 0
+    value swap-free is (counters.get with "SwapFree:").unwrap-or with swap-total
+    give "{" plus (json-field with "total", (total becomes text))
+        plus "," plus (json-field with "used", ((positive-change with total, available) becomes text))
+        plus "," plus (json-field with "available", (available becomes text))
+        plus "," plus (json-field with "swapTotal", (swap-total becomes text))
+        plus "," plus (json-field with "swapUsed", ((positive-change with swap-total, swap-free) becomes text)) plus "}"
+end paragraph
+
+network-json receives sampler as Vitals-sampler, raw as text, elapsed as number returns text begin paragraph
+    value lines is nil.std.text::split with raw, line-feed
+    value current as map of text, Counter-pair is map.new with nothing
+    variable interfaces as array of text is []
+    variable rates as array of floating is []
+    repeat for offset from 2 to (lines.length with nothing)
+        value line is (lines.get with offset).unwrap with nothing
+        value division is nil.std.text::last_index_of with line, ":"
+        when division is less than 1 then continue repeating end when
+        value name is nil.std.text::trim with (nil.std.text::substring with line, 0, division)
+        when name equals "lo" or name equals "" then continue repeating end when
+        value words is tokens-in with (nil.std.text::substring with line, division plus 1, ((the length of line) minus division minus 1))
+        value received is count-at with words, 0
+        value transmitted is count-at with words, 8
+        when received is less than 0 or transmitted is less than 0 then continue repeating end when
+        evaluate current.insert with name, (pair with received, transmitted)
+        value before is sampler.previous-network.get with name
+        when before.is-none with nothing or elapsed is at most 0 then continue repeating end when
+        value old is before.unwrap with nothing
+        value rx is scaled-rate with received, old.first, elapsed
+        value tx is scaled-rate with transmitted, old.second, elapsed
+        append ("{" plus (json-field with "name", (json-text with name))
+            plus "," plus (json-field with "rx", (number-json with rx))
+            plus "," plus (json-field with "tx", (number-json with tx)) plus "}") to interfaces
+        append (rx plus tx) to rates
+    end repeat
+    set sampler.previous-network to current
+    variable sorted as text is ""
+    value order is stable-sort-indices-f64 with rates, yes
+    repeat for each index in order
+        set sorted to append-json with sorted, (interfaces at index)
+    end repeat
+    give "[" plus sorted plus "]"
+end paragraph
+
+disk-counters receives raw as text returns Option of Counter-pair begin paragraph
+    when raw equals "" then give Option.None end when
+    value lines is nil.std.text::split with raw, line-feed
+    variable read-sectors as number is 0
+    variable write-sectors as number is 0
+    repeat for offset from 0 to (lines.length with nothing)
+        value words is tokens-in with ((lines.get with offset).unwrap with nothing)
+        when (the length of words) is less than 10 then continue repeating end when
+        value name is words at 2
+        when ((nil.std.text::search_pattern with virtual-disk, name, 0).unwrap with nothing).is-some with nothing
+            or ((nil.std.text::full_match with partition-disk, name).unwrap with nothing).is-some with nothing then continue repeating end when
+        value read-count is count-at with words, 5
+        value write-count is count-at with words, 9
+        when read-count is less than 0 or write-count is less than 0 then continue repeating end when
+        set read-sectors to read-sectors plus read-count
+        set write-sectors to write-sectors plus write-count
+    end repeat
+    give Option.Some holding (pair with (read-sectors times 512), (write-sectors times 512))
+end paragraph
+
+disk-json receives sampler as Vitals-sampler, current as Option of Counter-pair, elapsed as number returns text begin paragraph
+    value previous is sampler.previous-disk
+    set sampler.previous-disk to current
+    when previous.is-none with nothing or current.is-none with nothing or elapsed is at most 0 then give "null" end when
+    value old is previous.unwrap with nothing
+    value disk is current.unwrap with nothing
+    give "{" plus (json-field with "read", (number-json with (scaled-rate with disk.first, old.first, elapsed)))
+        plus "," plus (json-field with "write", (number-json with (scaled-rate with disk.second, old.second, elapsed))) plus "}"
+end paragraph
+
+host-json returns text begin paragraph
+    value name is nil.std.text::trim with (read-kernel-text with "/proc/sys/kernel/hostname", 4096)
+    value kernel-release is nil.std.text::trim with (read-kernel-text with "/proc/sys/kernel/osrelease", 4096)
+    value uptime is tokens-in with (read-kernel-text with "/proc/uptime", 4096)
+    value seconds is when (the length of uptime) equals 0 give "0" otherwise give (fraction-json with (nil.std.text::trim with (uptime at 0))) end when
+    give "{" plus (json-field with "name", (json-text with name))
+        plus "," plus (json-field with "release", (json-text with kernel-release))
+        plus "," plus (json-field with "uptimeSeconds", seconds) plus "}"
+end paragraph
+
+combined-gpus receives amd as text, nvidia as text returns text begin paragraph
+    when amd equals "[]" then give nvidia end when
+    when nvidia equals "[]" then give amd end when
+    give (nil.std.text::substring with amd, 0, ((the length of amd) minus 1)) plus ","
+        plus (nil.std.text::substring with nvidia, 1, ((the length of nvidia) minus 1))
+end paragraph
+
+public sample-node-accelerators receives sampler as Vitals-sampler returns text begin paragraph
+    evaluate refresh-hardware with sampler.hardware
+    evaluate request-nvidia-vitals with sampler.nvidia
+    give combined-gpus with sampler.hardware.accelerators, sampler.nvidia.readings
+end paragraph
+
+sample-linux-vitals receives sampler as Vitals-sampler, sample-processes as boolean returns text begin paragraph
+    value now-tick is nil.std.datetime::monotonic_milliseconds with nothing
+    when sampler.snapshot does not equal "" and (now-tick minus sampler.sampled) is less than 250 then give sampler.snapshot end when
+    value elapsed is when sampler.snapshot equals "" give 0 otherwise give (now-tick minus sampler.sampled) end when
+    when sampler.snapshot equals "" then set sampler.identity to read-cpu-identity with sampler.identity end when
+    value cpu is cpu-rows with (read-kernel-text with "/proc/stat", 1048576)
+    value memory is read-kernel-text with "/proc/meminfo", 32768
+    value network is read-kernel-text with "/proc/net/dev", 262144
+    value disk is disk-counters with (read-kernel-text with "/proc/diskstats", 1048576)
+    evaluate refresh-hardware with sampler.hardware
+    evaluate request-nvidia-vitals with sampler.nvidia
+    when sampler.snapshot equals "" or (now-tick minus sampler.mounted-at) is at least 10000 then
+        set sampler.mounts to vital-mounts-json with (vital-mounts with nothing)
+        set sampler.mounted-at to now-tick
+    end when
+    when sample-processes then evaluate request-vital-process-sample with sampler.process-sampler, (the length of cpu) end when
+    variable missing as text is ""
+    when sampler.process-sampler.warning does not equal "" then
+        set missing to append-json with missing, (json-text with sampler.process-sampler.warning)
+    end when
+    when (the length of cpu) equals 0 then set missing to append-json with missing, (json-text with "CPU counters are unreadable.") end when
+    when memory equals "" then set missing to append-json with missing, (json-text with "Memory counters are unreadable.") end when
+    when disk.is-none with nothing then set missing to append-json with missing, (json-text with "Disk I/O counters are unreadable.") end when
+    when network equals "" then set missing to append-json with missing, (json-text with "Network counters are unreadable.") end when
+    value wall-clock is nil.std.datetime::now with nothing
+    set sampler.snapshot to "{" plus (json-field with "at", (wall-clock becomes text)) plus "," plus (json-field with "platform", (json-text with "linux"))
+        plus "," plus (json-field with "host", (host-json with nothing))
+        plus "," plus (json-field with "cpu", (cpu-json with sampler, cpu))
+        plus "," plus (json-field with "memory", (memory-json with memory))
+        plus "," plus (json-field with "diskIo", (disk-json with sampler, disk, elapsed))
+        plus "," plus (json-field with "network", (network-json with sampler, network, elapsed))
+        plus "," plus (json-field with "unavailable", ("[" plus missing plus "]"))
+        plus "," plus (json-field with "temperatures", sampler.hardware.temperatures)
+        plus "," plus (json-field with "gpus", (combined-gpus with sampler.hardware.accelerators, sampler.nvidia.readings))
+        plus "," plus (json-field with "mounts", sampler.mounts)
+        plus "," plus (json-field with "processes", sampler.process-sampler.processes)
+        plus "," plus (json-field with "app", sampler.process-sampler.app) plus "}"
+    set sampler.sampled to now-tick
+    give sampler.snapshot
+end paragraph
+
+public sample-vitals receives sampler as Vitals-sampler returns text begin paragraph
+    give sample-linux-vitals with sampler, yes
+end paragraph
+
+!!! A remote summary uses the system gauges without starting per-process enumeration.
+public sample-node-vitals receives sampler as Vitals-sampler returns text begin paragraph
+    give sample-linux-vitals with sampler, no
+end paragraph
+
+public sample-vitals-device-memory receives sampler as Vitals-sampler returns text begin paragraph
+    evaluate refresh-hardware with sampler.hardware
+    when sampler.hardware.devices does not equal "[]" then evaluate request-gpu-clients with sampler.clients end when
+    give device-memory-json with sampler.hardware, sampler.clients.results
+end paragraph
+
+public advance-vitals receives sampler as Vitals-sampler returns nothing begin paragraph
+    evaluate advance-vital-process-sample with sampler.process-sampler
+    evaluate advance-gpu-clients with sampler.clients
+    evaluate advance-nvidia-vitals with sampler.nvidia
+end paragraph
+
+public vitals-sampling receives sampler as Vitals-sampler returns boolean begin paragraph
+    give sampler.clients.active or (vital-process-sampling with sampler.process-sampler) or (nvidia-vitals-sampling with sampler.nvidia)
+end paragraph
+
+public shutdown-vitals receives sampler as Vitals-sampler returns nothing begin paragraph
+    evaluate shutdown-nvidia-vitals with sampler.nvidia
+end paragraph

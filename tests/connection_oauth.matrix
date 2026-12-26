@@ -1,0 +1,134 @@
+book checks.connection_oauth
+
+read everything from nil.std.core
+read nil.std.datetime
+read nil.std.io
+read nil.std.system
+read nil.std.text
+read parameter-value, parse-parameters from nilweb.http.uri
+read after-first from nilweb.text.scan
+read everything from antimatter.connection_oauth
+read Connection-registration, Connection-secret from antimatter.connection_store
+read store-state from antimatter.state
+
+constant wall-clock as number is 1700000000000
+constant client-password as text is "fixture+secret&value"
+
+require receives actual as boolean, description as text returns nothing begin paragraph
+    when not actual then evaluate panic with description end when
+end paragraph
+
+clock-tick returns number begin paragraph
+    give nil.std.datetime::monotonic-milliseconds with nothing
+end paragraph
+
+registration-for receives provider as text, redirect as text, secret-ref as text returns Connection-registration begin paragraph
+    give build Connection-registration with provider being provider, client-id being "fixture+id & sending~*",
+        redirect-uri being redirect, tenant being "common", secret-ref being secret-ref
+end paragraph
+
+wait-for-oauth receives pending as Connection-oauth-attempt returns nothing begin paragraph
+    value deadline is (clock-tick with nothing) plus 8000
+    repeat while pending.outcome.is-none with nothing and (clock-tick with nothing) is less than deadline
+        evaluate advance-connection-oauth with pending, (clock-tick with nothing), wall-clock
+        evaluate nil.std.datetime::sleep with 4
+    end repeat
+    evaluate require with (pending.outcome.is-some with nothing), "OAuth did not return a result."
+end paragraph
+
+check-refresh receives credential as text, expect as text, expected-expiry as number returns nothing begin paragraph
+    value registration is registration-for with "gmail", "http://127.0.0.1:22222/callback", ""
+    value current is build Connection-secret with access-token being "initial-fixture", refresh-token being credential, expires-at being 1, password being no
+    value pending is (start-connection-refresh with registration, "", current).unwrap with nothing
+    value deadline is (clock-tick with nothing) plus 8000
+    repeat while pending.outcome.is-none with nothing and (clock-tick with nothing) is less than deadline
+        evaluate advance-connection-refresh with pending, wall-clock
+        evaluate nil.std.datetime::sleep with 4
+    end repeat
+    evaluate require with (pending.outcome.is-some with nothing), "Refresh did not return a result."
+    value outcome is pending.outcome.unwrap with nothing
+    when expect equals "" then
+        evaluate require with (outcome.is-error with nothing), "Reject a malformed token response."
+        give nothing
+    end when
+    value secret is outcome.unwrap with nothing
+    evaluate require with (secret.access-token equals "access-refresh" and secret.refresh-token equals expect
+        and secret.expires-at equals expected-expiry and not secret.password), "Refresh result differs."
+end paragraph
+
+check-manual receives provider as text, grant-code as text returns nothing begin paragraph
+    value registration is registration-for with provider, "https://OAuth.Example:443/path", "fixture-ref"
+    value started is (start-connection-oauth with registration, client-password, (clock-tick with nothing)).unwrap with nothing
+    evaluate require with started.manual, "Expected the registered HTTPS callback."
+    value parameters is parse-parameters with (after-first with started.authorize-url, "?")
+    value state is parameter-value with parameters, "state"
+    evaluate require with ((parameter-value with parameters, "redirect_uri") equals "https://oauth.example/path"
+        and (parameter-value with parameters, "code_challenge") equals ""), "Unexpected manual authorization URL."
+    value query is "?code=" plus grant-code plus "&state=" plus state
+    value foreign is submit-connection-oauth-callback with started, ("https://oauth.example.other/path" plus query), (clock-tick with nothing)
+    value wrong-path is submit-connection-oauth-callback with started, ("https://oauth.example/%70ath" plus query), (clock-tick with nothing)
+    value repeated is submit-connection-oauth-callback with started, ("https://oauth.example/path" plus query plus "&st%61te=" plus state), (clock-tick with nothing)
+    value fragment is submit-connection-oauth-callback with started, ("https://oauth.example/path" plus query plus "#"), (clock-tick with nothing)
+    evaluate require with ((foreign.is-error with nothing) and (wrong-path.is-error with nothing)
+        and (repeated.is-error with nothing) and (fragment.is-error with nothing)), "Manual callback admitted an invalid origin, path, state or fragment."
+    value callback is "https://oauth.example/path" plus query
+    evaluate require with ((submit-connection-oauth-callback with started, callback, (clock-tick with nothing)).is-ok with nothing), "Manual callback rejected."
+    evaluate require with ((submit-connection-oauth-callback with started, callback, (clock-tick with nothing)).is-error with nothing), "Manual callback could be repeated."
+    evaluate wait-for-oauth with started
+    value secret is ((started.outcome.unwrap with nothing).unwrap with nothing)
+    evaluate require with (secret.access-token equals ("access-" plus provider)), "Unexpected manual account credential."
+    evaluate acknowledge-connection-oauth with started, yes
+    evaluate require with (started.finished and (started.outcome.is-none with nothing)), "Manual success was not retired."
+end paragraph
+
+main returns number begin paragraph
+    value oracle is (connection-pkce-challenge with "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk").unwrap with nothing
+    evaluate require with (oracle equals "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"), "RFC 7636 example differs."
+    value microsoft is (connection-oauth-endpoints with "teams", "organizations").unwrap with nothing
+    evaluate require with (microsoft.pkce and microsoft.token-path equals "/organizations/oauth2/v2.0/token"
+        and (nil.std.text::contains with microsoft.scopes, "ChatMessage.Send")), "Teams authorization settings differ."
+    evaluate require with ((connection-oauth-endpoints with "discord", "").is-error with nothing), "Discord must use its bot-token lane."
+    evaluate require with ((connection-oauth-endpoints with "outlook", "common/path").is-error with nothing), "Microsoft tenant changed the endpoint path."
+    evaluate require with ((validate-connection-redirect with "gmail", "http://localhost:20000/").is-error with nothing), "Google redirect was not numeric loopback."
+    evaluate require with ((validate-connection-redirect with "slack", "https://user@example.com/path").is-error with nothing), "Redirect allowed user information."
+    value room is (nil.std.system::get-environment-variable with "OAUTH_FIXTURE_ROOM").unwrap with nothing
+    value port is (nil.std.system::get-environment-variable with "OAUTH_FIXTURE_CALLBACK").unwrap with nothing
+    value registration is registration-for with "gmail", ("http://127.0.0.1:" plus port plus "/callback"), ""
+    value started is (start-connection-oauth with registration, "", (clock-tick with nothing)).unwrap with nothing
+    evaluate require with (not started.manual), "Gmail should use a loopback listener."
+    value second is start-connection-oauth with registration, "", (clock-tick with nothing)
+    evaluate require with (second.is-error with nothing), "The listener did not own its registered port."
+    evaluate (store-state with room, "authorize-url", started.authorize-url).unwrap with nothing
+    evaluate wait-for-oauth with started
+    value secret is ((started.outcome.unwrap with nothing).unwrap with nothing)
+    evaluate require with (secret.access-token equals "access-gmail" and secret.refresh-token equals "old-gmail"
+        and secret.expires-at equals wall-clock plus 120000), "Unexpected Gmail account credential."
+    evaluate (store-state with room, "result-ready", "yes").unwrap with nothing
+    value deadline is (clock-tick with nothing) plus 8000
+    repeat while not (nil.std.io::exists with (room plus "/commit-finished")) and (clock-tick with nothing) is less than deadline
+        evaluate advance-connection-oauth with started, (clock-tick with nothing), wall-clock
+        evaluate nil.std.datetime::sleep with 4
+    end repeat
+    evaluate require with (nil.std.io::exists with (room plus "/commit-finished")), "The storage receipt did not arrive."
+    value persisted is (nil.std.system::get-environment-variable with "OAUTH_FIXTURE_PERSISTED").unwrap-or with ""
+    evaluate acknowledge-connection-oauth with started, (persisted equals "yes")
+    repeat while not started.finished and (clock-tick with nothing) is less than deadline
+        evaluate advance-connection-oauth with started, (clock-tick with nothing), wall-clock
+        evaluate nil.std.datetime::sleep with 4
+    end repeat
+    evaluate require with (started.finished and (started.outcome.is-none with nothing)), "Browser acknowledgement did not retire."
+    evaluate check-manual with "slack", "slack-fixture"
+    evaluate check-manual with "yahoo", "yahoo-fixture"
+    evaluate check-refresh with "reuse-slot", "reuse-slot", 0
+    evaluate check-refresh with "rotate-slot", "next-slot", (wall-clock plus 3600000)
+    evaluate check-refresh with "invalid-slot", "", 0
+    evaluate check-refresh with "bad-expiry", "", 0
+    value expiring is (start-connection-oauth with registration, "", (clock-tick with nothing)).unwrap with nothing
+    evaluate advance-connection-oauth with expiring, expiring.deadline, wall-clock
+    evaluate require with ((expiring.outcome.unwrap with nothing).is-error with nothing), "Expired attempt remained authorized."
+    evaluate acknowledge-connection-oauth with expiring, no
+    value cancelled is (start-connection-oauth with registration, "", (clock-tick with nothing)).unwrap with nothing
+    evaluate cancel-connection-oauth with cancelled
+    evaluate require with (cancelled.finished and ((cancelled.outcome.unwrap with nothing).is-error with nothing)), "Cancelled attempt remained active."
+    give 0
+end paragraph

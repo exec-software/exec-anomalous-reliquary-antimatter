@@ -1,0 +1,245 @@
+book antimatter.impulse_bus
+
+read everything from nil.std.core
+read map from nil.std.collections
+read nil.std.math
+read nil.std.text
+read everything from nil.std.nildata
+
+public constant impulse-queue-limit as number is 64
+public constant impulse-consideration-limit as number is 2
+public constant impulse-escalation-limit as number is 4
+constant maximum-key as number is 120
+constant maximum-summary as number is 240
+constant maximum-detail-fields as number is 12
+constant maximum-detail-bytes as number is 1048576
+constant impulse-key-pattern is (nil.std.text::compile-pattern with "[A-Za-z][A-Za-z0-9]*([.][A-Za-z0-9_-]+)+").unwrap with nothing
+
+public Impulse-input begin record
+    field kind as text
+    field key as text
+    field summary as text
+    field weight as Option of floating
+    field timestamp as Option of number
+    field detail as text
+end record
+
+public Impulse begin record
+    field id as text
+    field kind as text
+    field key as text
+    field summary as text
+    field weight as floating
+    field timestamp as number
+    field detail as Option of `Value`
+end record
+
+Impulse-silence begin record
+    field until as number
+    field escalation as number
+    field forget-at as number
+end record
+
+public Impulse-bus begin record
+    field queue as map of text, Impulse
+    field deaf as map of text, Impulse-silence
+    field considered as map of text, number
+    field limit as number
+    field dropped as number
+end record
+
+public make-impulse-bus receives limit as number returns Impulse-bus begin paragraph
+    value queue as map of text, Impulse is map.new with nothing
+    value deaf as map of text, Impulse-silence is map.new with nothing
+    value considered as map of text, number is map.new with nothing
+    give build Impulse-bus with queue being queue, deaf being deaf, considered being considered,
+        limit being (when limit is greater than 0 give limit otherwise give 0 end when), dropped being 0
+end paragraph
+
+refractory-ms receives kind as text returns number begin paragraph
+    give consider kind
+        when "clock" give 1800000
+        when "vitals" give 600000
+        when "task" give 900000
+        when "workspace" give 300000
+        when "message" give 120000
+        when "external" give 60000
+        when "self" give 2700000
+        otherwise give 0
+    end consider
+end paragraph
+
+!!! Keep the first twelve scalar properties in source order.
+normalize-detail receives source as text returns Option of `Value` begin paragraph
+    when source equals "" then give Option.None end when
+    value parsed is json-object-fields with source, maximum-detail-bytes, 1024
+    when parsed.is-error with nothing then give Option.None end when
+    value fields is parsed.unwrap with nothing
+    variable output as `Value` is (new-object with nothing).unwrap with nothing
+    variable used as number is 0
+    repeat for index from 0 to (fields.length with nothing)
+        value entry is (fields.get with index).unwrap with nothing
+        when entry.kind equals "object" or entry.kind equals "array" then continue repeating end when
+        value label is nil.std.text::prefix-utf16 with entry.name, 64
+        value scalar is when entry.kind equals "string" give (string-value with (nil.std.text::prefix-utf16 with entry.contents, 500))
+            otherwise give (from-json with entry.contents) end when
+        when scalar.is-error with nothing then continue repeating end when
+        value next is object-set with output, label, (scalar.unwrap with nothing)
+        when next.is-error with nothing then continue repeating end when
+        set output to next.unwrap with nothing
+        set used to used plus 1
+        when used equals maximum-detail-fields then stop repeating end when
+    end repeat
+    give when used equals 0 give Option.None otherwise give (Option.Some holding output) end when
+end paragraph
+
+!!! IDs and time are supplied by the caller so observing the bus needs no system clock or entropy.
+public normalize-impulse receives input as Impulse-input, now-ms as number, id as text returns Result of Impulse, text begin paragraph
+    value key is nil.std.text::trim with input.key
+    when (the length of key) is greater than maximum-key or
+        not ((nil.std.text::full-match with impulse-key-pattern, key).unwrap-or with Option.None).is-some with nothing then
+        give Result.Error holding ("An impulse key must be a dotted identifier such as " plus quote plus "vitals.gpu.hot" plus quote plus ".")
+    end when
+    when (refractory-ms with input.kind) equals 0 then
+        give Result.Error holding ("Unknown impulse kind: " plus input.kind)
+    end when
+    value summary is nil.std.text::prefix-utf16 with (nil.std.text::trim with input.summary), maximum-summary
+    when summary equals "" then give Result.Error holding "An impulse needs a one-line summary." end when
+    value weight is input.weight.unwrap-or with 0.5
+    value observed is input.timestamp.unwrap-or with 0
+    give Result.Ok holding (build Impulse with id being id, kind being input.kind, key being key, summary being summary,
+        weight being (when nil.std.math::is-finite with weight give (nil.std.math::min with 1.0, (nil.std.math::max with 0.0, weight))
+            otherwise give 0.5 end when),
+        timestamp being (when observed is greater than 0 give observed otherwise give now-ms end when),
+        detail being (normalize-detail with input.detail))
+end paragraph
+
+public impulse-silenced-until receives bus as Impulse-bus, key as text, now-ms as number returns Option of number begin paragraph
+    value held is bus.deaf.get with key
+    when held.is-none with nothing then give Option.None end when
+    value until is (held.unwrap with nothing).until
+    give when until is greater than now-ms give (Option.Some holding until) otherwise give Option.None end when
+end paragraph
+
+public impulse-escalation receives bus as Impulse-bus, key as text returns number begin paragraph
+    value held is bus.deaf.get with key
+    give when held.is-some with nothing give (held.unwrap with nothing).escalation otherwise give 0 end when
+end paragraph
+
+public impulse-considerations receives bus as Impulse-bus, key as text returns number begin paragraph
+    give (bus.considered.get with key).unwrap-or with 0
+end paragraph
+
+quietest-impulse receives bus as Impulse-bus returns text begin paragraph
+    value iterator is bus.queue.iter with nothing
+    variable quietest as Impulse is ((iterator.next with nothing).unwrap with nothing).`value`
+    repeat while iterator.has-next with nothing
+        value current is ((iterator.next with nothing).unwrap with nothing).`value`
+        when current.weight is less than quietest.weight or (current.weight equals quietest.weight and current.timestamp is less than quietest.timestamp) then
+            set quietest to current
+        end when
+    end repeat
+    give quietest.key
+end paragraph
+
+public publish-impulse receives bus as Impulse-bus, input as Impulse-input, now-ms as number, id as text returns Result of boolean, text begin paragraph
+    value checked is normalize-impulse with input, now-ms, id
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    value incoming is checked.unwrap with nothing
+    when (impulse-silenced-until with bus, incoming.key, now-ms).is-some with nothing then give Result.Ok holding no end when
+    value previous is bus.queue.get with incoming.key
+    when previous.is-some with nothing then
+        value held is previous.unwrap with nothing
+        value detail is when incoming.detail.is-some with nothing give incoming.detail otherwise give held.detail end when
+        value latest is when held.timestamp is greater than incoming.timestamp give held.timestamp otherwise give incoming.timestamp end when
+        value updated is build Impulse with id being held.id, kind being held.kind, key being held.key, summary being incoming.summary,
+            weight being (nil.std.math::max with held.weight, incoming.weight), timestamp being latest,
+            detail being detail
+        evaluate bus.queue.insert with incoming.key, updated
+        give Result.Ok holding yes
+    end when
+    evaluate bus.queue.insert with incoming.key, incoming
+    when (bus.queue.length with nothing) is at most bus.limit then give Result.Ok holding yes end when
+    value evicted is quietest-impulse with bus
+    evaluate bus.queue.remove with evicted
+    set bus.dropped to bus.dropped plus 1
+    give Result.Ok holding (evicted does not equal incoming.key)
+end paragraph
+
+!!! Stable order for both equal weights and equal timestamps.
+public pending-impulses receives bus as Impulse-bus returns array of Impulse begin paragraph
+    value iterator is bus.queue.iter with nothing
+    variable ordered as array of Impulse is []
+    repeat while iterator.has-next with nothing
+        value current is ((iterator.next with nothing).unwrap with nothing).`value`
+        variable index as number is the length of ordered
+        append current to ordered
+        repeat while index is greater than 0
+            value previous is ordered at (index minus 1)
+            when previous.weight is greater than current.weight
+                or (previous.weight equals current.weight and previous.timestamp is at most current.timestamp) then stop repeating end when
+            set ordered at index to previous
+            set index to index minus 1
+        end repeat
+        set ordered at index to current
+    end repeat
+    give ordered
+end paragraph
+
+public sweep-impulse-bus receives bus as Impulse-bus, now-ms as number returns nothing begin paragraph
+    value iterator is bus.deaf.iter with nothing
+    variable expired as array of text is []
+    repeat while iterator.has-next with nothing
+        value entry is (iterator.next with nothing).unwrap with nothing
+        when entry.`value`.forget-at is at most now-ms then append entry.key to expired end when
+    end repeat
+    repeat for each key in expired
+        evaluate bus.deaf.remove with key
+    end repeat
+end paragraph
+
+silence-impulse receives bus as Impulse-bus, key as text, now-ms as number returns nothing begin paragraph
+    value current is bus.queue.remove with key
+    value kind is when current.is-some with nothing give (current.unwrap with nothing).kind otherwise give "external" end when
+    value previous is bus.deaf.get with key
+    variable escalation as number is 1
+    when previous.is-some with nothing and now-ms is less than (previous.unwrap with nothing).forget-at then
+        value earlier is (previous.unwrap with nothing).escalation
+        set escalation to when earlier is less than impulse-escalation-limit give (earlier plus 1)
+            otherwise give impulse-escalation-limit end when
+    end when
+    value base is refractory-ms with kind
+    variable period as number is base
+    repeat for round from 1 to escalation
+        set period to period times 2
+    end repeat
+    evaluate bus.considered.remove with key
+    evaluate bus.deaf.insert with key, (build Impulse-silence with until being (now-ms plus period),
+        escalation being escalation, forget-at being (now-ms plus period plus base))
+end paragraph
+
+public consume-impulses receives bus as Impulse-bus, keys as array of text, now-ms as number returns nothing begin paragraph
+    repeat for each key in keys
+        evaluate silence-impulse with bus, key, now-ms
+    end repeat
+    evaluate sweep-impulse-bus with bus, now-ms
+end paragraph
+
+public consider-impulses receives bus as Impulse-bus, keys as array of text, now-ms as number returns nothing begin paragraph
+    repeat for each key in keys
+        when not (bus.queue.contains with key) then continue repeating end when
+        value count is (impulse-considerations with bus, key) plus 1
+        when count is at least impulse-consideration-limit then
+            evaluate silence-impulse with bus, key, now-ms
+        otherwise
+            evaluate bus.considered.insert with key, count
+        end when
+    end repeat
+    evaluate sweep-impulse-bus with bus, now-ms
+end paragraph
+
+public clear-impulse-bus receives bus as Impulse-bus returns nothing begin paragraph
+    evaluate bus.queue.clear with nothing
+    evaluate bus.deaf.clear with nothing
+    evaluate bus.considered.clear with nothing
+end paragraph

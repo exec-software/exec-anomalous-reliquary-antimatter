@@ -1,0 +1,158 @@
+book antimatter.remote_command_receipts
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read chat-member, chat-value-byte-limit from antimatter.chat_json
+read member-of from antimatter.preferences
+read allows-capability from antimatter.remote_devices
+
+constant ordinary-receipt-limit as number is 384
+!!! Keep room to stop live turns after ordinary Remote history is full.
+public constant receipt-limit as number is ordinary-receipt-limit plus 32
+public constant receipt-retention as number is 604800000
+constant bootstrap-limit as number is 100
+constant digest-pattern is (nil.std.text::compile-pattern with "[0-9a-f]{64}").unwrap with nothing
+
+receipt-text receives node as `Value`, name as text returns text begin paragraph
+    give (text-value with (chat-member with node, name)).unwrap-or with ""
+end paragraph
+
+public Remote-receipt-history begin record
+    field version as number
+    field hot as ArrayItems
+    field slot as text
+    field digest as text
+    field creation-effects as `Value`
+    field metadata-effects as `Value`
+    field effect-index as `Value`
+end record
+
+public read-receipt-history receives snapshot as `Value` returns Result of Remote-receipt-history, text begin paragraph
+    value failure is "Could not read Remote command receipts."
+    value member is object-get-bounded with snapshot, "remoteThreadReceipts", chat-value-byte-limit
+    when member.is-error with nothing then give Result.Error holding failure end when
+    value empty is (new-array with nothing).unwrap with nothing
+    value stored is (member.unwrap with nothing).unwrap-or with empty
+    variable hot is stored
+    variable version as number is 0
+    variable slot as text is ""
+    variable digest as text is ""
+    variable creation-effects is (null-value with nothing).unwrap with nothing
+    variable metadata-effects is (null-value with nothing).unwrap with nothing
+    variable effect-index is (null-value with nothing).unwrap with nothing
+    when ((kind-bounded with stored, chat-value-byte-limit).unwrap-or with "") equals "object" then
+        set version to (as-i64 with (chat-member with stored, "version")).unwrap-or with 0
+        value loaded-slot is text-value with (chat-member with stored, "slot")
+        value loaded-digest is text-value with (chat-member with stored, "digest")
+        when loaded-slot.is-error with nothing or loaded-digest.is-error with nothing then give Result.Error holding failure end when
+        set slot to loaded-slot.unwrap with nothing
+        set digest to loaded-digest.unwrap with nothing
+        value archive is (slot equals "a" or slot equals "b") and
+            (((nil.std.text::full-match with digest-pattern, digest).unwrap-or with Option.None).is-some with nothing)
+        when not ((version equals 1 and archive) or ((version is at least 2 and version is at most 4) and (archive or (slot equals "" and digest equals "")))) then
+            give Result.Error holding failure
+        end when
+        set hot to chat-member with stored, "hot"
+        when version equals 2 or version equals 3 then set creation-effects to chat-member with stored, "creationEffects" end when
+        when version equals 3 then set metadata-effects to chat-member with stored, "metadataEffects" end when
+        when version equals 4 then set effect-index to chat-member with stored, "effectIndex" end when
+    end when
+    value opened is array-items with hot, receipt-limit
+    when opened.is-error with nothing then give Result.Error holding failure end when
+    when (opened.unwrap with nothing).total-length is greater than receipt-limit then
+        give Result.Error holding "The Remote command history is full."
+    end when
+    give Result.Ok holding (build Remote-receipt-history with version being version, hot being (opened.unwrap with nothing),
+        slot being slot, digest being digest, creation-effects being creation-effects, metadata-effects being metadata-effects, effect-index being effect-index)
+end paragraph
+
+public stored-remote-receipts receives snapshot as `Value` returns Result of ArrayItems, text begin paragraph
+    value opened is read-receipt-history with snapshot
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    give Result.Ok holding (opened.unwrap with nothing).hot
+end paragraph
+
+public receipt-array receives rows as array of `Value`, entry as Option of `Value` returns text begin paragraph
+    variable encoded as array of text is []
+    repeat for each row in rows
+        append row.encoded to encoded
+    end repeat
+    when entry.is-some with nothing then append (entry.unwrap with nothing).encoded to encoded end when
+    give "[" plus (nil.std.text::join with (nil.std.collections::vec-from with encoded), ",") plus "]"
+end paragraph
+
+public encode-receipt-history receives hot as text, slot as text, digest as text, history as Remote-receipt-history returns `Value` begin paragraph
+    !!! Older hosts reject envelopes whose durable effects they cannot recover.
+    when slot equals "" and history.version equals 0 then give (from-json with hot).unwrap with nothing end when
+    value version is when history.version is at least 2 give (history.version becomes text) otherwise give "1" end when
+    value encoded is "{" plus quote plus "version" plus quote plus ":" plus version plus "," plus quote plus "hot" plus quote plus ":" plus hot
+        plus "," plus quote plus "slot" plus quote plus ":" plus quote plus slot plus quote
+        plus "," plus quote plus "digest" plus quote plus ":" plus quote plus digest plus quote
+    value creations is when history.version equals 2 or history.version equals 3 give ("," plus quote plus "creationEffects" plus quote plus ":" plus history.creation-effects.encoded)
+        otherwise give "" end when
+    value edits is when history.version equals 3 give ("," plus quote plus "metadataEffects" plus quote plus ":" plus history.metadata-effects.encoded)
+        otherwise give "" end when
+    value index is when history.version equals 4 give ("," plus quote plus "effectIndex" plus quote plus ":" plus history.effect-index.encoded)
+        otherwise give "" end when
+    give (from-json-bounded with (encoded plus creations plus edits plus index plus "}"), chat-value-byte-limit).unwrap with nothing
+end paragraph
+
+public receipt-current receives entry as `Value`, wall as number returns boolean begin paragraph
+    value outcome is member-of with entry, "outcome"
+    value updated is (as-i64 with (chat-member with outcome, "updatedAt")).unwrap-or with 0
+    give updated is at least (wall minus receipt-retention)
+end paragraph
+
+public recent-receipts receives rows as ArrayItems, wall as number returns array of `Value` begin paragraph
+    variable receipts as array of `Value` is []
+    repeat for index from 0 to (rows.length with nothing)
+        value entry is (rows.get with index).unwrap with nothing
+        when receipt-current with entry, wall then append entry to receipts end when
+    end repeat
+    give receipts
+end paragraph
+
+public receipt-key-matches receives entry as `Value`, device-id as text, command-id as text returns boolean begin paragraph
+    give (receipt-text with entry, "deviceId") equals device-id and (receipt-text with entry, "commandId") equals command-id
+end paragraph
+
+public find-remote-receipt receives receipts as array of `Value`, device-id as text, command-id as text returns Option of `Value` begin paragraph
+    repeat for each entry in receipts
+        when receipt-key-matches with entry, device-id, command-id then
+            give Option.Some holding entry
+        end when
+    end repeat
+    give Option.None
+end paragraph
+
+public receipt-capability receives row as `Value` returns text begin paragraph
+    give when (receipt-text with row, "capability") equals "approvals" give "approvals" otherwise give "chat" end when
+end paragraph
+
+public ordinary-receipts-full receives rows as array of `Value` returns boolean begin paragraph
+    variable count as number is 0
+    repeat for each entry in rows
+        when (bool-value with (member-of with entry, "liveStopOverflow")).unwrap-or with no then continue repeating end when
+        set count to count plus 1
+        when count is at least ordinary-receipt-limit then give yes end when
+    end repeat
+    give no
+end paragraph
+
+public remote-bootstrap-outcomes receives snapshot as `Value`, device as `Value`, wall as number returns Result of text, text begin paragraph
+    value loaded is stored-remote-receipts with snapshot
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    value receipts is recent-receipts with (loaded.unwrap with nothing), wall
+    value id is receipt-text with device, "id"
+    variable outcomes as array of text is []
+    variable offset as number is the length of receipts
+    repeat while offset is greater than 0 and (the length of outcomes) is less than bootstrap-limit
+        set offset to offset minus 1
+        value entry is receipts at offset
+        when (receipt-text with entry, "deviceId") does not equal id
+            or not (allows-capability with device, (receipt-capability with entry)) then continue repeating end when
+        value outcome is member-of with entry, "outcome"
+        when (receipt-text with outcome, "state") equals "already_finished" then append outcome.encoded to outcomes end when
+    end repeat
+    give Result.Ok holding ("[" plus (nil.std.text::join with (nil.std.collections::vec-from with outcomes), ",") plus "]")
+end paragraph

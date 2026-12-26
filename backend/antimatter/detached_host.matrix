@@ -1,0 +1,223 @@
+book antimatter.detached_host
+
+read everything from nilwebview
+read nilwebview.window_control
+read everything from nil.std.core
+read everything from nil.std.nildata
+read random-hex from nil.std.security
+read nil.std.io.file
+read read-state from antimatter.state
+read everything from antimatter.detached_exchange
+
+Detached-surface begin record
+    field panel as text
+    field handle as Option of Window
+    field authority as text
+    field receipt as text
+    field kind as text
+    field bounds as text
+    field opening-until as number
+    field navigation as number
+    field grant as number
+    field place-after as number
+    field geometry-after as number
+end record
+
+public Detached-host begin record
+    field exchange as text
+    field address as text
+    field surfaces as array of Detached-surface
+    field next-command as number
+    field last-focus as text
+end record
+
+public make-detached-host receives exchange as text, address as text returns Detached-host begin paragraph
+    value trusted is exchange does not equal "" and (nil.std.io::is_private_directory with exchange).unwrap-or with no
+    variable surfaces as array of Detached-surface is []
+    repeat for each panel in detached-panels
+        append (build Detached-surface with panel being panel, handle being Option.None, authority being "", receipt being "",
+            kind being "", bounds being "{}", opening-until being 0, navigation being 0, grant being 0,
+            place-after being 0, geometry-after being 0) to surfaces
+    end repeat
+    give build Detached-host with exchange being (when trusted give exchange otherwise give "" end when),
+        address being (address plus "detached.html"), surfaces being surfaces, next-command being 0, last-focus being ""
+end paragraph
+
+capture-bounds receives surface as Detached-surface returns boolean begin paragraph
+    when surface.handle.is-none with nothing or surface.kind does not equal "opened" or surface.place-after does not equal 0 then give no end when
+    value observed is window-bounds with (surface.handle.unwrap with nothing)
+    when observed.is-error with nothing then give no end when
+    value decoded is from-json with (observed.unwrap with nothing)
+    when decoded.is-error with nothing then give no end when
+    value bounds is normalized-detached-bounds with (decoded.unwrap with nothing)
+    when bounds equals surface.bounds then give no end when
+    set surface.bounds to bounds
+    give yes
+end paragraph
+
+publish-surface receives host as Detached-host, surface as Detached-surface, failure as text returns nothing begin paragraph
+    evaluate publish-detached-status with host.exchange, surface.panel, surface.receipt, surface.kind,
+        surface.authority, surface.bounds, failure
+end paragraph
+
+close-surface receives host as Detached-host, surface as Detached-surface, disposition as text, failure as text returns nothing begin paragraph
+    evaluate capture-bounds with surface
+    set surface.authority to ""
+    set surface.opening-until to 0
+    set surface.navigation to 0
+    set surface.grant to 0
+    set surface.place-after to 0
+    set surface.geometry-after to 0
+    set surface.kind to disposition
+    evaluate publish-surface with host, surface, failure
+    when surface.handle.is-some with nothing then evaluate close-window with (surface.handle.unwrap with nothing) end when
+    set surface.handle to Option.None
+end paragraph
+
+public close-detached-host receives host as Detached-host returns nothing begin paragraph
+    repeat for each surface in host.surfaces
+        when surface.handle.is-some with nothing then evaluate close-surface with host, surface, "closed", "" end when
+    end repeat
+end paragraph
+
+matches receives notification as Event, expected as number returns boolean begin paragraph
+    give expected does not equal 0 and (notification.operation.is-some with nothing)
+        and (notification.operation.unwrap with nothing).id equals expected
+end paragraph
+
+grant-surface receives host as Detached-host, surface as Detached-surface, child as Window returns nothing begin paragraph
+    value capability is random-hex with 24
+    when capability.is-error with nothing then
+        evaluate close-surface with host, surface, "closed", (capability.unwrap-error with nothing)
+        give nothing
+    end when
+    set surface.authority to capability.unwrap with nothing
+    evaluate publish-surface with host, surface, ""
+    value script is "if (window.location.href !== '" plus host.address
+        plus "') return false; Object.defineProperty(window, '__antimatterDetachedAuthority', {value: '"
+        plus surface.authority plus "'}); window.dispatchEvent(new Event('antimatter:detached-ready')); return true;"
+    value announced is evaluate-function with child, script
+    when announced.is-error with nothing then
+        evaluate close-surface with host, surface, "closed", (announced.unwrap-error with nothing)
+        give nothing
+    end when
+    set surface.grant to (announced.unwrap with nothing).id
+end paragraph
+
+pump-surface receives host as Detached-host, surface as Detached-surface, stamp as number returns nothing begin paragraph
+    when surface.handle.is-none with nothing then give nothing end when
+    value child is surface.handle.unwrap with nothing
+    value result is poll-event with child
+    when result.is-error with nothing then
+        evaluate close-surface with host, surface, "closed", (result.unwrap-error with nothing)
+        give nothing
+    end when
+    value pending is result.unwrap with nothing
+    when pending.is-none with nothing then give nothing end when
+    value notification is pending.unwrap with nothing
+    consider notification.kind
+        when EventKind.Ready then begin block
+            evaluate set-minimum-window-size with child, detached-minimum-width, detached-minimum-height
+            value started is navigate with child, host.address
+            when started.is-ok with nothing then
+                set surface.navigation to (started.unwrap with nothing).id
+            otherwise
+                evaluate close-surface with host, surface, "closed", (started.unwrap-error with nothing)
+            end when
+        end block
+        when EventKind.NavigationCompleted then begin block
+            when matches with notification, surface.navigation then
+                set surface.navigation to 0
+                evaluate grant-surface with host, surface, child
+            end when
+        end block
+        when EventKind.ScriptCompleted then begin block
+            when matches with notification, surface.grant then
+                set surface.grant to 0
+                set surface.opening-until to 0
+                when notification.payload-json equals "true" and (show-window with child).unwrap-or with no then
+                    set surface.kind to "opened"
+                    set surface.place-after to stamp plus 140
+                    evaluate publish-surface with host, surface, ""
+                otherwise
+                    evaluate close-surface with host, surface, "closed", "Could not display the trusted panel page."
+                end when
+            end when
+        end block
+        when EventKind.CloseRequested then evaluate close-surface with host, surface, "closed", ""
+        when EventKind.InitializationFailed then evaluate close-surface with host, surface, "closed", notification.detail
+        when EventKind.NavigationFailed then evaluate close-surface with host, surface, "closed", notification.detail
+        when EventKind.ScriptFailed then evaluate close-surface with host, surface, "closed", notification.detail
+        when EventKind.ProviderFailed then evaluate close-surface with host, surface, "closed", notification.detail
+        otherwise begin block end block
+    end consider
+end paragraph
+
+handle-command receives host as Detached-host, surface as Detached-surface, parent as Window, stamp as number returns nothing begin paragraph
+    value command is read-detached-command with host.exchange, surface.panel
+    when command.receipt equals "" or command.receipt equals surface.receipt or stamp is at least command.deadline then give nothing end when
+    set surface.receipt to command.receipt
+    when command.action equals "close" or command.action equals "dock" then
+        evaluate close-surface with host, surface, (when command.action equals "dock" give "docked" otherwise give "closed" end when), ""
+        when command.action equals "dock" then evaluate show-window with parent end when
+        give nothing
+    end when
+    when surface.handle.is-some with nothing then
+        value shown is show-window with (surface.handle.unwrap with nothing)
+        evaluate publish-surface with host, surface, (when shown.is-error with nothing give (shown.unwrap-error with nothing) otherwise give "" end when)
+        give nothing
+    end when
+    when command.action does not equal "create" then
+        evaluate publish-surface with host, surface, ""
+        give nothing
+    end when
+    set surface.bounds to command.bounds
+    set surface.kind to "loading"
+    set surface.opening-until to command.deadline
+    value bounds is decode-detached-rectangle with surface.bounds
+    value created is create-window with "Antimatter — Tool Window", bounds.width, bounds.height
+    when created.is-error with nothing then
+        evaluate close-surface with host, surface, "closed", (created.unwrap-error with nothing)
+        give nothing
+    end when
+    set surface.handle to Option.Some holding (created.unwrap with nothing)
+    evaluate publish-surface with host, surface, ""
+end paragraph
+
+advance-geometry receives host as Detached-host, surface as Detached-surface, stamp as number returns nothing begin paragraph
+    when surface.kind does not equal "opened" or surface.handle.is-none with nothing then give nothing end when
+    when surface.place-after does not equal 0 then
+        when stamp is at least surface.place-after then
+            value bounds is decode-detached-rectangle with surface.bounds
+            evaluate position-window with (surface.handle.unwrap with nothing), bounds.x, bounds.y, bounds.width, bounds.height
+            set surface.place-after to 0
+            set surface.geometry-after to stamp plus 220
+        end when
+        give nothing
+    end when
+    when stamp is at least surface.geometry-after then
+        set surface.geometry-after to stamp plus 220
+        when capture-bounds with surface then evaluate publish-surface with host, surface, "" end when
+    end when
+end paragraph
+
+public advance-detached-host receives host as Detached-host, parent as Window, stamp as number returns nothing begin paragraph
+    when host.exchange equals "" then give nothing end when
+    value check-command is stamp is at least host.next-command
+    when check-command then
+        set host.next-command to stamp plus 125
+        value focus-request is (read-state with host.exchange, "detached-main-focus", "").unwrap-or with ""
+        when focus-request does not equal "" and focus-request does not equal host.last-focus then
+            set host.last-focus to focus-request
+            evaluate show-window with parent
+        end when
+    end when
+    repeat for each surface in host.surfaces
+        evaluate pump-surface with host, surface, stamp
+        when surface.opening-until does not equal 0 and stamp is at least surface.opening-until then
+            evaluate close-surface with host, surface, "closed", "The detached panel did not finish opening."
+        end when
+        when check-command then evaluate handle-command with host, surface, parent, stamp end when
+        evaluate advance-geometry with host, surface, stamp
+    end repeat
+end paragraph

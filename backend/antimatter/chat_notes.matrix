@@ -1,0 +1,127 @@
+book antimatter.chat_notes
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.io
+read nil.std.security.base64
+read nil.std.text
+read member-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read read-bounded-state, store-state from antimatter.state
+
+constant maximum-markdown as number is 524288
+constant maximum-markdown-encoded as number is 699052
+constant maximum-note-file as number is 704000
+constant maximum-revision as number is 9007199254740991
+
+Chat-note begin record
+    field thread-id as text
+    field markdown-base64 as text
+    field revision as number
+    field updated-at as number
+end record
+
+public valid-note-thread receives thread-id as text returns boolean begin paragraph
+    when (nil.std.text::trim with thread-id) equals "" or (nil.std.text::prefix_utf16 with thread-id, 256) does not equal thread-id then
+        give no
+    end when
+    repeat for offset from 0 to (the length of thread-id)
+        value octet is nil.std.text::byte_at with thread-id, offset
+        when octet is less than 32 or octet equals 127 then give no end when
+    end repeat
+    give yes
+end paragraph
+
+note-file receives thread-id as text returns Result of text, text begin paragraph
+    value digest is nil.std.io::sha256_hex with (nil.std.text::to_bytes with thread-id)
+    when digest.is-error with nothing then give digest end when
+    give nil.std.core::Result.Ok holding ("chat-note-" plus (digest.unwrap with nothing) plus ".json")
+end paragraph
+
+valid-markdown receives base64 as text returns boolean begin paragraph
+    when (the length of base64) is greater than maximum-markdown-encoded then give no end when
+    value decoded is nil.std.security::decode_base64_bytes with base64
+    when decoded.is-error with nothing then give no end when
+    value bytes is decoded.unwrap with nothing
+    give (the length of bytes) is at most maximum-markdown and (nil.std.text::is_valid_utf8 with bytes, no)
+end paragraph
+
+note-json receives entry as Chat-note, stored as boolean returns text begin paragraph
+    value stamp is when entry.revision equals 0 give "null" otherwise give (entry.updated-at becomes text) end when
+    value prefix is when stored give ((json-field with "version", "1") plus ",") otherwise give "" end when
+    give "{" plus prefix plus (json-field with "threadId", (json-text with entry.thread-id)) plus ","
+        plus (json-field with "markdownBase64", (json-text with entry.markdown-base64)) plus ","
+        plus (json-field with "revision", (entry.revision becomes text)) plus "," plus (json-field with "updatedAt", stamp) plus "}"
+end paragraph
+
+load-note receives state-root as text, filename as text, thread-id as text returns Result of Chat-note, text begin paragraph
+    value stored is read-bounded-state with state-root, filename, "", maximum-note-file
+    when stored.is-error with nothing then give nil.std.core::Result.Error holding (stored.unwrap-error with nothing) end when
+    value payload is stored.unwrap with nothing
+    when payload equals "" then
+        when nil.std.io::exists with (state-root plus "/" plus filename) then
+            give nil.std.core::Result.Error holding "The saved chat notes are invalid."
+        end when
+        give nil.std.core::Result.Ok holding (build Chat-note with thread-id being thread-id, markdown-base64 being "", revision being 0, updated-at being 0)
+    end when
+    value parsed is from-json with payload
+    when parsed.is-error with nothing then give nil.std.core::Result.Error holding "The saved chat notes are invalid." end when
+    value fields is parsed.unwrap with nothing
+    value version is (as-i64 with (member-of with fields, "version")).unwrap-or with 0
+    value revision is (as-i64 with (member-of with fields, "revision")).unwrap-or with 0
+    value timestamp is (as-i64 with (member-of with fields, "updatedAt")).unwrap-or with -1
+    value owner is (text-value with (member-of with fields, "threadId")).unwrap-or with ""
+    value contents is text-value with (member-of with fields, "markdownBase64")
+    when version does not equal 1 or revision is less than 1 or revision is greater than maximum-revision
+        or timestamp is less than 0 or owner does not equal thread-id or (contents.is-error with nothing) then
+        give nil.std.core::Result.Error holding "The saved chat notes are invalid."
+    end when
+    value markdown is contents.unwrap with nothing
+    when not (valid-markdown with markdown) then give nil.std.core::Result.Error holding "The saved chat notes are invalid." end when
+    give nil.std.core::Result.Ok holding (build Chat-note with thread-id being owner, markdown-base64 being markdown, revision being revision, updated-at being timestamp)
+end paragraph
+
+public read-chat-note receives state-root as text, thread-id as text returns Result of text, text begin paragraph
+    value path is note-file with thread-id
+    when path.is-error with nothing then give path end when
+    value entry is load-note with state-root, (path.unwrap with nothing), thread-id
+    when entry.is-error with nothing then give nil.std.core::Result.Error holding (entry.unwrap-error with nothing) end when
+    give nil.std.core::Result.Ok holding (note-json with (entry.unwrap with nothing), no)
+end paragraph
+
+saved-note-json receives entry as Chat-note, saved as boolean returns text begin paragraph
+    value status is when saved give (json-field with "saved", "true") otherwise give ((json-field with "saved", "false") plus ","
+        plus (json-field with "reason", (json-text with "conflict"))) end when
+    give "{" plus status plus "," plus (json-field with "note", (note-json with entry, no)) plus "}"
+end paragraph
+
+public save-chat-note receives state-root as text, thread-id as text, request as `Value` returns Result of text, text begin paragraph
+    value expected is (as-i64 with (member-of with request, "expectedRevision")).unwrap-or with -1
+    when expected is less than 0 or expected is greater than maximum-revision then give nil.std.core::Result.Error holding "Invalid chat note revision." end when
+    value contents is text-value with (member-of with request, "markdownBase64")
+    when contents.is-error with nothing then give nil.std.core::Result.Error holding "Chat notes must be Markdown text smaller than 512 KiB." end when
+    value markdown is contents.unwrap with nothing
+    when not (valid-markdown with markdown) then give nil.std.core::Result.Error holding "Chat notes must be Markdown text smaller than 512 KiB." end when
+    value path is note-file with thread-id
+    when path.is-error with nothing then give path end when
+    value filename is path.unwrap with nothing
+    value read-note is load-note with state-root, filename, thread-id
+    when read-note.is-error with nothing then give nil.std.core::Result.Error holding (read-note.unwrap-error with nothing) end when
+    value current is read-note.unwrap with nothing
+    when expected does not equal current.revision then give nil.std.core::Result.Ok holding (saved-note-json with current, no) end when
+    when markdown equals current.markdown-base64 then give nil.std.core::Result.Ok holding (saved-note-json with current, yes) end when
+    when current.revision equals maximum-revision then give nil.std.core::Result.Error holding "The chat note revision limit was reached." end when
+    value timestamp is now in milliseconds
+    value next is build Chat-note with thread-id being thread-id, markdown-base64 being markdown, revision being (current.revision plus 1), updated-at being timestamp
+    value saved is store-state with state-root, filename, (note-json with next, yes)
+    when saved.is-error with nothing then give nil.std.core::Result.Error holding (saved.unwrap-error with nothing) end when
+    give nil.std.core::Result.Ok holding (saved-note-json with next, yes)
+end paragraph
+
+public remove-chat-note receives state-root as text, thread-id as text returns nothing begin paragraph
+    when not (valid-note-thread with thread-id) then give nothing end when
+    value file is note-file with thread-id
+    when file.is-error with nothing then give nothing end when
+    value path is state-root plus "/" plus (file.unwrap with nothing)
+    when nil.std.io::exists with path then evaluate nil.std.io::delete with path end when
+end paragraph

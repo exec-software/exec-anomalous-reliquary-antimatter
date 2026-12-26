@@ -1,0 +1,415 @@
+book antimatter.model_residency
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read everything from nil.std.text
+read everything from nilweb.http.headers
+read encode-component from nilweb.http.uri
+read everything from antimatter.local_exchange
+read native-beholdd-capability from antimatter.beholdd_native_capability
+read Provider-session, Provider-target, provider-source-records, provider-source-target, provider-target-current from antimatter.local_provider
+read Local-chat, local-model-turns, local-server-busy from antimatter.local_chat
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+
+constant list-timeout as number is 6000
+constant unload-timeout as number is 30000
+constant catalog-limit as number is 262144
+constant capability-limit as number is 65536
+constant model-limit as number is 2000
+constant model-id-limit as number is 2048
+constant safe-integer as number is 9007199254740991
+constant unsupported-reason as text is "This server reports residency but does not advertise model unloading. Upgrade native Beholdd to a build with unload support."
+constant busy-reason as text is "Wait for active turns on this native server to finish before unloading."
+constant source-changed as text is "The inference source changed. Refresh Model Library and try again."
+
+Resident-model begin record
+    field id as text
+    field state as text
+    field detail as text
+    field host-bytes as number
+end record
+
+Resident-source begin record
+    field id as text
+    field kind as text
+    field target as Option of Provider-target
+    field connection as Option of Local-exchange
+    field step as text
+    field status as number
+    field body as text
+    field native as boolean
+    field can-unload as boolean
+    field models as array of Resident-model
+    field vram as number
+    field problem as text
+    field reason as text
+end record
+
+public Residency-request begin record
+    field downstream as number
+    field keep-alive as boolean
+    field model as text
+    field sources as array of Resident-source
+end record
+
+text-member receives entry as `Value`, key as text returns text begin paragraph
+    give (text-value with (member-of with entry, key)).unwrap-or with ""
+end paragraph
+
+item-at receives list as `Value`, position as number returns `Value` begin paragraph
+    give ((array-get with list, position).unwrap with nothing).unwrap with nothing
+end paragraph
+
+reports-residency receives source as text returns boolean begin paragraph
+    give source equals "ollama" or source equals "beholdd"
+end paragraph
+
+closed-source receives id as text, kind as text returns Resident-source begin paragraph
+    give build Resident-source with id being id, kind being kind, target being Option.None, connection being Option.None,
+        step being "complete", status being 0, body being "", native being no, can-unload being no,
+        models being [], vram being 0, problem being "", reason being ""
+end paragraph
+
+complete-source receives source as Resident-source, problem as text returns nothing begin paragraph
+    when source.connection.is-some with nothing then evaluate close-exchange with (source.connection.unwrap with nothing) end when
+    set source.connection to Option.None
+    set source.step to "complete"
+    set source.problem to problem
+    set source.body to ""
+end paragraph
+
+open-residency receives source as Resident-source, step as text, method as text, path as text, payload as text,
+    trust-file as text, timeout-ms as number, maximum as number returns Result of boolean, text begin paragraph
+    variable fields is add-field with (no-headers with nothing), "Accept", "application/json"
+    when payload does not equal "" then set fields to add-field with fields, "Content-Type", "application/json" end when
+    value opened is open-exchange-path with (source.target.unwrap with nothing), method, path, fields, payload, trust-file, timeout-ms, maximum
+    when opened.is-error with nothing then give Result.Error holding "Could not connect to this inference source." end when
+    set source.connection to Option.Some holding (opened.unwrap with nothing)
+    set source.step to step
+    set source.status to 0
+    set source.body to ""
+    give Result.Ok holding yes
+end paragraph
+
+open-catalog receives source as Resident-source, step as text, trust-file as text returns Result of boolean, text begin paragraph
+    value path is when source.kind equals "ollama" give "/api/ps"
+        otherwise give ((source.target.unwrap with nothing).base-path plus "/models") end when
+    give open-residency with source, step, "GET", path, "", trust-file, list-timeout, catalog-limit
+end paragraph
+
+open-capability receives source as Resident-source, trust-file as text returns Result of boolean, text begin paragraph
+    value path is (source.target.unwrap with nothing).base-path plus "/beholdd/info"
+    give open-residency with source, "capability", "GET", path, "", trust-file, 1000, capability-limit
+end paragraph
+
+capability-failed receives source as Resident-source, model as text, reason as text returns nothing begin paragraph
+    set source.can-unload to no
+    when model equals "" then
+        set source.reason to reason
+        evaluate complete-source with source, ""
+    otherwise
+        evaluate complete-source with source, reason
+    end when
+end paragraph
+
+open-unload receives source as Resident-source, model as text, session as Provider-session, state-root as text,
+    chat as Local-chat, trust-file as text returns Result of boolean, text begin paragraph
+    value target is source.target.unwrap with nothing
+    when not (provider-target-current with session, state-root, target) then give Result.Error holding source-changed end when
+    when source.native and (local-server-busy with chat, target.base-url) then
+        give Result.Error holding busy-reason
+    end when
+    when source.kind equals "ollama" then
+        value body is "{" plus (json-field with "model", (json-text with model)) plus "," plus (json-field with "keep_alive", "0") plus "}"
+        give open-residency with source, "unload", "POST", "/api/generate", body, trust-file, unload-timeout, catalog-limit
+    end when
+    value path is target.base-path plus "/models/" plus (encode-component with model) plus "/unload"
+    give open-residency with source, "unload", "POST", path, "", trust-file, unload-timeout, catalog-limit
+end paragraph
+
+public begin-residency receives session as Provider-session, state-root as text, chat as Local-chat, trust-file as text,
+    selected as text, model as text, downstream as number, keep-alive as boolean returns Result of Residency-request, text begin paragraph
+    value listed is provider-source-records with state-root
+    when listed.is-error with nothing then give Result.Error holding (listed.unwrap-error with nothing) end when
+    value sources is listed.unwrap with nothing
+    variable pending as array of Resident-source is []
+    repeat for index from 0 to ((size with sources).unwrap with nothing)
+        value entry is item-at with sources, index
+        value id is text-member with entry, "id"
+        value kind is text-member with entry, "kind"
+        when selected does not equal "" and id does not equal selected then continue repeating end when
+        when not (reports-residency with kind) then
+            when selected does not equal "" then give Result.Error holding "This inference source does not support model residency or unloading." end when
+            continue repeating
+        end when
+        value source is closed-source with id, kind
+        value target is provider-source-target with session, state-root, id
+        when target.is-error with nothing then
+            set source.problem to target.unwrap-error with nothing
+        otherwise
+            set source.target to Option.Some holding (target.unwrap with nothing)
+            value opened is when model equals "" give (open-catalog with source, "catalog", trust-file)
+                otherwise when kind equals "ollama" give (open-unload with source, model, session, state-root, chat, trust-file)
+                otherwise give (open-capability with source, trust-file) end when
+            when opened.is-error with nothing then set source.problem to opened.unwrap-error with nothing end when
+        end when
+        when selected does not equal "" and source.problem does not equal "" then give Result.Error holding source.problem end when
+        append source to pending
+    end repeat
+    when selected does not equal "" and (the length of pending) equals 0 then
+        give Result.Error holding "This inference source is no longer configured."
+    end when
+    give Result.Ok holding (build Residency-request with downstream being downstream, keep-alive being keep-alive, model being model, sources being pending)
+end paragraph
+
+positive-bytes receives entry as `Value`, key as text returns number begin paragraph
+    value bytes is (as-i64 with (member-of with entry, key)).unwrap-or with 0
+    give when bytes is greater than 0 and bytes is at most safe-integer give bytes otherwise give 0 end when
+end paragraph
+
+legacy-state receives entry as `Value` returns text begin paragraph
+    value state is text-member with entry, "residency"
+    give when state equals "live" or state equals "dead" or state equals "absent" give state otherwise give "" end when
+end paragraph
+
+read-catalog receives source as Resident-source, decoded as `Value` returns Result of boolean, text begin paragraph
+    value ollama is source.kind equals "ollama"
+    value key is when ollama give "models" otherwise give "data" end when
+    value entries is member-of with decoded, key
+    when (shape-of with entries) does not equal "array" then give Result.Error holding "The inference source returned an invalid residency catalog." end when
+    variable legacy as boolean is no
+    variable stored as number is 0
+    repeat for index from 0 to ((size with entries).unwrap with nothing)
+        value entry is item-at with entries, index
+        when (shape-of with entry) does not equal "object" then continue repeating end when
+        when stored is at least model-limit then stop repeating end when
+        set stored to stored plus 1
+        variable id as text is text-member with entry, "id"
+        variable state as text is legacy-state with entry
+        variable host-bytes as number is positive-bytes with entry, "host_rss_bytes"
+        variable detail as text is text-member with entry, "residency_detail"
+        when ollama then
+            value model is text-value with (member-of with entry, "model")
+            set id to model.unwrap-or with (text-member with entry, "name")
+            set state to "live"
+            set host-bytes to positive-bytes with entry, "size"
+            set detail to ""
+        end when
+        when not (valid-residency-model with id) then continue repeating end when
+        when ollama then
+            value vram is positive-bytes with entry, "size_vram"
+            when source.vram is at most (safe-integer minus vram) then set source.vram to source.vram plus vram end when
+        end when
+        when not ollama then
+            when state does not equal "" then set legacy to yes end when
+            when state equals "" then
+                set state to "absent"
+                when (bool-value with (member-of with entry, "loaded")).unwrap-or with no then set state to "live" end when
+            end when
+        end when
+        when state equals "absent" then continue repeating end when
+        value credential is (source.target.unwrap with nothing).credential
+        when (the length of detail) is greater than 4096 or (credential does not equal "" and (contains with detail, credential)) then set detail to "" end when
+        when credential does not equal "" and (contains with id, credential) then continue repeating end when
+        append (build Resident-model with id being id, state being state, detail being detail, host-bytes being host-bytes) to source.models
+    end repeat
+    when not ollama then set source.vram to positive-bytes with (member-of with decoded, "memory"), "vram_used_bytes" end when
+    give Result.Ok holding legacy
+end paragraph
+
+settle-capability receives source as Resident-source, model as text, session as Provider-session, state-root as text,
+    chat as Local-chat, trust-file as text returns nothing begin paragraph
+    when model equals "" then evaluate complete-source with source, "" give nothing end when
+    when not source.can-unload then evaluate capability-failed with source, model, source.reason give nothing end when
+    value opened is open-unload with source, model, session, state-root, chat, trust-file
+    when opened.is-error with nothing then evaluate complete-source with source, (opened.unwrap-error with nothing) end when
+end paragraph
+
+interpret-response receives source as Resident-source, model as text, session as Provider-session, state-root as text,
+    chat as Local-chat, trust-file as text returns nothing begin paragraph
+    value step is source.step
+    when step equals "capability" and (source.status equals 404 or source.status equals 501) then
+        when model equals "" then
+            when not source.can-unload then set source.reason to unsupported-reason end when
+            evaluate complete-source with source, ""
+        otherwise
+            value opened is open-catalog with source, "legacy", trust-file
+            when opened.is-error with nothing then evaluate capability-failed with source, model, (opened.unwrap-error with nothing) end when
+        end when
+        give nothing
+    end when
+    when source.status is less than 200 or source.status is greater than 299 then
+        value failure is "The inference source returned HTTP " plus (source.status becomes text) plus "."
+        when step equals "capability" or step equals "legacy" then
+            evaluate capability-failed with source, model, ("Could not verify model unloading: " plus failure)
+        otherwise
+            evaluate complete-source with source, failure
+        end when
+        give nothing
+    end when
+    when step equals "unload" and (trim with source.body) equals "" then evaluate complete-source with source, "" give nothing end when
+    value decoded is from-json with source.body
+    when decoded.is-error with nothing then
+        when step equals "capability" or step equals "legacy" then
+            evaluate capability-failed with source, model, "Could not verify model unloading: The source returned invalid JSON."
+        otherwise
+            evaluate complete-source with source, "The inference source returned invalid JSON."
+        end when
+        give nothing
+    end when
+    when step equals "unload" then evaluate complete-source with source, "" give nothing end when
+    when step equals "capability" then
+        value capability is native-beholdd-capability with (decoded.unwrap with nothing)
+        when capability.is-error with nothing then
+            evaluate capability-failed with source, model, ("Could not verify model unloading: " plus (capability.unwrap-error with nothing))
+            give nothing
+        end when
+        set source.native to yes
+        set source.can-unload to (capability.unwrap with nothing).unload
+        when not source.can-unload then set source.reason to "This native Beholdd build does not support model unloading." end when
+        evaluate settle-capability with source, model, session, state-root, chat, trust-file
+        give nothing
+    end when
+    value readout is read-catalog with source, (decoded.unwrap with nothing)
+    when readout.is-error with nothing then
+        evaluate complete-source with source, (readout.unwrap-error with nothing)
+        give nothing
+    end when
+    set source.can-unload to source.kind equals "ollama" or (readout.unwrap with nothing)
+    when step equals "legacy" then
+        when not source.can-unload then set source.reason to unsupported-reason end when
+        evaluate settle-capability with source, model, session, state-root, chat, trust-file
+    otherwise when source.kind equals "beholdd" then
+        value opened is open-capability with source, trust-file
+        when opened.is-error with nothing then
+            evaluate capability-failed with source, model, ("Could not verify model unloading: " plus (opened.unwrap-error with nothing))
+        end when
+    otherwise
+        evaluate complete-source with source, ""
+    end when
+end paragraph
+
+public advance-residency receives session as Provider-session, state-root as text, chat as Local-chat, request as Residency-request,
+    trust-file as text returns boolean begin paragraph
+    variable completed as boolean is yes
+    repeat for each source in request.sources
+        when source.step equals "complete" then continue repeating end when
+        value polled is poll-exchange with (source.connection.unwrap with nothing)
+        when polled.is-error with nothing then
+            when source.step equals "capability" or source.step equals "legacy" then
+                evaluate capability-failed with source, request.model, "Could not verify model unloading: The source did not answer with a complete capability response."
+            otherwise
+                evaluate complete-source with source, "The inference source did not answer with a complete response."
+            end when
+            continue repeating
+        end when
+        value batch is polled.unwrap with nothing
+        when batch.head-ready then set source.status to batch.status end when
+        set source.body to source.body plus batch.body
+        when batch.complete or (source.status is greater than 0 and (source.status is less than 200 or source.status is greater than 299)) then
+            evaluate close-exchange with (source.connection.unwrap with nothing)
+            set source.connection to Option.None
+            when not (provider-target-current with session, state-root, (source.target.unwrap with nothing)) then
+                evaluate complete-source with source, source-changed
+            otherwise
+                evaluate interpret-response with source, request.model, session, state-root, chat, trust-file
+            end when
+        end when
+        when source.step does not equal "complete" then set completed to no end when
+    end repeat
+    give completed
+end paragraph
+
+public native-unload-active receives requests as array of Residency-request, session as Provider-session, state-root as text,
+    provider-id as text returns boolean begin paragraph
+    repeat for each request in requests
+        when request.model equals "" then continue repeating end when
+        repeat for each source in request.sources
+            when not source.native or source.step does not equal "unload" then continue repeating end when
+            when source.id equals provider-id then give yes end when
+            value other is provider-source-target with session, state-root, provider-id
+            when other.is-ok with nothing and (other.unwrap with nothing).base-url equals (source.target.unwrap with nothing).base-url then
+                give yes
+            end when
+        end repeat
+    end repeat
+    give no
+end paragraph
+
+public unload-at-loopback-origin receives requests as array of Residency-request, origin as text returns boolean begin paragraph
+    repeat for each request in requests
+        when request.model equals "" then continue repeating end when
+        repeat for each source in request.sources
+            when source.step equals "complete" or source.target.is-none with nothing then continue repeating end when
+            value target is source.target.unwrap with nothing
+            when not target.secure and target.host equals "127.0.0.1" and
+                origin equals ("http://127.0.0.1:" plus (target.port becomes text)) then give yes end when
+        end repeat
+    end repeat
+    give no
+end paragraph
+
+public unload-already-requested receives requests as array of Residency-request, provider-id as text returns boolean begin paragraph
+    repeat for each request in requests
+        when request.model does not equal "" and (request.sources at 0).id equals provider-id then give yes end when
+    end repeat
+    give no
+end paragraph
+
+public valid-residency-model receives id as text returns boolean begin paragraph
+    when (trim with id) equals "" or id equals "." or id equals ".." or (the length of id) is greater than model-id-limit then give no end when
+    repeat for index from 0 to (the length of id)
+        value octet is byte-at with id, index
+        when octet is less than 32 or octet equals 127 then give no end when
+    end repeat
+    give yes
+end paragraph
+
+resident-model-json receives model as Resident-model, turns as number returns text begin paragraph
+    variable encoded as text is "{" plus (json-field with "id", (json-text with model.id)) plus "," plus (json-field with "state", (json-text with model.state))
+    when model.detail does not equal "" then set encoded to encoded plus "," plus (json-field with "detail", (json-text with model.detail)) end when
+    when model.host-bytes is greater than 0 then set encoded to encoded plus "," plus (json-field with "hostBytes", (model.host-bytes becomes text)) end when
+    when turns is greater than 0 then set encoded to encoded plus "," plus (json-field with "turns", (turns becomes text)) end when
+    give encoded plus "}"
+end paragraph
+
+source-json receives source as Resident-source, chat as Local-chat, remaining as number returns text begin paragraph
+    variable encoded as text is "{" plus (json-field with "sourceId", (json-text with source.id)) plus "," plus (json-field with "supported", "true")
+    when source.problem does not equal "" then
+        give encoded plus "," plus (json-field with "canUnload", "false") plus "," plus (json-field with "models", "[]")
+            plus "," plus (json-field with "error", (json-text with source.problem)) plus "}"
+    end when
+    set encoded to encoded plus "," plus (json-field with "canUnload", (when source.can-unload give "true" otherwise give "false" end when))
+    when source.native then set encoded to encoded plus "," plus (json-field with "unloadRequiresIdle", "true") end when
+    when source.reason does not equal "" then
+        set encoded to encoded plus "," plus (json-field with "unloadUnavailableReason", (json-text with source.reason))
+    end when
+    when source.vram is greater than 0 then set encoded to encoded plus "," plus (json-field with "vramBytes", (source.vram becomes text)) end when
+    variable models as text is "["
+    repeat for each model in source.models
+        value item is resident-model-json with model, (local-model-turns with chat, source.id, model.id)
+        when (the length of models) plus (the length of item) plus (the length of encoded) is greater than remaining then
+            give "{" plus (json-field with "sourceId", (json-text with source.id)) plus "," plus (json-field with "supported", "true")
+                plus "," plus (json-field with "canUnload", "false") plus "," plus (json-field with "models", "[]")
+                plus "," plus (json-field with "error", (json-text with "The residency report is too large.")) plus "}"
+        end when
+        when models does not equal "[" then set models to models plus "," end when
+        set models to models plus item
+    end repeat
+    give encoded plus "," plus (json-field with "models", (models plus "]")) plus "}"
+end paragraph
+
+public finish-residency receives request as Residency-request, chat as Local-chat returns Result of text, text begin paragraph
+    when request.model does not equal "" then
+        value source is request.sources at 0
+        when source.problem does not equal "" then give Result.Error holding source.problem end when
+        give Result.Ok holding "null"
+    end when
+    variable encoded as text is "["
+    repeat for each source in request.sources
+        when encoded does not equal "[" then set encoded to encoded plus "," end when
+        set encoded to encoded plus (source-json with source, chat, (1030000 minus (the length of encoded)))
+    end repeat
+    give Result.Ok holding (encoded plus "]")
+end paragraph

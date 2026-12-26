@@ -1,0 +1,1414 @@
+book antimatter.threads
+
+read everything from nil.std.core.option
+read everything from nil.std.core.result
+read everything from nil.std.nildata
+read everything from antimatter.chat_json
+read exists, is_private_directory, is_private_regular_file, read_regular_bytes, sync_directory, write_bytes_durable from nil.std.io
+read RootedDirectory, inspect-rooted-directory, probe_verified_rooted_path, stat-verified-rooted-path, read_verified_rooted_snapshot_with_permissions from nil.std.io
+read read-versioned-rooted-snapshot, create-versioned-owned-rooted-file, replace-versioned-owned-rooted-file, capture-owned-rooted-missing-revision,
+    acquire-versioned-rooted-file-lock, release-file-lock,
+    open-rooted-stream-stage, append-rooted-file-stage-text, seal-rooted-stream-stage,
+    publish-rooted-file-stage, close-rooted-file-stage, sha256-hex from nil.std.io
+read byte_at, from_bytes, decode-utf8, substring, starts-with, join from nil.std.text
+read vec-from from nil.std.collections
+read random-hex from nil.std.security
+read state-bytes from antimatter.state
+read json-text, json-field from antimatter.projects
+read valid-thinking from antimatter.chat_thinking
+read remove-chat-note from antimatter.chat_notes
+read remove-idle-fold from antimatter.idle_compaction_store
+read remove-whiteboard from antimatter.whiteboard
+read remove-carbon-ledger from antimatter.carbon
+read remove-chat-steering-history, chat-steering-sha from antimatter.chat_steering_history
+read window-authorized from antimatter.window_exchange
+read read-receipt-history, Remote-receipt-history from antimatter.remote_command_receipts
+read verify-remote-archive from antimatter.remote_metadata_receipts
+read verify-effect-publication from antimatter.remote_effect_index
+read thread-has-tool-archive, keep-authorized-tool-archive, restore-durable-tool-archive, stage-tool-archive,
+    read-durable-tool-archive, prune-superseded-tool-archives, remove-published-tool-archive from antimatter.historical_tool_archive
+
+public constant conversation-store-byte-limit as number is 32505856
+constant snapshot-name as text is "conversations.json"
+constant snapshot-thread-limit as number is 200
+
+!!! Renderer checkpoints use the v55 desktop wire shape. The caller owns the
+!!! state directory and serializes access while holding the server lock.
+empty-snapshot returns text begin paragraph
+    give begin text
+        {"version":1,"revision":0,"threads":[],"activeThreadId":null,"pinned":[],"drafts":{}}
+    end text
+end paragraph
+
+snapshot-path receives state-root as text returns text begin paragraph
+    give state-root plus "/" plus snapshot-name
+end paragraph
+
+read-snapshot receives path as text returns Result of text, text begin paragraph
+    when not (exists with path) then
+        give Result.Ok holding (empty-snapshot with nothing)
+    end when
+    value private-file is is-private-regular-file with path
+    when private-file.is-error with nothing or not (private-file.unwrap with nothing) then
+        give Result.Error holding "Conversation storage is not a private regular file."
+    end when
+    value contents is read-regular-bytes with path, conversation-store-byte-limit
+    when contents.is-error with nothing then
+        give Result.Error holding ("Could not read conversations: " plus (contents.unwrap-error with nothing))
+    end when
+    give Result.Ok holding (from-bytes with (contents.unwrap with nothing))
+end paragraph
+
+field-or receives node as `Value`, key as text, fallback as `Value` returns `Value` begin paragraph
+    value found is object-get-bounded with node, key, chat-value-byte-limit
+    when found.is-error with nothing then give fallback end when
+    give (found.unwrap with nothing).unwrap-or with fallback
+end paragraph
+
+is-shape receives node as `Value`, expected as text returns boolean begin paragraph
+    value shape is chat-json-kind with node
+    give (shape.is-ok with nothing) and ((shape.unwrap with nothing) equals expected)
+end paragraph
+
+revision-of receives node as `Value` returns number begin paragraph
+    value zero is (integer-value with "0").unwrap with nothing
+    value revision is as-i64 with (field-or with node, "revision", zero)
+    when revision.is-error with nothing then give minus 1 end when
+    value amount is revision.unwrap with nothing
+    when amount is less than 0 or amount is greater than 9007199254740990 then give minus 1 end when
+    give amount
+end paragraph
+
+valid-thread-key receives identifier as text returns boolean begin paragraph
+    value width is the length of identifier
+    when width equals 0 or width is greater than 256 then give no end when
+    repeat for offset from 0 to width
+        when (byte-at with identifier, offset) is less than 32 then give no end when
+    end repeat
+    give yes
+end paragraph
+
+thread-id receives node as `Value` returns text begin paragraph
+    value identifier is (chat-json-text with (chat-member with node, "id")).unwrap-or with ""
+    give when valid-thread-key with identifier give identifier otherwise give "" end when
+end paragraph
+
+Thread-entry begin record
+    field identifier as text
+    field node as `Value`
+end record
+
+entry-index receives entries as array of Thread-entry, identifier as text returns number begin paragraph
+    repeat for offset from 0 to (the length of entries)
+        value wanted is entries at offset
+        when wanted.identifier equals identifier then give offset end when
+    end repeat
+    give minus 1
+end paragraph
+
+!!! Overrides follow their original provider and model, even while a chat
+!!! temporarily uses a different model. Default means remove the override.
+normalize-thread-thinking receives node as `Value` returns Result of `Value`, text begin paragraph
+    when not ((chat-json-has with node, "thinkingOverride").unwrap-or with no) then give Result.Ok holding node end when
+    value setting is chat-member with node, "thinkingOverride"
+    value provider is (text-value with (chat-member with setting, "providerId")).unwrap-or with ""
+    value model is (text-value with (chat-member with setting, "modelId")).unwrap-or with ""
+    value level is (text-value with (chat-member with setting, "level")).unwrap-or with ""
+    when provider equals "" or model equals "" or level equals "default" or not (valid-thinking with level)
+        or (the length of provider) is greater than 1024 or (the length of model) is greater than 1024 then
+        give chat-json-remove with node, "thinkingOverride"
+    end when
+    value encoded is "{" plus (json-field with "providerId", (json-text with provider)) plus ","
+        plus (json-field with "modelId", (json-text with model)) plus "," plus (json-field with "level", (json-text with level)) plus "}"
+    when setting.encoded equals encoded then give Result.Ok holding node end when
+    give chat-json-set with node, "thinkingOverride", (build `Value` with encoded being encoded)
+end paragraph
+
+read-threads receives nodes as `Value` returns Result of array of Thread-entry, text begin paragraph
+    give read-threads-against with nodes, []
+end paragraph
+
+read-threads-against receives nodes as `Value`, validated as array of Thread-entry returns Result of array of Thread-entry, text begin paragraph
+    when not (is-shape with nodes, "array") then
+        give Result.Error holding "Conversations must contain a thread list."
+    end when
+    value selected is chat-json-items with nodes, snapshot-thread-limit
+    when selected.is-error with nothing then give Result.Error holding "Invalid conversation threads." end when
+    value batch is selected.unwrap with nothing
+    when batch.total-length is greater than snapshot-thread-limit then
+        give Result.Error holding "The local conversation store supports up to 200 threads."
+    end when
+    value nil-node is (null-value with nothing).unwrap with nothing
+    variable entries as array of Thread-entry is []
+    repeat for offset from 0 to (batch.length with nothing)
+        value node is (batch.get with offset).unwrap with nothing
+        !!! A streaming save usually updates only one row. Reuse an exact
+        !!! match from this same validated host snapshot, never a renderer
+        !!! revision claim. Earlier changed rows may still duplicate this ID.
+        when offset is less than (the length of validated) and node.encoded equals (validated at offset).node.encoded then
+            value prior is validated at offset
+            when (entry-index with entries, prior.identifier) is at least 0 then
+                give Result.Error holding "A conversation has an invalid or duplicate identity."
+            end when
+            append prior to entries
+            continue repeating
+        end when
+        value identifier is thread-id with node
+        when identifier equals "" or (entry-index with entries, identifier) is at least 0 or (revision-of with node) is less than 0 then
+            give Result.Error holding "A conversation has an invalid or duplicate identity."
+        end when
+        when not (is-shape with (field-or with node, "title", nil-node), "text") or
+            not (is-shape with (field-or with node, "createdAt", nil-node), "integer") or
+            not (is-shape with (field-or with node, "messages", nil-node), "array") then
+            give Result.Error holding "A conversation requires a title, creation time, and messages."
+        end when
+        value cleaned is normalize-thread-thinking with node
+        when cleaned.is-error with nothing then give Result.Error holding (cleaned.unwrap-error with nothing) end when
+        append (build Thread-entry with identifier being identifier, node being (cleaned.unwrap with nothing)) to entries
+    end repeat
+    give Result.Ok holding entries
+end paragraph
+
+update-thread receives proposed as `Value`, previous as Option of `Value` returns Result of `Value`, text begin paragraph
+    when previous.is-some with nothing and proposed.encoded equals (previous.unwrap with nothing).encoded then
+        give Result.Ok holding proposed
+    end when
+    variable revision as number is 1
+    value normalized is keep-authorized-tool-archive with proposed, previous
+    when normalized.is-error with nothing then give normalized end when
+    variable candidate is chat-json-remove with (normalized.unwrap with nothing), "workspaceBinding"
+    when candidate.is-error with nothing then give candidate end when
+    when previous.is-some with nothing then
+        value old-node is previous.unwrap with nothing
+        value old-revision is revision-of with old-node
+        when (revision-of with proposed) is less than old-revision then
+            give Result.Ok holding old-node
+        end when
+        !!! The selected path is a renderer preference. Only the host can grant
+        !!! a confirmed binding to that path.
+        value nil-node is (null-value with nothing).unwrap with nothing
+        value old-dir is field-or with old-node, "directory", nil-node
+        value new-dir is field-or with proposed, "directory", nil-node
+        value old-binding is object-get-bounded with old-node, "workspaceBinding", chat-value-byte-limit
+        when old-dir.encoded equals new-dir.encoded and (old-binding.is-ok with nothing) then
+            value binding is old-binding.unwrap with nothing
+            when binding.is-some with nothing then
+                set candidate to chat-json-set with (candidate.unwrap with nothing), "workspaceBinding", (binding.unwrap with nothing)
+                when candidate.is-error with nothing then give candidate end when
+            end when
+        end when
+        value old-content is chat-json-remove with old-node, "revision"
+        value new-content is chat-json-remove with (candidate.unwrap with nothing), "revision"
+        when old-content.is-error with nothing then give old-content end when
+        when new-content.is-error with nothing then give new-content end when
+        value old-value is old-content.unwrap with nothing
+        value new-value is new-content.unwrap with nothing
+        set revision to old-revision
+        when old-value.encoded does not equal new-value.encoded then set revision to revision plus 1 end when
+    end when
+    value increment is (integer-value with formatted "{revision}").unwrap with nothing
+    give chat-json-set with (candidate.unwrap with nothing), "revision", increment
+end paragraph
+
+reconcile-threads receives incoming as array of Thread-entry, current as array of Thread-entry, stale as boolean,
+    after-remote-deletion as boolean returns Result of array of Thread-entry, text begin paragraph
+    variable accumulated as array of Thread-entry is []
+    repeat for each next in incoming
+        value offset is entry-index with current, next.identifier
+        !!! Previously saved conversations missing from a newer host snapshot
+        !!! may have been deleted by a paired device.
+        when after-remote-deletion and offset is less than 0 and (revision-of with next.node) is greater than 0 then
+            continue repeating
+        end when
+        value previous is when offset is at least 0 give Option.Some holding (current at offset).node
+            otherwise give Option.None end when
+        value revised is update-thread with next.node, previous
+        when revised.is-error with nothing then give Result.Error holding (revised.unwrap-error with nothing) end when
+        append (build Thread-entry with identifier being next.identifier, node being (revised.unwrap with nothing)) to accumulated
+    end repeat
+    when stale then
+        repeat for each old-entry in current
+            when (entry-index with incoming, old-entry.identifier) is less than 0 then
+                when (the length of accumulated) equals snapshot-thread-limit then
+                    give Result.Error holding "Reload conversations before saving these changes."
+                end when
+                append old-entry to accumulated
+            end when
+        end repeat
+    end when
+    give Result.Ok holding accumulated
+end paragraph
+
+thread-array receives entries as array of Thread-entry returns `Value` begin paragraph
+    variable rows as array of text is []
+    repeat for each entry in entries
+        append entry.node.encoded to rows
+    end repeat
+    give build `Value` with encoded being ("[" plus (join with (vec-from with rows), ",") plus "]")
+end paragraph
+
+filtered-pins receives pins as `Value`, live as array of Thread-entry returns Result of `Value`, text begin paragraph
+    variable accumulated is (new-array with nothing).unwrap with nothing
+    value count is (chat-json-size with pins).unwrap with nothing
+    value nil-node is (null-value with nothing).unwrap with nothing
+    repeat for offset from 0 to count
+        value pin is ((array-get-bounded with pins, offset, chat-value-byte-limit).unwrap with nothing).unwrap with nothing
+        value id is chat-json-text with (field-or with pin, "threadId", nil-node)
+        when id.is-ok with nothing and (entry-index with live, (id.unwrap with nothing)) is at least 0 then
+            value added is chat-json-append with accumulated, pin
+            when added.is-error with nothing then give added end when
+            set accumulated to added.unwrap with nothing
+        end when
+    end repeat
+    give Result.Ok holding accumulated
+end paragraph
+
+filtered-drafts receives drafts as `Value`, live as array of Thread-entry returns Result of `Value`, text begin paragraph
+    variable accumulated is (new-object with nothing).unwrap with nothing
+    repeat for each entry in live
+        value found is object-get-bounded with drafts, entry.identifier, chat-value-byte-limit
+        when found.is-error with nothing then give Result.Error holding "Invalid conversation draft." end when
+        value draft is found.unwrap with nothing
+        when draft.is-some with nothing then
+            value added is chat-json-set with accumulated, entry.identifier, (draft.unwrap with nothing)
+            when added.is-error with nothing then give added end when
+            set accumulated to added.unwrap with nothing
+        end when
+    end repeat
+    give Result.Ok holding accumulated
+end paragraph
+
+stored-node receives source as text returns Result of `Value`, text begin paragraph
+    value parsed is chat-json-parse with source
+    when parsed.is-error with nothing then give Result.Error holding "Stored conversations are invalid." end when
+    value node is parsed.unwrap with nothing
+    value nil-node is (null-value with nothing).unwrap with nothing
+    value version is as-i64 with (field-or with node, "version", nil-node)
+    when version.is-error with nothing or (version.unwrap with nothing) does not equal 1 or (revision-of with node) is less than 0 or
+        not (is-shape with (field-or with node, "threads", nil-node), "array") or
+        not (is-shape with (field-or with node, "pinned", nil-node), "array") or
+        not (is-shape with (field-or with node, "drafts", nil-node), "object") then
+        give Result.Error holding "Stored conversations use an invalid snapshot."
+    end when
+    give parsed
+end paragraph
+
+public read-conversation-state receives state-root as text returns Result of `Value`, text begin paragraph
+    value source is read-snapshot with (snapshot-path with state-root)
+    when source.is-error with nothing then give Result.Error holding (source.unwrap-error with nothing) end when
+    give stored-node with (source.unwrap with nothing)
+end paragraph
+
+inline-historical-tool-text receives snapshot as `Value`, state-root as text returns `Value` begin paragraph
+    when not (thread-has-tool-archive with snapshot) then give snapshot end when
+    value opened is inspect-rooted-directory with state-root
+    when opened.is-error with nothing then give snapshot end when
+    value profile is opened.unwrap with nothing
+    value stored is read-threads with (chat-member with snapshot, "threads")
+    when stored.is-error with nothing then give snapshot end when
+    variable visible as array of Thread-entry is []
+    repeat for each row in (stored.unwrap with nothing)
+        value restored is restore-durable-tool-archive with profile, row.node
+        value result is restored.unwrap-or with row.node
+        append (build Thread-entry with identifier being row.identifier, node being result) to visible
+    end repeat
+    give (chat-json-set with snapshot, "threads", (thread-array with visible)).unwrap-or with snapshot
+end paragraph
+
+desktop-snapshot-json receives snapshot as `Value`, state-root as text returns Result of text, text begin paragraph
+    !!! Only present host-private fields need to be removed. The rest of
+    !!! the checked snapshot is already serialized canonically by NILData.
+    variable visible is inline-historical-tool-text with snapshot, state-root
+    repeat for each field-name in ["remoteThreadReceipts", "remoteDeletionRevision"]
+        value present is chat-json-has with visible, field-name
+        when present.is-error with nothing then give Result.Error holding (present.unwrap-error with nothing) end when
+        when present.unwrap with nothing then
+            value cleaned is chat-json-remove with visible, field-name
+            when cleaned.is-error with nothing then give Result.Error holding (cleaned.unwrap-error with nothing) end when
+            set visible to cleaned.unwrap with nothing
+        end when
+    end repeat
+    give Result.Ok holding visible.encoded
+end paragraph
+
+public load receives state-root as text returns Result of text, text begin paragraph
+    value saved is read-conversation-state with state-root
+    when saved.is-error with nothing then give Result.Error holding (saved.unwrap-error with nothing) end when
+    give desktop-snapshot-json with (saved.unwrap with nothing), state-root
+end paragraph
+
+public Conversation-index-entry begin record
+    field title as text
+    field created as number
+end record
+
+!!! This reader leaves transcript, draft and tool fields inside the bounded
+!!! snapshot parser. Recovery receives title and creation time only.
+read-conversation-index-for receives profile as RootedDirectory, scope as Option of RootedDirectory
+    returns Result of array of Conversation-index-entry, text begin paragraph
+    value unavailable is "Could not read the private conversation list."
+    when not ((is-private-directory with profile.path).unwrap-or with no) then give Result.Error holding unavailable end when
+    value found is probe-verified-rooted-path with profile.path, profile.identity, snapshot-name
+    when found.is-error with nothing then give Result.Error holding unavailable end when
+    when (found.unwrap with nothing) equals "missing" then give Result.Ok holding [] end when
+    when not ((is-private-regular-file with (snapshot-path with profile.path)).unwrap-or with no) then
+        give Result.Error holding unavailable
+    end when
+    value contents is read-verified-rooted-snapshot-with-permissions with profile.path, profile.identity, snapshot-name, conversation-store-byte-limit
+    when contents.is-error with nothing then give Result.Error holding unavailable end when
+    value snapshot is contents.unwrap with nothing
+    when snapshot.permissions does not equal 384 then give Result.Error holding unavailable end when
+    value decoded is decode-utf8 with snapshot.content, no
+    when decoded.is-error with nothing then give Result.Error holding unavailable end when
+    value parsed is stored-node with (decoded.unwrap with nothing)
+    when parsed.is-error with nothing then give Result.Error holding unavailable end when
+    value nil-node is (null-value with nothing).unwrap with nothing
+    value threads is field-or with (parsed.unwrap with nothing), "threads", nil-node
+    value opened is array-items-bounded with threads, snapshot-thread-limit, conversation-store-byte-limit
+    when opened.is-error with nothing then give Result.Error holding unavailable end when
+    value rows is opened.unwrap with nothing
+    when rows.total-length is greater than snapshot-thread-limit then give Result.Error holding unavailable end when
+    variable entries as array of Conversation-index-entry is []
+    repeat for index from 0 to (rows.length with nothing)
+        value node is (rows.get with index).unwrap with nothing
+        when scope.is-some with nothing then
+            value folder is scope.unwrap with nothing
+            value binding is chat-member with node, "workspaceBinding"
+            when not ((bool-value with (chat-member with binding, "confirmed")).unwrap-or with no)
+                or ((chat-json-text with (chat-member with node, "directory")).unwrap-or with "") does not equal folder.path
+                or ((chat-json-text with (chat-member with binding, "path")).unwrap-or with "") does not equal folder.path
+                or ((chat-json-text with (chat-member with binding, "identity")).unwrap-or with "") does not equal folder.identity then
+                continue repeating
+            end when
+        end when
+        value title is (chat-json-text with (field-or with node, "title", nil-node)).unwrap-or with ""
+        value created is (as-i64 with (field-or with node, "createdAt", nil-node)).unwrap-or with 0
+        append (build Conversation-index-entry with title being title, created being created) to entries
+    end repeat
+    give Result.Ok holding entries
+end paragraph
+
+public read-conversation-index receives profile as RootedDirectory returns Result of array of Conversation-index-entry, text begin paragraph
+    give read-conversation-index-for with profile, Option.None
+end paragraph
+
+public read-scoped-conversation-index receives profile as RootedDirectory, scope as RootedDirectory
+    returns Result of array of Conversation-index-entry, text begin paragraph
+    give read-conversation-index-for with profile, (Option.Some holding scope)
+end paragraph
+
+public info receives state-root as text returns Result of text, text begin paragraph
+    value path is snapshot-path with state-root
+    value loaded is read-snapshot with path
+    when loaded.is-error with nothing then give loaded end when
+    value source is loaded.unwrap with nothing
+    value parsed is stored-node with source
+    when parsed.is-error with nothing then give Result.Error holding (parsed.unwrap-error with nothing) end when
+    value node is parsed.unwrap with nothing
+    value nil-node is (null-value with nothing).unwrap with nothing
+    value threads is (chat-json-size with (field-or with node, "threads", nil-node)).unwrap with nothing
+    variable bytes as number is 0
+    when exists with path then set bytes to the length of source end when
+    value encoded-path is string-value with path
+    when encoded-path.is-error with nothing then give Result.Error holding "Invalid conversation storage path." end when
+    value path-json is (chat-json-write with (encoded-path.unwrap with nothing)).unwrap with nothing
+    give Result.Ok holding ("{" plus quote plus "path" plus quote plus ":" plus path-json plus "," plus
+        quote plus "bytes" plus quote plus ":" plus (formatted "{bytes}") plus "," plus
+        quote plus "threads" plus quote plus ":" plus (formatted "{threads}") plus "}")
+end paragraph
+
+public Conversation-generation begin record
+    field root as RootedDirectory
+    field digest as text
+    field file-revision as text
+    field revision as number
+end record
+
+Conversation-publication begin record
+    field generation as Conversation-generation
+    field exchange as text
+    field owner as text
+end record
+
+Conversation-base begin record
+    field generation as Conversation-generation
+    field document as `Value`
+end record
+
+rooted-conversation-base receives profile as RootedDirectory returns Result of Conversation-base, text begin paragraph
+    value unavailable is "Could not read the private conversations."
+    when not ((is-private-directory with profile.path).unwrap-or with no) then give Result.Error holding unavailable end when
+    value found is probe-verified-rooted-path with profile.path, profile.identity, snapshot-name
+    when found.is-error with nothing then give Result.Error holding unavailable end when
+    variable digest as text is ""
+    variable file-revision as text is ""
+    variable source as text is empty-snapshot with nothing
+    when (found.unwrap with nothing) equals "missing" then
+        value absent is capture-owned-rooted-missing-revision with profile.path, profile.identity, snapshot-name
+        when absent.is-error with nothing then give Result.Error holding unavailable end when
+        set file-revision to absent.unwrap with nothing
+    end when
+    when (found.unwrap with nothing) does not equal "missing" then
+        when not ((is-private-regular-file with (snapshot-path with profile.path)).unwrap-or with no) then give Result.Error holding unavailable end when
+        value opened is read-versioned-rooted-snapshot with profile.path, profile.identity, snapshot-name, conversation-store-byte-limit
+        when opened.is-error with nothing then give Result.Error holding unavailable end when
+        value snapshot is opened.unwrap with nothing
+        value decoded is decode-utf8 with snapshot.content, no
+        when decoded.is-error with nothing then give Result.Error holding unavailable end when
+        set source to decoded.unwrap with nothing
+        set digest to snapshot.sha256
+        set file-revision to snapshot.revision
+    end when
+    value decoded is stored-node with source
+    when decoded.is-error with nothing then give Result.Error holding (decoded.unwrap-error with nothing) end when
+    value node is decoded.unwrap with nothing
+    value generation is build Conversation-generation with root being profile, digest being digest,
+        file-revision being file-revision, revision being (revision-of with node)
+    give Result.Ok holding (build Conversation-base with generation being generation, document being node)
+end paragraph
+
+public Saved-thread-presence begin record
+    field identifier as text
+    field file-revision as text
+end record
+
+public track-saved-thread-presence receives identifier as text returns Saved-thread-presence begin paragraph
+    give build Saved-thread-presence with identifier being identifier, file-revision being ""
+end paragraph
+
+private-conversation-revision-current receives profile as RootedDirectory, revision as text returns boolean begin paragraph
+    when revision equals "" then give no end when
+    value held is acquire-versioned-rooted-file-lock with profile.path, profile.identity, snapshot-name, revision
+    when held.is-error with nothing then give no end when
+    give (release-file-lock with (held.unwrap with nothing)).unwrap-or with no
+end paragraph
+
+!!! Keep only a successful presence proof for this thread. The verified lock
+!!! checks the named, private inode and its exact revision without reading the
+!!! file. Release it immediately so it never blocks a later conversation save.
+public confirm-saved-thread-presence receives state-root as text, presence as Saved-thread-presence returns boolean begin paragraph
+    value opened is inspect-rooted-directory with state-root
+    when opened.is-error with nothing then give no end when
+    value profile is opened.unwrap with nothing
+    when not ((is-private-directory with profile.path).unwrap-or with no) then give no end when
+    when (private-conversation-revision-current with profile, presence.file-revision) then give yes end when
+    set presence.file-revision to ""
+    value current is rooted-conversation-base with profile
+    when current.is-error with nothing then give no end when
+    value base is current.unwrap with nothing
+    value found is thread-in-snapshot with base.document, presence.identifier
+    when found.is-error with nothing or not (private-conversation-revision-current with profile, base.generation.file-revision) then give no end when
+    set presence.file-revision to base.generation.file-revision
+    give yes
+end paragraph
+
+public capture-conversation-generation receives profile as RootedDirectory returns Result of Conversation-generation, text begin paragraph
+    value saved is rooted-conversation-base with profile
+    when saved.is-error with nothing then give Result.Error holding (saved.unwrap-error with nothing) end when
+    give Result.Ok holding (saved.unwrap with nothing).generation
+end paragraph
+
+public conversation-needs-transfer receives profile as RootedDirectory returns boolean begin paragraph
+    value details is stat-verified-rooted-path with profile.path, profile.identity, snapshot-name
+    give details.is-ok with nothing and (details.unwrap with nothing).size is greater than chat-snapshot-byte-limit
+end paragraph
+
+public load-rooted-conversations receives profile as RootedDirectory returns Result of text, text begin paragraph
+    value saved is rooted-conversation-base with profile
+    when saved.is-error with nothing then give Result.Error holding (saved.unwrap-error with nothing) end when
+    give desktop-snapshot-json with (saved.unwrap with nothing).document, profile.path
+end paragraph
+
+public load-rooted-conversation-selection receives profile as RootedDirectory, selection as `Value` returns Result of text, text
+    begin paragraph
+    value invalid is "Choose one or more saved conversation identifiers."
+    value candidates is chat-json-items with selection, snapshot-thread-limit
+    when candidates.is-error with nothing then give Result.Error holding invalid end when
+    value requested is candidates.unwrap with nothing
+    when requested.total-length is less than 1 or requested.total-length is greater than snapshot-thread-limit then
+        give Result.Error holding invalid
+    end when
+    variable wanted as array of text is []
+    repeat for index from 0 to (requested.length with nothing)
+        value identifier is (chat-json-text with ((requested.get with index).unwrap with nothing)).unwrap-or with ""
+        when not (valid-thread-key with identifier) then give Result.Error holding invalid end when
+        append identifier to wanted
+    end repeat
+    value saved is rooted-conversation-base with profile
+    when saved.is-error with nothing then give Result.Error holding (saved.unwrap-error with nothing) end when
+    value snapshot is (saved.unwrap with nothing).document
+    value selected is chat-json-items with (chat-member with snapshot, "threads"), snapshot-thread-limit
+    when selected.is-error with nothing or (selected.unwrap with nothing).total-length is greater than snapshot-thread-limit then
+        give Result.Error holding "Invalid conversation threads."
+    end when
+    value rows is selected.unwrap with nothing
+    variable visible as array of Thread-entry is []
+    repeat for index from 0 to (rows.length with nothing)
+        value node is (rows.get with index).unwrap with nothing
+        value identifier is thread-id with node
+        repeat for each wanted-id in wanted
+            when identifier equals wanted-id then
+                append (build Thread-entry with identifier being identifier, node being node) to visible
+                stop repeating
+            end when
+        end repeat
+    end repeat
+    value scoped is chat-json-set with snapshot, "threads", (thread-array with visible)
+    when scoped.is-error with nothing then give Result.Error holding (scoped.unwrap-error with nothing) end when
+    give desktop-snapshot-json with (scoped.unwrap with nothing), profile.path
+end paragraph
+
+constant snapshot-changed as text is "The conversation snapshot changed. Reload conversations before saving these changes."
+
+public archive-completed-tool-text receives state-root as text, exchange as text, owner as text, thread-id as text,
+    revision as number, message-id as text, activity-id as text, preparing as boolean, received as text,
+    expected-snapshot as number returns Result of text, text begin paragraph
+    value unavailable is "This completed workspace read cannot be archived in the current conversation revision."
+    when (the length of thread-id) is greater than 256 or thread-id equals "" or revision is less than 1 then give Result.Error holding unavailable end when
+    value opened is inspect-rooted-directory with state-root
+    when opened.is-error with nothing then give Result.Error holding unavailable end when
+    value profile is opened.unwrap with nothing
+    value loaded is rooted-conversation-base with profile
+    when loaded.is-error with nothing then give Result.Error holding unavailable end when
+    value base is loaded.unwrap with nothing
+    when expected-snapshot is at least 0 and base.generation.revision does not equal expected-snapshot then
+        give Result.Error holding snapshot-changed
+    end when
+    value rows is chat-member with base.document, "threads"
+    value existing is read-threads with rows
+    when existing.is-error with nothing then give Result.Error holding unavailable end when
+    value entries is existing.unwrap with nothing
+    value index is entry-index with entries, thread-id
+    when index is less than 0 then give Result.Error holding unavailable end when
+    value current is (entries at index).node
+    when (revision-of with current) does not equal revision then give Result.Error holding unavailable end when
+    value key is (json-text with profile.identity) plus ":" plus (json-text with base.generation.file-revision) plus ":" plus
+        (json-text with base.generation.digest) plus ":" plus (json-text with thread-id) plus ":" plus (revision becomes text) plus ":" plus
+        (json-text with message-id) plus ":" plus (json-text with activity-id)
+    value issued is sha256-hex with (state-bytes with key)
+    when issued.is-error with nothing then give Result.Error holding unavailable end when
+    value receipt is issued.unwrap with nothing
+    when (read-durable-tool-archive with profile, current, thread-id, message-id, activity-id).is-some with nothing then
+        give Result.Ok holding (when preparing give (json-text with receipt) otherwise give "true" end when)
+    end when
+    when preparing and expected-snapshot is at least 0 and (thread-has-tool-archive with current) then
+        give Result.Ok holding "null"
+    end when
+    when not preparing and received does not equal receipt then give Result.Error holding snapshot-changed end when
+    value settled is stage-tool-archive with profile, current, thread-id, message-id, activity-id, preparing
+    when settled.is-error with nothing then give Result.Error holding (settled.unwrap-error with nothing) end when
+    when preparing then give Result.Ok holding (json-text with receipt) end when
+    value versioned is chat-json-replace with rows, index, (settled.unwrap with nothing)
+    when versioned.is-error with nothing then give Result.Error holding unavailable end when
+    value changed is chat-json-set with base.document, "threads", (versioned.unwrap with nothing)
+    when changed.is-error with nothing then give Result.Error holding unavailable end when
+    value permission is build Conversation-publication with generation being base.generation, exchange being exchange, owner being owner
+    !!! Storage promotion leaves the renderer's logical snapshot unchanged.
+    !!! Only the exact backing generation changes, invalidating older receipts.
+    value published is publish-rooted-conversations with permission, (changed.unwrap with nothing).encoded
+    when published.is-error with nothing then give Result.Error holding (published.unwrap-error with nothing) end when
+    evaluate prune-superseded-tool-archives with profile, (settled.unwrap with nothing), thread-id
+    give Result.Ok holding "true"
+end paragraph
+
+!!! A checkpoint acknowledges the committed generation. Only the bridge uses
+!!! titles to invalidate its catalog. Never expand archived tool output or
+!!! return the message, draft, pin or remote metadata trees on this path.
+checkpoint-receipt receives revision as number, entries as array of Thread-entry returns text begin paragraph
+    variable rows as array of text is []
+    repeat for each entry in entries
+        value node is entry.node
+        variable fields is (json-field with "id", (json-text with entry.identifier))
+            plus "," plus (json-field with "revision", ((revision-of with node) becomes text))
+            plus "," plus (json-field with "title", (chat-member with node, "title").encoded)
+        repeat for each key in ["directory", "workspaceBinding"]
+            value found is object-get-bounded with node, key, chat-value-byte-limit
+            when found.is-ok with nothing and (found.unwrap with nothing).is-some with nothing then
+                value stored is (found.unwrap with nothing).unwrap with nothing
+                when (is-shape with stored, "null") or (key equals "directory" and (is-shape with stored, "text"))
+                    or (key equals "workspaceBinding" and (is-shape with stored, "object")) then
+                    set fields to fields plus "," plus (json-field with key, stored.encoded)
+                end when
+            end when
+        end repeat
+        append ("{" plus fields plus "}") to rows
+    end repeat
+    give "{" plus (json-field with "revision", (revision becomes text)) plus ","
+        plus (json-field with "threads", ("[" plus (join with (vec-from with rows), ",") plus "]")) plus "}"
+end paragraph
+
+public save-staged-conversations receives base as Conversation-generation, patch as `Value`, requested as number,
+    exchange as text, owner as text, receipt as boolean returns Result of text, text begin paragraph
+    value saved is rooted-conversation-base with base.root
+    when saved.is-error with nothing then give Result.Error holding (saved.unwrap-error with nothing) end when
+    value checked is saved.unwrap with nothing
+    when checked.generation.digest does not equal base.digest or checked.generation.file-revision does not equal base.file-revision
+        or checked.generation.revision does not equal base.revision or (revision-of with patch) does not equal requested
+        or not ((chat-json-has with patch, "revision").unwrap-or with no) then
+        give Result.Error holding snapshot-changed
+    end when
+    value authority is build Conversation-publication with generation being base, exchange being exchange, owner being owner
+    give save-conversations with base.root.path, patch, checked.document, (base.digest does not equal ""), (Option.Some holding authority), receipt
+end paragraph
+
+public save receives state-root as text, patch as `Value` returns Result of text, text begin paragraph
+    give save-desktop with state-root, patch, no
+end paragraph
+
+public save-desktop receives state-root as text, patch as `Value`, receipt as boolean returns Result of text, text begin paragraph
+    when not (is-shape with patch, "object") then give Result.Error holding "Expected a conversation snapshot object." end when
+    value path is snapshot-path with state-root
+    value present is exists with path
+    value loaded is read-snapshot with path
+    when loaded.is-error with nothing then give loaded end when
+    value current-data is stored-node with (loaded.unwrap with nothing)
+    when current-data.is-error with nothing then give Result.Error holding (current-data.unwrap-error with nothing) end when
+    give save-conversations with state-root, patch, (current-data.unwrap with nothing), present, Option.None, receipt
+end paragraph
+
+save-conversations receives state-root as text, patch as `Value`, current as `Value`, present as boolean,
+    generation as Option of Conversation-publication, receipt as boolean returns Result of text, text begin paragraph
+    when not (is-shape with patch, "object") then give Result.Error holding "Expected a conversation snapshot object." end when
+    value nil-node is (null-value with nothing).unwrap with nothing
+    value version-one is (integer-value with "1").unwrap with nothing
+    value version is as-i64 with (field-or with patch, "version", version-one)
+    when version.is-error with nothing or (version.unwrap with nothing) does not equal 1 then
+        give Result.Error holding "Unsupported conversation snapshot version."
+    end when
+    value current-revision is revision-of with current
+    value has-revision is (chat-json-has with patch, "revision").unwrap with nothing
+    variable requested as number is current-revision
+    when has-revision then set requested to revision-of with patch end when
+    when requested is less than 0 or requested is greater than current-revision then
+        give Result.Error holding "Reload conversations before saving these changes."
+    end when
+    value previous is field-or with current, "threads", nil-node
+    value existing is read-threads with previous
+    when existing.is-error with nothing then give Result.Error holding (existing.unwrap-error with nothing) end when
+    value proposed-threads is field-or with patch, "threads", previous
+    value unchanged is proposed-threads.encoded equals previous.encoded
+    value incoming is when unchanged give existing
+        otherwise give (read-threads-against with proposed-threads, (existing.unwrap with nothing)) end when
+    when incoming.is-error with nothing then give Result.Error holding (incoming.unwrap-error with nothing) end when
+    value last-remote-deletion is (as-i64 with (field-or with current, "remoteDeletionRevision", ((integer-value with "0").unwrap with nothing))).unwrap-or with 0
+    value revised is when unchanged give existing otherwise give (reconcile-threads with (incoming.unwrap with nothing),
+        (existing.unwrap with nothing), (requested is less than current-revision), (requested is less than last-remote-deletion)) end when
+    when revised.is-error with nothing then give Result.Error holding (revised.unwrap-error with nothing) end when
+    value live is revised.unwrap with nothing
+    variable active is field-or with patch, "activeThreadId", (field-or with current, "activeThreadId", nil-node)
+    value active-id is chat-json-text with active
+    when active-id.is-error with nothing or (entry-index with live, (active-id.unwrap with nothing)) is less than 0 then
+        set active to nil-node
+    end when
+    value pins is field-or with patch, "pinned", (field-or with current, "pinned", nil-node)
+    value drafts is field-or with patch, "drafts", (field-or with current, "drafts", nil-node)
+    when not (is-shape with pins, "array") or not (is-shape with drafts, "object") then
+        give Result.Error holding "Invalid pinned conversations or drafts."
+    end when
+    value safe-pins is filtered-pins with pins, live
+    value safe-drafts is filtered-drafts with drafts, live
+    when safe-pins.is-error with nothing then give Result.Error holding (safe-pins.unwrap-error with nothing) end when
+    when safe-drafts.is-error with nothing then give Result.Error holding (safe-drafts.unwrap-error with nothing) end when
+    value nodes is thread-array with live
+    value fields is "{" plus quote plus "threads" plus quote plus ":" plus nodes.encoded
+        plus "," plus quote plus "activeThreadId" plus quote plus ":" plus active.encoded
+        plus "," plus quote plus "pinned" plus quote plus ":" plus (safe-pins.unwrap with nothing).encoded
+        plus "," plus quote plus "drafts" plus quote plus ":" plus (safe-drafts.unwrap with nothing).encoded plus "}"
+    value replacements is build `Value` with encoded being fields
+    value candidate is object-set-fields-bounded with current, replacements, chat-value-byte-limit
+    when candidate.is-error with nothing then give Result.Error holding (candidate.unwrap-error with nothing) end when
+    value limit is when generation.is-some with nothing give conversation-store-byte-limit otherwise give chat-snapshot-byte-limit end when
+    value committed is publish-snapshot with state-root, current, (candidate.unwrap with nothing), present, limit, generation
+    when committed.is-error with nothing then give Result.Error holding (committed.unwrap-error with nothing) end when
+    value accepted is committed.unwrap with nothing
+    value saved as Result of text, text is when receipt
+        give Result.Ok holding (checkpoint-receipt with (revision-of with accepted), live)
+        otherwise give (desktop-snapshot-json with accepted, state-root) end when
+    variable deleted as text is ""
+    when saved.is-ok with nothing then
+        repeat for each old-thread in (existing.unwrap with nothing)
+            when (entry-index with live, old-thread.identifier) is less than 0 then
+                evaluate remove-whiteboard with state-root, old-thread.identifier
+                evaluate remove-chat-note with state-root, old-thread.identifier
+                evaluate remove-idle-fold with state-root, old-thread.identifier
+                evaluate remove-carbon-ledger with state-root, old-thread.identifier
+                evaluate remove-chat-steering-history with state-root, old-thread.identifier
+                evaluate remove-published-tool-archive with state-root, old-thread.node
+                when deleted does not equal "" then set deleted to deleted plus "," end when
+                set deleted to deleted plus ((string-value with old-thread.identifier).unwrap with nothing).encoded
+            end when
+        end repeat
+    end when
+    when deleted does not equal "" then
+        value snapshot-json is saved.unwrap with nothing
+        give Result.Ok holding ((substring with snapshot-json, 0, ((the length of snapshot-json) minus 1))
+            plus "," plus quote plus "notesDeleted" plus quote plus ":[" plus deleted plus "]}")
+    end when
+    give saved
+end paragraph
+
+commit-snapshot receives state-root as text, current as `Value`, candidate as `Value`, present as boolean returns Result of text, text begin paragraph
+    give commit-snapshot-for with state-root, current, candidate, present, conversation-store-byte-limit, Option.None
+end paragraph
+
+publish-rooted-conversations receives authority as Conversation-publication, encoded as text returns Result of boolean, text begin paragraph
+    value base is authority.generation
+    value profile is base.root
+    value revoked is "The Antimatter conversation window changed before saving."
+    when base.digest does not equal "" then
+        value bytes is state-bytes with encoded
+        when not (window-authorized with authority.exchange, authority.owner) then give Result.Error holding revoked end when
+        value replaced is replace-versioned-owned-rooted-file with profile.path, profile.identity, snapshot-name,
+            base.digest, base.file-revision, bytes, conversation-store-byte-limit
+        when replaced.is-ok with nothing then give Result.Ok holding yes end when
+        give Result.Error holding (replaced.unwrap-error with nothing)
+    end when
+    value absent is capture-owned-rooted-missing-revision with profile.path, profile.identity, snapshot-name
+    when absent.is-error with nothing or (absent.unwrap with nothing) does not equal base.file-revision then
+        give Result.Error holding snapshot-changed
+    end when
+    !!! An anonymous stage supports a new, larger file without creating any
+    !!! visible temporary entries. Publication never replaces an existing file.
+    value opened is open-rooted-stream-stage with profile.path, profile.identity, snapshot-name, conversation-store-byte-limit
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    value token is opened.unwrap with nothing
+    value width is the length of encoded
+    variable offset as number is 0
+    repeat while offset is less than width
+        value count is when width minus offset is greater than 1048576 give 1048576 otherwise give (width minus offset) end when
+        value added is append-rooted-file-stage-text with token, offset, (substring with encoded, offset, count)
+        when added.is-error with nothing then
+            evaluate close-rooted-file-stage with token, yes
+            give Result.Error holding (added.unwrap-error with nothing)
+        end when
+        set offset to added.unwrap with nothing
+    end repeat
+    value sealed is seal-rooted-stream-stage with token
+    when sealed.is-error with nothing then
+        evaluate close-rooted-file-stage with token, yes
+        give Result.Error holding (sealed.unwrap-error with nothing)
+    end when
+    when not (window-authorized with authority.exchange, authority.owner) then
+        evaluate close-rooted-file-stage with token, yes
+        give Result.Error holding revoked
+    end when
+    value published is publish-rooted-file-stage with token
+    when published.is-error with nothing then evaluate close-rooted-file-stage with token, yes end when
+    give published
+end paragraph
+
+commit-snapshot-for receives state-root as text, current as `Value`, candidate as `Value`, present as boolean, limit as number,
+    generation as Option of Conversation-publication returns Result of text, text begin paragraph
+    value saved is publish-snapshot with state-root, current, candidate, present, limit, generation
+    when saved.is-error with nothing then give Result.Error holding (saved.unwrap-error with nothing) end when
+    give desktop-snapshot-json with (saved.unwrap with nothing), state-root
+end paragraph
+
+publish-snapshot receives state-root as text, current as `Value`, candidate as `Value`, present as boolean, limit as number,
+    generation as Option of Conversation-publication returns Result of `Value`, text begin paragraph
+    when candidate.encoded equals current.encoded then
+        when generation.is-some with nothing then
+            value authority is generation.unwrap with nothing
+            when not (window-authorized with authority.exchange, authority.owner) then
+                give Result.Error holding "The Antimatter conversation window changed before saving."
+            end when
+        end when
+        give Result.Ok holding current
+    end when
+    value revision as number is (revision-of with current) plus 1
+    value revision-node is (integer-value with formatted "{revision}").unwrap with nothing
+    value versioned is chat-json-set with candidate, "revision", revision-node
+    when versioned.is-error with nothing then give Result.Error holding (versioned.unwrap-error with nothing) end when
+    value encoded is (versioned.unwrap with nothing).encoded
+    when (the length of encoded) is greater than limit then
+        give Result.Error holding (when limit equals chat-snapshot-byte-limit
+            give "The conversation store exceeds 24 MiB. Existing saved chats were preserved."
+            otherwise give "The conversation store exceeds 31 MiB. Existing saved chats were preserved." end when)
+    end when
+    value written is when generation.is-some with nothing
+        give (publish-rooted-conversations with (generation.unwrap with nothing), encoded)
+        otherwise give (write-bytes-durable with (snapshot-path with state-root), (state-bytes with encoded), present) end when
+    when written.is-error with nothing then
+        value failure is written.unwrap-error with nothing
+        when generation.is-some with nothing then give Result.Error holding ("Could not save conversations: " plus failure) end when
+        when failure does not equal "file.write_bytes_durable: publication durability uncertain" then
+            give Result.Error holding ("Could not save conversations: " plus failure)
+        end when
+        !!! Retry only the directory sync. Publication may already have happened.
+        value recovered is sync-directory with state-root
+        when recovered.is-error with nothing then give Result.Error holding failure end when
+    end when
+    give versioned
+end paragraph
+
+thread-in-snapshot receives snapshot as `Value`, identifier as text returns Result of `Value`, text begin paragraph
+    value threads is field-or with snapshot, "threads", ((null-value with nothing).unwrap with nothing)
+    value entries is read-threads with threads
+    when entries.is-error with nothing then give Result.Error holding (entries.unwrap-error with nothing) end when
+    value live is entries.unwrap with nothing
+    value index is entry-index with live, identifier
+    when index is less than 0 then give Result.Error holding "Conversation not found." end when
+    value matched is live at index
+    give Result.Ok holding matched.node
+end paragraph
+
+message-field receives node as `Value`, key as text returns text begin paragraph
+    give (chat-json-text with (field-or with node, key, ((null-value with nothing).unwrap with nothing))).unwrap-or with ""
+end paragraph
+
+paired-response receives messages as `Value`, at-index as number, user-id as text, response-id as text returns Option of `Value` begin paragraph
+    when at-index is less than 1 then give Option.None end when
+    value prior is ((array-get-bounded with messages, (at-index minus 1), chat-value-byte-limit).unwrap with nothing).unwrap with nothing
+    value answer is ((array-get-bounded with messages, at-index, chat-value-byte-limit).unwrap with nothing).unwrap with nothing
+    when (message-field with prior, "id") does not equal user-id or (message-field with prior, "role") does not equal "user"
+        or (message-field with answer, "id") does not equal response-id or (message-field with answer, "role") does not equal "assistant" then
+        give Option.None
+    end when
+    give Option.Some holding answer
+end paragraph
+
+public prepared-chat-prompt receives state-root as text, thread as text, user-id as text, response-id as text
+    returns Option of text begin paragraph
+    value row is workspace-thread with state-root, thread
+    when row.is-error with nothing then give Option.None end when
+    value nil-node is (null-value with nothing).unwrap with nothing
+    value messages is field-or with (row.unwrap with nothing), "messages", nil-node
+    value count is (chat-json-size with messages).unwrap-or with 0
+    value found is paired-response with messages, (count minus 1), user-id, response-id
+    when found.is-none with nothing then give Option.None end when
+    value answer is found.unwrap with nothing
+    value meta is field-or with answer, "meta", nil-node
+    when (message-field with answer, "content") does not equal ""
+        or (as-i64 with (field-or with meta, "finishedAt", nil-node)).is-ok with nothing then give Option.None end when
+    value user is array-get-bounded with messages, (count minus 2), chat-value-byte-limit
+    when user.is-error with nothing then give Option.None end when
+    value prior is user.unwrap with nothing
+    when prior.is-none with nothing then give Option.None end when
+    give Option.Some holding (message-field with (prior.unwrap with nothing), "content")
+end paragraph
+
+public chat-response-prepared receives state-root as text, thread as text, user-id as text, response-id as text returns boolean begin paragraph
+    give (prepared-chat-prompt with state-root, thread, user-id, response-id).is-some with nothing
+end paragraph
+
+public chat-response-pending receives snapshot as `Value`, identifier as text, user-id as text, response-id as text returns boolean begin paragraph
+    give (pending-chat-origin-prompt with snapshot, identifier, user-id, response-id).is-some with nothing
+end paragraph
+
+public finished-chat-response receives thread as `Value`, user-id as text, response-id as text returns boolean begin paragraph
+    value nil-node is (null-value with nothing).unwrap with nothing
+    value messages is field-or with thread, "messages", nil-node
+    value rows is chat-json-items with messages, 16384
+    when rows.is-error with nothing then give no end when
+    value sequence is rows.unwrap with nothing
+    repeat for offset from 1 to (sequence.length with nothing)
+        value answer is (sequence.get with offset).unwrap with nothing
+        when (message-field with answer, "id") does not equal response-id then continue repeating end when
+        when (paired-response with messages, offset, user-id, response-id).is-none with nothing then give no end when
+        value meta is field-or with answer, "meta", nil-node
+        give (as-i64 with (field-or with meta, "finishedAt", nil-node)).is-ok with nothing
+    end repeat
+    give no
+end paragraph
+
+public pending-chat-origin-prompt receives snapshot as `Value`, identifier as text, user-id as text, response-id as text returns Option of text begin paragraph
+    value row is thread-in-snapshot with snapshot, identifier
+    when row.is-error with nothing then give Option.None end when
+    value thread is row.unwrap with nothing
+    value nil-node is (null-value with nothing).unwrap with nothing
+    value messages is field-or with thread, "messages", nil-node
+    value rows is chat-json-items with messages, 16384
+    when rows.is-error with nothing then give Option.None end when
+    value sequence is rows.unwrap with nothing
+    repeat for offset from 1 to (sequence.length with nothing)
+        value answer is (sequence.get with offset).unwrap with nothing
+        when (message-field with answer, "id") does not equal response-id then continue repeating end when
+        when (paired-response with messages, offset, user-id, response-id).is-none with nothing then give Option.None end when
+        value meta is field-or with answer, "meta", nil-node
+        when (as-i64 with (field-or with meta, "finishedAt", nil-node)).is-ok with nothing then give Option.None end when
+        give Option.Some holding (message-field with ((sequence.get with (offset minus 1)).unwrap with nothing), "content")
+    end repeat
+    give Option.None
+end paragraph
+
+merge-recovered-agent-activities receives meta as `Value`, agent-activities as array of `Value` returns `Value` begin paragraph
+    when (the length of agent-activities) equals 0 then give meta end when
+    value empty is (new-array with nothing).unwrap with nothing
+    variable activities is field-or with meta, "tools", empty
+    repeat for each incoming in agent-activities
+        value id is message-field with incoming, "activityId"
+        value current is chat-json-items with activities, 2048
+        when current.is-error with nothing or (current.unwrap with nothing).total-length is greater than 2048 then give meta end when
+        value rows is current.unwrap with nothing
+        variable matched as number is -1
+        repeat for index from 0 to (rows.length with nothing)
+            when (message-field with ((rows.get with index).unwrap with nothing), "activityId") equals id then
+                set matched to index
+                stop repeating
+            end when
+        end repeat
+        value updated is when matched is less than 0 give (chat-json-append with activities, incoming)
+            otherwise give (chat-json-replace with activities, matched, incoming) end when
+        when updated.is-error with nothing then give meta end when
+        set activities to updated.unwrap with nothing
+    end repeat
+    give (chat-json-set with meta, "tools", activities).unwrap-or with meta
+end paragraph
+
+recovered-message receives current as `Value`, prose as text, ended as number, phase as text, failure as text, agent-activities as array of `Value`
+    returns `Value` begin paragraph
+    value persisted is message-field with current, "content"
+    !!! Only extend an exact prefix of the same accepted response. Keep a
+    !!! longer witnessed copy or an unrelated edit without splicing text.
+    value copy is starts-with with prose, persisted
+    when not copy and not (starts-with with persisted, prose) then give current end when
+    value default-meta is (new-object with nothing).unwrap with nothing
+    value saved-meta is field-or with current, "meta", default-meta
+    variable meta is when is-shape with saved-meta, "object" give saved-meta otherwise give default-meta end when
+    value nil-node is (null-value with nothing).unwrap with nothing
+    value finished is (as-i64 with (field-or with meta, "finishedAt", nil-node)).is-ok with nothing
+    when phase equals "running" and finished then give current end when
+    variable answer is current
+    when copy and (the length of prose) is greater than (the length of persisted) then
+        set answer to (chat-json-set with current, "content", ((string-value with prose).unwrap with nothing)).unwrap with nothing
+    end when
+    set meta to merge-recovered-agent-activities with meta, agent-activities
+    when phase equals "running" or finished then
+        when (the length of agent-activities) equals 0 or meta.encoded equals saved-meta.encoded then give answer end when
+        give (chat-json-set with answer, "meta", meta).unwrap with nothing
+    end when
+    value duration is (integer-value with (ended becomes text)).unwrap with nothing
+    value failed is phase equals "failed"
+    set meta to (chat-json-set with meta, "finishedAt", duration).unwrap with nothing
+    set meta to (chat-json-set with meta, "failed", ((chat-json-parse with (when failed give "true" otherwise give "false" end when)).unwrap with nothing)).unwrap with nothing
+    when failed then
+        value detail is (string-value with failure).unwrap with nothing
+        value diagnostic-kind is begin text
+            {"kind":"operational-error"}
+        end text
+        variable diagnostic is (chat-json-parse with diagnostic-kind).unwrap with nothing
+        set diagnostic to (chat-json-set with diagnostic, "at", duration).unwrap with nothing
+        set diagnostic to (chat-json-set with diagnostic, "message", detail).unwrap with nothing
+        set meta to (chat-json-set with meta, "operationalError", diagnostic).unwrap with nothing
+    end when
+    give (chat-json-set with answer, "meta", meta).unwrap with nothing
+end paragraph
+
+public recover-chat-response receives state-root as text, thread as text, user-id as text, response-id as text,
+    prose as text, ended as number, phase as text, failure as text returns Result of boolean, text begin paragraph
+    give recover-chat-response-with-agents with state-root, thread, user-id, response-id, prose, ended, phase, failure, "", []
+end paragraph
+
+public recover-chat-response-with-agents receives state-root as text, thread as text, user-id as text, response-id as text,
+    prose as text, ended as number, phase as text, failure as text, prompt-sha as text, agent-activities as array of `Value`
+    returns Result of boolean, text begin paragraph
+    give checkpoint-chat-answer with state-root, thread, user-id, response-id, prose, ended, phase, failure, prompt-sha, agent-activities, Option.None
+end paragraph
+
+public checkpoint-chat-answer receives state-root as text, thread as text, user-id as text, response-id as text,
+    prose as text, ended as number, phase as text, failure as text, prompt-sha as text, agent-activities as array of `Value`,
+    guidance as Option of `Value` returns Result of boolean, text begin paragraph
+    value path is snapshot-path with state-root
+    value loaded is read-snapshot with path
+    when loaded.is-error with nothing then give Result.Error holding "Could not read conversations for Chat recovery." end when
+    value decoded is stored-node with (loaded.unwrap with nothing)
+    when decoded.is-error with nothing then give Result.Error holding (decoded.unwrap-error with nothing) end when
+    value saved is decoded.unwrap with nothing
+    value nil-node is (null-value with nothing).unwrap with nothing
+    value threads is field-or with saved, "threads", nil-node
+    value live is read-threads with threads
+    when live.is-error with nothing then give Result.Error holding (live.unwrap-error with nothing) end when
+    value entries is live.unwrap with nothing
+    value index is entry-index with entries, thread
+    when index is less than 0 then give Result.Ok holding no end when
+    value matched is entries at index
+    value messages is field-or with matched.node, "messages", nil-node
+    value rows is chat-json-items with messages, 16384
+    when rows.is-error with nothing then give Result.Error holding "Could not read Chat recovery messages." end when
+    value sequence is rows.unwrap with nothing
+    when sequence.total-length is greater than 16384 then give Result.Error holding "The conversation is too large for Chat recovery." end when
+    repeat for offset from 1 to (sequence.length with nothing)
+        value message is (sequence.get with offset).unwrap with nothing
+        when (message-field with message, "id") does not equal response-id then continue repeating end when
+        value found is paired-response with messages, offset, user-id, response-id
+        when found.is-none with nothing then give Result.Ok holding no end when
+        variable admitted as array of `Value` is []
+        when (the length of agent-activities) is greater than 0 then
+            value origin is (sequence.get with (offset minus 1)).unwrap with nothing
+            when (chat-steering-sha with (message-field with origin, "content")) equals prompt-sha then set admitted to agent-activities end when
+        end when
+        variable answer is recovered-message with message, prose, ended, phase, failure, admitted
+        when guidance.is-some with nothing then
+            value origin is (sequence.get with (offset minus 1)).unwrap with nothing
+            when (chat-steering-sha with (message-field with origin, "content")) does not equal prompt-sha
+                or not (starts-with with prose, (message-field with message, "content")) then give Result.Ok holding no end when
+            value metadata is chat-member with answer, "meta"
+            value meta is when is-shape with metadata, "object" give metadata otherwise give ((new-object with nothing).unwrap with nothing) end when
+            value updated-meta is chat-json-set with meta, "typedGuidance", (guidance.unwrap with nothing)
+            when updated-meta.is-error with nothing then give Result.Error holding "The steering history is too large." end when
+            value attached is chat-json-set with answer, "meta", (updated-meta.unwrap with nothing)
+            when attached.is-error with nothing then give Result.Error holding "The steering history is too large." end when
+            set answer to attached.unwrap with nothing
+        end when
+        when answer.encoded equals message.encoded then give Result.Ok holding yes end when
+        value merged is chat-json-replace with messages, offset, answer
+        when merged.is-error with nothing then give Result.Error holding "Could not store the recovered Chat response." end when
+        value updated is chat-json-set with matched.node, "messages", (merged.unwrap with nothing)
+        when updated.is-error with nothing then give Result.Error holding "Could not store the recovered Chat response." end when
+        value revised is update-thread with (updated.unwrap with nothing), (Option.Some holding matched.node)
+        when revised.is-error with nothing then give Result.Error holding "Could not store the recovered Chat response." end when
+        value next-threads is chat-json-replace with threads, index, (revised.unwrap with nothing)
+        when next-threads.is-error with nothing then give Result.Error holding "Could not store the recovered Chat response." end when
+        value next is chat-json-set with saved, "threads", (next-threads.unwrap with nothing)
+        when next.is-error with nothing or (the length of (next.unwrap with nothing).encoded) is greater than conversation-store-byte-limit minus 32 then
+            give Result.Error holding "The conversation store is too large for Chat recovery."
+        end when
+        value written is commit-snapshot with state-root, saved, (next.unwrap with nothing), yes
+        when written.is-error with nothing then give Result.Error holding (written.unwrap-error with nothing) end when
+        give Result.Ok holding yes
+    end repeat
+    give Result.Ok holding no
+end paragraph
+
+publish-rooted-remote-history receives state-root as text, current as `Value`, candidate as `Value`, prior as Remote-receipt-history, history as Remote-receipt-history
+    returns Result of text, text begin paragraph
+    value failure is "The conversation changed; refresh it and try again."
+    value opened is inspect-rooted-directory with state-root
+    when opened.is-error with nothing then give Result.Error holding failure end when
+    value profile is opened.unwrap with nothing
+    value observed is rooted-conversation-base with profile
+    when observed.is-error with nothing then give Result.Error holding failure end when
+    value base is observed.unwrap with nothing
+    when base.document.encoded does not equal current.encoded or
+        (history.slot does not equal "" and not (verify-remote-archive with profile, history)) or
+        not (verify-effect-publication with profile, prior, history) then give Result.Error holding failure end when
+    value revision is (revision-of with current) plus 1
+    value versioned is chat-json-set with candidate, "revision", ((integer-value with (revision becomes text)).unwrap with nothing)
+    when versioned.is-error with nothing then give Result.Error holding (versioned.unwrap-error with nothing) end when
+    value updated is versioned.unwrap with nothing
+    value generation is base.generation
+    value bytes is state-bytes with updated.encoded
+    !!! The first Remote snapshot contains only the state from one bounded command.
+    value written is when generation.digest equals ""
+        give (create-versioned-owned-rooted-file with profile.path, profile.identity, snapshot-name,
+            generation.file-revision, bytes, (the length of updated.encoded))
+        otherwise give (replace-versioned-owned-rooted-file with profile.path, profile.identity, snapshot-name,
+            generation.digest, generation.file-revision, bytes, conversation-store-byte-limit) end when
+    when written.is-error with nothing then give Result.Error holding failure end when
+    give desktop-snapshot-json with updated, state-root
+end paragraph
+
+commit-remote-thread-rows receives state-root as text, current as `Value`, candidate as `Value`, receipts as `Value`
+    returns Result of text, text begin paragraph
+    value recorded is object-set-bounded with candidate, "remoteThreadReceipts", receipts, conversation-store-byte-limit
+    when recorded.is-error with nothing then give Result.Error holding "The conversation store is full." end when
+    value ready is recorded.unwrap with nothing
+    when (byte_at with ready.encoded, (conversation-store-byte-limit minus 24)) is at least 0 then
+        give Result.Error holding "The conversation store is full."
+    end when
+    when (byte_at with receipts.encoded, 0) equals 123 then
+        value older is read-receipt-history with current
+        value newer is read-receipt-history with ready
+        when older.is-error with nothing or newer.is-error with nothing then give Result.Error holding "Could not verify the Remote command history." end when
+        value old is older.unwrap with nothing
+        value next is newer.unwrap with nothing
+        when next.slot does not equal old.slot or next.digest does not equal old.digest or next.version does not equal old.version or
+            next.creation-effects.encoded does not equal old.creation-effects.encoded or next.metadata-effects.encoded does not equal old.metadata-effects.encoded or
+            next.effect-index.encoded does not equal old.effect-index.encoded then
+            give publish-rooted-remote-history with state-root, current, ready, old, next
+        end when
+    end when
+    give commit-snapshot with state-root, current, ready, yes
+end paragraph
+
+public record-remote-command-receipts receives state-root as text, snapshot as `Value`, receipts as `Value` returns Result of text, text begin paragraph
+    value current-state is read-conversation-state with state-root
+    when current-state.is-error with nothing then give Result.Error holding (current-state.unwrap-error with nothing) end when
+    value current is current-state.unwrap with nothing
+    when current.encoded does not equal snapshot.encoded then give Result.Error holding "The conversation changed; refresh it and try again." end when
+    give commit-remote-thread-rows with state-root, current, current, receipts
+end paragraph
+
+public add-remote-thread receives state-root as text, snapshot as `Value`, thread as `Value`, receipts as `Value`
+    returns Result of text, text begin paragraph
+    value current-state is read-conversation-state with state-root
+    value conflict is "The conversation changed; refresh it and try again."
+    when current-state.is-error with nothing then give Result.Error holding (current-state.unwrap-error with nothing) end when
+    value current is current-state.unwrap with nothing
+    when current.encoded does not equal snapshot.encoded then give Result.Error holding conflict end when
+    value nodes is field-or with current, "threads", ((null-value with nothing).unwrap with nothing)
+    value loaded is read-threads with nodes
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    value entries is loaded.unwrap with nothing
+    when (the length of entries) is at least snapshot-thread-limit then give Result.Error holding "The conversation store is full." end when
+    value identifier is thread-id with thread
+    when identifier equals "" or (entry-index with entries, identifier) is at least 0 then give Result.Error holding conflict end when
+    value appended is array-append-bounded with nodes, thread, conversation-store-byte-limit
+    when appended.is-error with nothing then give Result.Error holding "The conversation store is full." end when
+    value candidate is (chat-json-set with current, "threads", (appended.unwrap with nothing)).unwrap with nothing
+    give commit-remote-thread-rows with state-root, current, candidate, receipts
+end paragraph
+
+!!! Commit a Remote metadata edit and the replay receipt in one private
+!!! conversation snapshot. The server serializes both desktop and Remote writes.
+public annotate-remote-thread receives state-root as text, snapshot as `Value`, identifier as text,
+    patch as `Value`, receipts as `Value`, stamp as number returns Result of `Value`, text begin paragraph
+    value current-state is read-conversation-state with state-root
+    value conflict is "The conversation changed; refresh it and try again."
+    when current-state.is-error with nothing then give Result.Error holding (current-state.unwrap-error with nothing) end when
+    value current is current-state.unwrap with nothing
+    when current.encoded does not equal snapshot.encoded then give Result.Error holding conflict end when
+    value nodes is field-or with current, "threads", ((null-value with nothing).unwrap with nothing)
+    value loaded is read-threads with nodes
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    value entries is loaded.unwrap with nothing
+    value index is entry-index with entries, identifier
+    when index is less than 0 then give Result.Error holding conflict end when
+    value original is (entries at index).node
+    variable changed as `Value` is original
+    repeat for each name in ["title", "pinnedAt", "providerId", "modelId"]
+        value present is (chat-json-has with patch, name).unwrap-or with no
+        when not present then continue repeating end when
+        value field-node is field-or with patch, name, ((null-value with nothing).unwrap with nothing)
+        when name equals "pinnedAt" and (is-shape with field-node, "null") then
+            set changed to (chat-json-remove with changed, name).unwrap with nothing
+        otherwise
+            set changed to (chat-json-set with changed, name, field-node).unwrap with nothing
+        end when
+    end repeat
+    when changed.encoded does not equal original.encoded then
+        value revision is (revision-of with original) plus 1
+        set changed to (chat-json-set with changed, "revision", ((integer-value with (revision becomes text)).unwrap with nothing)).unwrap with nothing
+        set changed to (chat-json-set with changed, "updatedAt", ((integer-value with (stamp becomes text)).unwrap with nothing)).unwrap with nothing
+    end when
+    value replaced is (chat-json-replace with nodes, index, changed).unwrap with nothing
+    value candidate is (chat-json-set with current, "threads", replaced).unwrap with nothing
+    value saved is commit-remote-thread-rows with state-root, current, candidate, receipts
+    when saved.is-error with nothing then give Result.Error holding (saved.unwrap-error with nothing) end when
+    give Result.Ok holding changed
+end paragraph
+
+public prepare-remote-chat-response receives state-root as text, snapshot as `Value`, identifier as text, changes as `Value`,
+    receipts as `Value`, stamp as number returns Result of `Value`, text begin paragraph
+    value current-state is read-conversation-state with state-root
+    value conflict is "The conversation changed; refresh it and try again."
+    when current-state.is-error with nothing then give Result.Error holding (current-state.unwrap-error with nothing) end when
+    value current is current-state.unwrap with nothing
+    when current.encoded does not equal snapshot.encoded then give Result.Error holding conflict end when
+    value nil-node is (null-value with nothing).unwrap with nothing
+    value nodes is field-or with current, "threads", nil-node
+    value loaded is read-threads with nodes
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    value entries is loaded.unwrap with nothing
+    value index is entry-index with entries, identifier
+    when index is less than 0 then give Result.Error holding conflict end when
+    value original is (entries at index).node
+    variable thread is original
+    repeat for each field-name in ["messages", "providerId", "modelId"]
+        value member-node is field-or with changes, field-name, nil-node
+        set thread to (chat-json-set with thread, field-name, member-node).unwrap with nothing
+    end repeat
+    value revision is (revision-of with original) plus 1
+    set thread to (chat-json-set with thread, "revision", ((integer-value with (revision becomes text)).unwrap with nothing)).unwrap with nothing
+    set thread to (chat-json-set with thread, "updatedAt", ((integer-value with (stamp becomes text)).unwrap with nothing)).unwrap with nothing
+    value rewritten is chat-json-replace with nodes, index, thread
+    when rewritten.is-error with nothing then give Result.Error holding "The conversation store is full." end when
+    value candidate is (chat-json-set with current, "threads", (rewritten.unwrap with nothing)).unwrap with nothing
+    value saved is commit-remote-thread-rows with state-root, current, candidate, receipts
+    when saved.is-error with nothing then give Result.Error holding (saved.unwrap-error with nothing) end when
+    give Result.Ok holding thread
+end paragraph
+
+public delete-remote-thread receives state-root as text, snapshot as `Value`, identifier as text, receipts as `Value`
+    returns Result of text, text begin paragraph
+    value current-state is read-conversation-state with state-root
+    value conflict is "The conversation changed; refresh it and try again."
+    when current-state.is-error with nothing then give Result.Error holding (current-state.unwrap-error with nothing) end when
+    value current is current-state.unwrap with nothing
+    when current.encoded does not equal snapshot.encoded then give Result.Error holding conflict end when
+    value nil-node is (null-value with nothing).unwrap with nothing
+    value nodes is field-or with current, "threads", nil-node
+    value loaded is read-threads with nodes
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    value existing is loaded.unwrap with nothing
+    value deleted is entry-index with existing, identifier
+    when deleted is less than 0 then give Result.Error holding conflict end when
+    variable entries as array of Thread-entry is []
+    repeat for each entry in existing
+        when entry.identifier does not equal identifier then append entry to entries end when
+    end repeat
+    value threads is thread-array with entries
+    value pins is filtered-pins with (field-or with current, "pinned", nil-node), entries
+    value drafts is filtered-drafts with (field-or with current, "drafts", nil-node), entries
+    when pins.is-error with nothing or drafts.is-error with nothing then
+        give Result.Error holding "Invalid pinned conversations or drafts."
+    end when
+    variable candidate is (chat-json-set with current, "threads", threads).unwrap with nothing
+    set candidate to (chat-json-set with candidate, "pinned", (pins.unwrap with nothing)).unwrap with nothing
+    set candidate to (chat-json-set with candidate, "drafts", (drafts.unwrap with nothing)).unwrap with nothing
+    value active is field-or with current, "activeThreadId", nil-node
+    when ((chat-json-text with active).unwrap-or with "") equals identifier then
+        set candidate to (chat-json-set with candidate, "activeThreadId", nil-node).unwrap with nothing
+    end when
+    value next-revision is ((revision-of with current) plus 1) becomes text
+    set candidate to (chat-json-set with candidate, "remoteDeletionRevision",
+        ((integer-value with next-revision).unwrap with nothing)).unwrap with nothing
+    value saved is commit-remote-thread-rows with state-root, current, candidate, receipts
+    when saved.is-ok with nothing then
+        evaluate remove-whiteboard with state-root, identifier
+        evaluate remove-chat-note with state-root, identifier
+        evaluate remove-idle-fold with state-root, identifier
+        evaluate remove-carbon-ledger with state-root, identifier
+        evaluate remove-chat-steering-history with state-root, identifier
+        evaluate remove-published-tool-archive with state-root, (existing at deleted).node
+    end when
+    give saved
+end paragraph
+
+public workspace-thread receives state-root as text, identifier as text returns Result of `Value`, text begin paragraph
+    value source is read-snapshot with (snapshot-path with state-root)
+    when source.is-error with nothing then give Result.Error holding (source.unwrap-error with nothing) end when
+    value stored is stored-node with (source.unwrap with nothing)
+    when stored.is-error with nothing then give stored end when
+    give thread-in-snapshot with (stored.unwrap with nothing), identifier
+end paragraph
+
+public active-workspace-thread receives state-root as text returns Result of `Value`, text begin paragraph
+    value source is read-snapshot with (snapshot-path with state-root)
+    when source.is-error with nothing then give Result.Error holding (source.unwrap-error with nothing) end when
+    value stored is stored-node with (source.unwrap with nothing)
+    when stored.is-error with nothing then give stored end when
+    value snapshot is stored.unwrap with nothing
+    value active is field-or with snapshot, "activeThreadId", ((null-value with nothing).unwrap with nothing)
+    value identifier is (chat-json-text with active).unwrap-or with ""
+    when identifier equals "" then give Result.Error holding "Select a saved conversation." end when
+    give thread-in-snapshot with snapshot, identifier
+end paragraph
+
+public workspace-revision receives node as `Value` returns number begin paragraph
+    give revision-of with node
+end paragraph
+
+public bind-workspace receives state-root as text, identifier as text, directory as text, identity as text, expected-revision as number returns Result of text, text begin paragraph
+    value path is snapshot-path with state-root
+    value source is read-snapshot with path
+    when source.is-error with nothing then give source end when
+    value stored is stored-node with (source.unwrap with nothing)
+    when stored.is-error with nothing then give Result.Error holding (stored.unwrap-error with nothing) end when
+    value current is stored.unwrap with nothing
+    value threads is field-or with current, "threads", ((null-value with nothing).unwrap with nothing)
+    value entries is read-threads with threads
+    when entries.is-error with nothing then give Result.Error holding (entries.unwrap-error with nothing) end when
+    value live is entries.unwrap with nothing
+    value index is entry-index with live, identifier
+    when index is less than 0 then give Result.Error holding "Conversation not found." end when
+    value matched is live at index
+    value revision is revision-of with matched.node
+    when expected-revision is at least 0 and expected-revision does not equal revision then
+        give Result.Error holding "This chat changed while choosing its folder. Try again."
+    end when
+    value folder is string-value with directory
+    when folder.is-error with nothing then give Result.Error holding (folder.unwrap-error with nothing) end when
+    value selected is folder.unwrap with nothing
+    value binding is (chat-json-set with ((new-object with nothing).unwrap with nothing), "path", selected).unwrap with nothing
+    value confirmed is (chat-json-set with binding, "confirmed", ((boolean-value with yes).unwrap with nothing)).unwrap with nothing
+    value rooted is (chat-json-set with confirmed, "identity", ((string-value with identity).unwrap with nothing)).unwrap with nothing
+    value previous is chat-member with matched.node, "workspaceBinding"
+    value same-folder is (chat-json-text with (chat-member with matched.node, "directory")).unwrap-or with ""
+    when same-folder equals directory and ((chat-json-text with (chat-member with previous, "path")).unwrap-or with "") equals directory
+        and ((chat-json-text with (chat-member with previous, "identity")).unwrap-or with "") equals identity
+        and ((bool-value with (chat-member with previous, "confirmed")).unwrap-or with no)
+        and ((chat-json-text with (chat-member with previous, "grantId")).unwrap-or with "") does not equal "" then
+        give Result.Ok holding directory
+    end when
+    value generated is random-hex with 24
+    when generated.is-error with nothing then give Result.Error holding "Could not confirm a new workspace binding." end when
+    value next-binding is (chat-json-set with rooted, "grantId", ((string-value with (generated.unwrap with nothing)).unwrap with nothing)).unwrap with nothing
+    value assigned is chat-json-set with matched.node, "directory", selected
+    when assigned.is-error with nothing then give Result.Error holding (assigned.unwrap-error with nothing) end when
+    value bound is chat-json-set with (assigned.unwrap with nothing), "workspaceBinding", next-binding
+    when bound.is-error with nothing then give Result.Error holding (bound.unwrap-error with nothing) end when
+    value chosen is bound.unwrap with nothing
+    when chosen.encoded equals matched.node.encoded then give Result.Ok holding directory end when
+    value next-revision is revision plus 1
+    value revised is chat-json-set with chosen, "revision", ((integer-value with (formatted "{next-revision}")).unwrap with nothing)
+    when revised.is-error with nothing then give Result.Error holding (revised.unwrap-error with nothing) end when
+    value changed is chat-json-replace with threads, index, (revised.unwrap with nothing)
+    when changed.is-error with nothing then give Result.Error holding (changed.unwrap-error with nothing) end when
+    value candidate is chat-json-set with current, "threads", (changed.unwrap with nothing)
+    when candidate.is-error with nothing then give Result.Error holding (candidate.unwrap-error with nothing) end when
+    value saved is commit-snapshot with state-root, current, (candidate.unwrap with nothing), yes
+    when saved.is-error with nothing then give saved end when
+    give Result.Ok holding directory
+end paragraph
+
+public Imported-thread begin record
+    field identifier as text
+    field document as text
+    field draft-text as text
+    field pins as array of text
+end record
+
+!!! Append selected conversations and their text drafts and pins in one transaction.
+public append-imported-threads receives state-root as text, incoming as array of Imported-thread returns Result of text, text begin paragraph
+    value path is snapshot-path with state-root
+    value present is exists with path
+    value source is read-snapshot with path
+    when source.is-error with nothing then give source end when
+    value stored is stored-node with (source.unwrap with nothing)
+    when stored.is-error with nothing then give nil.std.core::Result.Error holding (stored.unwrap-error with nothing) end when
+    value current is stored.unwrap with nothing
+    value previous is field-or with current, "threads", ((new-array with nothing).unwrap with nothing)
+    value checked is read-threads with previous
+    when checked.is-error with nothing then give nil.std.core::Result.Error holding (checked.unwrap-error with nothing) end when
+    value count is (the length of (checked.unwrap with nothing))
+    when count plus (the length of incoming) is greater than snapshot-thread-limit then
+        give nil.std.core::Result.Error holding "Import would exceed the 200-conversation capacity. Existing conversations were preserved."
+    end when
+    when (the length of incoming) equals 0 then give chat-json-write with current end when
+    value original is previous.encoded
+    variable body is nil.std.text::substring with original, 1, ((the length of original) minus 2)
+    variable drafts is field-or with current, "drafts", ((new-object with nothing).unwrap with nothing)
+    variable pins as array of text is []
+    repeat for each item in incoming
+        when body does not equal "" then set body to body plus "," end when
+        set body to body plus item.document
+        repeat for each pin in item.pins
+            append pin to pins
+        end repeat
+        when item.draft-text equals "" then continue repeating end when
+        value text-node is chat-json-string with item.draft-text
+        when text-node.is-error with nothing then give Result.Error holding "The imported text draft is invalid." end when
+        value draft is chat-json-parse with ("{" plus quote plus "text" plus quote plus ":" plus (text-node.unwrap with nothing).encoded
+            plus "," plus quote plus "attachments" plus quote plus ":[]}")
+        when draft.is-error with nothing then give Result.Error holding "The imported text draft exceeds the conversation store limit." end when
+        value added is chat-json-set with drafts, item.identifier, (draft.unwrap with nothing)
+        when added.is-error with nothing then give Result.Error holding "The imported text drafts exceed the conversation store limit." end when
+        set drafts to added.unwrap with nothing
+    end repeat
+    value merged is chat-json-parse with ("[" plus body plus "]")
+    when merged.is-error with nothing then
+        give nil.std.core::Result.Error holding "The import exceeds the conversation store limit. Choose fewer chats."
+    end when
+    value nodes is merged.unwrap with nothing
+    value live is read-threads with nodes
+    when live.is-error with nothing then give nil.std.core::Result.Error holding (live.unwrap-error with nothing) end when
+    value updated is chat-json-set with current, "threads", nodes
+    when updated.is-error with nothing then give nil.std.core::Result.Error holding "The import exceeds the conversation store limit. Choose fewer chats." end when
+    value with-drafts is chat-json-set with (updated.unwrap with nothing), "drafts", drafts
+    when with-drafts.is-error with nothing then
+        give Result.Error holding "The import exceeds the conversation store limit. Choose fewer chats."
+    end when
+    variable candidate is with-drafts.unwrap with nothing
+    when (the length of pins) is greater than 0 then
+        value original-pins is (field-or with current, "pinned", ((new-array with nothing).unwrap with nothing)).encoded
+        value existing is nil.std.text::substring with original-pins, 1, ((the length of original-pins) minus 2)
+        value leading is when existing equals "" give "" otherwise give (existing plus ",") end when
+        value appended is chat-json-parse with ("[" plus leading plus (join with (vec-from with pins), ",") plus "]")
+        when appended.is-error with nothing then give Result.Error holding "The imported message pins exceed the conversation store limit." end when
+        value saved-pins is chat-json-set with candidate, "pinned", (appended.unwrap with nothing)
+        when saved-pins.is-error with nothing then give Result.Error holding "The imported message pins exceed the conversation store limit." end when
+        set candidate to saved-pins.unwrap with nothing
+    end when
+    give commit-snapshot-for with state-root, current, candidate, present, chat-snapshot-byte-limit, Option.None
+end paragraph

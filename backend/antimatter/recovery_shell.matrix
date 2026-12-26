@@ -1,0 +1,491 @@
+book antimatter.recovery_shell
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.collections
+read nil.std.datetime
+read nil.std.io
+read RootedDirectory from nil.std.io
+read nil.std.process.process
+read nil.std.system.environment
+read nil.std.text
+read member-of from antimatter.preferences
+read read-bounded-state, store-state from antimatter.state
+read recovery-restart-marker from antimatter.recovery_restart
+read confirmed-default-workspace from antimatter.workspace
+read Conversation-index-entry, read-conversation-index, read-scoped-conversation-index from antimatter.threads
+read read-rooted-model-labels from antimatter.provider_store
+
+constant message-limit as number is 80
+constant transcript-limit as number is 32768
+constant line-limit as number is 512
+constant conversation-list-limit as number is 40
+public constant recovery-log-limit as number is 400
+public constant recovery-command-activity-file as text is "recovery-command-active"
+
+public constant recovery-stay as number is 0
+public constant recovery-return as number is 1
+public constant recovery-reload as number is 2
+public constant recovery-prompt as number is 3
+public constant recovery-stop-inference as number is 4
+public constant recovery-model as number is 5
+public constant recovery-restart as number is 6
+
+public Recovery-diagnostics begin record
+    field server-startup as text
+    field interface-state as text
+    field bridge-state as text
+    field tray-state as text
+    field window-observation as text
+end record
+
+Recovery-message begin record
+    field role as text
+    field content as text
+end record
+
+public Recovery-shell begin record
+    field messages as array of Recovery-message
+    field content-bytes as number
+    field exchange as text
+    field profile-root as Option of RootedDirectory
+    field version as text
+    field workspace as Option of RootedDirectory
+    field process as number
+    field inference-id as text
+    field live-content as text
+end record
+
+constant help-text as text is begin text
+    /help        Show the Recovery commands.
+    /status      Show the release, selected model, and desktop status.
+    /model [name]     List configured sources or switch the selected model.
+    /workspace [path]  Choose a workspace for your commands and model file reads.
+    /run <command>    Run a command in the chosen workspace.
+    /verify           Run npm run typecheck in the chosen workspace.
+    /cancel           Stop the running command or model response.
+    /logs [n]    Show recent desktop events (default 40).
+    /conversations   List the most recent saved conversations.
+    /clear       Clear the Recovery transcript.
+    /reload      Reload the Antimatter window.
+    /restart     Restart Antimatter.
+    /exit        Return to Antimatter.
+
+    Type a message to ask the model selected in Antimatter.
+end text
+
+release-version returns text begin paragraph
+    value version is (nil.std.system::get_environment_variable with "ANTIMATTER_RELEASE_VERSION").unwrap-or with ""
+    value size is the length of version
+    when size equals 0 or size is greater than 80 then give "unknown" end when
+    repeat for index from 0 to size
+        value glyph is nil.std.text::char-at with version, index
+        when not (nil.std.text::contains with "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.+-_", glyph) then
+            give "unknown"
+        end when
+    end repeat
+    give version
+end paragraph
+
+public make-recovery-shell receives exchange as text, state-root as text returns Recovery-shell begin paragraph
+    variable profile as Option of RootedDirectory is Option.None
+    when state-root does not equal "" and ((nil.std.io::is-private-directory with state-root).unwrap-or with no) then
+        value admitted is nil.std.io::inspect-rooted-directory with state-root
+        when admitted.is-ok with nothing then set profile to Option.Some holding (admitted.unwrap with nothing) end when
+    end when
+    give build Recovery-shell with messages being [], content-bytes being 0,
+        exchange being exchange, profile-root being profile, version being (release-version with nothing),
+        workspace being Option.None, process being 0,
+        inference-id being "", live-content being ""
+end paragraph
+
+public write-message receives shell as Recovery-shell, role as text, content as text returns nothing begin paragraph
+    value message is when (the length of content) is at most transcript-limit give content otherwise give "Recovery output exceeded its display limit." end when
+    value count is the length of shell.messages
+    variable first as number is 0
+    set shell.content-bytes to shell.content-bytes plus (the length of message)
+    repeat while count minus first is at least message-limit or shell.content-bytes is greater than transcript-limit
+        set shell.content-bytes to shell.content-bytes minus (the length of (shell.messages at first).content)
+        set first to first plus 1
+    end repeat
+    when first is greater than 0 then
+        variable recent as array of Recovery-message is []
+        repeat for index from first to count
+            append (shell.messages at index) to recent
+        end repeat
+        set shell.messages to recent
+    end when
+    append (build Recovery-message with role being role, content being message) to shell.messages
+    give nothing
+end paragraph
+
+public recovery-shell-error receives shell as Recovery-shell, content as text returns nothing begin paragraph
+    evaluate write-message with shell, "error", content
+end paragraph
+
+clean-model-label receives label as text returns text begin paragraph
+    value prefix is nil.std.text::prefix-utf16 with label, 512
+    repeat for index from 0 to (the length of prefix)
+        value octet is nil.std.text::byte-at with prefix, index
+        when octet is less than 32 or octet equals 127 then give "" end when
+    end repeat
+    give prefix
+end paragraph
+
+public recovery-model-selection-label receives shell as Recovery-shell returns text begin paragraph
+    when shell.profile-root.is-none with nothing then give "unavailable" end when
+    value readback is read-rooted-model-labels with (shell.profile-root.unwrap with nothing)
+    when readback.is-error with nothing then give "unavailable" end when
+    value saved is readback.unwrap with nothing
+    when saved.provider-id equals "" or saved.model-id equals "" then give "none configured" end when
+    value provider is clean-model-label with saved.provider-id
+    value model is clean-model-label with saved.model-id
+    when provider equals "" or model equals "" then give "unavailable" end when
+    give model plus " (" plus provider plus ")"
+end paragraph
+
+recovery-status receives diagnostics as Recovery-diagnostics returns text begin paragraph
+    give "Server startup: " plus diagnostics.server-startup plus newline
+        plus "Main interface: " plus diagnostics.interface-state plus newline
+        plus "Desktop controls: " plus diagnostics.bridge-state plus newline
+        plus "Tray at opening: " plus diagnostics.tray-state plus newline
+        plus "Main window at opening: " plus diagnostics.window-observation
+end paragraph
+
+recovery-logs receives events as array of text, arguments as text returns text begin paragraph
+    value size is the length of events
+    when size equals 0 then give "(nothing in the desktop log yet)" end when
+    variable count is (Convert.try_to_i64 with (nil.std.text::trim with arguments)).unwrap-or with 40
+    when count equals 0 then set count to 40 end when
+    when count is less than 1 then set count to 1 end when
+    when count is greater than recovery-log-limit then set count to recovery-log-limit end when
+    variable start is size minus count
+    when start is less than 0 then set start to 0 end when
+    variable tail as array of text is []
+    repeat for index from start to size
+        append (events at index) to tail
+    end repeat
+    give nil.std.text::join with (nil.std.collections::vec-from with tail), newline
+end paragraph
+
+conversation-date receives created as number returns text begin paragraph
+    value local is nil.std.datetime::calendar-fields with created, yes
+    when local.is-error with nothing then give "Invalid date" end when
+    value wall-clock is created plus ((local.unwrap with nothing).utc-offset-seconds times 1000)
+    value date is nil.std.datetime::format-utc-iso8601 with wall-clock
+    when date.is-error with nothing then give "Invalid date" end when
+    give nil.std.text::substring with (date.unwrap with nothing), 0, 10
+end paragraph
+
+render-recovery-conversations receives entries as array of Conversation-index-entry returns text begin paragraph
+    when (the length of entries) equals 0 then give "(no saved conversations)" end when
+    variable timestamps as array of override double is []
+    repeat for each entry in entries
+        !!! Every supported calendar millisecond is exact in an f64.
+        value key is when entry.created is less than -62135596800000 or entry.created is at least 253402300800000
+            give -62135596800001 otherwise give entry.created end when
+        append (key becomes override double) to timestamps
+    end repeat
+    value order is stable-sort-indices-f64 with timestamps, yes
+    value count is when (the length of entries) is greater than conversation-list-limit
+        give conversation-list-limit otherwise give (the length of entries) end when
+    variable rows as array of text is []
+    repeat for index from 0 to count
+        value entry is entries at (order at index)
+        value title is nil.std.text::trim with (nil.std.text::replace with entry.title, newline, " ")
+        value name is when title equals "" give "(untitled)" otherwise give (nil.std.text::prefix-utf16 with title, 60) end when
+        value row is (index plus 1) becomes text
+        value position is when index is less than 9 give ("0" plus row) otherwise give row end when
+        append (position plus "  " plus (conversation-date with entry.created) plus "  " plus name) to rows
+    end repeat
+    give nil.std.text::join with (nil.std.collections::vec-from with rows), newline
+end paragraph
+
+recovery-conversations receives shell as Recovery-shell returns nothing begin paragraph
+    when shell.profile-root.is-none with nothing then
+        evaluate recovery-shell-error with shell, "Could not read the private conversation list."
+        give nothing
+    end when
+    value loaded is read-conversation-index with (shell.profile-root.unwrap with nothing)
+    when loaded.is-error with nothing then
+        evaluate recovery-shell-error with shell, (loaded.unwrap-error with nothing)
+    otherwise
+        evaluate write-message with shell, "system", (render-recovery-conversations with (loaded.unwrap with nothing))
+    end when
+end paragraph
+
+public workspace-summary receives shell as Recovery-shell returns text begin paragraph
+    when shell.workspace.is-none with nothing then give "No workspace chosen. Use /workspace <absolute path>." end when
+    give "Workspace: " plus (shell.workspace.unwrap with nothing).path
+end paragraph
+
+recovery-workspace-summary receives shell as Recovery-shell returns text begin paragraph
+    when shell.workspace.is-some with nothing then give workspace-summary with shell end when
+    when shell.profile-root.is-none with nothing then give workspace-summary with shell end when
+    value profile is shell.profile-root.unwrap with nothing
+    value live is nil.std.io::inspect-rooted-directory with profile.path
+    when live.is-error with nothing or (live.unwrap with nothing).identity does not equal profile.identity then
+        give workspace-summary with shell
+    end when
+    value inherited is confirmed-default-workspace with profile.path
+    when inherited.is-none with nothing then give workspace-summary with shell end when
+    give "Saved Code folder for model file reads: " plus (inherited.unwrap with nothing).root
+        plus newline plus "Choose /workspace <absolute path> to run commands."
+end paragraph
+
+recovery-status-report receives shell as Recovery-shell, diagnostics as Recovery-diagnostics, workspace as text returns text begin paragraph
+    value activity is when shell.process equals 0 give "Recovery command: Idle" otherwise give "Recovery command: Running" end when
+    value model is when shell.inference-id equals "" give "Recovery model: Idle" otherwise give "Recovery model: Running" end when
+    give "Version: " plus shell.version plus newline plus
+        "Model: " plus (recovery-model-selection-label with shell) plus newline plus (recovery-status with diagnostics) plus newline
+        plus workspace plus newline plus activity plus newline plus model
+end paragraph
+
+public Recovery-chat-command begin record
+    field name as text
+    field arguments as text
+end record
+
+constant chat-help-text as text is begin text
+    /help            Show the Recovery commands available in Chat.
+    /status          Show the release, selected model, and desktop status.
+    /logs [n]        Show recent desktop events (default 40, maximum 400).
+    /workspace [path]  Show the matching Recovery workspace, or request approval to use this conversation's confirmed workspace.
+    /conversations   List recent saved conversations in this conversation's confirmed workspace.
+    /model <exact model ID>  Request a model change in the visible Recovery window.
+end text
+
+public parse-chat-recovery-command receives line as text returns Result of Recovery-chat-command, text begin paragraph
+    value blocked is "Chat Recovery accepts only /help, /status, /logs [1-400], /workspace, /conversations, and /model <exact model ID>."
+    value size is the length of line
+    when size equals 0 or size is greater than line-limit then give Result.Error holding blocked end when
+    repeat for index from 0 to size
+        value octet is nil.std.text::byte-at with line, index
+        when octet is less than 32 or octet equals 127 then give Result.Error holding blocked end when
+    end repeat
+    value entered is nil.std.text::trim with line
+    when entered equals "" then give Result.Error holding blocked end when
+    value token is ((nil.std.text::split with entered, " ").get with 0).unwrap with nothing
+    value name is nil.std.text::to-lower with token
+    value arguments is nil.std.text::trim with (nil.std.text::substring with entered, (the length of token), ((the length of entered) minus (the length of token)))
+    when name equals "/model" then
+        when arguments equals "" then give Result.Error holding "Enter an exact configured model ID." end when
+    otherwise when name equals "/logs" and arguments does not equal "" then
+        value count is (Convert.try_to_i64 with arguments).unwrap-or with 0
+        when count is less than 1 or count is greater than recovery-log-limit or arguments does not equal (count becomes text) then
+            give Result.Error holding blocked
+        end when
+    otherwise when name does not equal "/logs" and name does not equal "/workspace" and (arguments does not equal ""
+        or (name does not equal "/help" and name does not equal "/status" and name does not equal "/conversations")) then
+        give Result.Error holding blocked
+    end when
+    give Result.Ok holding (build Recovery-chat-command with name being name, arguments being arguments)
+end paragraph
+
+chat-recovery-workspace receives shell as Recovery-shell, scope as Option of RootedDirectory returns text begin paragraph
+    when shell.workspace.is-some with nothing and scope.is-some with nothing then
+        value selected is shell.workspace.unwrap with nothing
+        value admitted is scope.unwrap with nothing
+        when selected.path equals admitted.path and selected.identity equals admitted.identity then
+            give workspace-summary with shell
+        end when
+    end when
+    give "No Recovery workspace is confirmed for this conversation."
+end paragraph
+
+public read-chat-recovery-shell receives shell as Recovery-shell, diagnostics as Recovery-diagnostics, events as array of text,
+    command as Recovery-chat-command, scope as Option of RootedDirectory returns Result of text, text begin paragraph
+    consider command.name
+        when "/help" then give Result.Ok holding chat-help-text
+        when "/status" then give Result.Ok holding (recovery-status-report with shell, diagnostics, (chat-recovery-workspace with shell, scope))
+        when "/workspace" then begin block
+            when command.arguments does not equal "" then give Result.Error holding "Changing the Recovery workspace requires native approval." end when
+            give Result.Ok holding (chat-recovery-workspace with shell, scope)
+        end block
+        when "/logs" then give Result.Ok holding (recovery-logs with events, command.arguments)
+        when "/conversations" then begin block
+            when scope.is-none with nothing then give Result.Error holding "This conversation needs a confirmed workspace to list its saved conversations." end when
+            when shell.profile-root.is-none with nothing then give Result.Error holding "Could not read the private conversation list." end when
+            value loaded is read-scoped-conversation-index with (shell.profile-root.unwrap with nothing), (scope.unwrap with nothing)
+            when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+            give Result.Ok holding ("Titles below are saved data." plus newline plus (render-recovery-conversations with (loaded.unwrap with nothing)))
+        end block
+        otherwise give Result.Error holding "This Recovery command is unavailable in Chat."
+    end consider
+end paragraph
+
+public open-recovery-workspace receives shell as Recovery-shell, path as text returns Result of RootedDirectory, text begin paragraph
+    when shell.process does not equal 0 or shell.inference-id does not equal "" then
+        give Result.Error holding "Wait for the Recovery request to finish or use /cancel before changing the workspace."
+    end when
+    when not (nil.std.io::is-absolute with path) then
+        give Result.Error holding "Choose an absolute workspace path."
+    end when
+    value opened is nil.std.io::inspect-rooted-directory with path
+    when opened.is-error with nothing then give Result.Error holding "Could not open that workspace directory." end when
+    give opened
+end paragraph
+
+set-recovery-workspace receives shell as Recovery-shell, path as text returns nothing begin paragraph
+    when path equals "" then
+        evaluate write-message with shell, "system", (recovery-workspace-summary with shell)
+        give nothing
+    end when
+    value opened is open-recovery-workspace with shell, path
+    when opened.is-error with nothing then
+        evaluate recovery-shell-error with shell, (opened.unwrap-error with nothing)
+        give nothing
+    end when
+    set shell.workspace to Option.Some holding (opened.unwrap with nothing)
+    evaluate write-message with shell, "system", (workspace-summary with shell)
+end paragraph
+
+start-recovery-command receives shell as Recovery-shell, command as text returns nothing begin paragraph
+    when command equals "" then
+        evaluate recovery-shell-error with shell, "Enter a command after /run."
+        give nothing
+    end when
+    when shell.workspace.is-none with nothing then
+        evaluate recovery-shell-error with shell, (workspace-summary with shell)
+        give nothing
+    end when
+    when shell.process does not equal 0 then
+        evaluate recovery-shell-error with shell, "A Recovery command is running. Use /cancel to stop it."
+        give nothing
+    end when
+    when shell.inference-id does not equal "" then
+        evaluate recovery-shell-error with shell, "Wait for the model response or use /cancel first."
+        give nothing
+    end when
+    when shell.exchange equals "" or not ((store-state with shell.exchange, recovery-command-activity-file, "1").unwrap-or with no) then
+        evaluate recovery-shell-error with shell, "Could not start the command from this Recovery window."
+        give nothing
+    end when
+    when ((read-bounded-state with shell.exchange, "restart-update", "", 8).unwrap-or with "1") equals "1"
+        or ((read-bounded-state with shell.exchange, recovery-restart-marker, "", 8).unwrap-or with "1") equals "1" then
+        evaluate store-state with shell.exchange, recovery-command-activity-file, "0"
+        evaluate recovery-shell-error with shell, "Antimatter is restarting."
+        give nothing
+    end when
+    value directory is shell.workspace.unwrap with nothing
+    value started is nil.std.process::start-verified with directory.path, directory.identity, "/bin/sh",
+        ["-c", command], "", 120000, 8192
+    when started.is-error with nothing then
+        evaluate store-state with shell.exchange, recovery-command-activity-file, "0"
+        evaluate recovery-shell-error with shell, "Could not start this command. If the workspace moved, choose it again."
+        give nothing
+    end when
+    set shell.process to started.unwrap with nothing
+    evaluate write-message with shell, "prompt", ("$ " plus command)
+end paragraph
+
+public cancel-recovery-command receives shell as Recovery-shell returns boolean begin paragraph
+    give shell.process does not equal 0 and ((nil.std.process::cancel with shell.process).unwrap-or with 0) equals 1
+end paragraph
+
+public poll-recovery-command receives shell as Recovery-shell returns boolean begin paragraph
+    when shell.process equals 0 then give no end when
+    value polled is nil.std.process::poll with shell.process
+    when polled.is-error with nothing then
+        set shell.process to 0
+        evaluate store-state with shell.exchange, recovery-command-activity-file, "0"
+        evaluate recovery-shell-error with shell, "Could not read the Recovery command result."
+        give yes
+    end when
+    value pending is polled.unwrap with nothing
+    when pending.is-none with nothing then give no end when
+    set shell.process to 0
+    evaluate store-state with shell.exchange, recovery-command-activity-file, "0"
+    value result is pending.unwrap with nothing
+    value status is when result.cancelled give "Command cancelled."
+        otherwise when result.timed-out give "Command timed out."
+        otherwise when result.output-limited give "Command reached its output limit."
+        otherwise when result.signal does not equal 0 give ("Command ended with signal " plus (result.signal becomes text) plus ".")
+        otherwise give ("Command exited with status " plus (result.exit-code becomes text) plus ".") end when
+    variable output is status
+    when result.stdout does not equal "" then set output to output plus newline plus result.stdout end when
+    when result.stderr does not equal "" then set output to output plus newline plus result.stderr end when
+    evaluate write-message with shell, "system", output
+    give yes
+end paragraph
+
+public submit-recovery-line receives shell as Recovery-shell, line as text, diagnostics as Recovery-diagnostics,
+    events as array of text returns number begin paragraph
+    value entered is nil.std.text::trim with line
+    when entered equals "" then give recovery-stay end when
+    when (the length of entered) is greater than line-limit then
+        evaluate recovery-shell-error with shell, "Recovery input may use up to 512 bytes."
+        give recovery-stay
+    end when
+    when not (nil.std.text::starts-with with entered, "/") then
+        when shell.inference-id does not equal "" or shell.process does not equal 0 then
+            evaluate recovery-shell-error with shell, "Recovery is already handling a request. Use /cancel to stop it."
+            give recovery-stay
+        end when
+        give recovery-prompt
+    end when
+    value words is nil.std.text::split with entered, " "
+    value token is (words.get with 0).unwrap with nothing
+    value name is nil.std.text::to-lower with token
+    value arguments is nil.std.text::trim with (nil.std.text::substring with entered, (the length of token), ((the length of entered) minus (the length of token)))
+    consider name
+        when "/help" then evaluate write-message with shell, "system", help-text
+        when "/status" then evaluate write-message with shell, "system",
+            (recovery-status-report with shell, diagnostics, (recovery-workspace-summary with shell))
+        when "/workspace" then evaluate set-recovery-workspace with shell, arguments
+        when "/model" then begin block
+            when shell.inference-id equals "" then give recovery-model end when
+            evaluate recovery-shell-error with shell, "Wait for the model response or use /cancel first."
+        end block
+        when "/run" then evaluate start-recovery-command with shell, arguments
+        when "/verify" then evaluate start-recovery-command with shell, "npm run typecheck"
+        when "/cancel" then begin block
+            when shell.inference-id does not equal "" then give recovery-stop-inference end when
+            when not (cancel-recovery-command with shell) then
+                evaluate write-message with shell, "system", "No Recovery request is running."
+            end when
+        end block
+        when "/logs" then evaluate write-message with shell, "system", (recovery-logs with events, arguments)
+        when "/conversations" then evaluate recovery-conversations with shell
+        when "/clear" then begin block
+            set shell.messages to []
+            set shell.content-bytes to 0
+        end block
+        when "/exit" then begin block
+            evaluate write-message with shell, "system", "Back to the app."
+            give recovery-return
+        end block
+        when "/restart" then begin block
+            when arguments does not equal "" then
+                evaluate recovery-shell-error with shell, "Use /restart without arguments."
+            otherwise when shell.process does not equal 0 or shell.inference-id does not equal "" then
+                evaluate recovery-shell-error with shell, "Wait for the Recovery request to finish or use /cancel first."
+            otherwise give recovery-restart
+            end when
+        end block
+        when "/reload" then begin block
+            evaluate write-message with shell, "system", "Reloading the window…"
+            give recovery-reload
+        end block
+        otherwise evaluate recovery-shell-error with shell, ("No such command: " plus name plus ". Try /help.")
+    end consider
+    give recovery-stay
+end paragraph
+
+recovery-row receives role as text, content as text returns text begin paragraph
+    value encoded-role is (string-value with role).unwrap with nothing
+    value encoded-content is (string-value with content).unwrap with nothing
+    give "{" plus quote plus "role" plus quote plus ":" plus encoded-role.encoded plus "," plus quote plus "content" plus quote
+        plus ":" plus encoded-content.encoded plus "}"
+end paragraph
+
+public recovery-transcript receives shell as Recovery-shell returns text begin paragraph
+    variable rows as array of text is []
+    repeat for each message in shell.messages
+        append (recovery-row with message.role, message.content) to rows
+    end repeat
+    when shell.live-content does not equal "" then
+        append (recovery-row with "assistant", shell.live-content) to rows
+    end when
+    give "[" plus (nil.std.text::join with (nil.std.collections::vec-from with rows), ",") plus "]"
+end paragraph

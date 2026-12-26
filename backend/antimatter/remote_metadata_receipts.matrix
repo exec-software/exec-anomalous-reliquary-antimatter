@@ -1,0 +1,155 @@
+book antimatter.remote_metadata_receipts
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read RootedDirectory from nil.std.io
+read nil.std.io
+read nil.std.text
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read private-profile-directory from antimatter.remote_settings
+read Remote-receipt-history, receipt-array, encode-receipt-history, receipt-current, recent-receipts
+    from antimatter.remote_command_receipts
+
+constant archive-directory as text is "remote-command-archive"
+constant archive-limit as number is 2048
+constant archive-bytes as number is 2097152
+constant batch-size as number is 128
+constant archive-error as text is "Could not verify the private Remote command archive."
+constant fingerprint-pattern is (nil.std.text::compile-pattern with "[0-9a-f]{64}").unwrap with nothing
+
+slot-name receives slot as text returns text begin paragraph
+    give "receipts-" plus slot plus ".json"
+end paragraph
+
+read-archive-document receives profile as RootedDirectory, slot as text, digest as text returns Result of `Value`, text begin paragraph
+    value directory is private-profile-directory with profile, archive-directory, no, archive-error
+    when directory.is-error with nothing then give Result.Error holding archive-error end when
+    value root is directory.unwrap with nothing
+    value name is slot-name with slot
+    when not ((nil.std.io::is_private_regular_file with (root.path plus "/" plus name)).unwrap-or with no) then
+        give Result.Error holding archive-error
+    end when
+    value loaded is nil.std.io::read_verified_rooted_snapshot_with_permissions with root.path, root.identity, name, archive-bytes
+    when loaded.is-error with nothing then give Result.Error holding archive-error end when
+    value archive is loaded.unwrap with nothing
+    when archive.sha256 does not equal digest or archive.permissions does not equal 384 then give Result.Error holding archive-error end when
+    value decoded is nil.std.text::decode-utf8 with archive.content, no
+    when decoded.is-error with nothing then give Result.Error holding archive-error end when
+    !!! The bounded array operations validate the complete JSON document.
+    give Result.Ok holding (build `Value` with encoded being (decoded.unwrap with nothing))
+end paragraph
+
+read-archive receives profile as RootedDirectory, slot as text, digest as text returns Result of ArrayItems, text begin paragraph
+    value parsed is read-archive-document with profile, slot, digest
+    when parsed.is-error with nothing then give Result.Error holding archive-error end when
+    value rows is array-items-bounded with (parsed.unwrap with nothing), archive-limit, archive-bytes
+    when rows.is-error with nothing or (rows.unwrap with nothing).total-length is greater than archive-limit then
+        give Result.Error holding archive-error
+    end when
+    give rows
+end paragraph
+
+profile-root receives state-root as text returns Result of RootedDirectory, text begin paragraph
+    when not ((nil.std.io::is_private_directory with state-root).unwrap-or with no) then give Result.Error holding archive-error end when
+    give nil.std.io::inspect_rooted_directory with state-root
+end paragraph
+
+public raw-remote-archive receives state-root as text, history as Remote-receipt-history returns Result of ArrayItems, text begin paragraph
+    when history.slot equals "" then give array-items with ((new-array with nothing).unwrap with nothing), 0 end when
+    value profile is profile-root with state-root
+    when profile.is-error with nothing then give Result.Error holding archive-error end when
+    give read-archive with (profile.unwrap with nothing), history.slot, history.digest
+end paragraph
+
+public remote-archive-receipt receives state-root as text, history as Remote-receipt-history, device-id as text, command-id as text, wall as number
+    returns Result of Option of `Value`, text begin paragraph
+    when history.slot equals "" then give Result.Ok holding Option.None end when
+    value profile is profile-root with state-root
+    when profile.is-error with nothing then give Result.Error holding archive-error end when
+    value stored is read-archive-document with (profile.unwrap with nothing), history.slot, history.digest
+    when stored.is-error with nothing then give Result.Error holding archive-error end when
+    value selectors is from-json with ("{" plus (json-field with "deviceId", (json-text with device-id))
+        plus "," plus (json-field with "commandId", (json-text with command-id)) plus "}")
+    when selectors.is-error with nothing then give Result.Error holding archive-error end when
+    value found is array-find-object-by-text-fields-bounded with (stored.unwrap with nothing), (selectors.unwrap with nothing), archive-limit, archive-bytes
+    when found.is-error with nothing then give Result.Error holding archive-error end when
+    value receipt is found.unwrap with nothing
+    when receipt.is-some with nothing and (receipt-current with (receipt.unwrap with nothing), wall) then give Result.Ok holding receipt end when
+    give Result.Ok holding Option.None
+end paragraph
+
+public verify-remote-archive receives profile as RootedDirectory, history as Remote-receipt-history returns boolean begin paragraph
+    when history.slot equals "" then give no end when
+    give (read-archive with profile, history.slot, history.digest).is-ok with nothing
+end paragraph
+
+public uncorrelated-applied receives row as `Value` returns boolean begin paragraph
+    value outcome is member-of with row, "outcome"
+    value receipt is member-of with outcome, "receipt"
+    value command-id is (text-value with (member-of with row, "commandId")).unwrap-or with ""
+    value fingerprint is (text-value with (member-of with row, "fingerprint")).unwrap-or with ""
+    give ((text-value with (member-of with outcome, "state")).unwrap-or with "") equals "applied" and
+        command-id does not equal "" and command-id equals ((text-value with (member-of with receipt, "commandId")).unwrap-or with "") and
+        ((text-value with (member-of with row, "deviceId")).unwrap-or with "") does not equal "" and
+        (((nil.std.text::full-match with fingerprint-pattern, fingerprint).unwrap-or with Option.None).is-some with nothing) and
+        ((object-has with receipt, "requestId").unwrap-or with no) and (shape-of with (member-of with receipt, "requestId")) equals "null" and
+        not ((object-has with receipt, "result").unwrap-or with yes) and
+        not ((object-has with row, "turnStart").unwrap-or with yes) and
+        not ((object-has with row, "clientThreadId").unwrap-or with yes) and
+        not ((object-has with row, "capability").unwrap-or with yes) and
+        not ((object-has with row, "liveStopOverflow").unwrap-or with yes)
+end paragraph
+
+stage-archive receives profile as RootedDirectory, slot as text, encoded as text returns Result of text, text begin paragraph
+    value opened is private-profile-directory with profile, archive-directory, yes, archive-error
+    when opened.is-error with nothing then give Result.Error holding archive-error end when
+    value root is opened.unwrap with nothing
+    value name is slot-name with slot
+    value content is nil.std.text::to_bytes with encoded
+    value digest is (nil.std.io::sha256_hex with content).unwrap-or with ""
+    when digest equals "" then give Result.Error holding archive-error end when
+    value entry is (nil.std.io::probe_verified_rooted_path with root.path, root.identity, name).unwrap-or with ""
+    when entry equals "missing" then
+        when (nil.std.io::create_verified_rooted_file with root.path, root.identity, name, content, no).is-error with nothing then
+            give Result.Error holding archive-error
+        end when
+    otherwise when entry equals "file" then
+        value old is nil.std.io::read_versioned_rooted_snapshot with root.path, root.identity, name, archive-bytes
+        when old.is-error with nothing then give Result.Error holding archive-error end when
+        value file is old.unwrap with nothing
+        when (nil.std.io::replace_versioned_owned_rooted_file with root.path, root.identity, name,
+            file.sha256, file.revision, content, archive-bytes).is-error with nothing then give Result.Error holding archive-error end when
+    otherwise give Result.Error holding archive-error end when
+    when (read-archive with profile, slot, digest).is-error with nothing then give Result.Error holding archive-error end when
+    give Result.Ok holding digest
+end paragraph
+
+public stage-remote-metadata-receipts receives state-root as text, history as Remote-receipt-history, hot as array of `Value`, entry as `Value`, wall as number
+    returns Result of Option of `Value`, text begin paragraph
+    value opened is profile-root with state-root
+    when opened.is-error with nothing then give Result.Error holding archive-error end when
+    value profile is opened.unwrap with nothing
+    variable cold as array of `Value` is []
+    when history.slot does not equal "" then
+        value active is read-archive with profile, history.slot, history.digest
+        when active.is-error with nothing then give Result.Error holding archive-error end when
+        set cold to recent-receipts with (active.unwrap with nothing), wall
+    end when
+    variable keep as array of `Value` is []
+    variable moved as number is 0
+    repeat for each row in hot
+        when moved is less than batch-size and (the length of cold) is less than archive-limit and (uncorrelated-applied with row) then
+            append row to cold
+            set moved to moved plus 1
+        otherwise append row to keep end when
+    end repeat
+    when moved equals 0 then give Result.Ok holding Option.None end when
+    value encoded is receipt-array with cold, Option.None
+    when (nil.std.text::byte_at with encoded, archive-bytes) is at least 0 then give Result.Ok holding Option.None end when
+    value other is when history.slot equals "a" give "b" otherwise give "a" end when
+    value staged is stage-archive with profile, other, encoded
+    when staged.is-error with nothing then give Result.Error holding archive-error end when
+    give Result.Ok holding (Option.Some holding (encode-receipt-history with (receipt-array with keep, (Option.Some holding entry)),
+        other, (staged.unwrap with nothing), history))
+end paragraph

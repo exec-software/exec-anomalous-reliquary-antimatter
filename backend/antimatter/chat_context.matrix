@@ -1,0 +1,428 @@
+book antimatter.chat_context
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read everything from antimatter.chat_json
+read utf16-length from nil.std.text
+read nil.std.text
+read nil.std.collections
+read Chat-directions, direction-digest from antimatter.chat_directions
+read json-field, json-text from antimatter.projects
+read model-execution-limit from antimatter.model_workloads
+
+public Prompt-fit begin record
+    field body as text
+    field omitted as number
+    field recent-met as boolean
+    field summarized as boolean
+end record
+
+Counted-message begin record
+    field wire as `Value`
+    field user as boolean
+    field tokens as number
+end record
+
+public text-tokens receives value-text as text returns number begin paragraph
+    !!! The v55 estimate uses one token per 3.2 UTF-16 code units, rounded up.
+    give (((utf16-length with value-text) times 5) plus 15) over 16
+end paragraph
+
+value-tokens receives node as `Value` returns number begin paragraph
+    consider chat-shape with node
+        when "null" then give 0
+        when "text" then give text-tokens with ((chat-json-text with node).unwrap with nothing)
+        otherwise give text-tokens with node.encoded
+    end consider
+end paragraph
+
+content-tokens receives content as `Value` returns number begin paragraph
+    when (chat-shape with content) does not equal "array" then give value-tokens with content end when
+    value unpacked is chat-json-items with content, 256
+    when unpacked.is-error with nothing then give value-tokens with content end when
+    value items is unpacked.unwrap with nothing
+    when items.total-length is greater than 256 then give value-tokens with content end when
+    variable tokens as number is 0
+    repeat for position from 0 to (items.length with nothing)
+        value item is (items.get with position).unwrap with nothing
+        value native-text is chat-member with item, "text"
+        set tokens to tokens plus (when (chat-shape with native-text) equals "text" give (value-tokens with native-text) otherwise give (value-tokens with item) end when)
+    end repeat
+    give tokens
+end paragraph
+
+message-tokens receives entry as `Value` returns number begin paragraph
+    value role is (chat-json-text with (chat-member with entry, "role")).unwrap-or with ""
+    !!! Responses represents tool exchanges and native reasoning as separate entries.
+    when role equals "" then give 4 plus (value-tokens with entry) end when
+    give 4 plus (content-tokens with (chat-member with entry, "content"))
+        plus (value-tokens with (chat-member with entry, "tool_calls"))
+        plus (value-tokens with (chat-member with entry, "reasoning_content"))
+end paragraph
+
+message-list-tokens receives messages as `Value` returns number begin paragraph
+    value unpacked is chat-json-items with messages, 16384
+    when unpacked.is-error with nothing then give 0 end when
+    value items is unpacked.unwrap with nothing
+    when items.total-length is greater than 16384 then give value-tokens with messages end when
+    variable tokens as number is 0
+    repeat for position from 0 to (items.length with nothing)
+        value row is (items.get with position).unwrap with nothing
+        set tokens to tokens plus (message-tokens with row)
+    end repeat
+    give tokens
+end paragraph
+
+public context-reply-reservation receives body as `Value` returns number begin paragraph
+    variable reply as number is 0
+    repeat for each key in ["max_tokens", "max_completion_tokens", "max_output_tokens"]
+        set reply to (as-i64 with (chat-member with body, key)).unwrap-or with 0
+        when reply is greater than 0 then stop repeating end when
+    end repeat
+    give reply
+end paragraph
+
+public context-message-key receives protocol as text returns text begin paragraph
+    give when protocol equals "openai-responses" give "input" otherwise give "messages" end when
+end paragraph
+
+context-instruction-tokens receives body as `Value` returns number begin paragraph
+    value system is value-tokens with (chat-member with body, "system")
+    value instructions is value-tokens with (chat-member with body, "instructions")
+    give system plus instructions plus (when system is greater than 0 give 4 otherwise give 0 end when)
+        plus (when instructions is greater than 0 give 4 otherwise give 0 end when)
+end paragraph
+
+definition-tokens receives body as `Value` returns number begin paragraph
+    value definitions is chat-member with body, "tools"
+    give when (chat-shape with definitions) equals "array" and ((chat-json-size with definitions).unwrap-or with 0) is greater than 0
+        give (4 plus (value-tokens with definitions)) otherwise give 0 end when
+end paragraph
+
+!!! Check the final Chat Completions body after compaction, template fixes
+!!! and tool projection. The last output token needs no further evaluation.
+!!! This is a planning estimate. The runtime still owns exact tokenization.
+public execution-problem receives protocol as text, snapshot as text, payload as text returns text begin paragraph
+    when protocol does not equal "openai-chat" or not (nil.std.text::contains with snapshot, "maxEvaluatedTokens") then give "" end when
+    value decoded is chat-json-parse with payload
+    value source is from-json with snapshot
+    when decoded.is-error with nothing or source.is-error with nothing then give "Could not verify the model execution limit." end when
+    value body is decoded.unwrap with nothing
+    value model is (chat-json-text with (chat-member with body, "model")).unwrap-or with ""
+    value capacity is model-execution-limit with (source.unwrap with nothing), model
+    when capacity equals 0 then give "" end when
+    when capacity is less than 0 then give "The model reports an invalid execution limit. Refresh the source before trying again." end when
+    value prompt is (message-list-tokens with (chat-member with body, "messages")) plus (definition-tokens with body)
+    value reply is context-reply-reservation with body
+    value required is (when prompt is greater than 0 give prompt otherwise give 1 end when)
+        plus (when reply is greater than 0 give (reply minus 1) otherwise give 0 end when)
+    when required is at most capacity then give "" end when
+    give "This model has a " plus (capacity becomes text) plus "-token execution limit. This request needs an estimated "
+        plus (prompt becomes text) plus " prompt tokens and asks for " plus (reply becomes text) plus " output tokens. "
+        plus "Shorten the conversation or tools, lower the output limit, or select a larger model. (context_length_exceeded)"
+end paragraph
+
+prompt-budget receives body as `Value`, window as number, reply as number returns number begin paragraph
+    value tools is definition-tokens with body
+    value remaining is window minus reply minus tools
+    give when remaining is greater than 0 give ((remaining times 9) over 10) otherwise give 0 end when
+end paragraph
+
+public fit-chat-prompt receives request-body as text, window as number, drop-older as boolean, protocol as text,
+    directions as Chat-directions returns Prompt-fit begin paragraph
+    give fit-model-prompt with request-body, window, drop-older, protocol, no, directions
+end paragraph
+
+public fit-foreground-prompt receives request-body as text, window as number, protocol as text, directions as Chat-directions returns Prompt-fit begin paragraph
+    give fit-model-prompt with request-body, window, yes, protocol, yes, directions
+end paragraph
+
+human-turn-start receives row as `Value`, protocol as text returns boolean begin paragraph
+    value role is (chat-json-text with (chat-member with row, "role")).unwrap-or with ""
+    when role does not equal "user" then give no end when
+    when protocol does not equal "anthropic-messages" then give yes end when
+    value opened is chat-json-items with (chat-member with row, "content"), 256
+    when opened.is-error with nothing then give no end when
+    value parts is opened.unwrap with nothing
+    when parts.total-length is greater than 256 then give no end when
+    repeat for index from 0 to parts.total-length
+        value block is (parts.get with index).unwrap with nothing
+        value kind-name is (chat-json-text with (chat-member with block, "type")).unwrap-or with ""
+        !!! Messages gives a tool result the user role. It remains attached to the preceding tool call,
+        !!! including when the same block list also carries a genuine user direction.
+        when kind-name equals "tool_result" then give no end when
+    end repeat
+    give yes
+end paragraph
+
+public merge-messages-summary receives left as `Value`, right as `Value`, notice as text returns Result of `Value`, text begin paragraph
+    when (chat-member with left, "role").encoded does not equal (chat-member with right, "role").encoded then
+        give Result.Error holding "The Messages boundary is unavailable."
+    end when
+    value before is (chat-member with left, "content").encoded
+    value after is (chat-member with right, "content").encoded
+    value marker is when notice equals "" give "" otherwise give (",{" plus (json-field with "type", (json-text with "text"))
+        plus "," plus (json-field with "text", (json-text with notice)) plus "}") end when
+    !!! Both source turns contain non-empty, already admitted block arrays.
+    value blocks is chat-json-parse with ((nil.std.text::substring with before, 0, ((the length of before) minus 1)) plus marker
+        plus "," plus (nil.std.text::substring with after, 1, ((the length of after) minus 1)))
+    when blocks.is-error with nothing then give blocks end when
+    give chat-json-set with left, "content", (blocks.unwrap with nothing)
+end paragraph
+
+coalesce-messages receives kept as array of text returns Result of array of text, text begin paragraph
+    variable output as array of text is []
+    variable previous as `Value` is (null-value with nothing).unwrap with nothing
+    repeat for each encoded in kept
+        value row is (chat-json-parse with encoded).unwrap with nothing
+        when (chat-member with previous, "role").encoded equals (chat-member with row, "role").encoded then
+            value combined is merge-messages-summary with previous, row, ""
+            when combined.is-error with nothing then give Result.Error holding (combined.unwrap-error with nothing) end when
+            set previous to combined.unwrap with nothing
+            set output at ((the length of output) minus 1) to previous.encoded
+        otherwise
+            set previous to row
+            append encoded to output
+        end when
+    end repeat
+    give Result.Ok holding output
+end paragraph
+
+Context-group begin record
+    field start as number
+    field finish as number
+    field tokens as number
+end record
+
+!!! One assistant call and all associated results are a single unit, including
+!!! Responses reasoning items and Messages tool results with a trailing steer.
+rolling-groups receives messages as array of Counted-message, start as number, initial as number, protocol as text returns array of Context-group begin paragraph
+    variable groups as array of Context-group is []
+    variable responses-output is no
+    !!! A new correction can interrupt visible prose. A batch-limit notice can
+    !!! follow an entire tool exchange. Keep these trailing user rows with the
+    !!! current round for its next inference, leaving older rounds compactable.
+    variable trailing is the length of messages
+    repeat while trailing is greater than initial
+        when not (messages at (trailing minus 1)).user then stop repeating end when
+        set trailing to trailing minus 1
+    end repeat
+    repeat for index from start to (the length of messages)
+        value item is messages at index
+        value role is (chat-json-text with (chat-member with item.wire, "role")).unwrap-or with ""
+        variable joined is role equals "tool" or (role equals "user" and not item.user)
+        when protocol equals "openai-responses" then
+            value kind is (chat-json-text with (chat-member with item.wire, "type")).unwrap-or with ""
+            value output is kind equals "reasoning" or kind equals "message" or kind equals "function_call"
+            set joined to kind equals "function_call_output" or (output and responses-output)
+            set responses-output to output
+        end when
+        when index is at least trailing and index is greater than initial then set joined to yes end when
+        when joined and (the length of groups) is greater than 0 then
+            value group is groups at ((the length of groups) minus 1)
+            set group.finish to index plus 1
+            set group.tokens to group.tokens plus item.tokens
+        otherwise
+            append (build Context-group with start being index, finish being (index plus 1), tokens being item.tokens) to groups
+        end when
+    end repeat
+    give groups
+end paragraph
+
+fit-rolling-groups receives body as `Value`, key as text, protocol as text, messages as array of Counted-message,
+    budget as number, first as number, latest as number, directions as Chat-directions, prefix as number,
+    steered as boolean, unchanged as Prompt-fit returns Prompt-fit begin paragraph
+    value count is the length of messages
+    value groups is rolling-groups with messages, (first plus 1), (prefix plus directions.initial-size), protocol
+    when (the length of groups) equals 0 then give unchanged end when
+    variable used as number is 0
+    repeat for index from 0 to (first plus 1) set used to used plus (messages at index).tokens end repeat
+    variable anchor is build Context-group with start being first, finish being (first plus 1), tokens being 0
+    repeat for each group in groups
+        when group.start is at most latest and group.finish is greater than latest then
+            set anchor to group
+            set used to used plus group.tokens
+            stop repeating
+        end when
+    end repeat
+    variable tail is count
+    variable cursor is the length of groups
+    repeat while cursor is greater than 0
+        set cursor to cursor minus 1
+        value group is groups at cursor
+        when group.start does not equal anchor.start then
+            value limit is when count minus tail is less than 4 or (not steered and group.start is greater than latest) give budget otherwise give ((budget times 7) over 10) end when
+            when tail is less than count and used plus group.tokens is greater than limit then stop repeating end when
+            set used to used plus group.tokens
+        end when
+        set tail to group.start
+    end repeat
+    variable kept as array of text is []
+    variable omitted as number is 0
+    repeat for index from 0 to count
+        when index is greater than first and index is less than tail and (index is less than anchor.start or index is at least anchor.finish) then
+            set omitted to omitted plus 1
+        otherwise
+            append (messages at index).wire.encoded to kept
+        end when
+    end repeat
+    when omitted equals 0 then give unchanged end when
+
+    !!! The persistent wire history is never rewritten. Each pass can recover
+    !!! exact human quotes from the sidecar without parsing model-authored text
+    !!! or adding tool arguments, results or runtime prompts to the recap.
+    when steered then
+        variable earlier as array of text is []
+        repeat for each direction in directions.notes
+            value position is direction.position plus prefix
+            when (direction.position is less than 0 and direction.steering) or
+                (position is greater than first and position is less than tail and (position is less than anchor.start or position is at least anchor.finish)) then
+                append direction.instruction to earlier
+            end when
+        end repeat
+        value digest is direction-digest with earlier
+        when digest does not equal "" and used plus (text-tokens with digest) plus 6 is at most budget then
+            value opening is (messages at first).wire
+            value content is chat-member with opening, "content"
+            variable updated as Result of `Value`, text is Result.Error holding ""
+            when protocol equals "anthropic-messages" then
+                value block is chat-json-parse with ("{" plus (json-field with "type", (json-text with "text")) plus "," plus (json-field with "text", (json-text with digest)) plus "}")
+                when block.is-ok with nothing then set updated to chat-json-append with content, (block.unwrap with nothing) end when
+            otherwise
+                set updated to chat-json-string with (((chat-json-text with content).unwrap-or with "") plus newline plus newline plus digest)
+            end when
+            when updated.is-ok with nothing then
+                value replacement is chat-json-set with opening, "content", (updated.unwrap with nothing)
+                when replacement.is-ok with nothing then set kept at first to (replacement.unwrap with nothing).encoded end when
+            end when
+        end when
+    end when
+    when protocol equals "anthropic-messages" then
+        value merged is coalesce-messages with kept
+        when merged.is-error with nothing then give unchanged end when
+        set kept to merged.unwrap with nothing
+    end when
+    value packed is chat-json-parse with ("[" plus (nil.std.text::join with (nil.std.collections::vec-from with kept), ",") plus "]")
+    when packed.is-error with nothing then give unchanged end when
+    value updated is chat-json-set with body, key, (packed.unwrap with nothing)
+    when updated.is-error with nothing then give unchanged end when
+    give build Prompt-fit with body being (updated.unwrap with nothing).encoded, omitted being omitted,
+        recent-met being (count minus tail is at least 4), summarized being no
+end paragraph
+
+fit-model-prompt receives request-body as text, window as number, drop-older as boolean, protocol as text,
+    foreground as boolean, directions as Chat-directions returns Prompt-fit begin paragraph
+    value unchanged is build Prompt-fit with body being request-body, omitted being 0, recent-met being yes, summarized being no
+    when not drop-older then give unchanged end when
+    value decoded is chat-json-parse with request-body
+    when decoded.is-error with nothing then give unchanged end when
+    value body is decoded.unwrap with nothing
+    value message-key is context-message-key with protocol
+    value loaded is chat-json-items with (chat-member with body, message-key), 16384
+    when loaded.is-error with nothing then give unchanged end when
+    value rows is loaded.unwrap with nothing
+    when rows.total-length is greater than 16384 then give unchanged end when
+    value count is rows.length with nothing
+    variable messages as array of Counted-message is []
+    variable first-user as number is minus 1
+    variable latest-user as number is minus 1
+    variable total as number is 0
+    repeat for index from 0 to count
+        value row is (rows.get with index).unwrap with nothing
+        value human is human-turn-start with row, protocol
+        value amount is message-tokens with row
+        append (build Counted-message with wire being row, user being human, tokens being amount) to messages
+        set total to total plus amount
+        when human then
+            when first-user is less than 0 then set first-user to index end when
+            set latest-user to index
+        end when
+    end repeat
+    value instructions is when foreground or protocol does not equal "openai-chat" give (context-instruction-tokens with body) otherwise give 0 end when
+    value budget is (prompt-budget with body, window, (context-reply-reservation with body)) minus instructions
+    when total is at most budget or first-user is less than 0 then give unchanged end when
+    value first-role is (chat-json-text with (chat-member with (messages at 0).wire, "role")).unwrap-or with ""
+    value prefix is when first-role equals "system" give 1 otherwise give 0 end when
+    variable latest-human is first-user
+    variable steering is no
+    repeat for each direction in directions.notes
+        when direction.position is at least 0 then set latest-human to prefix plus direction.position end when
+        when direction.steering then set steering to yes end when
+    end repeat
+    when latest-human is at least count then give unchanged end when
+    when not foreground then
+        give fit-rolling-groups with body, message-key, protocol, messages, budget, first-user, latest-human,
+            directions, prefix, (steering or latest-user does not equal latest-human), unchanged
+    end when
+    !!! The foreground model gets a single plain text excerpt, ending before
+    !!! the current human instruction, even if runtime notes came after it.
+    set latest-user to latest-human
+    when latest-user is at most first-user plus 1 then give unchanged end when
+
+    !!! The opening and the latest user turn are mandatory, including its active Memory calls and results.
+    variable kept as number is 0
+    repeat for index from 0 to (first-user plus 1) set kept to kept plus (messages at index).tokens end repeat
+    repeat for index from latest-user to count set kept to kept plus (messages at index).tokens end repeat
+
+    variable tail-start is latest-user
+    variable previous is latest-user minus 1
+    variable group as number is 0
+    repeat while previous is greater than first-user
+        value row is messages at previous
+        set group to group plus row.tokens
+        when row.user then
+            value limit is when count minus tail-start is less than 4 give budget otherwise give ((budget times 7) over 10) end when
+            when kept plus group is greater than limit then stop repeating end when
+            set kept to kept plus group
+            set tail-start to previous
+            set group to 0
+        end when
+        set previous to previous minus 1
+    end repeat
+
+    value omitted is tail-start minus first-user minus 1
+    when omitted is at most 0 then give unchanged end when
+    variable history as text is "["
+    repeat for index from 0 to count
+        when index is greater than first-user and index is less than tail-start then continue repeating end when
+        when history does not equal "[" then set history to history plus "," end when
+        set history to history plus (messages at index).wire.encoded
+    end repeat
+    value packed is chat-json-parse with (history plus "]")
+    when packed.is-error with nothing then give unchanged end when
+    value updated is chat-json-set with body, message-key, (packed.unwrap with nothing)
+    when updated.is-error with nothing then give unchanged end when
+    value encoded is chat-json-write with (updated.unwrap with nothing)
+    when encoded.is-error with nothing then give unchanged end when
+    give build Prompt-fit with body being (encoded.unwrap with nothing), omitted being omitted, recent-met being (count minus tail-start is at least 4), summarized being no
+end paragraph
+
+public foreground-room-within-budget receives body as `Value`, window as number, protocol as text returns boolean begin paragraph
+    value reply is context-reply-reservation with body
+    value conversation is message-list-tokens with (chat-member with body, (context-message-key with protocol))
+    give reply is greater than 0 and conversation plus (context-instruction-tokens with body) is at most (prompt-budget with body, window, reply)
+end paragraph
+
+public prompt-context-report receives run as text, model as text, window as number, origin as text, request as Prompt-fit returns text begin paragraph
+    value loaded is chat-json-parse with request.body
+    when loaded.is-error with nothing then give "" end when
+    value body is loaded.unwrap with nothing
+    value messages is chat-member with body, "messages"
+    value input as `Value` is when (chat-shape with messages) equals "array" give messages otherwise give chat-member with body, "input" end when
+    value reply is context-reply-reservation with body
+    when window is less than 1 or reply is less than 1 then give "" end when
+    value budget is prompt-budget with body, window, reply
+    value estimate is (message-list-tokens with input) plus (context-instruction-tokens with body)
+    value overflow is when estimate is greater than budget give (estimate minus budget) otherwise give 0 end when
+    give "{" plus (json-field with "runId", (json-text with run)) plus ","
+        plus (json-field with "modelId", (json-text with model)) plus ","
+        plus (json-field with "contextTokens", (window becomes text)) plus ","
+        plus (json-field with "contextSource", (json-text with origin)) plus ","
+        plus (json-field with "maxOutputTokens", (reply becomes text)) plus ","
+        plus (json-field with "budgetTokens", (budget becomes text)) plus ","
+        plus (json-field with "estimatedTokens", (estimate becomes text)) plus ","
+        plus (json-field with "overflowTokens", (overflow becomes text))
+        plus "," plus (json-field with "compacted", (request.omitted becomes text))
+        plus "," plus (json-field with "summarized", (when request.summarized give "true" otherwise give "false" end when)) plus ","
+        plus (json-field with "minimumRecentMet", (when request.recent-met give "true" otherwise give "false" end when)) plus "}"
+end paragraph

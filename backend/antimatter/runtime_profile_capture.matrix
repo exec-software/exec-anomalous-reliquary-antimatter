@@ -1,0 +1,562 @@
+book antimatter.runtime_profile_capture
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read RootedDirectory from nil.std.io
+read nil.std.io
+read nil.std.process
+read nil.std.text
+read Provider-session, Provider-target, provider-target-current from antimatter.local_provider
+read member-of from antimatter.preferences
+read Local-exchange, open-exchange-path, close-exchange, poll-exchange from antimatter.local_exchange
+read Runtime-evidence, runtime-unit-records, running-runtime-unit-names, capture-runtime-unit, same-runtime-evidence, runtime-override-path,
+    running-runtime-unit-command, runtime-unit-properties from antimatter.runtime_units
+read Runtime-allocation, Runtime-saved-profile, Runtime-profile-capture, runtime-fingerprint, read-runtime-capture,
+    runtime-capture-current, persist-runtime-capture, runtime-allocation-valid, runtime-profile-state, runtime-profile-state-with-weights,
+    baseline-runtime-profile, runtime-profile-option from antimatter.runtime_profile_store
+read Runtime-profile-edit, read-runtime-profiles, change-runtime-profiles, valid-runtime-profile-label, unavailable-runtime-profiles from antimatter.runtime_profile_settings
+read read-runtime-switch from antimatter.runtime_switch_store
+read valid-switch-digest from antimatter.runtime_switch_command
+read Catalog-downloads from antimatter.catalog_downloads
+read Model-workload-activation from antimatter.model_workloads
+read runtime-weight-view, valid-runtime-weight-key, runtime-weight-edit-current from antimatter.runtime_profile_weights
+read measured-runtime-allocation, runtime-model-advertised, runtime-slot-activity from antimatter.runtime_profile_probes
+read Runtime-profile-activation, make-runtime-profile-activation, runtime-profile-activation-origin, runtime-profile-activation-port,
+    runtime-profile-activation-running, close-runtime-profile-activation, offer-runtime-profile-confirmation, confirm-runtime-profile-activation,
+    begin-runtime-profile-readback, advance-runtime-profile-activation, runtime-profile-activation-holds-download from antimatter.runtime_profile_activation
+read Beholdd-profile-service, make-beholdd-profile-service, beholdd-profile-target, beholdd-profile-binding-current,
+    beholdd-profile-origin, beholdd-profile-service-origin, beholdd-profile-service-port, beholdd-profile-switching-origin,
+    begin-beholdd-profile, confirm-beholdd-profile,
+    close-beholdd-profile-service, advance-beholdd-profile from antimatter.beholdd_runtime_profiles
+
+constant unsupported as text is "Engine profiles require a running direct llama-server user service on a configured loopback source."
+constant changed-engine as text is "The local service, listener, or source changed during verification. Refresh Engine profiles."
+constant changed-source as text is "The current service or source does not match the saved Engine profiles."
+constant running-work as text is "Finish active requests before capturing engine profiles."
+constant preview-busy as text is "Finish active requests before previewing an engine profile switch."
+constant override-conflict as text is "The engine's Antimatter override path already exists or changed. Refresh Engine profiles."
+
+public runtime-profile-edit-input receives action as text, input as `Value`, revision as text returns Result of Runtime-profile-edit, text begin paragraph
+    when not (valid-switch-digest with revision) then give Result.Error holding "Refresh the saved Engine profiles before making a change." end when
+    when action equals "copy" or action equals "remove" then
+        give Result.Ok holding (build Runtime-profile-edit with action being action, revision being revision, allocation being Option.None, label being Option.None, weight-key being Option.None)
+    end when
+    when action does not equal "update" then give Result.Error holding "Invalid Engine profile action." end when
+    value fields is nil.std.nildata::json_object_fields with input.encoded, 1024, 4
+    when fields.is-error with nothing then give Result.Error holding "Choose valid Engine profile settings." end when
+    value members is fields.unwrap with nothing
+    value count is members.length with nothing
+    when count equals 0 then give Result.Error holding "Choose valid Engine profile settings." end when
+    variable label as Option of text is Option.None
+    variable weight-key as Option of text is Option.None
+    variable context-tokens as number is 0
+    variable parallel as number is 0
+    repeat for index from 0 to count
+        value json-member is (members.get with index).unwrap with nothing
+        consider json-member.name
+            when "name" then begin block
+                value raw is (text-value with (member-of with input, "name")).unwrap-or with ""
+                value normalized is nil.std.text::trim with raw
+                when not (valid-runtime-profile-label with normalized) then give Result.Error holding "Choose a name of 1–100 characters without control characters." end when
+                repeat for offset from 0 to (the length of raw)
+                    value octet is nil.std.text::byte-at with raw, offset
+                    when octet is less than 32 or octet equals 127 then give Result.Error holding "Choose a name without control characters." end when
+                end repeat
+                set label to Option.Some holding normalized
+            end block
+            when "weightKey" then begin block
+                value key is (text-value with (member-of with input, "weightKey")).unwrap-or with "!"
+                when key does not equal "" and not (valid-runtime-weight-key with key) then give Result.Error holding "Choose installed Engine profile weights." end when
+                set weight-key to Option.Some holding key
+            end block
+            when "contextTokens" then set context-tokens to (as-i64 with (member-of with input, "contextTokens")).unwrap-or with 0
+            when "parallel" then set parallel to (as-i64 with (member-of with input, "parallel")).unwrap-or with 0
+            otherwise give Result.Error holding "Choose valid Engine profile settings."
+        end consider
+    end repeat
+    variable allocation-fields is count
+    when label.is-some with nothing then set allocation-fields to allocation-fields minus 1 end when
+    when weight-key.is-some with nothing then set allocation-fields to allocation-fields minus 1 end when
+    variable allocation as Option of Runtime-allocation is Option.None
+    when allocation-fields is greater than 0 then
+        when allocation-fields does not equal 2 or not (runtime-allocation-valid with context-tokens, parallel) then
+            give Result.Error holding "Choose a valid context and parallel slot allocation."
+        end when
+        set allocation to Option.Some holding (build Runtime-allocation with context-tokens being context-tokens, parallel being parallel)
+    end when
+    give Result.Ok holding (build Runtime-profile-edit with action being action, revision being revision, allocation being allocation, label being label, weight-key being weight-key)
+end paragraph
+
+Runtime-profile-job begin record
+    field owner as text
+    field handle as number
+    field keep-alive as boolean
+    field capture as boolean
+    field edit as Option of Runtime-profile-edit
+    field workload as Option of Model-workload-activation
+    field preview-id as text
+    field record-sha as text
+    field absent-revision as text
+    field target as Provider-target
+    field model as text
+    field source-fingerprint as text
+    field endpoint as text
+    field unit-root as RootedDirectory
+    field profile-root as RootedDirectory
+    field saved as Option of Runtime-profile-capture
+    field phase as text
+    field task as number
+    field exchange as Option of Local-exchange
+    field status as number
+    field body as text
+    field evidence as Option of Runtime-evidence
+    field allocation as Option of Runtime-allocation
+    field engine-busy as boolean
+end record
+
+public Runtime-profile-service begin record
+    field root as Option of RootedDirectory
+    field unit-directory as text
+    field systemctl as text
+    field current as Option of Runtime-profile-job
+    field retired-task as number
+    field activation as Runtime-profile-activation
+    field beholdd as Beholdd-profile-service
+end record
+
+public Runtime-profile-answer begin record
+    field handle as number
+    field keep-alive as boolean
+    field result as Result of text, text
+end record
+
+public make-runtime-profile-service receives profile as text, unit-directory as text, systemctl as text, downloads as Catalog-downloads, trust-file as text
+    returns Runtime-profile-service begin paragraph
+    value inspected is nil.std.io::inspect_rooted_directory with profile
+    value private is (nil.std.io::is-private-directory with profile).unwrap-or with no
+    value root is when private and inspected.is-ok with nothing give (Option.Some holding (inspected.unwrap with nothing)) otherwise give Option.None end when
+    give build Runtime-profile-service with root being root, unit-directory being unit-directory, systemctl being systemctl, current being Option.None, retired-task being 0,
+        activation being (make-runtime-profile-activation with downloads), beholdd being (make-beholdd-profile-service with trust-file)
+end paragraph
+
+public runtime-profile-origin receives service as Runtime-profile-service returns text begin paragraph
+    value beholdd is beholdd-profile-service-origin with service.beholdd
+    when beholdd does not equal "" then give beholdd end when
+    when service.current.is-none with nothing then give runtime-profile-activation-origin with service.activation end when
+    give (service.current.unwrap with nothing).endpoint
+end paragraph
+
+close-runtime-profile-job receives service as Runtime-profile-service returns nothing begin paragraph
+    when service.current.is-none with nothing then give nothing end when
+    value job is service.current.unwrap with nothing
+    when job.task is greater than 0 then
+        evaluate nil.std.process::cancel with job.task
+        set service.retired-task to job.task
+    end when
+    when job.exchange.is-some with nothing then evaluate close-exchange with (job.exchange.unwrap with nothing) end when
+    set service.current to Option.None
+end paragraph
+
+public close-runtime-profile-service receives service as Runtime-profile-service returns nothing begin paragraph
+    evaluate close-runtime-profile-job with service
+    evaluate close-runtime-profile-activation with service.activation
+    evaluate close-beholdd-profile-service with service.beholdd
+end paragraph
+
+public runtime-profile-service-holds-download receives service as Runtime-profile-service, id as text returns boolean begin paragraph
+    give runtime-profile-activation-holds-download with service.activation, id
+end paragraph
+
+public runtime-profile-service-port receives service as Runtime-profile-service returns number begin paragraph
+    value beholdd is beholdd-profile-service-port with service.beholdd
+    when beholdd is greater than 0 then give beholdd end when
+    give runtime-profile-activation-port with service.activation
+end paragraph
+
+public runtime-profile-service-switching receives service as Runtime-profile-service returns boolean begin paragraph
+    give (runtime-profile-service-port with service) is greater than 0 or (beholdd-profile-switching-origin with service.beholdd) does not equal ""
+end paragraph
+
+public runtime-profile-blocks-target receives service as Runtime-profile-service, target as Provider-target returns boolean begin paragraph
+    when target.secure then give (beholdd-profile-switching-origin with service.beholdd) equals (beholdd-profile-origin with target) end when
+    give target.host equals "127.0.0.1" and target.port equals (runtime-profile-service-port with service)
+end paragraph
+
+public confirm-runtime-profile-service receives service as Runtime-profile-service, target as Provider-target, model as text, selected as text,
+    token as text, owner as text, handle as number, keep-alive as boolean, busy as boolean, workload-id as text
+    returns Result of text, text begin paragraph
+    when service.root.is-none with nothing or service.current.is-some with nothing or service.retired-task is greater than 0
+        or (beholdd-profile-service-origin with service.beholdd) does not equal "" then
+        give Result.Error holding "Wait for the current engine profile check to finish."
+    end when
+    when beholdd-profile-target with target then
+        when runtime-profile-activation-running with service.activation then give Result.Error holding "Wait for the current engine profile check to finish." end when
+        give confirm-beholdd-profile with service.beholdd, target, model, selected, token, owner, handle, keep-alive, busy, workload-id
+    end when
+    give confirm-runtime-profile-activation with service.activation, (service.root.unwrap with nothing), service.systemctl,
+        target, model, selected, token, owner, handle, keep-alive, busy, workload-id
+end paragraph
+
+public verify-runtime-profile-link receives service as Runtime-profile-service, target as Provider-target, model as text, id as text
+    returns Result of boolean, text begin paragraph
+    when id equals "" then give Result.Ok holding yes end when
+    value managed is beholdd-profile-target with target
+    when service.root.is-none with nothing or (not managed and (target.secure or target.host does not equal "127.0.0.1"
+        or target.protocol does not equal "openai-chat" or target.base-path does not equal "/v1"
+        or target.credential does not equal "" or target.credential-ref does not equal "")) then
+        give Result.Error holding unsupported
+    end when
+    value root is service.root.unwrap with nothing
+    value found is read-runtime-capture with root, target.provider-id, model
+    when found.is-error with nothing or (found.unwrap with nothing).saved.is-none with nothing then
+        give Result.Error holding "Capture this model's Engine profiles before linking one."
+    end when
+    value captured is found.unwrap with nothing
+    value saved is captured.saved.unwrap with nothing
+    value endpoint is "http://127.0.0.1:" plus (target.port becomes text)
+    value matches is when managed give (beholdd-profile-binding-current with saved, target) otherwise
+        give (saved.binding-kind equals "direct" and saved.source-fingerprint equals (runtime-fingerprint with target.source-snapshot) and saved.endpoint equals endpoint) end when
+    when not matches then
+        give Result.Error holding changed-source
+    end when
+    when id equals saved.baseline-id then give Result.Ok holding yes end when
+    value records is read-runtime-profiles with root, saved, captured.sha256
+    when records.is-error with nothing or (runtime-profile-option with (records.unwrap with nothing), id).is-none with nothing then
+        give Result.Error holding "Choose an Engine profile saved for this model."
+    end when
+    give Result.Ok holding yes
+end paragraph
+
+valid-selection receives value-text as text, maximum as number returns boolean begin paragraph
+    when value-text equals "" or (the length of value-text) is greater than maximum then give no end when
+    repeat for index from 0 to (the length of value-text)
+        value octet is nil.std.text::byte-at with value-text, index
+        when octet is less than 32 or octet equals 127 then give no end when
+    end repeat
+    give yes
+end paragraph
+
+job-failure receives job as Runtime-profile-job, reason as text, busy as boolean returns Result of text, text begin paragraph
+    when job.capture or job.preview-id does not equal "" then give Result.Error holding reason end when
+    give Result.Ok holding (unavailable-runtime-profiles with job.profile-root, job.target.provider-id, job.model, job.saved, job.record-sha, busy, reason)
+end paragraph
+
+start-unit-command receives service as Runtime-profile-service, job as Runtime-profile-job, phase as text, argv as array of text
+    returns Result of boolean, text begin paragraph
+    value root is service.root.unwrap with nothing
+    value started is nil.std.process::start-verified with root.path, root.identity, service.systemctl, argv, "", 4500, 262144
+    when started.is-error with nothing then give Result.Error holding "Could not read the local systemd user services." end when
+    set job.task to started.unwrap with nothing
+    set job.phase to phase
+    give Result.Ok holding yes
+end paragraph
+
+public begin-runtime-profile-read receives service as Runtime-profile-service, target as Provider-target, model as text, capture as boolean,
+    preview-id as text, owner as text, handle as number, keep-alive as boolean, busy as boolean, edit as Option of Runtime-profile-edit,
+    workload as Option of Model-workload-activation returns Result of text, text begin paragraph
+    when service.root.is-none with nothing or not (valid-selection with target.provider-id, 256) or not (valid-selection with model, 512) then
+        give Result.Error holding "The selected engine profile could not be opened."
+    end when
+    when beholdd-profile-target with target then
+        when service.current.is-some with nothing or service.retired-task is greater than 0 or (runtime-profile-activation-running with service.activation) then
+            give Result.Error holding "Wait for the current engine profile check to finish."
+        end when
+        give begin-beholdd-profile with service.beholdd, target, model, capture, preview-id, owner, handle, keep-alive, busy, edit, workload
+    end when
+    value root is service.root.unwrap with nothing
+    value found is read-runtime-capture with root, target.provider-id, model
+    when found.is-error with nothing then give Result.Error holding (found.unwrap-error with nothing) end when
+    value stored is found.unwrap with nothing
+    value saved is stored.saved
+    value previewing is preview-id does not equal ""
+    value explicit is capture or previewing
+    when previewing then
+        when saved.is-none with nothing then give Result.Error holding "Capture this engine's profiles before previewing a switch." end when
+        value captured is saved.unwrap with nothing
+        when preview-id does not equal captured.baseline-id then
+            value catalog is read-runtime-profiles with root, captured, stored.sha256
+            when catalog.is-error with nothing then give Result.Error holding (catalog.unwrap-error with nothing) end when
+            when (runtime-profile-option with (catalog.unwrap with nothing), preview-id).is-none with nothing then
+                give Result.Error holding "That Engine profile no longer exists."
+            end when
+        end when
+        when busy and workload.is-none with nothing then give Result.Error holding preview-busy end when
+    end when
+    when target.secure or target.host does not equal "127.0.0.1" or target.protocol does not equal "openai-chat"
+        or target.base-path does not equal "/v1"
+        or target.credential does not equal "" or target.credential-ref does not equal "" then
+        when explicit then give Result.Error holding unsupported end when
+        give Result.Ok holding (unavailable-runtime-profiles with root, target.provider-id, model, saved, stored.sha256, busy, unsupported)
+    end when
+    when capture and busy then give Result.Error holding running-work end when
+    value key is runtime-fingerprint with target.source-snapshot
+    when key equals "" then give Result.Error holding "Could not verify the selected model source." end when
+    value endpoint is "http://127.0.0.1:" plus (target.port becomes text)
+    when saved.is-some with nothing then
+        value previous is saved.unwrap with nothing
+        when previous.binding-kind does not equal "direct" or previous.source-fingerprint does not equal key or previous.endpoint does not equal endpoint then
+            when explicit then give Result.Error holding changed-source end when
+            give Result.Ok holding (unavailable-runtime-profiles with root, target.provider-id, model, saved, stored.sha256, busy, changed-source)
+        end when
+    end when
+    when service.current.is-some with nothing or service.retired-task is greater than 0 or (runtime-profile-activation-running with service.activation)
+        or (beholdd-profile-service-origin with service.beholdd) does not equal "" then
+        give Result.Error holding "Wait for the current engine profile check to finish."
+    end when
+    value units is nil.std.io::inspect_rooted_directory with service.unit-directory
+    when units.is-error with nothing then
+        when explicit then give Result.Error holding unsupported end when
+        give Result.Ok holding (unavailable-runtime-profiles with root, target.provider-id, model, saved, stored.sha256, busy, unsupported)
+    end when
+    when saved.is-some with nothing then
+        value resumed is begin-runtime-profile-readback with service.activation, (service.root.unwrap with nothing), (units.unwrap with nothing),
+            service.systemctl, target, (saved.unwrap with nothing), stored.sha256, preview-id, owner, handle, keep-alive, busy, edit, workload
+        when resumed.is-error with nothing or (resumed.unwrap with nothing) does not equal "baseline" then give resumed end when
+    end when
+    value job is build Runtime-profile-job with owner being owner, handle being handle, keep-alive being keep-alive, capture being capture, edit being edit, workload being workload,
+        preview-id being preview-id, record-sha being stored.sha256, absent-revision being "",
+        target being target, model being model, source-fingerprint being key, endpoint being endpoint,
+        unit-root being (units.unwrap with nothing), profile-root being root, saved being saved, phase being "", task being 0,
+        exchange being Option.None, status being 0, body being "", evidence being Option.None, allocation being Option.None, engine-busy being no
+    value started is start-unit-command with service, job, "list", running-runtime-unit-command
+    when started.is-error with nothing then give job-failure with job, (started.unwrap-error with nothing), busy end when
+    set service.current to Option.Some holding job
+    give Result.Ok holding ""
+end paragraph
+
+open-profile-probe receives job as Runtime-profile-job, phase as text, path as text returns Result of boolean, text begin paragraph
+    value evidence is job.evidence.unwrap with nothing
+    value peer is nil.std.process::inspect-owned-ipv4-loopback-listener with evidence.unit.pid, job.target.port
+    when peer.is-error with nothing then give Result.Error holding changed-engine end when
+    value found is peer.unwrap with nothing
+    when found.generation does not equal evidence.process.generation or found.listener does not equal evidence.process.listener
+        or found.executable-identity does not equal evidence.process.executable-identity or found.arguments does not equal evidence.process.arguments then
+        give Result.Error holding changed-engine
+    end when
+    value opened is open-exchange-path with job.target, "GET", path, [], "", "", 3000, 262144
+    when opened.is-error with nothing then give Result.Error holding "Could not read the verified local engine." end when
+    set job.exchange to Option.Some holding (opened.unwrap with nothing)
+    set job.phase to phase
+    set job.status to 0
+    set job.body to ""
+    give Result.Ok holding yes
+end paragraph
+
+next-result receives job as Runtime-profile-job, advanced as Result of boolean, text, busy as boolean returns Option of Result of text, text begin paragraph
+    when advanced.is-error with nothing then give Option.Some holding (job-failure with job, (advanced.unwrap-error with nothing), busy) end when
+    give Option.None
+end paragraph
+
+read-allocation receives job as Runtime-profile-job, reply as `Value` returns Result of Runtime-allocation, text begin paragraph
+    value measured is measured-runtime-allocation with job.model, reply
+    when measured.is-error with nothing then give measured end when
+    value live is measured.unwrap with nothing
+    value launch is job.evidence.unwrap with nothing
+    when (launch.context-total is greater than 0 and launch.context-total does not equal live.context-tokens times live.parallel)
+        or (launch.parallel is greater than 0 and launch.parallel does not equal live.parallel) then
+        give Result.Error holding "The engine allocation does not match the running service configuration."
+    end when
+    give measured
+end paragraph
+
+advance-runtime-probe receives service as Runtime-profile-service, job as Runtime-profile-job, busy as boolean
+    returns Option of Result of text, text begin paragraph
+    value packet is poll-exchange with (job.exchange.unwrap with nothing)
+    when packet.is-error with nothing then give Option.Some holding (job-failure with job, "Could not read the verified local engine.", busy) end when
+    value part is packet.unwrap with nothing
+    when part.head-ready then set job.status to part.status end when
+    set job.body to job.body plus part.body
+    when not part.complete then give Option.None end when
+    set job.exchange to Option.None
+    value unit is (job.evidence.unwrap with nothing).unit.id
+    when job.phase equals "slots" and (job.status equals 404 or job.status equals 501) then
+        when job.preview-id does not equal "" then
+            give Option.Some holding (Result.Error holding "The local engine must report idle slots to preview a profile switch.")
+        end when
+        give next-result with job, (start-unit-command with service, job, "verify", ["--user", "show", unit, runtime-unit-properties]), busy
+    end when
+    value parsed is from-json-bounded with job.body, 262144
+    when job.status does not equal 200 or parsed.is-error with nothing then
+        give Option.Some holding (job-failure with job, "The verified local engine did not provide valid settings.", busy)
+    end when
+    value reply is parsed.unwrap with nothing
+    when job.phase equals "health" then
+        when ((text-value with (member-of with reply, "status")).unwrap-or with "") does not equal "ok" then
+            give Option.Some holding (job-failure with job, "The local engine is still starting.", busy)
+        end when
+        give next-result with job, (open-profile-probe with job, "props", "/props"), busy
+    end when
+    when job.phase equals "props" then
+        value measured is read-allocation with job, reply
+        when measured.is-error with nothing then give Option.Some holding (job-failure with job, (measured.unwrap-error with nothing), busy) end when
+        set job.allocation to Option.Some holding (measured.unwrap with nothing)
+        give next-result with job, (open-profile-probe with job, "models", "/v1/models"), busy
+    end when
+    when job.phase equals "models" then
+        when not (runtime-model-advertised with job.model, reply) then give Option.Some holding (job-failure with job, "The local engine is serving a different model.", busy) end when
+        give next-result with job, (open-profile-probe with job, "slots", "/slots"), busy
+    end when
+    value occupied is runtime-slot-activity with (job.allocation.unwrap with nothing).parallel, reply
+    when occupied.is-error with nothing then give Option.Some holding (job-failure with job, (occupied.unwrap-error with nothing), busy) end when
+    set job.engine-busy to occupied.unwrap with nothing
+    give next-result with job, (start-unit-command with service, job, "verify", ["--user", "show", unit, runtime-unit-properties]), busy
+end paragraph
+
+inspect-runtime-candidates receives job as Runtime-profile-job, output as text returns Result of Runtime-evidence, text begin paragraph
+    value units is runtime-unit-records with output
+    variable evidence as Option of Runtime-evidence is Option.None
+    repeat for each candidate in units
+        value checked is capture-runtime-unit with job.unit-root, candidate, job.target.port
+        when checked.is-error with nothing then continue repeating end when
+        when evidence.is-some with nothing then give Result.Error holding "More than one user service owns this local engine." end when
+        set evidence to Option.Some holding (checked.unwrap with nothing)
+    end repeat
+    when evidence.is-none with nothing then give Result.Error holding unsupported end when
+    give Result.Ok holding (evidence.unwrap with nothing)
+end paragraph
+
+finish-runtime-read receives service as Runtime-profile-service, job as Runtime-profile-job, verified as Runtime-evidence, busy as boolean
+    returns Result of text, text begin paragraph
+    value active is busy or job.engine-busy
+    value settings is job.allocation.unwrap with nothing
+    when job.saved.is-some with nothing then
+        value previous is job.saved.unwrap with nothing
+        when not (runtime-capture-current with previous, job.endpoint, job.source-fingerprint, verified, settings) then
+            give job-failure with job, changed-source, active
+        end when
+        when job.preview-id does not equal "" then
+            when active then give Result.Error holding preview-busy end when
+            value root is service.root.unwrap with nothing
+            value current is read-runtime-capture with root, job.target.provider-id, job.model
+            when current.is-error with nothing or (current.unwrap with nothing).sha256 does not equal job.record-sha then
+                give Result.Error holding changed-source
+            end when
+            value destination is nil.std.io::capture-owned-rooted-missing-revision with job.unit-root.path, job.unit-root.identity, (runtime-override-path with verified.unit.id)
+            when destination.is-error with nothing or (destination.unwrap with nothing) does not equal job.absent-revision then
+                give Result.Error holding override-conflict
+            end when
+            when job.edit.is-some with nothing then
+                value observed is read-runtime-switch with root, job.unit-root, previous.unit-name
+                when observed.is-error with nothing then give Result.Error holding (observed.unwrap-error with nothing) end when
+                value prior is (observed.unwrap with nothing).receipt
+                when prior.is-some with nothing then
+                    value phase is (prior.unwrap with nothing).intent.phase
+                    when phase does not equal "cancelled" and phase does not equal "drop-in-absent" and phase does not equal "restored" then
+                        give Result.Error holding "Verify or restore the interrupted engine switch before managing its profiles."
+                    end when
+                end when
+                value edit is job.edit.unwrap with nothing
+                when not (runtime-weight-edit-current with root, service.activation.downloads, verified.model-path, "", (edit.weight-key.unwrap-or with "")) then
+                    give Result.Error holding "The selected Engine profile weights are unavailable. Refresh installed quantizations."
+                end when
+                value saved is change-runtime-profiles with root, previous, job.record-sha, job.preview-id, previous.baseline-id, edit
+                when saved.is-error with nothing then give Result.Error holding (saved.unwrap-error with nothing) end when
+                value weights is runtime-weight-view with root, service.activation.downloads, verified.model-path, ""
+                give Result.Ok holding (runtime-profile-state-with-weights with job.target.provider-id, job.model, job.saved, job.allocation,
+                    active, "", previous.baseline-id, (Option.Some holding (saved.unwrap with nothing)), yes, weights.json, weights.baseline)
+            end when
+            value loaded is read-runtime-profiles with root, previous, job.record-sha
+            when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+            value catalog is loaded.unwrap with nothing
+            value chosen as Option of Runtime-saved-profile is when job.preview-id equals previous.baseline-id give (Option.Some holding (baseline-runtime-profile with previous, catalog.revision))
+                otherwise give (runtime-profile-option with catalog, job.preview-id) end when
+            when chosen.is-none with nothing then give Result.Error holding "That Engine profile no longer exists." end when
+            give offer-runtime-profile-confirmation with service.activation, job.target, root, previous, job.record-sha, job.preview-id,
+                job.unit-root, verified, settings, (chosen.unwrap with nothing), job.absent-revision, Option.None, job.owner, active, job.workload
+        end when
+    otherwise when job.capture then
+        when active then give Result.Error holding running-work end when
+        value captured is persist-runtime-capture with (service.root.unwrap with nothing), job.target.provider-id, job.model,
+            job.endpoint, job.source-fingerprint, verified, settings
+        when captured.is-error with nothing then give Result.Error holding (captured.unwrap-error with nothing) end when
+        set job.saved to Option.Some holding (captured.unwrap with nothing)
+    end when
+    when job.saved.is-some with nothing then
+        value capture is job.saved.unwrap with nothing
+        value root is service.root.unwrap with nothing
+        value current is read-runtime-capture with root, capture.source-id, capture.model-id
+        when current.is-error with nothing or (current.unwrap with nothing).saved.is-none with nothing then give Result.Error holding changed-engine end when
+        when job.record-sha does not equal "" and (current.unwrap with nothing).sha256 does not equal job.record-sha then
+            give Result.Error holding changed-engine
+        end when
+        value loaded is read-runtime-profiles with root, capture, (current.unwrap with nothing).sha256
+        value saved-allocation is when loaded.is-ok with nothing give (Option.Some holding (loaded.unwrap with nothing)) otherwise give Option.None end when
+        value reason is when loaded.is-error with nothing give (loaded.unwrap-error with nothing) otherwise give "" end when
+        value weights is runtime-weight-view with root, service.activation.downloads, verified.model-path, ""
+        give Result.Ok holding (runtime-profile-state-with-weights with job.target.provider-id, job.model, job.saved, job.allocation,
+            active, reason, capture.baseline-id, saved-allocation, not active, weights.json, weights.baseline)
+    end when
+    give Result.Ok holding (runtime-profile-state with job.target.provider-id, job.model, job.saved, job.allocation, active, "")
+end paragraph
+
+advance-runtime-profile-job receives service as Runtime-profile-service, job as Runtime-profile-job, busy as boolean returns Option of Result of text, text begin paragraph
+    when job.exchange.is-some with nothing then give advance-runtime-probe with service, job, busy end when
+    value waited is nil.std.process::poll with job.task
+    when waited.is-error with nothing then give Option.Some holding (job-failure with job, "Could not read the local systemd user services.", busy) end when
+    value ready is waited.unwrap with nothing
+    when ready.is-none with nothing then give Option.None end when
+    value result is ready.unwrap with nothing
+    set job.task to 0
+    when result.exit-code does not equal 0 or result.timed-out or result.output-limited or result.cancelled then
+        give Option.Some holding (job-failure with job, "Could not read the local systemd user services.", busy)
+    end when
+    when job.phase equals "list" then
+        value names is running-runtime-unit-names with result.stdout
+        when names.is-error with nothing then give Option.Some holding (job-failure with job, (names.unwrap-error with nothing), busy) end when
+        when (the length of (names.unwrap with nothing)) equals 0 then give Option.Some holding (job-failure with job, unsupported, busy) end when
+        variable args as array of text is ["--user", "show", runtime-unit-properties]
+        repeat for each name in (names.unwrap with nothing)
+            append name to args
+        end repeat
+        give next-result with job, (start-unit-command with service, job, "inspect", args), busy
+    end when
+    value evidence is inspect-runtime-candidates with job, result.stdout
+    when evidence.is-error with nothing then give Option.Some holding (job-failure with job, (evidence.unwrap-error with nothing), busy) end when
+    value verified is evidence.unwrap with nothing
+    when job.phase equals "inspect" then
+        when job.preview-id does not equal "" then
+            value captured is job.saved.unwrap with nothing
+            when not (runtime-capture-current with captured, job.endpoint, job.source-fingerprint, verified, captured.allocation) then
+                give Option.Some holding (Result.Error holding changed-source)
+            end when
+            value destination is nil.std.io::capture-owned-rooted-missing-revision with job.unit-root.path, job.unit-root.identity, (runtime-override-path with verified.unit.id)
+            when destination.is-error with nothing then give Option.Some holding (Result.Error holding override-conflict) end when
+            set job.absent-revision to destination.unwrap with nothing
+        end when
+        set job.evidence to Option.Some holding verified
+        give next-result with job, (open-profile-probe with job, "health", "/health"), busy
+    end when
+    when not (same-runtime-evidence with verified, (job.evidence.unwrap with nothing)) then give Option.Some holding (job-failure with job, changed-engine, busy) end when
+    give Option.Some holding (finish-runtime-read with service, job, verified, busy)
+end paragraph
+
+public advance-runtime-profile-service receives service as Runtime-profile-service, providers as Provider-session,
+    current-owner as text, busy as boolean returns Option of Runtime-profile-answer begin paragraph
+    when service.retired-task is greater than 0 then
+        value retired is nil.std.process::poll with service.retired-task
+        when retired.is-error with nothing or (retired.unwrap with nothing).is-some with nothing then set service.retired-task to 0 end when
+    end when
+    when (beholdd-profile-service-origin with service.beholdd) does not equal "" then
+        value active is advance-beholdd-profile with service.beholdd, (service.root.unwrap with nothing), providers, current-owner, busy
+        when active.is-none with nothing then give Option.None end when
+        value running is active.unwrap with nothing
+        give Option.Some holding (build Runtime-profile-answer with handle being running.handle, keep-alive being running.keep-alive, result being running.result)
+    end when
+    when runtime-profile-activation-running with service.activation then
+        value active is advance-runtime-profile-activation with service.activation, providers, (service.root.unwrap with nothing).path, current-owner, busy
+        when active.is-none with nothing then give Option.None end when
+        value running is active.unwrap with nothing
+        give Option.Some holding (build Runtime-profile-answer with handle being running.handle, keep-alive being running.keep-alive, result being running.result)
+    end when
+    when service.current.is-none with nothing then give Option.None end when
+    value job is service.current.unwrap with nothing
+    value root is service.root.unwrap with nothing
+    value live is nil.std.io::inspect_rooted_directory with root.path
+    value current is current-owner equals job.owner and (provider-target-current with providers, root.path, job.target)
+        and live.is-ok with nothing and (live.unwrap with nothing).identity equals root.identity
+    value outcome as Option of Result of text, text is when current
+        give (advance-runtime-profile-job with service, job, busy) otherwise give (Option.Some holding (Result.Error holding changed-engine)) end when
+    when outcome.is-none with nothing then give Option.None end when
+    evaluate close-runtime-profile-job with service
+    give Option.Some holding (build Runtime-profile-answer with handle being job.handle, keep-alive being job.keep-alive, result being (outcome.unwrap with nothing))
+end paragraph

@@ -1,0 +1,324 @@
+#!/usr/bin/env python3
+"""Compare a Linux release with a hosted Anomalous build of the same Antimatter sources."""
+
+import argparse
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import traceback
+
+import a2e_desktop
+import a2e_native
+import a2e_state
+import elf_package
+
+
+EXECUTION = "linux-hosted-nil"
+RUNTIME = ("bin/nilinterpreter", "bin/nilbuild", "lib/libnilwebview.so")
+ROLES = ("server", "desktop")
+
+
+def fingerprint(path):
+    with path.open("rb") as stream:
+        digest = sha256()
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+        return {"bytes": stream.tell(), "sha256": digest.hexdigest()}
+
+
+def renderer_files(directory):
+    return {path.relative_to(directory).as_posix(): fingerprint(path)
+            for path in sorted(directory.rglob("*")) if path.is_file()}
+
+
+def check_hosted_layout(hosted):
+    for path in hosted.rglob("*"):
+        if path.is_symlink() and not path.resolve(strict=True).is_relative_to(hosted):
+            raise AssertionError(f"A2E package link escapes the relocated bundle: {path}")
+        if (path.name in {"antimatter-next.an", "a2e.json"}
+                or path.suffix in {".nil", ".lz4", ".anpg"}
+                or path == hosted / "share/antimatter/renderer"):
+            raise AssertionError(f"Unexpected loose guest content: {path.relative_to(hosted)}")
+    for name in ("antimatter", "a2e"):
+        executable = hosted / name
+        if not executable.is_file() or not os.access(executable, os.X_OK):
+            raise AssertionError(f"The A2E package needs an executable {name}")
+
+
+def unpack_reliquary(root, hosted, report):
+    check_hosted_layout(hosted)
+    archive = hosted / "antimatter-next.re"
+    key = hosted / "libexec/reliquary.pub"
+    if key.stat().st_size != 32:
+        raise AssertionError("Expected a raw 32-byte Ed25519 public key")
+    identity = {**fingerprint(archive), "key_sha256": fingerprint(key)["sha256"]}
+    verified = root / "verified"
+    # Verify in a separate process and directory. The two real launchers
+    # receive neither this projection nor its path in their environments.
+    result = subprocess.run([hosted / "a2e", "unpack", archive, verified], cwd=root,
+                            env=elf_package.private_env(root / "inspection"), check=True,
+                            stdout=subprocess.PIPE, text=True, timeout=60)
+    receipt = json.loads(result.stdout)
+    if (receipt.get("event") != "reliquary.admitted" or receipt.get("executed") is not False
+            or receipt.get("native_anomalous_execution") is not False or receipt.get("execution") != EXECUTION
+            or receipt.get("profile") != "A2E1" or receipt.get("signature") != "Ed25519"
+            or any(receipt.get(key) != value for key, value in identity.items())):
+        raise AssertionError("Reliquary inspection receipt does not match the signed archive and key")
+    if verified.is_symlink() or not verified.is_dir() or any(p.is_symlink() for p in verified.rglob("*")):
+        raise AssertionError("Expected a standalone verified guest tree without symlinks")
+    if (receipt["entry"] != "antimatter-next.an" or receipt["application"] != "antimatter-next"
+            or receipt["architecture"] != "x86_64" or receipt["abi"] != "ANPG-v1"
+            or receipt["grants"] != ["edition_read"]):
+        raise AssertionError("Unexpected verified application, entry or grant")
+    report["reliquary"] = receipt
+    return verified
+
+
+def check_manifest(linux, hosted, verified, files, report):
+    manifest = json.loads((verified / "a2e.json").read_text(encoding="utf-8"))
+    if manifest.get("schema") != "a2e.antimatter.v1" or set(manifest["roles"]) != set(ROLES):
+        raise AssertionError("Expected an a2e.antimatter.v1 manifest for server and desktop")
+    if manifest.get("execution") != EXECUTION or manifest.get("native_anomalous_execution") is not False:
+        raise AssertionError("Manifest must declare Linux-hosted NIL execution after ANPG delivery")
+    if manifest.get("delivery") != "ANPG v1, int 0xf4, LZ4 block":
+        raise AssertionError("Unexpected A2E delivery format")
+    report.update({key: manifest[key] for key in ("schema", "execution", "native_anomalous_execution", "delivery")})
+    receipt = report["reliquary"]
+    if (receipt["image_sha256"] != manifest["image_sha256"] or receipt["runtime"] != manifest["runtime"]
+            or receipt["roles"] != {role: manifest["roles"][role]["sha256"] for role in ROLES}):
+        raise AssertionError("Inspection receipt disagrees with the signed runtime or application manifest")
+    policy = manifest["linux_probe"]
+    if (policy["schema"] != "a2e.linux.probe.v2"
+            or "std_time.monotonic_milliseconds" not in policy["operations"]["desktop"]
+            or "std_time.now" not in policy["operations"]["server"]
+            or fingerprint(hosted / "libexec/probe-webview")["sha256"] != policy["adapter_sha256"]):
+        raise AssertionError("Expected the signed WebView probe adapter from the matching NIL SDK")
+    report["linux_probe_policy"] = policy
+
+    image = verified / "antimatter-next.an"
+    identity = fingerprint(image)
+    if identity["sha256"] != manifest["image_sha256"] or elf_package.elf_type(image) != 2:
+        raise AssertionError("A2E guest image hash or ELF type mismatch")
+    report["image"] = {"format": "ELF64 x86-64 ET_EXEC", **identity}
+    if elf_package.prefix(image, 6) != b"\x7fELF\x02\x01" or elf_package.prefix(image, 20)[18:] != b"\x3e\0":
+        raise AssertionError("Expected a little-endian x86-64 ELF64 guest image")
+    if manifest["renderer"] != {name: item["sha256"] for name, item in files.items()}:
+        raise AssertionError("A2E renderer manifest differs from the verified renderer tree")
+
+    report["runtime"] = {}
+    for name in RUNTIME:
+        reference = fingerprint(linux / name)
+        if fingerprint(hosted / name) != reference or manifest["runtime"].get(name) != reference["sha256"]:
+            raise AssertionError(f"Runtime identity differs between Linux, A2E or the manifest for {name}")
+        report["runtime"][name] = reference
+
+    report["programs"] = {}
+    for role in ROLES:
+        meta = manifest["roles"][role]
+        original = linux / "share/antimatter" / f"{role}.nil"
+        raw = fingerprint(original)
+        data = verified / "share/antimatter"
+        if (data / f"{role}.nil").exists():
+            raise AssertionError(f"Unexpected uncompressed {role}.nil in the verified guest")
+        descriptor = data / f"{role}.anpg"
+        if descriptor.stat().st_size != 256 or elf_package.prefix(descriptor, 8) != b"ANPG\x01\x00\x00\x01":
+            raise AssertionError(f"Invalid {role} ANPG v1 descriptor")
+        normal = bytearray(descriptor.read_bytes())
+        if struct.unpack_from("<Q", normal, 48) != (2,):
+            raise AssertionError(f"Unexpected ordinary {role} grant")
+        if role == "desktop":
+            struct.pack_into("<Q", normal, 48, 6)
+            if normal.hex() != policy["desktop_anpg"]:
+                raise AssertionError("Timed desktop changes more than its clock-read grant")
+        packed = fingerprint(data / f"{role}.nil.lz4")
+        if not packed["bytes"] or packed["bytes"] != meta["packed_bytes"] or packed["sha256"] != meta["packed_sha256"]:
+            raise AssertionError(f"Packed {role} bytes differ from the A2E manifest")
+        if raw["bytes"] != meta["size_bytes"] or raw["sha256"] != meta["sha256"]:
+            raise AssertionError(f"Linux {role}.nil differs from the A2E manifest")
+        magic, version, flags, sections = struct.unpack("<4sIII", elf_package.prefix(original, 16))
+        if magic != b"NIL\0" or (version, flags, sections) != (meta["version"], meta["flags"], meta["section_count"]):
+            raise AssertionError(f"Linux {role}.nil has a different wire format than the A2E manifest")
+        families = meta["service_families"]
+        if not isinstance(families, dict) or any(type(n) is not int or n < 0 for n in families.values()) \
+                or sum(families.values()) != meta["direct_interop_sites"]:
+            raise AssertionError(f"Inconsistent static service counts for {role}")
+        report["programs"][role] = {
+            **raw, "format": f"NIL v{version}", "flags": flags, "sections": sections,
+            "packed_bytes": packed["bytes"], "packed_sha256": packed["sha256"],
+            "direct_interop_sites": meta["direct_interop_sites"], "service_families": families,
+        }
+    return report["programs"]
+
+
+def check_deliveries(trace, originals, identity, launches, roles):
+    if not trace.is_file():
+        raise AssertionError(f"No A2E delivery trace for {trace.stem}")
+    deliveries = []
+    admissions = 0
+    address = None
+    pending = set()
+    with trace.open(encoding="utf-8") as stream:
+        for number, line in enumerate(stream, start=1):
+            event = json.loads(line)
+            if not isinstance(event, dict):
+                raise AssertionError(f"{trace.name}:{number} is not a JSON object")
+            if event.get("event") == "reliquary.admitted":
+                if pending or admissions >= launches:
+                    raise AssertionError(f"{trace.name}:{number} unexpected or repeated Reliquary admission")
+                if (event.get("execution") != EXECUTION or event.get("sha256") != identity["sha256"]
+                        or event.get("key_sha256") != identity["key_sha256"]):
+                    raise AssertionError(f"{trace.name}:{number} admitted a different archive, key or execution mode")
+                admissions += 1
+                pending = set(roles)
+                continue
+            if event.get("event") == "nil.executed":
+                if ("desktop" not in roles or not admissions or pending or address is not None
+                        or event.get("function") != a2e_native.ADDRESS or event.get("role") != "desktop"
+                        or event.get("sha256") != originals["desktop"]["sha256"]
+                        or event.get("execution") != a2e_native.EXECUTION
+                        or event.get("calls", 0) < 1 or event.get("steps", 0) < 1):
+                    raise AssertionError("Unexpected native desktop call or execution order")
+                address = event
+                continue
+            if event.get("event") != "anpg.delivered":
+                raise AssertionError("Unknown event in A2E launch trace")
+            role = event.get("role")
+            where = f"{trace.name}:{number} ({role})"
+            if role not in pending:
+                raise AssertionError(f"{where} has no matching Reliquary admission or duplicates a delivery")
+            pending.remove(role)
+            expected = originals[role]
+            if event.get("execution") != EXECUTION:
+                raise AssertionError(f"{where} did not declare Linux-hosted NIL execution")
+            if type(event.get("packed_bytes")) is not int or event["packed_bytes"] != expected["packed_bytes"]:
+                raise AssertionError(f"{where} packed byte count differs from the LZ4 block")
+            reads = (expected["packed_bytes"] + 4095) // 4096
+            if type(event.get("reads")) is not int or event["reads"] != reads:
+                raise AssertionError(f"{where} expected {reads} ANPG reads, got {event.get('reads')}")
+            if type(event.get("bytes")) is not int or event["bytes"] != expected["bytes"]:
+                raise AssertionError(f"{where} byte count differs from Linux {role}.nil")
+            if event.get("sha256") != expected["sha256"]:
+                raise AssertionError(f"{where} SHA-256 differs from Linux {role}.nil")
+            deliveries.append({key: event[key] for key in ("role", "reads", "packed_bytes", "bytes", "sha256", "execution")})
+    if admissions != launches or pending:
+        raise AssertionError(f"{trace.name} expected {launches} complete admissions, each delivering {roles}")
+    if "desktop" in roles and address is None:
+        raise AssertionError("The desktop did not execute its address check in ANPG")
+    return admissions, deliveries, address
+
+
+def exercise(root, bundle, renderer, result, gui, originals=None, identity=None):
+    cwd = root / "unrelated directory"
+    cwd.mkdir()
+    workspace = root / "test workspace"
+    env = elf_package.private_env(root / "server")
+    trace = root / "serve.jsonl"
+    if originals is not None:
+        env["A2E_TRACE"] = str(trace)
+    # This checks the HTTP assets, exact edited UTF-8 bytes, revision and mode,
+    # then restarts, reopens the saved workspace and restores its CRLF contents.
+    elf_package.check_server(bundle, renderer, cwd, env, workspace)
+    result["workspace"] = fingerprint(workspace / "note.txt")
+    if originals is not None:
+        result["serve_admissions"], result["serve_deliveries"], _ = check_deliveries(
+            trace, originals, identity, 2, ("server",))
+    if gui:
+        env = elf_package.private_env(root / "desktop")
+        trace = root / "smoke.jsonl"
+        if originals is not None:
+            env["A2E_TRACE"] = str(trace)
+        elf_package.check_gui(bundle, cwd, env)
+        if originals is not None:
+            result["smoke_admissions"], result["smoke_deliveries"], result["address_check"] = check_deliveries(
+                trace, originals, identity, 1, ROLES)
+    result["gui"] = "passed" if gui else "skipped"
+
+
+def compare(options, report):
+    with tempfile.TemporaryDirectory(prefix="antimatter-compare-") as temp:
+        root = Path(temp).resolve()
+        linux = root / "linux" / "relocated Linux"
+        hosted = root / "a2e" / "relocated A2E"
+        shutil.copytree(options.linux_dir, linux, symlinks=True)
+        renderer = elf_package.check_members(linux)
+        files = renderer_files(renderer)
+
+        shutil.copytree(options.a2e_dir, hosted, symlinks=True)
+        verified = unpack_reliquary(root, hosted, report)
+        verified_renderer = verified / "share/antimatter/renderer"
+        candidate = renderer_files(verified_renderer)
+        if files != candidate:
+            changed = [key for key in sorted(files.keys() | candidate.keys()) if files.get(key) != candidate.get(key)]
+            raise AssertionError(f"Renderer differs in {len(changed)} files, starting with {changed[0]}")
+        report["identical_renderer_files"] = len(files)
+        originals = check_manifest(linux, hosted, verified, files, report)
+        report["linux"] = {}
+        exercise(linux.parent, linux, renderer, report["linux"], options.gui)
+        report["a2e"] = {}
+        exercise(hosted.parent, hosted, verified_renderer, report["a2e"], options.gui,
+                 originals, report["reliquary"])
+        report["native_functions"] = {"execution": a2e_native.EXECUTION}
+        a2e_native.check(linux, hosted, report["native_functions"])
+        if report["native_functions"]["reliquary_sha256"] != report["reliquary"]["sha256"]:
+            raise AssertionError("Native functions were executed from a different Reliquary")
+        probes = report["linux_probes"] = {"server": {}, "desktop": {}}
+        a2e_state.check(linux, hosted, root, probes["server"])
+        a2e_desktop.check(linux, hosted, root, probes["desktop"], options.gui)
+        for role, probe in probes.items():
+            if (probe["reliquary_sha256"] != report["reliquary"]["sha256"]
+                    or probe["sha256"] != originals[role]["sha256"]):
+                raise AssertionError(f"{role} Linux probe used a different image or edition")
+        check_hosted_layout(hosted)
+        if report["linux"]["workspace"] != report["a2e"]["workspace"]:
+            raise AssertionError("Restored workspace bytes differ between Linux and A2E")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("linux_dir", type=Path, metavar="LINUX_DIR")
+    parser.add_argument("a2e_dir", type=Path, metavar="A2E_DIR")
+    parser.add_argument("--gui", action="store_true", help="run both native WebView smokes under Xvfb")
+    parser.add_argument("--report", type=Path, help="write a JSON comparison report")
+    options = parser.parse_args()
+    if not __debug__:
+        parser.error("Python assertions must be enabled for the package checks")
+    report = {"status": "failed", "gui_requested": options.gui}
+    try:
+        compare(options, report)
+        report["status"] = "passed"
+    except (Exception, SystemExit) as error:
+        frame = traceback.extract_tb(error.__traceback__)[-1]
+        detail = str(error) or frame.line
+        report["error"] = f"{Path(frame.filename).name}:{frame.lineno} {type(error).__name__}: {detail}"
+    if options.report:
+        options.report.parent.mkdir(parents=True, exist_ok=True)
+        options.report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    if report["status"] == "failed":
+        print(f"Comparison failed at {report['error']}", file=sys.stderr)
+        return 1
+    count = report["identical_renderer_files"]
+    print(f"Linux and A2E matched on {count} renderer files and the save, restart and reopen workflow.")
+    print(f"{len(report['native_functions']['checks'])} native NIL calls matched the Linux renderer and workspace.")
+    print(f"{len(report['native_functions']['entry_checks'])} guest main exits matched Linux stdout, stderr and status.")
+    for role, probe in report["native_functions"]["entry_probes"].items():
+        if probe["status"] == "blocked":
+            print(f"Native {role} main stopped at {probe['interop']} after {probe['steps']} instructions.")
+    for role, probes in report["linux_probes"].items():
+        for name, result in probes["scenarios"].items():
+            outcome = (f"matched Linux exit {result['value']}" if result.get("matches_linux")
+                       else f"stopped at {result['blocked']['interop']}")
+            print(f"Linux probe {role} {name} completed {len(result['services'])} requests and {outcome}.")
+    print("A2E admitted the signed Reliquary on each launch. Full desktop sessions still use the Linux NIL VM.")
+    print("Verified ANPG delivery against Linux NIL bytes for both server launches"
+          + (" and the desktop WebView smoke." if options.gui else ". Desktop smoke skipped."))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

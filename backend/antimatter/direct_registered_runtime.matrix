@@ -1,0 +1,250 @@
+book antimatter.direct_registered_runtime
+
+read everything from nil.std.core
+read nil.std.net.dbus
+read nil.std.io
+read nil.std.net.socket
+read nil.std.process
+read nil.std.text
+read RootedDirectory from nil.std.io
+read OwnedLoopbackProcess from nil.std.process
+read Hag-user-manager-receipt from antimatter.hag_session
+read Hag-manager-call, begin-hag-manager-call, advance-hag-manager-call, continue-hag-manager-call, close-hag-manager-call from antimatter.hag_manager_call
+read encode-hag-get-property, decode-hag-unit-property, registered-command-matches, registered-strings-match,
+    encode-registered-start from antimatter.hag_worker_properties
+read hag-job-id from antimatter.hag_unit_start
+read Stopped-runtime-evidence, stopped-runtime-files-current from antimatter.runtime_units
+
+constant manager-path as text is "/org/freedesktop/systemd1"
+constant manager-interface as text is "org.freedesktop.systemd1.Manager"
+constant rejected as text is "The systemd user manager could not verify the exact registered llama.cpp service."
+constant changed as text is "The registered llama.cpp service or its startup files changed."
+constant properties as array of text is ["Id", "LoadState", "FragmentPath", "DropInPaths", "NeedDaemonReload", "Transient", "Conflicts",
+    "ExecStartEx", "ActiveState", "MainPID"]
+
+public Direct-runtime-listener begin record
+    field pid as number
+    field port as number
+    field process as OwnedLoopbackProcess
+end record
+
+public Direct-manager-answer begin record
+    field problem as text
+    field listener as Option of Direct-runtime-listener
+end record
+
+public Direct-manager-runtime begin record
+    field call as Hag-manager-call
+    field root as RootedDirectory
+    field approved as Stopped-runtime-evidence
+    field argv as array of text
+    field drop-ins as array of text
+    field port as number
+    field path as text
+    field phase as text
+    field property-index as number
+    field active-state as text
+    field start-requested as boolean
+    field launch as boolean
+    field retry-at as number
+    field outcome as Option of Direct-manager-answer
+end record
+
+public direct-port-available receives port as number returns boolean begin paragraph
+    value opened is nil.std.net::listen with "127.0.0.1", (port becomes override integer), 1
+    when opened.is-error with nothing then give no end when
+    evaluate nil.std.net::close with (opened.unwrap with nothing)
+    give yes
+end paragraph
+
+public direct-listener-current receives approved as Direct-runtime-listener returns boolean begin paragraph
+    value observed is nil.std.process::inspect-owned-ipv4-loopback-listener with approved.pid, approved.port
+    when observed.is-error with nothing then give no end when
+    value current is observed.unwrap with nothing
+    give current.generation equals approved.process.generation and current.executable equals approved.process.executable
+        and current.executable-identity equals approved.process.executable-identity and current.arguments equals approved.process.arguments
+        and current.listener equals approved.process.listener
+end paragraph
+
+same-runtime-listener receives active as Direct-manager-runtime, pid as number returns Result of Direct-runtime-listener, text begin paragraph
+    value observed is nil.std.process::inspect-owned-ipv4-loopback-listener with pid, active.port
+    when observed.is-error with nothing then give Result.Error holding rejected end when
+    value current is observed.unwrap with nothing
+    when current.executable does not equal active.approved.executable
+        or not (nil.std.io::same-regular-file with active.approved.executable, current.executable) then give Result.Error holding changed end when
+    value nul is nil.std.text::from-byte with 0
+    value exact is nil.std.text::join with (nil.std.collections::vec-from with active.argv), nul
+    when current.arguments does not equal (exact plus nul) then give Result.Error holding changed end when
+    give Result.Ok holding (build Direct-runtime-listener with pid being pid, port being active.port, process being current)
+end paragraph
+
+public begin-direct-manager-runtime receives manager as Hag-user-manager-receipt, root as RootedDirectory, approved as Stopped-runtime-evidence,
+    port as number, launch as boolean, present as number returns Result of Direct-manager-runtime, text begin paragraph
+    value args is nil.std.text::remove-prefix with approved.command, "argv[]="
+    !!! Plain registered argv must not expand variables, specifiers or escapes.
+    when (nil.std.text::contains with args, "$") or (nil.std.text::contains with args, "%")
+        or (nil.std.text::contains with args, (nil.std.text::from-byte with 92)) or (the length of args) is greater than 12288 then
+        give Result.Error holding rejected
+    end when
+    value query is dbus-string-method-call with manager-path, manager-interface, "LoadUnit", 1, approved.unit-id
+    when query.is-error with nothing then give Result.Error holding rejected end when
+    value opened is begin-hag-manager-call with manager, (query.unwrap with nothing), no, present, 3000
+    when opened.is-error with nothing then give Result.Error holding rejected end when
+    value words is nil.std.text::split with args, " "
+    variable argv as array of text is []
+    repeat for index from 0 to (words.length with nothing)
+        append (words.get with index).unwrap with nothing to argv
+    end repeat
+    variable drop-ins as array of text is []
+    value paths is nil.std.text::split with approved.unit.drop-ins, " "
+    repeat for index from 0 to (paths.length with nothing)
+        value item is (paths.get with index).unwrap with nothing
+        when item does not equal "" then append item to drop-ins end when
+    end repeat
+    give Result.Ok holding (build Direct-manager-runtime with call being (opened.unwrap with nothing), root being root, approved being approved, argv being argv,
+        drop-ins being drop-ins, port being port, path being "", phase being "load", property-index being 0, active-state being "",
+        start-requested being no, launch being launch, retry-at being 0, outcome being Option.None)
+end paragraph
+
+public close-direct-manager-runtime receives active as Direct-manager-runtime returns nothing begin paragraph
+    evaluate close-hag-manager-call with active.call
+end paragraph
+
+finish-manager-runtime receives active as Direct-manager-runtime, problem as text, listener as Option of Direct-runtime-listener returns nothing begin paragraph
+    evaluate close-direct-manager-runtime with active
+    set active.outcome to Option.Some holding (build Direct-manager-answer with problem being problem, listener being listener)
+end paragraph
+
+issue-manager-request receives active as Direct-manager-runtime, request as Result of text, text, phase as text, present as number returns nothing begin paragraph
+    when request.is-error with nothing or not (continue-hag-manager-call with active.call, (request.unwrap with nothing), present, 3000) then
+        evaluate finish-manager-runtime with active, rejected, Option.None
+        give nothing
+    end when
+    set active.phase to phase
+end paragraph
+
+query-runtime-property receives active as Direct-manager-runtime, index as number, present as number returns nothing begin paragraph
+    set active.property-index to index
+    value property is properties at index
+    value owner is when property equals "ExecStartEx" or property equals "MainPID" give "Service" otherwise give "Unit" end when
+    evaluate issue-manager-request with active, (encode-hag-get-property with active.path, owner, property, (active.call.serial plus 1)), "property", present
+end paragraph
+
+check-runtime-property receives active as Direct-manager-runtime, reply as DbusMethodReply, present as number returns nothing begin paragraph
+    value property is properties at active.property-index
+    variable verified as boolean is no
+    consider property
+        when "DropInPaths" then set verified to registered-strings-match with reply, active.drop-ins
+        when "Conflicts" then set verified to (registered-strings-match with reply, []) or (registered-strings-match with reply, ["shutdown.target"])
+        when "ExecStartEx" then set verified to registered-command-matches with reply, active.argv
+        otherwise begin block
+            value signature is when property equals "MainPID" give "u"
+                otherwise when property equals "NeedDaemonReload" or property equals "Transient" give "b" otherwise give "s" end when
+            value decoded is decode-hag-unit-property with reply, signature, []
+            when decoded.is-error with nothing then evaluate finish-manager-runtime with active, changed, Option.None give nothing end when
+            value fact is decoded.unwrap with nothing
+            when property equals "MainPID" then
+                evaluate check-runtime-pid with active, fact.number, present
+                give nothing
+            end when
+            set verified to consider property
+                when "Id" give fact.value equals active.approved.unit-id
+                when "LoadState" give fact.value equals "loaded"
+                when "FragmentPath" give fact.value equals active.approved.unit.fragment
+                when "ActiveState" give yes
+                otherwise give fact.number equals 0
+            end consider
+            when property equals "ActiveState" then set active.active-state to fact.value end when
+        end block
+    end consider
+    when not verified then evaluate finish-manager-runtime with active, changed, Option.None give nothing end when
+    evaluate query-runtime-property with active, (active.property-index plus 1), present
+end paragraph
+
+check-runtime-pid receives active as Direct-manager-runtime, pid as number, present as number returns nothing begin paragraph
+    when not active.start-requested then
+        when not active.launch and not (stopped-runtime-files-current with active.root, active.approved, active.port) then
+            evaluate finish-manager-runtime with active, changed, Option.None
+            give nothing
+        end when
+        when active.active-state equals active.approved.state and pid equals 0 then
+            when not (direct-port-available with active.port) then
+                evaluate finish-manager-runtime with active, "The selected loopback port is already occupied.", Option.None
+                give nothing
+            end when
+            when not active.launch then evaluate finish-manager-runtime with active, "", Option.None give nothing end when
+            evaluate issue-manager-request with active, (encode-registered-start with active.approved.unit-id, (active.call.serial plus 1)), "start", present
+            give nothing
+        end when
+        when not active.launch or (active.active-state does not equal "active" and active.active-state does not equal "activating") then
+            evaluate finish-manager-runtime with active, changed, Option.None
+            give nothing
+        end when
+        !!! Another caller started the exact unit. Use the same listener proof.
+        set active.start-requested to yes
+    end when
+    when active.active-state equals "failed" or active.active-state equals "deactivating" then
+        evaluate finish-manager-runtime with active, "The registered llama.cpp service failed to start or stopped.", Option.None
+        give nothing
+    end when
+    when active.active-state equals "active" and pid is greater than 1 then
+        value listener is same-runtime-listener with active, pid
+        when listener.is-ok with nothing then
+            when not (stopped-runtime-files-current with active.root, active.approved, active.port)
+                or not (direct-listener-current with (listener.unwrap with nothing)) then
+                evaluate finish-manager-runtime with active, changed, Option.None
+                give nothing
+            end when
+            evaluate finish-manager-runtime with active, "", (Option.Some holding (listener.unwrap with nothing))
+            give nothing
+        end when
+        when not (direct-port-available with active.port) then
+            evaluate finish-manager-runtime with active, "The selected port is not owned by the registered llama.cpp service.", Option.None
+            give nothing
+        end when
+    end when
+    set active.phase to "retry"
+    set active.retry-at to present plus 500
+end paragraph
+
+public advance-direct-manager-runtime receives active as Direct-manager-runtime, present as number returns nothing begin paragraph
+    when active.outcome.is-some with nothing then give nothing end when
+    when active.phase equals "retry" then
+        when present is at least active.retry-at then evaluate query-runtime-property with active, 0, present end when
+        give nothing
+    end when
+    when active.phase equals "start" and active.call.phase equals "send-request" and not active.call.delivered then
+        when not (stopped-runtime-files-current with active.root, active.approved, active.port) then
+            evaluate finish-manager-runtime with active, changed, Option.None
+            give nothing
+        end when
+        when not (direct-port-available with active.port) then
+            evaluate finish-manager-runtime with active, "The selected loopback port is already occupied.", Option.None
+            give nothing
+        end when
+    end when
+    evaluate advance-hag-manager-call with active.call, present
+    when active.call.outcome.is-none with nothing then give nothing end when
+    value observed is active.call.outcome.unwrap with nothing
+    when observed.is-error with nothing then evaluate finish-manager-runtime with active, rejected, Option.None give nothing end when
+    value reply is observed.unwrap with nothing
+    when active.phase equals "property" then evaluate check-runtime-property with active, reply, present give nothing end when
+    value decoded is dbus-path-from-reply with reply
+    when decoded.is-error with nothing or (decoded.unwrap with nothing).error-name does not equal "" then
+        evaluate finish-manager-runtime with active, rejected, Option.None
+        give nothing
+    end when
+    value path is (decoded.unwrap with nothing).path
+    when active.phase equals "load" then
+        when not (nil.std.text::starts-with with path, (manager-path plus "/unit/")) then
+            evaluate finish-manager-runtime with active, rejected, Option.None
+            give nothing
+        end when
+        set active.path to path
+        evaluate query-runtime-property with active, 0, present
+        give nothing
+    end when
+    when (hag-job-id with path) is less than 1 then evaluate finish-manager-runtime with active, rejected, Option.None give nothing end when
+    set active.start-requested to yes
+    evaluate query-runtime-property with active, 0, present
+end paragraph

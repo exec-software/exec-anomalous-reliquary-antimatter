@@ -1,0 +1,192 @@
+book antimatter.module_inspection
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read nil.std.process.process
+read ProcessResult from nil.std.process
+read nil.std.text
+read random-hex from nil.std.security
+read editor-root from antimatter.editor_bridge
+read Confirmed-root, relative-to-root from antimatter.workspace
+read json-field, json-text, bounded-text from antimatter.projects
+
+constant report-limit as number is 16777216
+constant chunk-limit as number is 65536
+constant process-limit as number is 2
+constant receipt-limit as number is 4
+constant inspection-timeout as number is 15000
+constant receipt-lifetime as number is 30000
+constant pending-response as text is begin text
+    {"done":false}
+end text
+
+Inspection-job begin record
+    field receipt as text
+    field workspace as Confirmed-root
+    field thread as text
+    field handle as number
+    field expires as number
+    field retired as boolean
+    field report as text
+    field failure as text
+end record
+
+public Module-inspection begin record
+    field executable as text
+    field jobs as array of Inspection-job
+end record
+
+public make-module-inspection receives executable as text returns Module-inspection begin paragraph
+    give build Module-inspection with executable being executable, jobs being []
+end paragraph
+
+inspection-now returns number begin paragraph
+    give nil.std.datetime::monotonic_milliseconds with nothing
+end paragraph
+
+public module-inspection-active receives service as Module-inspection returns boolean begin paragraph
+    repeat for each job in service.jobs
+        when job.handle does not equal 0 then give yes end when
+    end repeat
+    give no
+end paragraph
+
+public retire-module-inspections receives service as Module-inspection, root as text, identity as text, thread as text returns nothing begin paragraph
+    variable kept as array of Inspection-job is []
+    repeat for each job in service.jobs
+        when job.workspace.root equals root and job.workspace.identity equals identity and job.thread equals thread then
+            append job to kept
+        otherwise when job.handle does not equal 0 then
+            when not job.retired then evaluate nil.std.process::cancel with job.handle end when
+            set job.retired to yes
+            append job to kept
+        end when
+    end repeat
+    set service.jobs to kept
+end paragraph
+
+public start-module-inspection receives service as Module-inspection, workspace as Confirmed-root, thread as text, path as text returns Result of text, text begin paragraph
+    when service.executable equals "" then give Result.Error holding "Start Antimatter with its NIL interpreter to inspect modules." end when
+    value relative is relative-to-root with workspace.root, path, no
+    when relative.is-error with nothing then give relative end when
+    value artifact is relative.unwrap with nothing
+    when not (nil.std.text::ends_with with (nil.std.text::to_lower with artifact), ".nil") then
+        give Result.Error holding "Choose a .nil module inside the Code workspace."
+    end when
+
+    value stamp is inspection-now with nothing
+    variable kept as array of Inspection-job is []
+    variable active as number is 0
+    repeat for each job in service.jobs
+        when job.handle does not equal 0 then set active to active plus 1 end when
+        when job.handle does not equal 0 or (not job.retired and job.expires is greater than stamp) then append job to kept end when
+    end repeat
+    when active is at least process-limit then give Result.Error holding "Wait for a NIL inspection to finish." end when
+
+    value generated is random-hex with 24
+    when generated.is-error with nothing then give generated end when
+    value receipt is generated.unwrap with nothing
+    value arguments is ["--inspect-module", artifact, "--workspace-root", workspace.root, "--workspace-root-identity", workspace.identity]
+    value started is nil.std.process::start_verified with workspace.root, workspace.identity, service.executable,
+        arguments, "", inspection-timeout, report-limit
+    when started.is-error with nothing then give Result.Error holding (started.unwrap-error with nothing) end when
+
+    variable entries as array of Inspection-job is []
+    variable evicted as boolean is (the length of kept) is less than receipt-limit
+    repeat for each job in kept
+        when not evicted and job.handle equals 0 then
+            set evicted to yes
+        otherwise
+            append job to entries
+        end when
+    end repeat
+    append (build Inspection-job with receipt being receipt, workspace being workspace, thread being thread,
+        handle being (started.unwrap with nothing), expires being 0, retired being no, report being "", failure being "") to entries
+    set service.jobs to entries
+    give Result.Ok holding (json-text with receipt)
+end paragraph
+
+finish-module-inspection receives job as Inspection-job, outcome as ProcessResult returns nothing begin paragraph
+    when outcome.output-limited then
+        set job.failure to "The NIL inspection report exceeds 16 MiB."
+    otherwise when outcome.timed-out then
+        set job.failure to "NIL module inspection timed out."
+    otherwise when outcome.exit-code does not equal 0 or outcome.signal does not equal 0 or outcome.cancelled then
+        value explanation is nil.std.text::trim with outcome.stderr
+        set job.failure to when explanation equals "" give "The NIL interpreter could not inspect this module." otherwise give (bounded-text with explanation, 1024) end when
+    otherwise when not (nil.std.text::starts_with with outcome.stdout, "{") then
+        set job.failure to "The NIL interpreter did not return an inspection report."
+    otherwise
+        set job.report to outcome.stdout
+    end when
+end paragraph
+
+public advance-module-inspections receives service as Module-inspection returns nothing begin paragraph
+    value stamp is inspection-now with nothing
+    variable kept as array of Inspection-job is []
+    repeat for each job in service.jobs
+        when job.handle does not equal 0 then
+            consider nil.std.process::poll with job.handle
+                when Result.Ok holding completion then consider completion
+                    when Option.Some holding outcome then begin block
+                        set job.handle to 0
+                        set job.expires to stamp plus receipt-lifetime
+                        when not job.retired then evaluate finish-module-inspection with job, outcome end when
+                    end block
+                    otherwise begin block end block
+                end consider
+                when Result.Error holding message then begin block
+                    set job.handle to 0
+                    set job.expires to stamp plus receipt-lifetime
+                    set job.failure to message
+                end block
+            end consider
+        end when
+        when job.handle does not equal 0 or (not job.retired and job.expires is greater than stamp) then append job to kept end when
+    end repeat
+    set service.jobs to kept
+end paragraph
+
+utf8-continuation receives octet as number returns boolean begin paragraph
+    give octet is at least 128 and octet is at most 191
+end paragraph
+
+read-report-chunk receives report as text, offset as number returns Result of text, text begin paragraph
+    value width is the length of report
+    when offset is less than 0 or offset is at least width then give Result.Error holding "Invalid NIL inspection offset." end when
+    value remaining is width minus offset
+    variable taken as number is when remaining is greater than chunk-limit give chunk-limit otherwise give remaining end when
+    value sample is nil.std.text::substring with report, offset, (taken plus 1)
+    when utf8-continuation with (nil.std.text::byte_at with sample, 0) then give Result.Error holding "Invalid NIL inspection offset." end when
+    when taken is less than remaining then
+        repeat while utf8-continuation with (nil.std.text::byte_at with sample, taken)
+            set taken to taken minus 1
+        end repeat
+    end when
+    value encoded is string-value with (nil.std.text::substring with sample, 0, taken)
+    when encoded.is-error with nothing then give Result.Error holding "The NIL interpreter returned invalid UTF-8." end when
+    value next-offset is offset plus taken
+    value done is when next-offset equals width give "true" otherwise give "false" end when
+    give Result.Ok holding ("{" plus (json-field with "done", done) plus "," plus (json-field with "chunk", (encoded.unwrap with nothing).encoded)
+        plus "," plus (json-field with "next", (next-offset becomes text)) plus "}")
+end paragraph
+
+public read-module-inspection receives service as Module-inspection, state-root as text, receipt as text, offset as number returns Result of text, text begin paragraph
+    value stamp is inspection-now with nothing
+    repeat for each job in service.jobs
+        when job.receipt does not equal receipt or job.retired then continue repeating end when
+        value workspace is editor-root with state-root, job.workspace.root, job.thread, job.workspace.identity
+        when workspace.is-error with nothing then give Result.Error holding (workspace.unwrap-error with nothing) end when
+        when job.handle does not equal 0 then
+            when offset does not equal 0 then give Result.Error holding "Invalid NIL inspection offset." end when
+            give Result.Ok holding pending-response
+        end when
+        when job.expires is at most stamp then stop repeating end when
+        when job.failure does not equal "" then give Result.Error holding job.failure end when
+        value chunk is read-report-chunk with job.report, offset
+        when chunk.is-ok with nothing then set job.expires to stamp plus receipt-lifetime end when
+        give chunk
+    end repeat
+    give Result.Error holding "This NIL module inspection has expired."
+end paragraph

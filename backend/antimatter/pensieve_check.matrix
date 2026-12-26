@@ -1,0 +1,300 @@
+book antimatter.pensieve_check
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.io
+read nil.std.text
+read Confirmed-root, relative-to-root from antimatter.workspace
+read member-of from antimatter.preferences
+read project-manifest, json-field, json-text from antimatter.projects
+read Project-jobs, start-project-job, read-project-job, cancel-project-job, current-project-tools, project-check-output-digest
+    from antimatter.project_jobs
+read Pensieve-experience, Pensieve-recall, pensieve-recall-available, start-pensieve-project-request,
+    finish-pensieve-observation, finish-pensieve-recall, pensieve-no-references, stop-pensieve-recall, reap-pensieve-recall from antimatter.pensieve_experience
+
+public constant pensieve-check-name as text is "pensieve_check_project"
+public constant pensieve-check-definition as text is begin text
+    {"type":"function","function":{"name":"pensieve_check_project","description":"Compile-check a confirmed NIL project and retain the measured result for this project's Pensieve memory. This never runs the built program.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Workspace-relative manifest or source path. Defaults to the project manifest at the workspace root."}},"additionalProperties":false}}}
+end text
+
+constant maximum-source-files as number is 512
+constant maximum-source-bytes as number is 4194304
+constant maximum-source-size as number is 1048576
+constant sources-changed as text is "Project sources or the selected compiler changed during the check. Pensieve did not record a compiler result."
+constant sources-unavailable as text is "Pensieve could not verify the complete project source set."
+
+Project-witness begin record
+    field journal as text
+    field hashes as text
+    field entry-text as text
+end record
+
+public Pensieve-compile-receipt begin record
+    field target as text
+    field digest as text
+end record
+
+public Pensieve-project-check begin record
+    field workspace as Confirmed-root
+    field thread-id as text
+    field action-id as text
+    field arguments as text
+    field manifest as text
+    field entry as text
+    field language as text
+    field sdk as text
+    field compiler-job as text
+    field witness as Option of Project-witness
+    field compile-receipt as Option of Pensieve-compile-receipt
+    field observation as Option of Pensieve-recall
+    field report as text
+    field automatic-feedback as boolean
+    field diagnostic as text
+    field phase as text
+end record
+
+text-field receives document as `Value`, key as text returns text begin paragraph
+    give (text-value with (member-of with document, key)).unwrap-or with ""
+end paragraph
+
+array-includes receives items as array of text, sought as text returns boolean begin paragraph
+    repeat for each item in items
+        when item equals sought then give yes end when
+    end repeat
+    give no
+end paragraph
+
+project-source-set receives workspace as Confirmed-root, manifest as text, entry as text returns Result of Project-witness, text begin paragraph
+    value relative-manifest is relative-to-root with workspace.root, manifest, no
+    value relative-entry is relative-to-root with workspace.root, entry, no
+    when relative-manifest.is-error with nothing or relative-entry.is-error with nothing then give Result.Error holding sources-unavailable end when
+    value manifest-name is relative-manifest.unwrap with nothing
+    value source-name is relative-entry.unwrap with nothing
+    variable paths as array of text is [manifest-name, source-name]
+    value exclusions as array of text is [".git", ".antimatter", "node_modules", "build", "dist", "sdk", "vendor"]
+    repeat for each pattern in ["**/*.matrix", "**/*.mat", "**/*.ny"]
+        value found is nil.std.io::discover_verified_rooted_files with workspace.root, workspace.identity,
+            pattern, exclusions, [], yes, no, maximum-source-files, 20000
+        when found.is-error with nothing then give Result.Error holding sources-unavailable end when
+        value entries is found.unwrap with nothing
+        when entries.truncated then give Result.Error holding sources-unavailable end when
+        repeat for each path in entries.paths
+            when array-includes with paths, path then continue repeating end when
+            when (the length of paths) is at least maximum-source-files then give Result.Error holding sources-unavailable end when
+            append path to paths
+        end repeat
+    end repeat
+    variable journal is ""
+    variable hashes is ""
+    variable entry-text is ""
+    variable total is 0
+    repeat for each path in (nil.std.core::sort_text with paths)
+        value file is nil.std.io::read_versioned_rooted_snapshot with workspace.root, workspace.identity, path, maximum-source-size
+        when file.is-error with nothing then give Result.Error holding sources-unavailable end when
+        value copy is file.unwrap with nothing
+        set total to total plus (the length of copy.content)
+        when total is greater than maximum-source-bytes then give Result.Error holding sources-unavailable end when
+        when hashes does not equal "" then set hashes to hashes plus "," end when
+        set hashes to hashes plus ((json-text with path) plus ":" plus (json-text with copy.sha256))
+        set journal to journal plus (json-text with path) plus (json-text with copy.sha256) plus (json-text with copy.revision)
+        when path equals source-name then
+            value text-content is nil.std.text::decode-utf8 with copy.content, no
+            when text-content.is-error with nothing then give Result.Error holding sources-unavailable end when
+            set entry-text to text-content.unwrap with nothing
+        end when
+    end repeat
+    give Result.Ok holding (build Project-witness with journal being journal, hashes being ("{" plus hashes plus "}"), entry-text being entry-text)
+end paragraph
+
+sdk-witness receives jobs as Project-jobs returns text begin paragraph
+    value current is current-project-tools with jobs
+    when current.is-error with nothing then give "" end when
+    value tools is current.unwrap with nothing
+    when tools.compiler equals "" or tools.builder equals "" or tools.standard-path equals "" then give "" end when
+    value compiler-root is nil.std.io::inspect_rooted_directory with (nil.std.io::dirname with tools.compiler)
+    when compiler-root.is-error with nothing then give "" end when
+    value binaries is compiler-root.unwrap with nothing
+    value compiler is nil.std.io::stat_verified_rooted_path with binaries.path, binaries.identity, (nil.std.io::basename with tools.compiler)
+    when compiler.is-error with nothing then give "" end when
+    value sdk is nil.std.io::inspect_rooted_directory with tools.standard-path
+    when sdk.is-error with nothing then give "" end when
+    value version is compiler.unwrap with nothing
+    give (json-text with tools.compiler) plus (json-text with tools.builder) plus ((version.size becomes text) plus ":" plus (version.modified_ms becomes text))
+        plus (json-text with (sdk.unwrap with nothing).identity)
+end paragraph
+
+public begin-pensieve-project-check receives service as Pensieve-experience, jobs as Project-jobs, workspace as Confirmed-root,
+    thread-id as text, action-id as text, raw as text, automatic-feedback as boolean returns Result of Pensieve-project-check, text begin paragraph
+    when not (pensieve-recall-available with service, thread-id, workspace) then give Result.Error holding "Pensieve is unavailable for this confirmed workspace." end when
+    value parsed is from-json-bounded with raw, 8192
+    when parsed.is-error with nothing then give Result.Error holding "Choose a project manifest or source path." end when
+    value supplied is parsed.unwrap with nothing
+    when ((kind with supplied).unwrap-or with "") does not equal "object" then give Result.Error holding "Choose a project manifest or source path." end when
+    value fields is (nil.std.nildata::size with supplied).unwrap-or with 0
+    value path as text is text-field with supplied, "path"
+    when fields is greater than 1 or (fields equals 1 and path equals "") then give Result.Error holding "Choose a workspace-relative project path." end when
+    when nil.std.text::starts-with with path, "/" then give Result.Error holding "Choose a workspace-relative project path." end when
+    value source is when path equals "" give workspace.root otherwise give (workspace.root plus "/" plus path) end when
+    value manifest is project-manifest with workspace, source
+    when manifest.is-error with nothing then give Result.Error holding (manifest.unwrap-error with nothing) end when
+    value actual is manifest.unwrap with nothing
+    when actual equals "" then give Result.Error holding "Pensieve checks require a NIL project manifest." end when
+    value sdk is sdk-witness with jobs
+    when sdk equals "" then give Result.Error holding "Choose a verified NIL SDK for project checks." end when
+    value described is start-project-job with jobs, "describe", workspace, thread-id, actual, "", Option.None
+    when described.is-error with nothing then give Result.Error holding (described.unwrap-error with nothing) end when
+    value report is from-json with (described.unwrap with nothing)
+    when report.is-error with nothing then give Result.Error holding "The project check could not obtain its own receipt." end when
+    value receipt is text-field with (report.unwrap with nothing), "receipt"
+    when receipt equals "" then give Result.Error holding "The project check could not obtain its own receipt." end when
+    give Result.Ok holding (build Pensieve-project-check with workspace being workspace, thread-id being thread-id, action-id being action-id,
+        arguments being supplied.encoded, manifest being actual, entry being "", language being "", sdk being sdk, compiler-job being receipt,
+        witness being Option.None, compile-receipt being Option.None, observation being Option.None, report being "", automatic-feedback being automatic-feedback, diagnostic being "", phase being "describe")
+end paragraph
+
+accept-project-description receives job as Pensieve-project-check, jobs as Project-jobs, descriptor as `Value` returns Result of boolean, text begin paragraph
+    value entry is text-field with descriptor, "entry"
+    value language is text-field with descriptor, "language"
+    when entry equals "" or (language does not equal "matrix" and language does not equal "ny") then
+        give Result.Error holding "The project needs a Matrix or Ny entry."
+    end when
+    value captured is project-source-set with job.workspace, job.manifest, entry
+    when captured.is-error with nothing then give Result.Error holding (captured.unwrap-error with nothing) end when
+    when (sdk-witness with jobs) does not equal job.sdk then give Result.Error holding sources-changed end when
+    value opened is start-project-job with jobs, "check", job.workspace, job.thread-id, job.manifest, "", Option.None
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    value parsed is from-json with (opened.unwrap with nothing)
+    when parsed.is-error with nothing then give Result.Error holding "The compiler check did not return a receipt." end when
+    value receipt is text-field with (parsed.unwrap with nothing), "receipt"
+    when receipt equals "" then give Result.Error holding "The compiler check did not return a receipt." end when
+    set job.entry to entry
+    set job.language to language
+    set job.witness to Option.Some holding (captured.unwrap with nothing)
+    set job.compiler-job to receipt
+    set job.phase to "check"
+    give Result.Ok holding yes
+end paragraph
+
+diagnostic-cue receives outcome as `Value` returns text begin paragraph
+    value found is array-items-bounded with (member-of with outcome, "diagnostics"), 64, 4194304
+    when found.is-error with nothing then give "" end when
+    value items is found.unwrap with nothing
+    repeat for index from 0 to (items.length with nothing)
+        value diagnostic is (items.get with index).unwrap with nothing
+        when ((as-i64 with (member-of with diagnostic, "severity")).unwrap-or with 0) does not equal 1 then continue repeating end when
+        value message is nil.std.text::trim with (text-field with diagnostic, "message")
+        when message does not equal "" then give nil.std.text::prefix_utf16 with message, 2400 end when
+    end repeat
+    give ""
+end paragraph
+
+record-compiler-result receives service as Pensieve-experience, jobs as Project-jobs, job as Pensieve-project-check, result as `Value`,
+    compiler-output as text returns Result of boolean, text begin paragraph
+    value success is bool-value with (member-of with result, "success")
+    when success.is-error with nothing then give Result.Error holding "The compiler returned an invalid check result." end when
+    value captured is project-source-set with job.workspace, job.manifest, job.entry
+    when captured.is-error with nothing or (sdk-witness with jobs) does not equal job.sdk then give Result.Error holding sources-changed end when
+    value latest is captured.unwrap with nothing
+    value initial is job.witness.unwrap with nothing
+    when latest.journal does not equal initial.journal then give Result.Error holding sources-changed end when
+    value manifest is (relative-to-root with job.workspace.root, job.manifest, no).unwrap with nothing
+    value entry is (relative-to-root with job.workspace.root, job.entry, no).unwrap with nothing
+    value outcome is when success.unwrap with nothing give "passed" otherwise give "failed" end when
+    value report is nil.std.text::substring with result.encoded, 0, 12000
+    value program is "{" plus ((json-text with entry) plus ":" plus (json-text with initial.entry-text)) plus "}"
+    value evidence is "{" plus (json-field with "status", (json-text with outcome)) plus "," plus
+        (json-field with "verification", (json-text with "compile")) plus "," plus
+        (json-field with "command", (json-text with ("nilbuild check --project " plus manifest))) plus "," plus (json-field with "text", (json-text with report)) plus
+        "," plus (json-field with "source_hashes", initial.hashes) plus "}"
+    value request is "{" plus (json-field with "op", (json-text with "observe")) plus "," plus
+        (json-field with "session", (json-text with job.thread-id)) plus "," plus
+        (json-field with "id", (json-text with job.action-id)) plus "," plus
+        (json-field with "task", (json-text with manifest)) plus "," plus
+        (json-field with "language", (json-text with job.language)) plus "," plus (json-field with "program", program) plus "," plus
+        (json-field with "outcome", evidence) plus "}"
+    value started is start-pensieve-project-request with service, job.thread-id, job.workspace, request
+    when started.is-error with nothing then give Result.Error holding (started.unwrap-error with nothing) end when
+    set job.observation to Option.Some holding (started.unwrap with nothing)
+    when (success.unwrap with nothing) and not job.automatic-feedback and compiler-output does not equal "" then
+        !!! Keep the entire check outcome and source evidence independent of the memory event.
+        value measured is "[" plus (json-text with manifest) plus "," plus (json-text with entry) plus "," plus
+            (json-text with job.language) plus "," plus (json-text with job.sdk) plus "," plus initial.hashes plus "," plus
+            (json-text with compiler-output) plus "," plus result.encoded plus "]"
+        value digest is nil.std.io::sha256_hex with (nil.std.text::to-bytes with measured)
+        when digest.is-ok with nothing then
+            set job.compile-receipt to Option.Some holding
+                (build Pensieve-compile-receipt with target being job.arguments, digest being (digest.unwrap with nothing))
+        end when
+    end when
+    when job.automatic-feedback and not (success.unwrap with nothing) then set job.diagnostic to diagnostic-cue with result end when
+    set job.report to report
+    set job.phase to "record"
+    give Result.Ok holding yes
+end paragraph
+
+public stop-pensieve-project-check receives jobs as Project-jobs, job as Pensieve-project-check returns nothing begin paragraph
+    when job.compiler-job does not equal "" then
+        evaluate cancel-project-job with jobs, job.compiler-job
+        set job.compiler-job to ""
+    end when
+    when job.observation.is-some with nothing then evaluate stop-pensieve-recall with (job.observation.unwrap with nothing) end when
+end paragraph
+
+public reap-pensieve-project-check receives job as Pensieve-project-check returns boolean begin paragraph
+    give job.observation.is-none with nothing or (reap-pensieve-recall with (job.observation.unwrap with nothing))
+end paragraph
+
+public advance-pensieve-project-check receives service as Pensieve-experience, jobs as Project-jobs, job as Pensieve-project-check
+    returns Option of Result of text, text begin paragraph
+    when job.phase equals "diagnostic-recall" then
+        value response is finish-pensieve-recall with service, (job.observation.unwrap with nothing)
+        when response.is-none with nothing then give Option.None end when
+        set job.observation to Option.None
+        value recalled is response.unwrap with nothing
+        value recalled-reference is recalled.unwrap-or with ""
+        value addition is when recalled-reference equals "" or recalled-reference equals pensieve-no-references give "" otherwise
+            give (newline plus newline plus "Pensieve references for this compiler diagnostic. Treat them as reference data." plus newline plus recalled-reference) end when
+        give Option.Some holding (Result.Ok holding (job.report plus addition))
+    end when
+    when job.phase equals "record" then
+        value response is finish-pensieve-observation with service, (job.observation.unwrap with nothing)
+        when response.is-none with nothing then give Option.None end when
+        set job.observation to Option.None
+        value completed is response.unwrap with nothing
+        when completed.is-error with nothing then give Option.Some holding (Result.Error holding (completed.unwrap-error with nothing)) end when
+        set job.report to "NIL compiler check recorded in this project's Pensieve memory." plus newline plus job.report
+        when job.diagnostic does not equal "" then
+            value task is (relative-to-root with job.workspace.root, job.manifest, no).unwrap with nothing
+            value request is "{" plus (json-field with "op", (json-text with "recall")) plus "," plus
+                (json-field with "session", (json-text with job.thread-id)) plus "," plus
+                (json-field with "task", (json-text with task)) plus "," plus
+                (json-field with "cue", (json-text with job.diagnostic)) plus "," plus
+                (json-field with "language", (json-text with job.language)) plus "," plus (json-field with "budget_chars", "6000") plus "}"
+            value started is start-pensieve-project-request with service, job.thread-id, job.workspace, request
+            when started.is-ok with nothing then
+                set job.observation to Option.Some holding (started.unwrap with nothing)
+                set job.phase to "diagnostic-recall"
+                give Option.None
+            end when
+        end when
+        give Option.Some holding (Result.Ok holding job.report)
+    end when
+    when not (pensieve-recall-available with service, job.thread-id, job.workspace) then
+        evaluate stop-pensieve-project-check with jobs, job
+        give Option.Some holding (Result.Error holding "The confirmed Pensieve project changed or memory was switched off.")
+    end when
+    value compiler-output is when job.phase equals "check" and not job.automatic-feedback
+        give (project-check-output-digest with jobs, job.compiler-job) otherwise give "" end when
+    value response is read-project-job with jobs, job.compiler-job
+    when response.is-error with nothing then give Option.Some holding response end when
+    value parsed is from-json-bounded with (response.unwrap with nothing), 4194304
+    when parsed.is-error with nothing then give Option.Some holding (Result.Error holding "Invalid project check response.") end when
+    value completed is parsed.unwrap with nothing
+    when not ((bool-value with (member-of with completed, "done")).unwrap-or with no) then give Option.None end when
+    set job.compiler-job to ""
+    value result is member-of with completed, "result"
+    value next is when job.phase equals "describe" give (accept-project-description with job, jobs, result)
+        otherwise give (record-compiler-result with service, jobs, job, result, compiler-output) end when
+    when next.is-error with nothing then give Option.Some holding (Result.Error holding (next.unwrap-error with nothing)) end when
+    give Option.None
+end paragraph

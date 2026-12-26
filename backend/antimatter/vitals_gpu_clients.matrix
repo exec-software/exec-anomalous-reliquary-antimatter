@@ -1,0 +1,224 @@
+book antimatter.vitals_gpu_clients
+
+read everything from nil.std.core
+read map from nil.std.collections
+read nil.std.datetime
+read nil.std.io.file
+read nil.std.text
+read json-field, json-text from antimatter.projects
+read read-kernel-text from antimatter.vitals_hardware
+
+constant line-break as text is nil.std.text::from_byte with 10
+constant maximum-processes as number is 4096
+constant maximum-fds as number is 2048
+constant maximum-clients as number is 512
+
+Drm-totals begin record
+    field vram as number
+    field gtt as number
+end record
+
+Gpu-client begin record
+    field pid as number
+    field name as text
+    field unit as text
+    field totals as Drm-totals
+end record
+
+public Gpu-clients begin record
+    field proc-root as text
+    field sampled as number
+    field active as boolean
+    field queued as array of text
+    field process-cursor as number
+    field selected-id as text
+    field inspected as number
+    field selected-identity as text
+    field fds as array of text
+    field fd-cursor as number
+    field group-keys as array of text
+    field groups as map of text, Drm-totals
+    field pending as array of Gpu-client
+    field results as text
+end record
+
+public make-gpu-clients receives proc-root as text returns Gpu-clients begin paragraph
+    value groups as map of text, Drm-totals is map.new with nothing
+    give build Gpu-clients with proc-root being proc-root, sampled being 0, active being no, queued being [],
+        process-cursor being 0, selected-id being "", inspected being 0, selected-identity being "", fds being [], fd-cursor being 0,
+        group-keys being [], groups being groups, pending being [], results being "[]"
+end paragraph
+
+public request-gpu-clients receives sampler as Gpu-clients returns nothing begin paragraph
+    value tick is nil.std.datetime::monotonic_milliseconds with nothing
+    when sampler.active or (sampler.sampled does not equal 0 and (tick minus sampler.sampled) is less than 2000) then give nothing end when
+    set sampler.active to yes
+    set sampler.queued to []
+    set sampler.process-cursor to 0
+    set sampler.inspected to 0
+    set sampler.pending to []
+end paragraph
+
+number-text receives token as text returns number begin paragraph
+    give (Convert.try_to_i64 with token).unwrap-or with -1
+end paragraph
+
+memory-kibibytes receives raw as text returns number begin paragraph
+    value words is nil.std.text::split_whitespace with raw
+    when (words.length with nothing) does not equal 2 or ((words.get with 1).unwrap with nothing) does not equal "KiB" then give -1 end when
+    value amount is number-text with ((words.get with 0).unwrap with nothing)
+    when amount is less than 0 or amount is greater than 9007199254740991 over 1024 then give -1 end when
+    give amount times 1024
+end paragraph
+
+store-fd-info receives sampler as Gpu-clients, raw as text returns nothing begin paragraph
+    variable device as text is ""
+    variable vram as number is -1
+    variable gtt as number is -1
+    value lines is nil.std.text::split with raw, line-break
+    repeat for index from 0 to (lines.length with nothing)
+        value line is (lines.get with index).unwrap with nothing
+        value separator is nil.std.text::index_of with line, ":"
+        when separator is less than 1 then continue repeating end when
+        value key is nil.std.text::substring with line, 0, separator
+        value field-value is nil.std.text::trim with (nil.std.text::substring with line, separator plus 1, ((the length of line) minus separator minus 1))
+        when key equals "drm-pdev" then set device to field-value end when
+        when key equals "drm-memory-vram" then set vram to memory-kibibytes with field-value end when
+        when key equals "drm-memory-gtt" then set gtt to memory-kibibytes with field-value end when
+    end repeat
+    when vram is less than 0 and gtt is less than 0 then give nothing end when
+    value existing is sampler.groups.get with device
+    when existing.is-some with nothing then
+        value old is existing.unwrap with nothing
+        when old.vram is greater than vram then set vram to old.vram end when
+        when old.gtt is greater than gtt then set gtt to old.gtt end when
+    otherwise
+        append device to sampler.group-keys
+    end when
+    evaluate sampler.groups.insert with device, (build Drm-totals with vram being vram, gtt being gtt)
+end paragraph
+
+cgroup-unit receives raw as text returns text begin paragraph
+    value lines is nil.std.text::split with raw, line-break
+    repeat for index from 0 to (lines.length with nothing)
+        value line is (lines.get with index).unwrap with nothing
+        when not (nil.std.text::starts_with with line, "0::/") then continue repeating end when
+        value boundary is nil.std.text::last_index_of with line, "/"
+        value unit is nil.std.text::trim with (nil.std.text::substring with line, boundary plus 1, ((the length of line) minus boundary minus 1))
+        when nil.std.text::ends_with with unit, ".service" then give unit end when
+        give ""
+    end repeat
+    give ""
+end paragraph
+
+summed receives previous as number, current as number returns number begin paragraph
+    when current is less than 0 then give previous end when
+    when previous is less than 0 then give current end when
+    when previous is greater than (9007199254740991 minus current) then give 9007199254740991 end when
+    give previous plus current
+end paragraph
+
+remember-client receives sampler as Gpu-clients returns nothing begin paragraph
+    when (the length of sampler.group-keys) equals 0 or (the length of sampler.pending) is at least maximum-clients then give nothing end when
+    value path is sampler.proc-root plus "/" plus sampler.selected-id
+    variable vram as number is -1
+    variable gtt as number is -1
+    repeat for each key in sampler.group-keys
+        value group is (sampler.groups.get with key).unwrap with nothing
+        set vram to summed with vram, group.vram
+        set gtt to summed with gtt, group.gtt
+    end repeat
+    value supplied-name is nil.std.text::trim with (read-kernel-text with (path plus "/comm"), 4096)
+    value name is when supplied-name equals "" give sampler.selected-id otherwise give supplied-name end when
+    value unit is cgroup-unit with (read-kernel-text with (path plus "/cgroup"), 65536)
+    value current is nil.std.io::inspect_rooted_directory with path
+    when current.is-error with nothing or (current.unwrap with nothing).identity does not equal sampler.selected-identity then give nothing end when
+    append (build Gpu-client with pid being (number-text with sampler.selected-id), name being name, unit being unit,
+        totals being (build Drm-totals with vram being vram, gtt being gtt)) to sampler.pending
+end paragraph
+
+select-next-process receives sampler as Gpu-clients returns nothing begin paragraph
+    value candidate is sampler.queued at sampler.process-cursor
+    set sampler.process-cursor to sampler.process-cursor plus 1
+    value pid is number-text with candidate
+    when pid is less than 1 or (pid becomes text) does not equal candidate then give nothing end when
+    set sampler.inspected to sampler.inspected plus 1
+    value path is sampler.proc-root plus "/" plus candidate
+    value identity is nil.std.io::inspect_rooted_directory with path
+    when identity.is-error with nothing then give nothing end when
+    value fd-list is nil.std.io::directory_names with (path plus "/fd"), maximum-fds
+    when fd-list.is-error with nothing or (the length of (fd-list.unwrap with nothing)) equals 0 then give nothing end when
+    set sampler.selected-id to candidate
+    set sampler.selected-identity to (identity.unwrap with nothing).identity
+    set sampler.fds to fd-list.unwrap with nothing
+    set sampler.fd-cursor to 0
+    set sampler.group-keys to []
+    value groups as map of text, Drm-totals is map.new with nothing
+    set sampler.groups to groups
+end paragraph
+
+inspect-next-fd receives sampler as Gpu-clients returns nothing begin paragraph
+    value fd is sampler.fds at sampler.fd-cursor
+    set sampler.fd-cursor to sampler.fd-cursor plus 1
+    when (number-text with fd) is less than 0 then give nothing end when
+    value path is sampler.proc-root plus "/" plus sampler.selected-id
+    value target is (nil.std.io::read_symbolic_link with (path plus "/fd/" plus fd)).unwrap-or with ""
+    when nil.std.text::starts_with with target, "/dev/dri/" then
+        evaluate store-fd-info with sampler, (read-kernel-text with (path plus "/fdinfo/" plus fd), 65536)
+    end when
+end paragraph
+
+known-volume receives value-bytes as number returns text begin paragraph
+    give when value-bytes is less than 0 give "null" otherwise give (value-bytes becomes text) end when
+end paragraph
+
+finish-clients receives sampler as Gpu-clients returns nothing begin paragraph
+    variable output as text is ""
+    variable hold as array of floating is []
+    repeat for each client in sampler.pending
+        append ((summed with client.totals.vram, client.totals.gtt) becomes floating) to hold
+    end repeat
+    value order is stable-sort-indices-f64 with hold, yes
+    repeat for each index in order
+        value client is sampler.pending at index
+        when output does not equal "" then set output to output plus "," end when
+        set output to output plus "{" plus (json-field with "pid", (client.pid becomes text))
+            plus "," plus (json-field with "name", (json-text with client.name))
+            plus "," plus (json-field with "unit", (when client.unit equals "" give "null" otherwise give (json-text with client.unit) end when))
+            plus "," plus (json-field with "vram", (known-volume with client.totals.vram))
+            plus "," plus (json-field with "gtt", (known-volume with client.totals.gtt)) plus "}"
+    end repeat
+    set sampler.results to "[" plus output plus "]"
+    set sampler.sampled to nil.std.datetime::monotonic_milliseconds with nothing
+    set sampler.active to no
+    set sampler.queued to []
+    set sampler.pending to []
+end paragraph
+
+public advance-gpu-clients receives sampler as Gpu-clients returns nothing begin paragraph
+    when not sampler.active then give nothing end when
+    when (the length of sampler.queued) equals 0 then
+        set sampler.queued to (nil.std.io::directory_names with sampler.proc-root, maximum-processes plus 512).unwrap-or with []
+    end when
+    value deadline is (nil.std.datetime::monotonic_milliseconds with nothing) plus 5
+    repeat for step from 0 to 32
+        when (nil.std.datetime::monotonic_milliseconds with nothing) is at least deadline then give nothing end when
+        when sampler.selected-id equals "" then
+            when sampler.process-cursor is at least (the length of sampler.queued)
+                or sampler.inspected is at least maximum-processes
+                or (the length of sampler.pending) is at least maximum-clients then
+                evaluate finish-clients with sampler
+                give nothing
+            end when
+            evaluate select-next-process with sampler
+            continue repeating
+        end when
+        when sampler.fd-cursor is less than (the length of sampler.fds) then
+            evaluate inspect-next-fd with sampler
+            continue repeating
+        end when
+        evaluate remember-client with sampler
+        set sampler.selected-id to ""
+        set sampler.fds to []
+    end repeat
+end paragraph

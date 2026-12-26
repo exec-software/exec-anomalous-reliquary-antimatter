@@ -1,0 +1,504 @@
+book antimatter.movie_generation_schema
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read map from nil.std.collections
+read nil.std.collections
+read nil.std.math
+read nil.std.text
+read ui-length, ui-trim from antimatter.desktop_preferences
+read movie-id from antimatter.movie_edits
+read wan-comfy-generator-id from antimatter.movie_comfy_workflow
+read video-endpoint-generator-id from antimatter.movie_endpoint_settings
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+
+public constant wan-video-generator-id as text is "wan-2-2-beholdd"
+public constant wan-video-model-id as text is "Wan-AI/Wan2.2-TI2V-5B-Diffusers"
+public constant v55-movie-queue-limit as number is 8388608
+constant movie-job-limit as number is 400
+constant movie-queue-error as text is "The saved render queue could not be read. Preserve or repair its file before starting another render."
+constant safe-video-name is (nil.std.text::compile-pattern with "[A-Za-z0-9][A-Za-z0-9._-]{0,200}").unwrap with nothing
+constant provider-id-pattern is (nil.std.text::compile-pattern with "[A-Za-z0-9][A-Za-z0-9._:-]{0,127}").unwrap with nothing
+constant empty-binding as text is begin text
+    {"generatorId":"wan-2-2-beholdd","enabled":false,"endpoint":"","unit":"","workflow":"","model":"","credentialRef":""}
+end text
+
+public Movie-render-plan begin record
+    field request as `Value`
+    field production-id as text
+    field shot-id as text
+    field label as text
+    field notes as array of text
+end record
+
+public default-wan-video-binding returns `Value` begin paragraph
+    give (from-json with empty-binding).unwrap with nothing
+end paragraph
+
+movie-text receives node as `Value`, key as text returns text begin paragraph
+    give (text-value with (member-of with node, key)).unwrap-or with ""
+end paragraph
+
+short-movie-text receives node as `Value`, key as text, maximum as number returns text begin paragraph
+    give nil.std.text::prefix_utf16 with (ui-trim with (movie-text with node, key)), maximum
+end paragraph
+
+has-field receives document as `Value`, key as text returns boolean begin paragraph
+    give (object-has with document, key).unwrap-or with no
+end paragraph
+
+movie-number receives node as `Value` returns Result of floating, text begin paragraph
+    value syntax is numeric-text with node
+    when syntax.is-error with nothing then give nil.std.core::Result.Error holding "Expected a number." end when
+    value decoded is Convert.try_to_f64 with (syntax.unwrap with nothing)
+    when decoded.is-error with nothing or not (nil.std.math::is-finite with (decoded.unwrap with nothing)) then
+        give nil.std.core::Result.Error holding "Expected a finite number."
+    end when
+    give decoded
+end paragraph
+
+bounded-number receives input as floating, lowest as floating, highest as floating returns floating begin paragraph
+    give nil.std.math::min with highest, (nil.std.math::max with lowest, input)
+end paragraph
+
+round-movie-field receives input as `Value`, lowest as number, highest as number, fallback as number returns number begin paragraph
+    value numeric is movie-number with input
+    when numeric.is-error with nothing then give fallback end when
+    value clipped is bounded-number with (numeric.unwrap with nothing), (lowest becomes floating), (highest becomes floating)
+    give (nil.std.math::floor with (clipped plus 0.5)) becomes number
+end paragraph
+
+guidance-token receives input as `Value`, fallback as text returns text begin paragraph
+    value numeric is movie-number with input
+    when numeric.is-error with nothing then give fallback end when
+    value amount is bounded-number with (numeric.unwrap with nothing), 0.0, 10.0
+    when amount equals (nil.std.math::floor with amount) then give ((amount becomes number) becomes text) end when
+    give input.encoded
+end paragraph
+
+pick-binding-field receives previous as `Value`, patch as `Value`, key as text returns `Value` begin paragraph
+    when has-field with patch, key then give member-of with patch, key end when
+    give member-of with previous, key
+end paragraph
+
+valid-video-source receives id as text returns boolean begin paragraph
+    when (the length of id) is greater than 128 then give no end when
+    give ((nil.std.text::full-match with provider-id-pattern, id).unwrap-or with Option.None).is-some with nothing
+end paragraph
+
+public normalize-wan-video-binding receives previous as `Value`, patch as `Value` returns Result of `Value`, text begin paragraph
+    when (shape-of with patch) does not equal "object" then give nil.std.core::Result.Error holding "Choose a Wan generator binding." end when
+    value configured is (bool-value with (pick-binding-field with previous, patch, "enabled")).unwrap-or with no
+    value source-id is nil.std.text::prefix_utf16 with (ui-trim with ((text-value with (pick-binding-field with previous, patch, "sourceId")).unwrap-or with "")), 128
+    when source-id does not equal "" and not (valid-video-source with source-id) then give nil.std.core::Result.Error holding "Choose a saved Beholdd connection." end when
+    value steps is pick-binding-field with previous, patch, "steps"
+    value guidance is guidance-token with (pick-binding-field with previous, patch, "guidance"), ""
+    value base is default-wan-video-binding with nothing
+    variable normalized is (object-set with base, "enabled", ((boolean-value with configured).unwrap with nothing)).unwrap with nothing
+    when source-id does not equal "" then
+        set normalized to (object-set with normalized, "sourceId", ((string-value with source-id).unwrap with nothing)).unwrap with nothing
+    end when
+    when (movie-number with steps).is-ok with nothing then
+        value sampling is round-movie-field with steps, 1, 50, 50
+        set normalized to (object-set with normalized, "steps", ((integer-value with (sampling becomes text)).unwrap with nothing)).unwrap with nothing
+    end when
+    when guidance does not equal "" then
+        set normalized to (object-set with normalized, "guidance", ((from-json with guidance).unwrap with nothing)).unwrap with nothing
+    end when
+    give nil.std.core::Result.Ok holding normalized
+end paragraph
+
+unsigned-seed receives node as `Value` returns Option of number begin paragraph
+    value raw is movie-number with node
+    when raw.is-error with nothing then give Option.None end when
+    value whole is nil.std.math::floor with (nil.std.math::abs with (raw.unwrap with nothing))
+    value quotient is nil.std.math::floor with (whole over 4294967296.0)
+    give Option.Some holding ((whole minus (quotient times 4294967296.0)) becomes number)
+end paragraph
+
+movie-render-label receives prompt as text returns text begin paragraph
+    value line-end is nil.std.text::index_of with prompt, newline
+    value line is when line-end is less than 0 give prompt otherwise give (nil.std.text::substring with prompt, 0, line-end) end when
+    value clean is nil.std.text::remove_suffix with line, (nil.std.text::from-byte with 13)
+    when clean equals "" then give "Untitled render" end when
+    when (ui-length with clean) is greater than 60 then give (nil.std.text::prefix_utf16 with clean, 59) plus "…" end when
+    give clean
+end paragraph
+
+encode-render-request receives generator-id as text, prompt as text, negative-prompt as text, width as number, height as number, seconds as number, fps as number,
+    seed as Option of number, steps as Option of number, guidance as text, reference-image as text returns Result of `Value`, text begin paragraph
+    variable fields is (json-field with "generatorId", (json-text with generator-id)) plus "," plus (json-field with "prompt", (json-text with prompt))
+        plus "," plus (json-field with "negative", (json-text with negative-prompt)) plus "," plus (json-field with "width", (width becomes text))
+        plus "," plus (json-field with "height", (height becomes text)) plus "," plus (json-field with "seconds", (seconds becomes text))
+        plus "," plus (json-field with "fps", (fps becomes text))
+    when seed.is-some with nothing then set fields to fields plus "," plus (json-field with "seed", ((seed.unwrap with nothing) becomes text)) end when
+    when steps.is-some with nothing then set fields to fields plus "," plus (json-field with "steps", ((steps.unwrap with nothing) becomes text)) end when
+    when guidance does not equal "" then
+        set fields to fields plus "," plus (json-field with "guidance", guidance)
+    end when
+    when reference-image does not equal "" then set fields to fields plus "," plus (json-field with "firstFrame", (json-text with reference-image)) end when
+    give from-json with ("{" plus fields plus "}")
+end paragraph
+
+id-or-empty receives input as `Value`, key as text returns boolean begin paragraph
+    value node is member-of with input, key
+    when (shape-of with node) equals "null" then give yes end when
+    value decoded is text-value with node
+    give decoded.is-ok with nothing and ((decoded.unwrap with nothing) equals "" or (movie-id with (decoded.unwrap with nothing)))
+end paragraph
+
+production-order-valid receives order as `Value` returns Result of boolean, text begin paragraph
+    value reference-image is member-of with order, "firstFrame"
+    when (shape-of with reference-image) does not equal "null" and ((text-value with reference-image).unwrap-or with "present") does not equal "" then
+        give nil.std.core::Result.Error holding "Reference images are not supported by the video adapters yet."
+    end when
+    when not (id-or-empty with order, "productionId") or not (id-or-empty with order, "shotId") then
+        give nil.std.core::Result.Error holding "Invalid production or shot ID."
+    end when
+    value production-id is movie-text with order, "productionId"
+    value shot-id is movie-text with order, "shotId"
+    when (production-id equals "") does not equal (shot-id equals "") then
+        give nil.std.core::Result.Error holding "A render needs both a production and shot ID, or neither for a one-off."
+    end when
+    give nil.std.core::Result.Ok holding yes
+end paragraph
+
+finalize-movie-plan receives order as `Value`, request as `Value`, prompt as text, notes as array of text returns Movie-render-plan begin paragraph
+    value requested-label is short-movie-text with order, "label", 80
+    value label is when requested-label equals "" give (movie-render-label with prompt) otherwise give requested-label end when
+    give build Movie-render-plan with request being request, production-id being (movie-text with order, "productionId"),
+        shot-id being (movie-text with order, "shotId"), label being label, notes being notes
+end paragraph
+
+public plan-wan-video-order receives order as `Value`, binding as `Value` returns Result of Movie-render-plan, text begin paragraph
+    when (shape-of with order) does not equal "object" or (movie-text with order, "generatorId") does not equal wan-video-generator-id then
+        give nil.std.core::Result.Error holding "Choose the Wan 2.2 generator."
+    end when
+    when not ((bool-value with (member-of with binding, "enabled")).unwrap-or with no) then
+        give nil.std.core::Result.Error holding "Wan 2.2 is not switched on. Set it up in this universe's settings."
+    end when
+    when not (valid-video-source with (movie-text with binding, "sourceId")) then give nil.std.core::Result.Error holding "Wan 2.2 needs a saved Beholdd connection." end when
+    value target is production-order-valid with order
+    when target.is-error with nothing then give nil.std.core::Result.Error holding (target.unwrap-error with nothing) end when
+    value prompt is short-movie-text with order, "prompt", 4000
+    when prompt equals "" then give nil.std.core::Result.Error holding "A render needs a prompt." end when
+    value negative-prompt is short-movie-text with order, "negative", 4000
+    value desired-width is round-movie-field with (member-of with order, "width"), 64, 4096, 1280
+    value desired-height is round-movie-field with (member-of with order, "height"), 64, 4096, 704
+    value aligned-width is desired-width minus (desired-width remainder 8)
+    value aligned-height is desired-height minus (desired-height remainder 8)
+    value portrait is aligned-height is greater than aligned-width
+    value width is when portrait give 704 otherwise give 1280 end when
+    value height is when portrait give 1280 otherwise give 704 end when
+    value asked-seconds is round-movie-field with (member-of with order, "seconds"), 1, 120, 4
+    value seconds is when asked-seconds is greater than 5 give 5 otherwise give asked-seconds end when
+    value steps is round-movie-field with (member-of with binding, "steps"), 1, 50, 50
+    value guidance is guidance-token with (member-of with binding, "guidance"), "5"
+    value seed is unsigned-seed with (member-of with order, "seed")
+    variable notes as array of text is []
+    when aligned-width does not equal width or aligned-height does not equal height then
+        append ("Rendered at " plus (width becomes text) plus "×" plus (height becomes text) plus ": this generator uses fixed resolution presets.") to notes
+    end when
+    when asked-seconds is greater than seconds then append "Shortened to 5s: this generator cannot make a longer clip in one pass." to notes end when
+    append ("Wan sampling: " plus (steps becomes text) plus " steps, guidance " plus guidance plus ".") to notes
+    value normalized is encode-render-request with wan-video-generator-id, prompt, negative-prompt, width, height, seconds, 24, seed,
+        (Option.Some holding steps), guidance, ""
+    when normalized.is-error with nothing then give nil.std.core::Result.Error holding "Could not encode the Wan render request." end when
+    give nil.std.core::Result.Ok holding (finalize-movie-plan with order, (normalized.unwrap with nothing), prompt, notes)
+end paragraph
+
+public plan-comfy-video-order receives order as `Value`, binding as `Value` returns Result of Movie-render-plan, text begin paragraph
+    when (shape-of with order) does not equal "object" or (movie-text with order, "generatorId") does not equal wan-comfy-generator-id then
+        give nil.std.core::Result.Error holding "Choose the Wan 2.2 (ComfyUI) generator."
+    end when
+    when not ((bool-value with (member-of with binding, "enabled")).unwrap-or with no) then
+        give nil.std.core::Result.Error holding "Enable the ComfyUI generator in Movie settings."
+    end when
+    when (movie-text with binding, "workflow") equals "" then
+        give nil.std.core::Result.Error holding "Choose a ComfyUI workflow exported in API format."
+    end when
+    value target is production-order-valid with order
+    when target.is-error with nothing then give nil.std.core::Result.Error holding (target.unwrap-error with nothing) end when
+    value prompt is short-movie-text with order, "prompt", 4000
+    when prompt equals "" then give nil.std.core::Result.Error holding "A render needs a prompt." end when
+    value negative-prompt is short-movie-text with order, "negative", 4000
+    value requested-width is round-movie-field with (member-of with order, "width"), 64, 4096, 1280
+    value requested-height is round-movie-field with (member-of with order, "height"), 64, 4096, 720
+    variable width is requested-width minus (requested-width remainder 8)
+    variable height is requested-height minus (requested-height remainder 8)
+    variable notes as array of text is []
+    when width is greater than 1280 or height is greater than 720 then
+        value scale is nil.std.math::min with (1280.0 over (width becomes floating)), (720.0 over (height becomes floating))
+        set width to (nil.std.math::max with 64.0, ((nil.std.math::floor with (((width becomes floating) times scale) over 8.0)) times 8.0)) becomes number
+        set height to (nil.std.math::max with 64.0, ((nil.std.math::floor with (((height becomes floating) times scale) over 8.0)) times 8.0)) becomes number
+        append ("Rendered at " plus (width becomes text) plus "×" plus (height becomes text) plus ": this generator tops out at 1280×720.") to notes
+    end when
+    value asked is round-movie-field with (member-of with order, "seconds"), 1, 120, 5
+    value seconds is when asked is greater than 5 give 5 otherwise give asked end when
+    when asked is greater than 5 then append "Shortened to 5s: this generator cannot make a longer clip in one pass." to notes end when
+    value seed is unsigned-seed with (member-of with order, "seed")
+    value normalized is encode-render-request with wan-comfy-generator-id, prompt, negative-prompt, width, height, seconds, 24, seed, Option.None, "", ""
+    when normalized.is-error with nothing then give nil.std.core::Result.Error holding "Could not encode the ComfyUI render request." end when
+    give nil.std.core::Result.Ok holding (finalize-movie-plan with order, (normalized.unwrap with nothing), prompt, notes)
+end paragraph
+
+public plan-video-endpoint-order receives order as `Value`, official as boolean returns Result of Movie-render-plan, text begin paragraph
+    when (shape-of with order) does not equal "object" or (movie-text with order, "generatorId") does not equal video-endpoint-generator-id then
+        give Result.Error holding "Choose the video endpoint generator."
+    end when
+    value destination is production-order-valid with order
+    when destination.is-error with nothing then give Result.Error holding (destination.unwrap-error with nothing) end when
+    value prompt is short-movie-text with order, "prompt", 4000
+    when prompt equals "" then give Result.Error holding "A render needs a prompt." end when
+    value requested-width is round-movie-field with (member-of with order, "width"), 64, 4096, 2048
+    value requested-height is round-movie-field with (member-of with order, "height"), 64, 4096, 1152
+    variable width is requested-width minus (requested-width remainder 8)
+    variable height is requested-height minus (requested-height remainder 8)
+    variable seconds is round-movie-field with (member-of with order, "seconds"), 1, 120, 5
+    variable notes as array of text is []
+    when not official then
+        when width is greater than 2048 or height is greater than 1152 then
+            value scale is nil.std.math::min with (2048.0 over (width becomes floating)), (1152.0 over (height becomes floating))
+            set width to (nil.std.math::max with 64.0, ((nil.std.math::floor with (((width becomes floating) times scale) over 8.0)) times 8.0)) becomes number
+            set height to (nil.std.math::max with 64.0, ((nil.std.math::floor with (((height becomes floating) times scale) over 8.0)) times 8.0)) becomes number
+            append ("Rendered at " plus (width becomes text) plus "×" plus (height becomes text) plus ": this generator tops out at 2048×1152.") to notes
+        end when
+        when seconds is greater than 15 then
+            set seconds to 15
+            append "Shortened to 15s: this generator cannot make a longer clip in one pass." to notes
+        end when
+    end when
+    when (unsigned-seed with (member-of with order, "seed")).is-some with nothing then
+        append "This video endpoint does not support a seed; the render cannot use the requested seed." to notes
+    end when
+    when (short-movie-text with order, "negative", 4000) does not equal "" then
+        append "This video endpoint does not support a negative prompt; it was left out." to notes
+    end when
+    when official then
+        value supported is when seconds is at most 4 give 4 otherwise when seconds is at most 8 give 8 otherwise give 12 end when
+        when supported does not equal seconds then
+            set seconds to supported
+            append ("Duration changed to " plus (seconds becomes text) plus "s, a duration this endpoint supports.") to notes
+        end when
+        value portrait is height is greater than width
+        value supported-width is when portrait give 720 otherwise give 1280 end when
+        value supported-height is when portrait give 1280 otherwise give 720 end when
+        when width does not equal supported-width or height does not equal supported-height then
+            set width to supported-width
+            set height to supported-height
+            append ("Size changed to " plus (width becomes text) plus "×" plus (height becomes text) plus ", a size this endpoint supports.") to notes
+        end when
+    end when
+    value normalized is encode-render-request with video-endpoint-generator-id, prompt, "", width, height, seconds, 25, Option.None, Option.None, "", ""
+    when normalized.is-error with nothing then give Result.Error holding "Could not encode the video endpoint render request." end when
+    give Result.Ok holding (finalize-movie-plan with order, (normalized.unwrap with nothing), prompt, notes)
+end paragraph
+
+public wan-video-post-body receives request as `Value`, advertised as `Value` returns Result of text, text begin paragraph
+    value found is movie-text with advertised, "id"
+    when found does not equal wan-video-model-id or ((bool-value with (member-of with advertised, "available")).is-ok with nothing
+        and not ((bool-value with (member-of with advertised, "available")).unwrap with nothing)) then
+        give nil.std.core::Result.Error holding "The selected Beholdd server has no available Wan 2.2 model. Configure its video runtime first."
+    end when
+    value width is (as-i64 with (member-of with request, "width")).unwrap-or with 0
+    value height is (as-i64 with (member-of with request, "height")).unwrap-or with 0
+    value seconds is (as-i64 with (member-of with request, "seconds")).unwrap-or with 0
+    value fps is (as-i64 with (member-of with request, "fps")).unwrap-or with 0
+    value steps is (as-i64 with (member-of with request, "steps")).unwrap-or with 0
+    value guidance is movie-number with (member-of with request, "guidance")
+    value prompt is movie-text with request, "prompt"
+    value negative-prompt is movie-text with request, "negative"
+    when (movie-text with request, "generatorId") does not equal wan-video-generator-id
+        or not ((width equals 1280 and height equals 704) or (width equals 704 and height equals 1280))
+        or seconds is less than 1 or seconds is greater than 5 or fps does not equal 24 or steps is less than 1 or steps is greater than 50
+        or guidance.is-error with nothing or (guidance.unwrap with nothing) is less than 0.0 or (guidance.unwrap with nothing) is greater than 10.0
+        or (ui-trim with prompt) equals "" or (ui-length with prompt) is greater than 4000 or (ui-length with negative-prompt) is greater than 4000 then
+        give nil.std.core::Result.Error holding "This Wan render request does not match its admitted settings."
+    end when
+    variable body is (json-field with "model", (json-text with wan-video-model-id)) plus "," plus (json-field with "prompt", (json-text with prompt))
+        plus "," plus (json-field with "seconds", (json-text with (seconds becomes text)))
+        plus "," plus (json-field with "size", (json-text with ((width becomes text) plus "x" plus (height becomes text))))
+        plus "," plus (json-field with "fps", (fps becomes text)) plus "," plus (json-field with "steps", (steps becomes text))
+        plus "," plus (json-field with "guidance", (member-of with request, "guidance").encoded)
+    when has-field with request, "seed" then
+        value seed is (as-i64 with (member-of with request, "seed")).unwrap-or with (minus 1)
+        when seed is less than 0 or seed is greater than 4294967295 then
+            give nil.std.core::Result.Error holding "This Wan render has an invalid seed."
+        end when
+        set body to body plus "," plus (json-field with "seed", (seed becomes text))
+    end when
+    when negative-prompt does not equal "" then set body to body plus "," plus (json-field with "negative_prompt", (json-text with negative-prompt)) end when
+    give nil.std.core::Result.Ok holding ("{" plus body plus "}")
+end paragraph
+
+public read-wan-video-output receives output as `Value` returns Result of `Value`, text begin paragraph
+    variable fields as array of text is []
+    value maximums as array of number is [4096, 4096, 14401, 120]
+    value names as array of text is ["width", "height", "frames", "fps"]
+    repeat for index from 0 to (the length of names)
+        value key is names at index
+        value extent is (as-i64 with (member-of with output, key)).unwrap-or with 0
+        when extent is less than 1 or extent is greater than (maximums at index) then
+            give nil.std.core::Result.Error holding "Beholdd returned invalid video output metadata."
+        end when
+        append (json-field with key, (extent becomes text)) to fields
+    end repeat
+    value duration is member-of with output, "seconds"
+    value seconds is movie-number with duration
+    when seconds.is-error with nothing or (seconds.unwrap with nothing) is at most 0.0 or (seconds.unwrap with nothing) is greater than 121.0 then
+        give nil.std.core::Result.Error holding "Beholdd returned invalid video output metadata."
+    end when
+    append (json-field with "seconds", duration.encoded) to fields
+    value audio is (bool-value with (member-of with output, "audio")).unwrap-or with no
+    append (json-field with "audio", (when audio give "true" otherwise give "false" end when)) to fields
+    value seed is (as-i64 with (member-of with output, "seed")).unwrap-or with (minus 1)
+    when seed is at least 0 and seed is at most 4294967295 then append (json-field with "seed", (seed becomes text)) to fields end when
+    give from-json with ("{" plus (nil.std.text::join with (nil.std.collections::vec_from with fields), ",") plus "}")
+end paragraph
+
+public movie-notes-json receives notes as array of text returns text begin paragraph
+    variable encoded as array of text is []
+    repeat for each item in notes
+        append (json-text with item) to encoded
+    end repeat
+    give "[" plus (nil.std.text::join with (nil.std.collections::vec_from with encoded), ",") plus "]"
+end paragraph
+
+null-or-text receives supplied as text returns text begin paragraph
+    give when supplied equals "" give "null" otherwise give (json-text with supplied) end when
+end paragraph
+
+public new-movie-render-job receives id as text, plan as Movie-render-plan, queued-at as number returns `Value` begin paragraph
+    value fields is (json-field with "id", (json-text with id)) plus "," plus (json-field with "shotId", (null-or-text with plan.shot-id))
+        plus "," plus (json-field with "productionId", (null-or-text with plan.production-id)) plus "," plus (json-field with "label", (json-text with plan.label))
+        plus "," plus (json-field with "generatorId", (member-of with plan.request, "generatorId").encoded) plus "," plus (json-field with "state", (json-text with "queued"))
+        plus "," plus (json-field with "progress", "-1") plus "," plus (json-field with "request", plan.request.encoded)
+        plus "," plus (json-field with "notes", (movie-notes-json with plan.notes)) plus "," plus (json-field with "queuedAt", (queued-at becomes text))
+    value pending as text is begin text
+        ,"outputPath":null,"seed":null,"error":null,"startedAt":null,"finishedAt":null
+    end text
+    give (from-json with ("{" plus fields plus pending plus "}")).unwrap with nothing
+end paragraph
+
+saved-movie-request receives input as `Value`, generator-id as text returns Result of `Value`, text begin paragraph
+    value prompt is short-movie-text with input, "prompt", 4000
+    when (short-movie-text with input, "generatorId", 64) does not equal generator-id or prompt equals "" then
+        give nil.std.core::Result.Error holding "Invalid saved Movie render request."
+    end when
+    value width is round-movie-field with (member-of with input, "width"), 64, 4096, 1280
+    value height is round-movie-field with (member-of with input, "height"), 64, 4096, 720
+    value steps is member-of with input, "steps"
+    value sampling as Option of number is when (movie-number with steps).is-ok with nothing
+        give (Option.Some holding (round-movie-field with steps, 1, 50, 20)) otherwise give Option.None end when
+    value strength is guidance-token with (member-of with input, "guidance"), ""
+    give encode-render-request with generator-id, prompt, (short-movie-text with input, "negative", 4000),
+        (width minus (width remainder 8)), (height minus (height remainder 8)),
+        (round-movie-field with (member-of with input, "seconds"), 1, 120, 5),
+        (round-movie-field with (member-of with input, "fps"), 1, 120, 24),
+        (unsigned-seed with (member-of with input, "seed")), sampling, strength, (short-movie-text with input, "firstFrame", 1024)
+end paragraph
+
+saved-movie-time receives input as `Value`, key as text, fallback as text returns text begin paragraph
+    value entry is member-of with input, key
+    value numeric is movie-number with entry
+    give when numeric.is-ok with nothing and (numeric.unwrap with nothing) is at least 0.0 give entry.encoded otherwise give fallback end when
+end paragraph
+
+saved-movie-notes receives input as `Value` returns array of text begin paragraph
+    variable notes as array of text is []
+    value listed is array-items with (member-of with input, "notes"), 500
+    when listed.is-error with nothing then give notes end when
+    value rows is listed.unwrap with nothing
+    repeat for index from 0 to (rows.length with nothing)
+        value line is text-value with ((rows.get with index).unwrap with nothing)
+        when line.is-ok with nothing then append (nil.std.text::prefix_utf16 with (line.unwrap with nothing), 500) to notes end when
+        when (the length of notes) equals 20 then stop repeating end when
+    end repeat
+    give notes
+end paragraph
+
+saved-movie-destination receives input as `Value`, key as text returns boolean begin paragraph
+    give (has-field with input, key) and ((shape-of with (member-of with input, key)) equals "null" or (movie-id with (movie-text with input, key)))
+end paragraph
+
+restore-movie-job receives input as `Value`, present as number returns Result of `Value`, text begin paragraph
+    value id is movie-text with input, "id"
+    value generator-id is movie-text with input, "generatorId"
+    value production-id is movie-text with input, "productionId"
+    value shot-id is movie-text with input, "shotId"
+    value old-state is movie-text with input, "state"
+    value request is saved-movie-request with (member-of with input, "request"), generator-id
+    when not (movie-id with id) or not (movie-id with generator-id) or request.is-error with nothing
+        or not (saved-movie-destination with input, "productionId") or not (saved-movie-destination with input, "shotId")
+        or ((production-id equals "") does not equal (shot-id equals ""))
+        or (old-state does not equal "queued" and old-state does not equal "running" and old-state does not equal "done"
+            and old-state does not equal "failed" and old-state does not equal "cancelled") then
+        give nil.std.core::Result.Error holding "Invalid saved Movie render."
+    end when
+    value interrupted is old-state equals "queued" or old-state equals "running"
+    value state is when old-state equals "queued" give "cancelled" otherwise when old-state equals "running" give "failed" otherwise give old-state end when
+    value error-node is text-value with (member-of with input, "error")
+    value detail is consider old-state
+        when "queued" give (json-text with "Antimatter restarted before this render started.")
+        when "running" give (json-text with "Antimatter restarted while this render was going; it did not finish.")
+        otherwise give (when error-node.is-ok with nothing give (json-text with (nil.std.text::prefix_utf16 with (error-node.unwrap with nothing), 1000))
+            otherwise give "null" end when)
+    end consider
+    value path is movie-text with input, "outputPath"
+    value portable-path is when (the length of path) is at most 201 and ((nil.std.text::full-match with safe-video-name, path).unwrap-or with Option.None).is-some with nothing
+        give (json-text with path) otherwise give "null" end when
+    value saved-label is nil.std.text::prefix_utf16 with (movie-text with input, "label"), 80
+    value label is when saved-label equals "" give (movie-render-label with (movie-text with (request.unwrap with nothing), "prompt")) otherwise give saved-label end when
+    value progress is bounded-number with ((movie-number with (member-of with input, "progress")).unwrap-or with (minus 1.0)), (minus 1.0), 1.0
+    value seed-node is member-of with input, "seed"
+    value seed is when (movie-number with seed-node).is-ok with nothing give seed-node.encoded otherwise give "null" end when
+    variable fields is (json-field with "id", (json-text with id)) plus "," plus (json-field with "generatorId", (json-text with generator-id))
+        plus "," plus (json-field with "productionId", (null-or-text with production-id)) plus "," plus (json-field with "shotId", (null-or-text with shot-id))
+        plus "," plus (json-field with "request", (request.unwrap with nothing).encoded) plus "," plus (json-field with "label", (json-text with label))
+        plus "," plus (json-field with "state", (json-text with state)) plus "," plus (json-field with "progress", (progress becomes text))
+        plus "," plus (json-field with "outputPath", portable-path) plus "," plus (json-field with "notes", (movie-notes-json with (saved-movie-notes with input)))
+        plus "," plus (json-field with "seed", seed) plus "," plus (json-field with "error", detail)
+        plus "," plus (json-field with "queuedAt", (saved-movie-time with input, "queuedAt", "0"))
+        plus "," plus (json-field with "startedAt", (saved-movie-time with input, "startedAt", "null"))
+        plus "," plus (json-field with "finishedAt", (when interrupted give (present becomes text) otherwise give (saved-movie-time with input, "finishedAt", "null") end when))
+    value activity is text-value with (member-of with input, "activity")
+    when activity.is-ok with nothing then
+        set fields to fields plus "," plus (json-field with "activity", (json-text with (nil.std.text::prefix_utf16 with (activity.unwrap with nothing), 100)))
+    end when
+    value output is read-wan-video-output with (member-of with input, "outputInfo")
+    when output.is-ok with nothing then
+        value info is (object-remove with (output.unwrap with nothing), "seed").unwrap with nothing
+        set fields to fields plus "," plus (json-field with "outputInfo", info.encoded)
+    end when
+    give from-json with ("{" plus fields plus "}")
+end paragraph
+
+queue-field receives queue as `Value`, key as text returns `Value` begin paragraph
+    value missing is (null-value with nothing).unwrap with nothing
+    value field-value is object-get-bounded with queue, key, v55-movie-queue-limit
+    when field-value.is-error with nothing then give missing end when
+    give (field-value.unwrap with nothing).unwrap-or with missing
+end paragraph
+
+public restore-movie-render-jobs receives queue as `Value`, present as number returns Result of array of `Value`, text begin paragraph
+    when (the length of queue.encoded) is greater than v55-movie-queue-limit
+        or ((as-i64 with (queue-field with queue, "version")).unwrap-or with 0) does not equal 1 then
+        give nil.std.core::Result.Error holding movie-queue-error
+    end when
+    value listed is array-items-bounded with (queue-field with queue, "jobs"), movie-job-limit, v55-movie-queue-limit
+    when listed.is-error with nothing then give nil.std.core::Result.Error holding movie-queue-error end when
+    value rows is listed.unwrap with nothing
+    variable jobs as array of `Value` is []
+    variable claimed as map of text, boolean is map.new with nothing
+    repeat for index from 0 to (rows.length with nothing)
+        value stored is (rows.get with index).unwrap with nothing
+        value id is movie-text with stored, "id"
+        when (claimed.get with id).is-some with nothing then continue repeating end when
+        value restored is restore-movie-job with stored, present
+        when restored.is-error with nothing then continue repeating end when
+        evaluate claimed.insert with id, yes
+        append (restored.unwrap with nothing) to jobs
+    end repeat
+    give nil.std.core::Result.Ok holding jobs
+end paragraph

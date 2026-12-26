@@ -1,0 +1,296 @@
+book antimatter.remote_event_journal
+
+read everything from nil.std.core
+read nil.std.collections
+read nil.std.text
+read json-field, json-text from antimatter.projects
+read protocol-safe-integer from antimatter.remote_pairing_protocol
+read random-remote-token from antimatter.remote_pairing_offers
+
+constant default-event-limit as number is 10000
+constant default-byte-limit as number is 8388608
+constant default-replay-limit as number is 2097152
+constant replay-overhead as number is 256
+constant sample-epoch as text is "______________________"
+constant maximum-delta-units as number is 8192
+
+Remote-event begin record
+    field workspace as text
+    field thread as text
+    field mutation as text
+    field desktop-only as boolean
+    field recipient as text
+    field scope-key as text
+    field event as text
+    field occurred as number
+    field bytes as number
+end record
+
+public Remote-event-journal begin record
+    field epoch as text
+    field sequence as number
+    field minimum as number
+    field last-scoped as number
+    field bytes as number
+    field entries as array of Remote-event
+    field event-limit as number
+    field byte-limit as number
+    field replay-limit as number
+end record
+
+public Remote-turn-event-scope begin record
+    field workspace-id as text
+    field project-id as text
+    field thread-id as text
+    field request-id as text
+    field response-message-id as text
+end record
+
+Remote-event-page begin record
+    field items as array of text
+    field sequence as number
+end record
+
+public make-remote-event-journal returns Remote-event-journal begin paragraph
+    give build Remote-event-journal with epoch being ((random-remote-token with 16).unwrap-or with ""), sequence being 0,
+        minimum being 0, last-scoped being 0, bytes being 0, entries being [], event-limit being default-event-limit,
+        byte-limit being default-byte-limit, replay-limit being default-replay-limit
+end paragraph
+
+public remote-event-cursor receives epoch as text, sequence as number returns text begin paragraph
+    give "{" plus (json-field with "epoch", (json-text with epoch)) plus "," plus
+        (json-field with "sequence", (sequence becomes text)) plus "}"
+end paragraph
+
+envelope receives entry as Remote-event, epoch as text, sequence as number returns text begin paragraph
+    give "{" plus (json-field with "workspaceId", (json-text with entry.workspace)) plus ","
+        plus (json-field with "cursor", (remote-event-cursor with epoch, sequence)) plus ","
+        plus (json-field with "occurredAt", (entry.occurred becomes text)) plus ","
+        plus (json-field with "event", entry.event) plus "}"
+end paragraph
+
+entry-slot receives journal as Remote-event-journal, sequence as number returns number begin paragraph
+    give (sequence minus 1) remainder journal.event-limit
+end paragraph
+
+public remote-event-scope-key receives thread as text, project as text returns text begin paragraph
+    give thread plus newline plus project
+end paragraph
+
+append-event receives journal as Remote-event-journal, workspace as text, project as text, thread as text,
+    event-kind as text, mutation as text, payload as text, occurred as number, desktop-only as boolean, recipient as text returns boolean begin paragraph
+    when journal.epoch equals "" or journal.sequence is at least protocol-safe-integer then give no end when
+    value event is "{" plus (json-field with "protocolVersion", "1") plus ","
+        plus (json-field with "hostId", (json-text with workspace)) plus ","
+        plus (json-field with "projectId", (json-text with project)) plus ","
+        plus (json-field with "threadId", (json-text with thread)) plus ","
+        plus (json-field with "kind", (json-text with event-kind)) plus ","
+        plus (json-field with "payload", payload) plus "}"
+    value scope-key is when mutation equals "" give (remote-event-scope-key with thread, project) otherwise give "" end when
+    value entry is build Remote-event with workspace being workspace, thread being thread, mutation being mutation, desktop-only being desktop-only,
+        recipient being recipient, scope-key being scope-key, event being event, occurred being occurred, bytes being 0
+    set entry.bytes to the length of (nil.std.text::to_bytes with (envelope with entry, sample-epoch, protocol-safe-integer))
+    when entry.bytes is greater than journal.byte-limit or (entry.bytes plus replay-overhead plus 1) is greater than journal.replay-limit then
+        give no
+    end when
+    repeat while (journal.sequence minus journal.minimum) is at least journal.event-limit or
+        (journal.bytes plus entry.bytes) is greater than journal.byte-limit
+        set journal.minimum to journal.minimum plus 1
+        value slot is entry-slot with journal, journal.minimum
+        value previous is journal.entries at slot
+        set journal.bytes to journal.bytes minus previous.bytes
+        set journal.entries at slot to (build Remote-event with workspace being "", thread being "", mutation being "",
+            desktop-only being no, recipient being "", scope-key being "", event being "", occurred being 0, bytes being 0)
+    end repeat
+    set journal.sequence to journal.sequence plus 1
+    when scope-key does not equal "" then set journal.last-scoped to journal.sequence end when
+    set journal.bytes to journal.bytes plus entry.bytes
+    value slot is entry-slot with journal, journal.sequence
+    when slot equals (the length of journal.entries) then
+        append entry to journal.entries
+    otherwise set journal.entries at slot to entry
+    end when
+    give yes
+end paragraph
+
+public append-remote-thread-event receives journal as Remote-event-journal, workspace as text, project as text,
+    thread as text, mutation as text, summary as text, occurred as number returns boolean begin paragraph
+    value kind is when mutation equals "delete" give "thread.deleted" otherwise give "thread.changed" end when
+    give append-event with journal, workspace, project, thread, kind, mutation, summary, occurred, no, ""
+end paragraph
+
+public append-desktop-thread-checkpoint receives journal as Remote-event-journal, thread as text, occurred as number returns boolean begin paragraph
+    give append-event with journal, "", "", thread, "thread.changed", "turn", "null", occurred, yes, ""
+end paragraph
+
+turn-payload receives scope as Remote-turn-event-scope, body as text returns text begin paragraph
+    give "{" plus (json-field with "requestId", (json-text with scope.request-id))
+        plus "," plus (json-field with "responseMessageId", (json-text with scope.response-message-id)) plus "," plus body plus "}"
+end paragraph
+
+append-turn-event receives journal as Remote-event-journal, scope as Remote-turn-event-scope,
+    kind as text, body as text, occurred as number returns boolean begin paragraph
+    give append-event with journal, scope.workspace-id, scope.project-id, scope.thread-id, kind, "",
+        (turn-payload with scope, body), occurred, no, ""
+end paragraph
+
+public append-remote-steer-ack receives journal as Remote-event-journal, scope as Remote-turn-event-scope,
+    device-id as text, command-id as text, occurred as number returns boolean begin paragraph
+    when device-id equals "" then give no end when
+    value body is "{" plus (json-field with "requestId", (json-text with scope.request-id))
+        plus "," plus (json-field with "commandId", (json-text with command-id)) plus "}"
+    give append-event with journal, scope.workspace-id, scope.project-id, scope.thread-id, "steer.acknowledged", "", body,
+        occurred, no, device-id
+end paragraph
+
+public append-remote-approval-resolution receives journal as Remote-event-journal, scope as Remote-turn-event-scope,
+    device-id as text, approval-id as text, approved as boolean, occurred as number returns boolean begin paragraph
+    when device-id equals "" then give no end when
+    value resolution is when approved give "approved" otherwise give "declined" end when
+    value body is "{" plus (json-field with "requestId", (json-text with scope.request-id))
+        plus "," plus (json-field with "approvalId", (json-text with approval-id))
+        plus "," plus (json-field with "resolution", (json-text with resolution)) plus "}"
+    give append-event with journal, scope.workspace-id, scope.project-id, scope.thread-id, "approval.resolved", "", body,
+        occurred, no, device-id
+end paragraph
+
+public append-remote-approval-requested receives journal as Remote-event-journal, scope as Remote-turn-event-scope,
+    activity as text, occurred as number, recipient as text returns boolean begin paragraph
+    give append-event with journal, scope.workspace-id, scope.project-id, scope.thread-id, "approval.requested", "",
+        ("{" plus (json-field with "activity", activity) plus "}"), occurred, no, recipient
+end paragraph
+
+!!! A live approval can carry the exact command for one device to review.
+!!! Keep its cursor position after resolution and remove the review text.
+public retire-remote-approval-review receives journal as Remote-event-journal, sequence as number returns nothing begin paragraph
+    when sequence is at most journal.minimum or sequence is greater than journal.sequence then give nothing end when
+    value slot is entry-slot with journal, sequence
+    value entry is journal.entries at slot
+    set journal.bytes to journal.bytes minus entry.bytes
+    set entry.bytes to 0
+    set entry.event to ""
+end paragraph
+
+public append-remote-tool-change receives journal as Remote-event-journal, scope as Remote-turn-event-scope,
+    activity as text, occurred as number returns boolean begin paragraph
+    give append-event with journal, scope.workspace-id, scope.project-id, scope.thread-id, "tool.changed", "",
+        ("{" plus (json-field with "activity", activity) plus "}"), occurred, no, ""
+end paragraph
+
+public append-remote-context-progress receives journal as Remote-event-journal, scope as Remote-turn-event-scope,
+    fields as text, occurred as number returns boolean begin paragraph
+    value body is "{" plus (json-field with "requestId", (json-text with scope.request-id)) plus "," plus fields plus "}"
+    give append-event with journal, scope.workspace-id, scope.project-id, scope.thread-id, "context.updated", "", body,
+        occurred, no, ""
+end paragraph
+
+public append-remote-turn-liveness receives journal as Remote-event-journal, scope as Remote-turn-event-scope,
+    waiting as boolean, occurred as number returns boolean begin paragraph
+    value body is (json-field with "waiting", (when waiting give "true" otherwise give "false" end when))
+    give append-turn-event with journal, scope, "turn.liveness", body, occurred
+end paragraph
+
+public append-remote-text-delta receives journal as Remote-event-journal, scope as Remote-turn-event-scope,
+    contents as text, occurred as number returns boolean begin paragraph
+    variable remaining is contents
+    repeat while remaining does not equal ""
+        value chunk is nil.std.text::prefix-utf16 with remaining, maximum-delta-units
+        when chunk equals "" then give no end when
+        when not (append-turn-event with journal, scope, "text.delta", (json-field with "content", (json-text with chunk)), occurred) then give no end when
+        set remaining to nil.std.text::remove-prefix with remaining, chunk
+    end repeat
+    give yes
+end paragraph
+
+public append-remote-turn-finished receives journal as Remote-event-journal, scope as Remote-turn-event-scope,
+    cancelled as boolean, occurred as number returns boolean begin paragraph
+    value reason is when cancelled give "cancelled" otherwise give "finished" end when
+    give append-turn-event with journal, scope, "turn.finished", (json-field with "finishReason", (json-text with reason)), occurred
+end paragraph
+
+public append-remote-turn-failed receives journal as Remote-event-journal, scope as Remote-turn-event-scope,
+    occurred as number returns boolean begin paragraph
+    value body is (json-field with "code", (json-text with "internal")) plus ","
+        plus (json-field with "userMessage", (json-text with "The host could not finish this turn. You can retry after reconnecting."))
+        plus "," plus (json-field with "retryable", "true")
+    give append-turn-event with journal, scope, "turn.failed", body, occurred
+end paragraph
+
+reset-reason receives journal as Remote-event-journal, epoch-match as boolean, baseline as number, after as number returns text begin paragraph
+    when not epoch-match then give "epoch_changed" end when
+    when after is less than 0 or after is greater than (journal.sequence minus baseline) then give "cursor_ahead" end when
+    when after is less than (journal.minimum minus baseline) then give "cursor_expired" end when
+    give ""
+end paragraph
+
+public remote-replay-needs-scopes receives journal as Remote-event-journal, epoch as text, supplied as text,
+    baseline as number, after as number returns boolean begin paragraph
+    give (baseline plus after) is less than journal.last-scoped and (reset-reason with journal, (epoch equals supplied), baseline, after) equals ""
+end paragraph
+
+scope-allows receives allowed as array of text, scope-key as text returns boolean begin paragraph
+    repeat for each entry in allowed
+        when entry equals scope-key then give yes end when
+    end repeat
+    give no
+end paragraph
+
+event-texts receives journal as Remote-event-journal, epoch as text, baseline as number, after as number,
+    local as boolean, allowed as array of text, recipient as text returns Remote-event-page begin paragraph
+    variable items as array of text is []
+    variable bytes as number is replay-overhead
+    variable cursor as number is after
+    repeat for sequence from (baseline plus after plus 1) to (journal.sequence plus 1)
+        value entry is journal.entries at (entry-slot with journal, sequence)
+        when entry.event equals "" or (entry.desktop-only and not local) or (entry.recipient does not equal "" and entry.recipient does not equal recipient)
+            or (entry.scope-key does not equal "" and (local or not (scope-allows with allowed, entry.scope-key))) then
+            set cursor to sequence minus baseline
+            continue repeating
+        end when
+        set bytes to bytes plus entry.bytes plus 1
+        when bytes is greater than journal.replay-limit then stop repeating end when
+        value encoded is when local give ("{" plus (json-field with "threadId", (json-text with entry.thread)) plus ","
+            plus (json-field with "kind", (json-text with entry.mutation)) plus "}")
+            otherwise give (envelope with entry, epoch, (sequence minus baseline)) end when
+        append encoded to items
+        set cursor to sequence minus baseline
+    end repeat
+    give build Remote-event-page with items being items, sequence being cursor
+end paragraph
+
+json-array receives items as array of text returns text begin paragraph
+    give "[" plus (nil.std.text::join with (nil.std.collections::vec-from with items), ",") plus "]"
+end paragraph
+
+public replay-device-remote-events receives journal as Remote-event-journal, epoch as text, supplied as text, baseline as number,
+    after as number, allowed as array of text, recipient as text returns text begin paragraph
+    value reason is reset-reason with journal, (epoch equals supplied), baseline, after
+    value minimum is when journal.minimum is greater than baseline give (journal.minimum minus baseline) otherwise give 0 end when
+    value minimum-json is json-field with "minimumSequence", (minimum becomes text)
+    when reason does not equal "" then
+        give "{" plus (json-field with "kind", (json-text with "reset")) plus "," plus (json-field with "reason", (json-text with reason))
+            plus "," plus (json-field with "cursor", (remote-event-cursor with epoch, (journal.sequence minus baseline))) plus "," plus minimum-json plus "}"
+    end when
+    value page is event-texts with journal, epoch, baseline, after, no, allowed, recipient
+    give "{" plus (json-field with "kind", (json-text with "events")) plus "," plus (json-field with "events", (json-array with page.items))
+        plus "," plus (json-field with "cursor", (remote-event-cursor with epoch, page.sequence)) plus "," plus minimum-json plus "}"
+end paragraph
+
+public replay-scoped-remote-events receives journal as Remote-event-journal, epoch as text, supplied as text, baseline as number,
+    after as number, allowed as array of text returns text begin paragraph
+    give replay-device-remote-events with journal, epoch, supplied, baseline, after, allowed, ""
+end paragraph
+
+public replay-remote-events receives journal as Remote-event-journal, epoch as text, supplied as text, baseline as number, after as number returns text begin paragraph
+    give replay-scoped-remote-events with journal, epoch, supplied, baseline, after, []
+end paragraph
+
+public local-remote-event-changes receives journal as Remote-event-journal, epoch as text, after as number returns text begin paragraph
+    value reason is reset-reason with journal, (epoch does not equal "" and epoch equals journal.epoch), 0, after
+    value reset is reason does not equal ""
+    value page is when reset give (build Remote-event-page with items being [], sequence being journal.sequence)
+        otherwise give (event-texts with journal, journal.epoch, 0, after, yes, [], "") end when
+    give "{" plus (json-field with "cursor", (remote-event-cursor with journal.epoch, page.sequence)) plus ","
+        plus (json-field with "reset", (when reset give "true" otherwise give "false" end when)) plus ","
+        plus (json-field with "changes", (json-array with page.items)) plus "}"
+end paragraph

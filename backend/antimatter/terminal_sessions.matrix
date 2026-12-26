@@ -1,0 +1,214 @@
+book antimatter.terminal_sessions
+
+read everything from nil.std.core
+read nil.std.datetime
+read nil.std.io.file
+read nil.std.process.process
+read TerminalOutput from nil.std.process
+read nil.std.text
+read random-hex from nil.std.security
+read json-field, json-text from antimatter.projects
+read Confirmed-root, inspect-workspace-folder, workspace-root from antimatter.workspace
+
+constant maximum-active as number is 8
+constant maximum-exited as number is 8
+constant retained-bytes as number is 524288
+constant read-bytes as number is 32768
+constant encoded-input-limit as number is 8192
+constant refresh-ms as number is 100
+
+Shell-session begin record
+    field id as text
+    field cwd as text
+    field columns as number
+    field rows as number
+    field started-at as number
+    field handle as number
+    field exit as text
+    field stopping as boolean
+end record
+
+public Terminal-sessions begin record
+    field shell as text
+    field home as text
+    field entries as array of Shell-session
+    field next-refresh as number
+end record
+
+public make-terminal-sessions receives shell as text, home as text returns Terminal-sessions begin paragraph
+    variable executable as text is "/bin/bash"
+    when (nil.std.text::starts_with with shell, "/") and (the length of shell) is at most 4096
+        and (nil.std.io::exists with shell) then set executable to shell end when
+    give build Terminal-sessions with shell being executable, home being home, entries being [], next-refresh being 0
+end paragraph
+
+shell-info receives sessions as Terminal-sessions, session as Shell-session returns text begin paragraph
+    give "{" plus (json-field with "id", (json-text with session.id)) plus ","
+        plus (json-field with "shell", (json-text with sessions.shell)) plus ","
+        plus (json-field with "cwd", (json-text with session.cwd)) plus ","
+        plus (json-field with "cols", (session.columns becomes text)) plus ","
+        plus (json-field with "rows", (session.rows becomes text)) plus ","
+        plus (json-field with "startedAt", (session.started-at becomes text)) plus ","
+        plus (json-field with "kind", (json-text with "shell")) plus ","
+        plus (json-field with "exit", session.exit) plus "}"
+end paragraph
+
+shell-exit receives code as number, signal as number returns text begin paragraph
+    variable payload is "{" plus (json-field with "code", (code becomes text))
+    when signal does not equal 0 then set payload to payload plus "," plus (json-field with "signal", (signal becomes text)) end when
+    give payload plus "}"
+end paragraph
+
+note-terminal-exit receives session as Shell-session, output as TerminalOutput returns nothing begin paragraph
+    when not output.finished or session.exit does not equal "null" then give nothing end when
+    variable signal as number is output.signal
+    variable code as number is output.exit-code
+    when output.cancelled and signal equals 0 then set signal to 15 end when
+    when signal does not equal 0 and code is at most 0 then set code to 128 plus signal end when
+    set session.exit to shell-exit with code, signal
+end paragraph
+
+trim-exited-shells receives sessions as Terminal-sessions returns nothing begin paragraph
+    variable exited as number is 0
+    repeat for each session in sessions.entries
+        when session.exit does not equal "null" then set exited to exited plus 1 end when
+    end repeat
+    when exited is at most maximum-exited then give nothing end when
+    variable remaining as array of Shell-session is []
+    repeat for each session in sessions.entries
+        when exited is greater than maximum-exited and session.exit does not equal "null" then
+            evaluate nil.std.process::poll with session.handle
+            set exited to exited minus 1
+        otherwise
+            append session to remaining
+        end when
+    end repeat
+    set sessions.entries to remaining
+end paragraph
+
+public advance-terminal-sessions receives sessions as Terminal-sessions returns nothing begin paragraph
+    when (the length of sessions.entries) equals 0 then give nothing end when
+    value stamp is nil.std.datetime::monotonic_milliseconds with nothing
+    when stamp is less than sessions.next-refresh then give nothing end when
+    set sessions.next-refresh to stamp plus refresh-ms
+    repeat for each session in sessions.entries
+        when session.exit does not equal "null" then continue repeating end when
+        value observed is nil.std.process::read_streaming_terminal with session.handle, 0, 4
+        when observed.is-ok with nothing then
+            evaluate note-terminal-exit with session, (observed.unwrap with nothing)
+        end when
+    end repeat
+    evaluate trim-exited-shells with sessions
+end paragraph
+
+public list-terminal-sessions receives sessions as Terminal-sessions returns text begin paragraph
+    variable encoded as text is "["
+    repeat for each session in sessions.entries
+        when encoded does not equal "[" then set encoded to encoded plus "," end when
+        set encoded to encoded plus (shell-info with sessions, session)
+    end repeat
+    give encoded plus "]"
+end paragraph
+
+terminal-folder receives sessions as Terminal-sessions, state-root as text, cwd as text returns Result of Confirmed-root, text begin paragraph
+    when cwd does not equal "" then give workspace-root with state-root, cwd end when
+    value home is inspect-workspace-folder with sessions.home
+    when home.is-error with nothing then give Result.Error holding "The home folder is unavailable. Choose a workspace to open a terminal." end when
+    give home
+end paragraph
+
+public start-terminal-session receives sessions as Terminal-sessions, state-root as text, cwd as text,
+    columns as number, rows as number returns Result of text, text begin paragraph
+    value selected is terminal-folder with sessions, state-root, cwd
+    when selected.is-error with nothing then give Result.Error holding (selected.unwrap-error with nothing) end when
+    value folder is selected.unwrap with nothing
+    set sessions.next-refresh to 0
+    evaluate advance-terminal-sessions with sessions
+    variable active as number is 0
+    repeat for each session in sessions.entries
+        when session.exit equals "null" then set active to active plus 1 end when
+    end repeat
+    when active is at least maximum-active then give Result.Error holding "Antimatter already has eight terminal shells open. Stop a shell before opening another." end when
+    value generated is random-hex with 24
+    when generated.is-error with nothing then give generated end when
+    value started is nil.std.process::start_streaming_terminal_verified with folder.root, folder.identity, sessions.shell,
+        [], columns, rows, retained-bytes
+    when started.is-error with nothing then give Result.Error holding (started.unwrap-error with nothing) end when
+    value session is build Shell-session with id being ("term-" plus (generated.unwrap with nothing)), cwd being folder.root,
+        columns being columns, rows being rows, started-at being (now in milliseconds), handle being (started.unwrap with nothing),
+        exit being "null", stopping being no
+    append session to sessions.entries
+    give Result.Ok holding (shell-info with sessions, session)
+end paragraph
+
+terminal-by-id receives sessions as Terminal-sessions, identifier as text returns Option of Shell-session begin paragraph
+    repeat for each session in sessions.entries
+        when session.id equals identifier then give Option.Some holding session end when
+    end repeat
+    give Option.None
+end paragraph
+
+public read-terminal-session receives sessions as Terminal-sessions, identifier as text, offset as number returns Result of text, text begin paragraph
+    value matched is terminal-by-id with sessions, identifier
+    when matched.is-none with nothing then give Result.Error holding "That terminal session is no longer available." end when
+    value session is matched.unwrap with nothing
+    value observed is nil.std.process::read_streaming_terminal with session.handle, offset, read-bytes
+    when observed.is-error with nothing then give Result.Error holding (observed.unwrap-error with nothing) end when
+    value output is observed.unwrap with nothing
+    evaluate note-terminal-exit with session, output
+    value exit is when output.drained give session.exit otherwise give "null" end when
+    give Result.Ok holding ("{" plus (json-field with "data", (json-text with output.data)) plus ","
+        plus (json-field with "start", (output.start becomes text)) plus ","
+        plus (json-field with "next", (output.next becomes text)) plus ","
+        plus (json-field with "exit", exit) plus "}")
+end paragraph
+
+active-terminal receives sessions as Terminal-sessions, identifier as text returns Result of Shell-session, text begin paragraph
+    value matched is terminal-by-id with sessions, identifier
+    when matched.is-none with nothing then give Result.Error holding "That terminal session is no longer available." end when
+    value session is matched.unwrap with nothing
+    when session.stopping or session.exit does not equal "null" then give Result.Error holding "That terminal shell has stopped." end when
+    give Result.Ok holding session
+end paragraph
+
+public write-terminal-session receives sessions as Terminal-sessions, identifier as text, encoded as text returns Result of text, text begin paragraph
+    value active is active-terminal with sessions, identifier
+    when active.is-error with nothing then give Result.Error holding (active.unwrap-error with nothing) end when
+    when (the length of encoded) is greater than encoded-input-limit then give Result.Error holding "Send at most 4096 terminal input bytes at a time." end when
+    value bytes is Convert.try_hex_to_bytes with encoded
+    when bytes.is-error with nothing then give Result.Error holding "Invalid terminal input encoding." end when
+    value session is active.unwrap with nothing
+    value input is nil.std.text::from_bytes with (bytes.unwrap with nothing)
+    value accepted is nil.std.process::write_terminal with session.handle, input
+    when accepted.is-error with nothing then give Result.Error holding (accepted.unwrap-error with nothing) end when
+    give Result.Ok holding ((accepted.unwrap with nothing) becomes text)
+end paragraph
+
+public resize-terminal-session receives sessions as Terminal-sessions, identifier as text,
+    columns as number, rows as number returns Result of text, text begin paragraph
+    value active is active-terminal with sessions, identifier
+    when active.is-error with nothing then give Result.Error holding (active.unwrap-error with nothing) end when
+    value session is active.unwrap with nothing
+    value resized is nil.std.process::resize_terminal with session.handle, columns, rows
+    when resized.is-error with nothing then give Result.Error holding (resized.unwrap-error with nothing) end when
+    set session.columns to columns
+    set session.rows to rows
+    give Result.Ok holding "null"
+end paragraph
+
+public stop-terminal-session receives sessions as Terminal-sessions, identifier as text returns Result of text, text begin paragraph
+    value matched is terminal-by-id with sessions, identifier
+    when matched.is-none with nothing then give Result.Ok holding "null" end when
+    value session is matched.unwrap with nothing
+    when session.exit does not equal "null" or session.stopping then give Result.Ok holding "null" end when
+    value stopped is nil.std.process::cancel with session.handle
+    when stopped.is-error with nothing then give Result.Error holding (stopped.unwrap-error with nothing) end when
+    set session.stopping to yes
+    give Result.Ok holding "null"
+end paragraph
+
+public shutdown-terminal-sessions receives sessions as Terminal-sessions returns nothing begin paragraph
+    repeat for each session in sessions.entries
+        when session.exit equals "null" then evaluate nil.std.process::cancel with session.handle end when
+    end repeat
+end paragraph

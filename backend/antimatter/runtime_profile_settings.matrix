@@ -1,0 +1,215 @@
+book antimatter.runtime_profile_settings
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read nil.std.io
+read RootedDirectory from nil.std.io
+read nil.std.text
+read random-hex from nil.std.security
+read Runtime-allocation, Runtime-saved-profile, Runtime-profile-catalog, Runtime-profile-capture, default-runtime-profiles,
+    baseline-runtime-profile, runtime-profile-option, runtime-allocation-valid, runtime-fingerprint, read-runtime-capture, runtime-profile-state-with-catalog from antimatter.runtime_profile_store
+read valid-runtime-weight-key from antimatter.runtime_profile_weights
+read json-field, json-text from antimatter.projects
+read member-of from antimatter.preferences
+
+constant settings-dir as text is "engine-profile-settings"
+constant settings-limit as number is 24576
+constant changed-settings as text is "Saved Engine profiles changed. Refresh the card before continuing."
+constant invalid-name as text is "A profile name must contain 1–100 characters without control characters."
+constant maximum-profiles as number is 24
+constant identifier-pattern is (nil.std.text::compile-pattern with "[0-9a-f]{32}").unwrap with nothing
+
+public Runtime-profile-edit begin record
+    field action as text
+    field allocation as Option of Runtime-allocation
+    field label as Option of text
+    field weight-key as Option of text
+    field revision as text
+end record
+
+text-member receives item as `Value`, key as text returns text begin paragraph
+    give (text-value with (member-of with item, key)).unwrap-or with ""
+end paragraph
+
+public valid-runtime-profile-label receives label as text returns boolean begin paragraph
+    when label equals "" or (nil.std.text::trim with label) does not equal label
+        or (nil.std.text::utf16_length with label) is greater than 100
+        or not (nil.std.text::is_valid_utf8 with (nil.std.text::to-bytes with label), no) then give no end when
+    repeat for index from 0 to (the length of label)
+        value octet is nil.std.text::byte-at with label, index
+        when octet is less than 32 or octet equals 127 then give no end when
+    end repeat
+    give yes
+end paragraph
+
+settings-path receives capture as Runtime-profile-capture returns text begin paragraph
+    give settings-dir plus "/" plus (runtime-fingerprint with ((json-text with capture.source-id) plus newline plus (json-text with capture.model-id))) plus ".json"
+end paragraph
+
+load-entry receives item as `Value`, capture as Runtime-profile-capture, revision as text, legacy as boolean
+    returns Result of Runtime-saved-profile, text begin paragraph
+    value id is when legacy give (text-member with item, "profileId") otherwise give (text-member with item, "id") end when
+    value label is when legacy give "Orchestration" otherwise give (text-member with item, "name") end when
+    value created is when legacy give capture.stamp otherwise give ((as-i64 with (member-of with item, "createdAt")).unwrap-or with 0) end when
+    value context-tokens is (as-i64 with (member-of with item, "contextTokens")).unwrap-or with 0
+    value parallel is (as-i64 with (member-of with item, "parallel")).unwrap-or with 0
+    value member is member-of with item, "weightKey"
+    value key is when member.encoded equals "null" give "" otherwise give ((text-value with member).unwrap-or with "!") end when
+    when key does not equal "" and (legacy or not (valid-runtime-weight-key with key)) then give Result.Error holding changed-settings end when
+    value stamp is (as-i64 with (member-of with item, "updatedAt")).unwrap-or with 0
+    when (legacy and id does not equal capture.orchestration-id) or id equals capture.baseline-id
+        or ((nil.std.text::full-match with identifier-pattern, id).unwrap-or with Option.None).is-none with nothing
+        or not (valid-runtime-profile-label with label) or created is less than capture.stamp or stamp is less than created
+        or stamp is greater than 8640000000000000 or not (runtime-allocation-valid with context-tokens, parallel) then give Result.Error holding changed-settings end when
+    give Result.Ok holding (build Runtime-saved-profile with id being id, label being label, weight-key being key, created being created,
+        stamp being stamp, revision being revision, allocation being (build Runtime-allocation with context-tokens being context-tokens, parallel being parallel))
+end paragraph
+
+public read-runtime-profiles receives root as RootedDirectory, capture as Runtime-profile-capture, capture-sha as text
+    returns Result of Runtime-profile-catalog, text begin paragraph
+    value relative is settings-path with capture
+    value location is nil.std.io::probe-verified-rooted-path with root.path, root.identity, relative
+    when location.is-error with nothing then give Result.Error holding changed-settings end when
+    when (location.unwrap with nothing) equals "missing" then
+        value absence is nil.std.io::capture-owned-rooted-missing-revision with root.path, root.identity, relative
+        when absence.is-error with nothing then give Result.Error holding changed-settings end when
+        value revision is absence.unwrap with nothing
+        give Result.Ok holding (build Runtime-profile-catalog with rows being (default-runtime-profiles with capture, revision),
+            revision being revision, sha256 being "")
+    end when
+    when not ((nil.std.io::is-private-directory with (root.path plus "/" plus settings-dir)).unwrap-or with no)
+        or not ((nil.std.io::is-private-regular-file with (root.path plus "/" plus relative)).unwrap-or with no) then give Result.Error holding changed-settings end when
+    value loaded is nil.std.io::read-versioned-rooted-snapshot with root.path, root.identity, relative, settings-limit
+    when loaded.is-error with nothing then give Result.Error holding changed-settings end when
+    value snapshot is loaded.unwrap with nothing
+    value document is from-json-bounded with (nil.std.text::from-bytes with snapshot.content), settings-limit
+    when document.is-error with nothing then give Result.Error holding changed-settings end when
+    value item is document.unwrap with nothing
+    when (text-member with item, "captureSha") does not equal capture-sha then give Result.Error holding changed-settings end when
+    value version is (as-i64 with (member-of with item, "version")).unwrap-or with 0
+    value catalog is build Runtime-profile-catalog with rows being [], revision being snapshot.revision, sha256 being snapshot.sha256
+    when version equals 1 then
+        value decoded is load-entry with item, capture, snapshot.revision, yes
+        when decoded.is-error with nothing then give Result.Error holding changed-settings end when
+        set catalog.rows to [(decoded.unwrap with nothing)]
+        give Result.Ok holding catalog
+    end when
+    when version does not equal 2 then give Result.Error holding changed-settings end when
+    value collection is member-of with item, "profiles"
+    value entries is nil.std.nildata::array_items_bounded with collection, maximum-profiles, settings-limit
+    when entries.is-error with nothing then give Result.Error holding changed-settings end when
+    value items is entries.unwrap with nothing
+    value count is items.length with nothing
+    when count is at least maximum-profiles then give Result.Error holding changed-settings end when
+    repeat for index from 0 to count
+        value entry is (items.get with index).unwrap with nothing
+        value decoded is load-entry with entry, capture, snapshot.revision, no
+        when decoded.is-error with nothing then give Result.Error holding changed-settings end when
+        value row is decoded.unwrap with nothing
+        when (runtime-profile-option with catalog, row.id).is-some with nothing then give Result.Error holding changed-settings end when
+        append row to catalog.rows
+    end repeat
+    give Result.Ok holding catalog
+end paragraph
+
+public unavailable-runtime-profiles receives root as RootedDirectory, source-id as text, model-id as text,
+    capture as Option of Runtime-profile-capture, capture-sha as text, busy as boolean, reason as text returns text begin paragraph
+    variable catalog as Option of Runtime-profile-catalog is Option.None
+    when capture.is-some with nothing then
+        value stored is read-runtime-profiles with root, (capture.unwrap with nothing), capture-sha
+        when stored.is-ok with nothing then set catalog to Option.Some holding (stored.unwrap with nothing) end when
+    end when
+    give runtime-profile-state-with-catalog with source-id, model-id, capture, Option.None, busy, reason, "", catalog, no
+end paragraph
+
+public same-runtime-profile receives first as Runtime-saved-profile, second as Runtime-saved-profile returns boolean begin paragraph
+    give first.id equals second.id and first.label equals second.label and first.weight-key equals second.weight-key and first.created equals second.created
+        and first.revision equals second.revision and first.stamp equals second.stamp
+        and first.allocation.context-tokens equals second.allocation.context-tokens and first.allocation.parallel equals second.allocation.parallel
+end paragraph
+
+public read-runtime-profile-choice receives root as RootedDirectory, capture as Runtime-profile-capture, capture-sha as text, id as text
+    returns Result of Runtime-saved-profile, text begin paragraph
+    value loaded is read-runtime-profiles with root, capture, capture-sha
+    when loaded.is-error with nothing then give Result.Error holding changed-settings end when
+    value selected is runtime-profile-option with (loaded.unwrap with nothing), id
+    when selected.is-none with nothing then give Result.Error holding "That Engine profile no longer exists." end when
+    give Result.Ok holding (selected.unwrap with nothing)
+end paragraph
+
+catalog-json receives capture-sha as text, rows as array of Runtime-saved-profile returns text begin paragraph
+    variable encoded as array of text is []
+    repeat for each row in rows
+        append ("{" plus (json-field with "id", (json-text with row.id)) plus "," plus (json-field with "name", (json-text with row.label))
+            plus "," plus (json-field with "createdAt", (row.created becomes text)) plus "," plus (json-field with "updatedAt", (row.stamp becomes text))
+            plus "," plus (json-field with "contextTokens", (row.allocation.context-tokens becomes text))
+            plus "," plus (json-field with "parallel", (row.allocation.parallel becomes text))
+            plus (when row.weight-key equals "" give "" otherwise give ("," plus (json-field with "weightKey", (json-text with row.weight-key))) end when) plus "}") to encoded
+    end repeat
+    give "{" plus (json-field with "version", "2") plus "," plus (json-field with "captureSha", (json-text with capture-sha)) plus ","
+        plus (json-field with "profiles", ("[" plus (nil.std.text::join with (nil.std.collections::vec-from with encoded), ",") plus "]")) plus "}"
+end paragraph
+
+public change-runtime-profiles receives root as RootedDirectory, capture as Runtime-profile-capture, capture-sha as text,
+    target as text, active as text, change as Runtime-profile-edit returns Result of Runtime-profile-catalog, text begin paragraph
+    when change.action does not equal "copy" and change.action does not equal "update" and change.action does not equal "remove" then
+        give Result.Error holding "Invalid Engine profile action."
+    end when
+    value saved-capture is read-runtime-capture with root, capture.source-id, capture.model-id
+    when saved-capture.is-error with nothing or (saved-capture.unwrap with nothing).sha256 does not equal capture-sha then give Result.Error holding changed-settings end when
+    value loaded is read-runtime-profiles with root, capture, capture-sha
+    when loaded.is-error with nothing then give Result.Error holding changed-settings end when
+    value catalog is loaded.unwrap with nothing
+    when catalog.revision does not equal change.revision then give Result.Error holding changed-settings end when
+    value found as Option of Runtime-saved-profile is when target equals capture.baseline-id give (Option.Some holding (baseline-runtime-profile with capture, catalog.revision))
+        otherwise give (runtime-profile-option with catalog, target) end when
+    when found.is-none with nothing then give Result.Error holding "That Engine profile no longer exists." end when
+    when change.action does not equal "copy" and (target equals capture.baseline-id or target equals active) then
+        give Result.Error holding "The original and active Engine profiles are protected. Make a copy to edit."
+    end when
+    value selected is found.unwrap with nothing
+    value observed is nil.std.datetime::now with nothing
+    value stamp is when observed is less than selected.stamp give selected.stamp otherwise give observed end when
+    variable rows as array of Runtime-saved-profile is []
+    when change.action equals "copy" then
+        when (the length of catalog.rows) is at least (maximum-profiles minus 1) then give Result.Error holding "This model already has 24 engine profiles." end when
+        value minted is random-hex with 16
+        when minted.is-error with nothing then give Result.Error holding changed-settings end when
+        value id is minted.unwrap with nothing
+        when id equals capture.baseline-id or (runtime-profile-option with catalog, id).is-some with nothing then
+            give Result.Error holding changed-settings
+        end when
+        set rows to catalog.rows
+        append (build Runtime-saved-profile with id being id, label being ((nil.std.text::prefix_utf16 with selected.label, 95) plus " copy"),
+            weight-key being selected.weight-key, created being stamp, stamp being stamp, revision being catalog.revision, allocation being selected.allocation) to rows
+    otherwise
+        value amount is change.allocation.unwrap-or with selected.allocation
+        value label is change.label.unwrap-or with selected.label
+        value key is change.weight-key.unwrap-or with selected.weight-key
+        when key does not equal "" and not (valid-runtime-weight-key with key) then give Result.Error holding changed-settings end when
+        when not (valid-runtime-profile-label with label) then give Result.Error holding invalid-name end when
+        when not (runtime-allocation-valid with amount.context-tokens, amount.parallel) then give Result.Error holding "Choose a valid Engine profile allocation." end when
+        repeat for each row in catalog.rows
+            when row.id does not equal target then
+                append row to rows
+            otherwise when change.action equals "update" then
+                append (build Runtime-saved-profile with id being row.id, label being label, weight-key being key, created being row.created,
+                    stamp being stamp, revision being row.revision, allocation being amount) to rows
+            end when
+        end repeat
+    end when
+    value body is catalog-json with capture-sha, rows
+    value bytes is nil.std.text::to-bytes with body
+    value relative is settings-path with capture
+    when catalog.sha256 equals "" then
+        value created is nil.std.io::create-versioned-owned-rooted-file with root.path, root.identity, relative, catalog.revision, bytes, settings-limit
+        when created.is-error with nothing then give Result.Error holding changed-settings end when
+    otherwise
+        value replaced is nil.std.io::replace-versioned-rooted-snapshot with root.path, root.identity, relative, catalog.sha256, catalog.revision, bytes, settings-limit
+        when replaced.is-error with nothing then give Result.Error holding changed-settings end when
+    end when
+    value fresh is read-runtime-profiles with root, capture, capture-sha
+    when fresh.is-error with nothing or (fresh.unwrap with nothing).sha256 does not equal (runtime-fingerprint with body) then give Result.Error holding changed-settings end when
+    give fresh
+end paragraph

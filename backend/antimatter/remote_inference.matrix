@@ -1,0 +1,371 @@
+book antimatter.remote_inference
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read member-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read Provider-session from antimatter.local_provider
+read Local-chat, start-native-remote-turn, drain-local-turn, cancel-local-turn, commit-native-remote-turn, owns-running-local-turn,
+    checkpoint-native-remote-turn, locate-desktop-turn-control, checkpoint-stopped-desktop-turn,
+    control-paired-desktop-steer, paired-desktop-steer-json, paired-approval-activity, running-turn-agent-wait
+    from antimatter.local_chat
+read Remote-event-journal, Remote-turn-event-scope, append-remote-text-delta, append-remote-turn-finished, append-remote-turn-failed,
+    append-remote-thread-event, append-desktop-thread-checkpoint, append-remote-approval-requested, append-remote-turn-liveness,
+    append-remote-tool-change, retire-remote-approval-review from antimatter.remote_event_journal
+read Remote-pairing-error, pairing-error from antimatter.remote_pairing_protocol
+read workspace-thread, recover-chat-response from antimatter.threads
+read live-thread-root from antimatter.thread_workspace
+read Confirmed-root from antimatter.workspace
+read Remote-active-turn-view, remote-project-id, remote-thread-summary from antimatter.remote_readonly
+read publish-remote-progress from antimatter.remote_progress
+
+Remote-inference-turn begin record
+    field device-id as text
+    field user-id as text
+    field scope as Remote-turn-event-scope
+    field receipt as text
+    field cursor as number
+    field started-at as number
+    field provider-id as text
+    field model-id as text
+    field source-name as text
+    field checkpoint-after as number
+    field scope-check-after as number
+    field pending-checkpoint as boolean
+    field inference as text
+    field desktop-steering as text
+    field approval as text
+    field approval-review-sequence as number
+end record
+
+public Remote-turn-launch begin record
+    field request-id as text
+    field user-id as text
+    field response-id as text
+    field thread-id as text
+    field project-id as text
+    field prompt as text
+    field model-request as `Value`
+    field root as Confirmed-root
+end record
+
+public Remote-control-target begin record
+    field scope as Remote-turn-event-scope
+    field receipt as text
+    field desktop-thread as text
+end record
+
+public Remote-inference begin record
+    field turns as array of Remote-inference-turn
+    field desktop-revision as number
+    field desktop-finished as text
+end record
+
+public make-remote-inference returns Remote-inference begin paragraph
+    give build Remote-inference with turns being [], desktop-revision being 0, desktop-finished being ""
+end paragraph
+
+public desktop-remote-turns-json receives service as Remote-inference returns text begin paragraph
+    variable rows as text is ""
+    repeat for each turn in service.turns
+        value scope is turn.scope
+        when rows does not equal "" then set rows to rows plus "," end when
+        set rows to rows plus "{"
+            plus (json-field with "threadId", (json-text with scope.thread-id)) plus ","
+            plus (json-field with "runId", (json-text with scope.request-id)) plus ","
+            plus (json-field with "responseMessageId", (json-text with scope.response-message-id)) plus ","
+            plus (json-field with "providerId", (json-text with turn.provider-id)) plus ","
+            plus (json-field with "modelId", (json-text with turn.model-id)) plus ","
+            plus (json-field with "sourceName", (json-text with turn.source-name)) plus ","
+            plus (json-field with "startedAt", (turn.started-at becomes text))
+        when turn.desktop-steering does not equal "" then
+            set rows to rows plus "," plus (json-field with "steering", turn.desktop-steering)
+        end when
+        set rows to rows plus "}"
+    end repeat
+    value finished is when service.desktop-finished equals "" give "" otherwise
+        give ("," plus (json-field with "finished", service.desktop-finished)) end when
+    give "{" plus (json-field with "revision", (service.desktop-revision becomes text)) plus ","
+        plus (json-field with "turns", ("[" plus rows plus "]")) plus finished plus "}"
+end paragraph
+
+record-desktop-finish receives service as Remote-inference, request-id as text, failed as boolean, wall as number, steering as text returns nothing begin paragraph
+    value detail is when steering equals "" give "" otherwise give ("," plus (json-field with "steering", steering)) end when
+    set service.desktop-finished to "{" plus (json-field with "runId", (json-text with request-id)) plus ","
+        plus (json-field with "failed", (when failed give "true" otherwise give "false" end when)) plus ","
+        plus (json-field with "finishedAt", (wall becomes text)) plus detail plus "}"
+    set service.desktop-revision to service.desktop-revision plus 1
+end paragraph
+
+public remote-inference-active receives service as Remote-inference, chat as Option of Local-chat returns array of Remote-active-turn-view begin paragraph
+    variable rows as array of Remote-active-turn-view is []
+    when chat.is-none with nothing then give rows end when
+    value local is chat.unwrap with nothing
+    repeat for each turn in service.turns
+        value scope is turn.scope
+        value waiting is running-turn-agent-wait with local, scope.response-message-id, turn.receipt
+        when waiting.is-some with nothing then
+            append (build Remote-active-turn-view with thread-id being scope.thread-id, project-id being scope.project-id,
+                request-id being scope.request-id, response-id being scope.response-message-id, started-at being turn.started-at,
+                inference being turn.inference, waiting being (waiting.unwrap with nothing)) to rows
+        end when
+    end repeat
+    give rows
+end paragraph
+
+member-text receives node as `Value`, name as text returns text begin paragraph
+    give (text-value with (member-of with node, name)).unwrap-or with ""
+end paragraph
+
+current-scope receives state-root as text, project-key as text, scope as Remote-turn-event-scope returns Option of `Value` begin paragraph
+    value thread is workspace-thread with state-root, scope.thread-id
+    when thread.is-error with nothing then give Option.None end when
+    value node is thread.unwrap with nothing
+    value checked is live-thread-root with state-root, node
+    when checked.is-error with nothing then give Option.None end when
+    value project-id is remote-project-id with (checked.unwrap with nothing), project-key
+    when project-id does not equal scope.project-id then give Option.None end when
+    give Option.Some holding node
+end paragraph
+
+desktop-remote-turn receives service as Remote-inference, state-root as text, project-key as text, thread-id as text,
+    request-id as text, response-id as text returns Option of Remote-inference-turn begin paragraph
+    repeat for each turn in service.turns
+        value scope is turn.scope
+        when scope.thread-id does not equal thread-id or scope.request-id does not equal request-id
+            or scope.response-message-id does not equal response-id then continue repeating end when
+        when (current-scope with state-root, project-key, scope).is-none with nothing then give Option.None end when
+        give Option.Some holding turn
+    end repeat
+    give Option.None
+end paragraph
+
+public stop-desktop-remote-turn receives service as Remote-inference, local as Local-chat, state-root as text, project-key as text,
+    thread-id as text, request-id as text, response-id as text returns boolean begin paragraph
+    value found is desktop-remote-turn with service, state-root, project-key, thread-id, request-id, response-id
+    when found.is-none with nothing then give no end when
+    give cancel-local-turn with local, response-id, (found.unwrap with nothing).receipt
+end paragraph
+
+public steer-desktop-remote-turn receives service as Remote-inference, local as Local-chat, state-root as text, project-key as text,
+    thread-id as text, request-id as text, response-id as text, note-id as text, action as text, instruction as text returns boolean begin paragraph
+    value found is desktop-remote-turn with service, state-root, project-key, thread-id, request-id, response-id
+    when found.is-none with nothing then give no end when
+    give control-paired-desktop-steer with local, response-id, (found.unwrap with nothing).receipt, note-id, action, instruction
+end paragraph
+
+public locate-remote-turn-control receives service as Remote-inference, chat as Option of Local-chat, state-root as text,
+    project-key as text, workspace-id as text, project-id as text, device-id as text, request-id as text
+    returns Result of Remote-control-target, Remote-pairing-error begin paragraph
+    value missing is pairing-error with "TURN_NOT_FOUND", 404, "That turn is no longer running in this project."
+    when chat.is-none with nothing then give Result.Error holding missing end when
+    value local is chat.unwrap with nothing
+    repeat for each turn in service.turns
+        value scope is turn.scope
+        when scope.request-id does not equal request-id or scope.workspace-id does not equal workspace-id
+            or scope.project-id does not equal project-id then continue repeating end when
+        value live is current-scope with state-root, project-key, scope
+        when live.is-none with nothing or not (owns-running-local-turn with local, scope.response-message-id, turn.receipt) then
+            give Result.Error holding missing
+        end when
+        when turn.device-id does not equal device-id then
+            give Result.Error holding (pairing-error with "TURN_OWNERSHIP", 403, "This device does not own that turn.")
+        end when
+        give Result.Ok holding (build Remote-control-target with scope being scope, receipt being turn.receipt, desktop-thread being "")
+    end repeat
+    value desktop is locate-desktop-turn-control with local, request-id
+    when desktop.is-none with nothing then give Result.Error holding missing end when
+    value turn is desktop.unwrap with nothing
+    value scope is build Remote-turn-event-scope with workspace-id being workspace-id, project-id being project-id,
+        thread-id being turn.thread-id, request-id being request-id, response-message-id being request-id
+    value live is current-scope with state-root, project-key, scope
+    when live.is-none with nothing or (remote-project-id with turn.root, project-key) does not equal project-id then
+        give Result.Error holding missing
+    end when
+    give Result.Ok holding (build Remote-control-target with scope being scope, receipt being turn.receipt, desktop-thread being turn.thread-id)
+end paragraph
+
+public cancel-reserved-remote-turn receives chat as Local-chat, reservation as Remote-control-target returns boolean begin paragraph
+    !!! Keep the tracked turn registered so its usual pump settles the partial
+    !!! transcript and emits the cancelled terminal event once.
+    value response-id is reservation.scope.response-message-id
+    value stopped is cancel-local-turn with chat, response-id, reservation.receipt
+    when not stopped or reservation.desktop-thread equals "" then give no end when
+    give checkpoint-stopped-desktop-turn with chat, response-id, reservation.receipt
+end paragraph
+
+announce-thread receives journal as Remote-event-journal, scope as Remote-turn-event-scope, node as `Value`, wall as number returns nothing begin paragraph
+    value summary is remote-thread-summary with node, scope.thread-id, scope.project-id
+    evaluate append-remote-thread-event with journal, scope.workspace-id, scope.project-id, scope.thread-id, "turn", summary, wall
+end paragraph
+
+fail-started-turn receives state-root as text, project-key as text, journal as Remote-event-journal,
+    scope as Remote-turn-event-scope, user-id as text, wall as number returns nothing begin paragraph
+    evaluate recover-chat-response with state-root, scope.thread-id, user-id, scope.response-message-id, "", wall, "failed",
+        "The host could not finish this turn. You can retry after reconnecting."
+    value live is current-scope with state-root, project-key, scope
+    when live.is-some with nothing then
+        evaluate append-remote-turn-failed with journal, scope, wall
+        evaluate announce-thread with journal, scope, (live.unwrap with nothing), wall
+    end when
+end paragraph
+
+public begin-remote-inference receives service as Remote-inference, chat as Option of Local-chat,
+    providers as Option of Provider-session, state-root as text, trust-file as text, project-key as text, workspace-id as text,
+    device-id as text, launch as Remote-turn-launch, journal as Remote-event-journal, wall as number returns nothing begin paragraph
+    value scope is build Remote-turn-event-scope with workspace-id being workspace-id, project-id being launch.project-id,
+        thread-id being launch.thread-id, request-id being launch.request-id, response-message-id being launch.response-id
+    when chat.is-none with nothing or providers.is-none with nothing then
+        evaluate fail-started-turn with state-root, project-key, journal, scope, launch.user-id, wall
+        give nothing
+    end when
+    value started is start-native-remote-turn with (chat.unwrap with nothing), (providers.unwrap with nothing), state-root,
+        trust-file, launch.model-request, launch.user-id, launch.prompt, launch.root, launch.request-id
+    when started.is-error with nothing then
+        evaluate fail-started-turn with state-root, project-key, journal, scope, launch.user-id, wall
+        give nothing
+    end when
+    value ticket is started.unwrap with nothing
+    append (build Remote-inference-turn with device-id being device-id, user-id being launch.user-id, scope being scope,
+        receipt being ticket.receipt, cursor being 0, started-at being wall, provider-id being ticket.provider-id,
+        model-id being ticket.model-id, source-name being ticket.source-name, checkpoint-after being 0,
+        scope-check-after being 0, pending-checkpoint being no, inference being "", desktop-steering being "", approval being "", approval-review-sequence being 0) to service.turns
+    set service.desktop-finished to ""
+    set service.desktop-revision to service.desktop-revision plus 1
+end paragraph
+
+public stop-remote-inference receives service as Remote-inference, chat as Option of Local-chat, device-id as text,
+    journal as Remote-event-journal returns nothing begin paragraph
+    when chat.is-none with nothing then give nothing end when
+    value local is chat.unwrap with nothing
+    variable remaining as array of Remote-inference-turn is []
+    repeat for each turn in service.turns
+        when device-id equals "" or turn.device-id equals device-id then
+            evaluate retire-remote-approval-review with journal, turn.approval-review-sequence
+            evaluate cancel-local-turn with local, turn.scope.response-message-id, turn.receipt
+            evaluate commit-native-remote-turn with local, turn.scope.response-message-id, turn.receipt
+            evaluate record-desktop-finish with service, turn.scope.request-id, no, (nil.std.datetime::now with nothing),
+                (paired-desktop-steer-json with local, turn.scope.response-message-id, turn.receipt)
+        otherwise
+            append turn to remaining
+        end when
+    end repeat
+    set service.turns to remaining
+end paragraph
+
+publish-paired-approval receives journal as Remote-event-journal, turn as Remote-inference-turn, approval as text, wall as number returns nothing begin paragraph
+    when approval equals turn.approval then give nothing end when
+    evaluate retire-remote-approval-review with journal, turn.approval-review-sequence
+    set turn.approval-review-sequence to 0
+    when approval equals "" then
+        set turn.approval to ""
+        give nothing
+    end when
+    when not (append-remote-approval-requested with journal, turn.scope, approval, wall, turn.device-id) then give nothing end when
+    set turn.approval to approval
+    value parsed is from-json-bounded with approval, 131072
+    when parsed.is-ok with nothing and (member-text with (parsed.unwrap with nothing), "toolName") equals "run_command" then
+        set turn.approval-review-sequence to journal.sequence
+    end when
+end paragraph
+
+emit-visible-deltas receives journal as Remote-event-journal, scope as Remote-turn-event-scope, packet as `Value`, wall as number returns boolean begin paragraph
+    value events is array-items with (member-of with packet, "events"), 2048
+    when events.is-error with nothing then give no end when
+    value values is events.unwrap with nothing
+    variable received as boolean is no
+    repeat for index from 0 to (values.length with nothing)
+        value event is (values.get with index).unwrap with nothing
+        value kind is member-text with event, "kind"
+        value visible is member-text with event, "content"
+        when visible equals "" then continue repeating end when
+        when kind equals "content" then
+            evaluate append-remote-text-delta with journal, scope, visible, wall
+            set received to yes
+        otherwise when kind equals "typed-guidance" then
+            !!! Only the desktop reloads the private receipt. Device events carry no note text.
+            evaluate append-desktop-thread-checkpoint with journal, scope.thread-id, wall
+        otherwise when kind equals "paired-tool" then
+            evaluate append-remote-tool-change with journal, scope, visible, wall
+            set received to yes
+        otherwise when kind equals "agents-waiting" then
+            evaluate append-remote-turn-liveness with journal, scope, (visible equals "true"), wall
+        end when
+    end repeat
+    give received
+end paragraph
+
+public advance-remote-inference receives service as Remote-inference, chat as Option of Local-chat, state-root as text,
+    project-key as text, journal as Remote-event-journal, wall as number returns nothing begin paragraph
+    when chat.is-none with nothing or (the length of service.turns) equals 0 then give nothing end when
+    value local is chat.unwrap with nothing
+    value present is nil.std.datetime::monotonic_milliseconds with nothing
+    variable remaining as array of Remote-inference-turn is []
+    repeat for each turn in service.turns
+        value scope is turn.scope
+        value delivery is drain-local-turn with local, scope.response-message-id, turn.receipt, turn.cursor
+        when delivery.is-error with nothing then
+            evaluate retire-remote-approval-review with journal, turn.approval-review-sequence
+            evaluate fail-started-turn with state-root, project-key, journal, scope, turn.user-id, wall
+            evaluate record-desktop-finish with service, scope.request-id, yes, wall, turn.desktop-steering
+            continue repeating
+        end when
+        value parsed is from-json-bounded with (delivery.unwrap with nothing), 4194304
+        when parsed.is-error with nothing then
+            evaluate retire-remote-approval-review with journal, turn.approval-review-sequence
+            evaluate cancel-local-turn with local, scope.response-message-id, turn.receipt
+            evaluate fail-started-turn with state-root, project-key, journal, scope, turn.user-id, wall
+            evaluate record-desktop-finish with service, scope.request-id, yes, wall,
+                (paired-desktop-steer-json with local, scope.response-message-id, turn.receipt)
+            continue repeating
+        end when
+        value packet is parsed.unwrap with nothing
+        value next is (as-i64 with (member-of with packet, "cursor")).unwrap-or with turn.cursor
+        value phase is member-text with packet, "phase"
+        value checkpoint-due is turn.pending-checkpoint and present is at least turn.checkpoint-after
+        when phase equals "running" and next equals turn.cursor and present is less than turn.scope-check-after and not checkpoint-due then
+            append turn to remaining
+            continue repeating
+        end when
+        set turn.cursor to next
+        value live is current-scope with state-root, project-key, scope
+        when live.is-none with nothing then
+            evaluate retire-remote-approval-review with journal, turn.approval-review-sequence
+            evaluate cancel-local-turn with local, scope.response-message-id, turn.receipt
+            evaluate commit-native-remote-turn with local, scope.response-message-id, turn.receipt
+            evaluate record-desktop-finish with service, scope.request-id, no, wall,
+                (paired-desktop-steer-json with local, scope.response-message-id, turn.receipt)
+            continue repeating
+        end when
+        set turn.scope-check-after to present plus 750
+        set turn.inference to publish-remote-progress with journal, scope, packet, wall, turn.inference
+        when phase equals "running" then
+            value approval is paired-approval-activity with local, scope.response-message-id, turn.receipt, scope.request-id
+            evaluate publish-paired-approval with journal, turn, approval, wall
+            value steering is paired-desktop-steer-json with local, scope.response-message-id, turn.receipt
+            when steering does not equal turn.desktop-steering then
+                set turn.desktop-steering to steering
+                set service.desktop-revision to service.desktop-revision plus 1
+            end when
+            when emit-visible-deltas with journal, scope, packet, wall then set turn.pending-checkpoint to yes end when
+            when turn.pending-checkpoint and present is at least turn.checkpoint-after then
+                set turn.pending-checkpoint to not (checkpoint-native-remote-turn with local, scope.response-message-id, turn.receipt)
+                when not turn.pending-checkpoint then evaluate append-desktop-thread-checkpoint with journal, scope.thread-id, wall end when
+                set turn.checkpoint-after to present plus 750
+            end when
+            append turn to remaining
+            continue repeating
+        end when
+        evaluate retire-remote-approval-review with journal, turn.approval-review-sequence
+        value stored-response is commit-native-remote-turn with local, scope.response-message-id, turn.receipt
+        evaluate emit-visible-deltas with journal, scope, packet, wall
+        value failed is phase equals "failed" or not stored-response
+        evaluate record-desktop-finish with service, scope.request-id, failed, wall,
+            (paired-desktop-steer-json with local, scope.response-message-id, turn.receipt)
+        when failed then evaluate append-remote-turn-failed with journal, scope, wall
+        otherwise evaluate append-remote-turn-finished with journal, scope, (phase equals "cancelled"), wall end when
+        value stored is current-scope with state-root, project-key, scope
+        when stored.is-some with nothing then evaluate announce-thread with journal, scope, (stored.unwrap with nothing), wall end when
+    end repeat
+    set service.turns to remaining
+end paragraph

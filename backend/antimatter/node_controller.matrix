@@ -1,0 +1,317 @@
+book antimatter.node_controller
+
+read everything from nil.std.core
+read nil.std.datetime.std_time
+read nil.std.io
+read nil.std.security.keyring
+read random-hex from nil.std.security
+read nil.std.text
+read add-field from nilweb.http.headers
+read Local-exchange, open-pinned-exchange, close-exchange, poll-exchange from antimatter.local_exchange
+read Node-offer, Node-grant, parse-node-offer, node-pair-request, read-node-grant, parse-node-endpoint from antimatter.node_pair_protocol
+read everything from antimatter.node_controller_store
+read read-kernel-text from antimatter.vitals_hardware
+
+constant secret-error as text is "Unlock the system keyring to pair an inference node."
+constant transport-error as text is "That box could not be reached or presented a different certificate. Check that it is answering and copy a new pairing code if its certificate changed."
+constant timeout-ms as number is 4000
+constant maximum-answer as number is 262144
+constant keyring-timeout as number is 5500
+constant cleanup-delay as number is 6000
+
+Node-pair-job begin record
+    field handle as number
+    field keep-alive as boolean
+    field phase as text
+    field lock as number
+    field catalog as Node-catalog
+    field offer as Node-offer
+    field exchange as Option of Local-exchange
+    field ticket as number
+    field deadline as number
+    field received as text
+    field peer as Option of Node-peer
+end record
+
+Node-key-cleanup begin record
+    field catalog as Node-catalog
+    field lock as number
+    field key-ref as text
+    field ticket as number
+    field deadline as number
+end record
+
+public Node-controller begin record
+    field profile as text
+    field version as text
+    field keyring as boolean
+    field pairing as Option of Node-pair-job
+    field cleanup as Option of Node-key-cleanup
+    field cleanup-after as number
+end record
+
+public Node-pair-reply begin record
+    field handle as number
+    field keep-alive as boolean
+    field result as Result of text, text
+end record
+
+public make-node-controller receives profile as text, version as text, keyring as boolean, present as number returns Node-controller begin paragraph
+    give build Node-controller with profile being profile, version being version, keyring being keyring, pairing being Option.None,
+        cleanup being Option.None, cleanup-after being (present plus cleanup-delay)
+end paragraph
+
+forget-with-lock receives catalog as Node-catalog, key as text returns Result of text, text begin paragraph
+    variable keep as array of Node-peer is []
+    variable removed as text is ""
+    repeat for each peer in catalog.peers
+        when peer.endpoint.key equals key then set removed to peer.key-ref
+        otherwise append peer to keep end when
+    end repeat
+    when removed does not equal "" then
+        set catalog.peers to keep
+        append removed to catalog.retired
+        when not (save-node-catalog with catalog) then give Result.Error holding node-store-changed end when
+    end when
+    give Result.Ok holding (node-peer-list with catalog.peers, no)
+end paragraph
+
+stop-node-cleanup receives controller as Node-controller returns nothing begin paragraph
+    when controller.cleanup.is-none with nothing then give nothing end when
+    value cleanup is controller.cleanup.unwrap with nothing
+    !!! The retired reference stays recorded so cleanup can safely retry.
+    evaluate nil.std.security::keyring_cancel with cleanup.ticket
+    evaluate nil.std.io::release_file_lock with cleanup.lock
+    set controller.cleanup to Option.None
+end paragraph
+
+public forget-paired-node receives controller as Node-controller, key as text returns Result of text, text begin paragraph
+    when (parse-node-endpoint with ("https://" plus key)).is-error with nothing then give Result.Error holding "A node is a host:port address." end when
+    evaluate stop-node-cleanup with controller
+    value checked is node-profile with controller.profile
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    value root is checked.unwrap with nothing
+    value locked is lock-node-catalog with root
+    when locked.is-error with nothing then give Result.Error holding (locked.unwrap-error with nothing) end when
+    value loaded is read-node-catalog with root
+    value result is when loaded.is-ok with nothing
+        give (forget-with-lock with (loaded.unwrap with nothing), key)
+        otherwise give (Result.Error holding (loaded.unwrap-error with nothing)) end when
+    evaluate nil.std.io::release_file_lock with (locked.unwrap with nothing)
+    set controller.cleanup-after to 0
+    give result
+end paragraph
+
+begin-locked-pair receives controller as Node-controller, catalog as Node-catalog, lock as number, offer as Node-offer,
+    handle as number, keep-alive as boolean, present as number returns Result of boolean, text begin paragraph
+    variable replacing as boolean is no
+    repeat for each old in catalog.peers
+        when old.endpoint.key equals offer.endpoint.key then set replacing to yes end when
+    end repeat
+    when not replacing and (the length of catalog.peers) is at least node-peer-limit then
+        give Result.Error holding "This controller already holds 32 paired boxes."
+    end when
+    when (the length of catalog.retired) is at least 128 then give Result.Error holding node-store-changed end when
+    value started is nil.std.security::keyring_available_begin with nothing
+    when started.is-error with nothing then give Result.Error holding secret-error end when
+    set controller.pairing to Option.Some holding (build Node-pair-job with handle being handle, keep-alive being keep-alive,
+        phase being "unlock", lock being lock, catalog being catalog, offer being offer, exchange being Option.None,
+        ticket being (started.unwrap with nothing), deadline being (present plus keyring-timeout), received being "", peer being Option.None)
+    give Result.Ok holding yes
+end paragraph
+
+public begin-pair-node receives controller as Node-controller, code as text, handle as number,
+    keep-alive as boolean, wall as number, present as number returns Result of boolean, text begin paragraph
+    when controller.pairing.is-some with nothing then give Result.Error holding "Wait for the other inference node pairing to finish." end when
+    value parsed is parse-node-offer with code, wall
+    when parsed.is-error with nothing then give Result.Error holding (parsed.unwrap-error with nothing) end when
+    when not controller.keyring then give Result.Error holding secret-error end when
+    evaluate stop-node-cleanup with controller
+    value checked is node-profile with controller.profile
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    value root is checked.unwrap with nothing
+    value locked is lock-node-catalog with root
+    when locked.is-error with nothing then give Result.Error holding (locked.unwrap-error with nothing) end when
+    value lock is locked.unwrap with nothing
+    value loaded is read-node-catalog with root
+    value started is when loaded.is-ok with nothing
+        give (begin-locked-pair with controller, (loaded.unwrap with nothing), lock, (parsed.unwrap with nothing), handle, keep-alive, present)
+        otherwise give (Result.Error holding (loaded.unwrap-error with nothing)) end when
+    when started.is-error with nothing then evaluate nil.std.io::release_file_lock with lock end when
+    give started
+end paragraph
+
+finish-pair receives controller as Node-controller, job as Node-pair-job, result as Result of text, text, present as number
+    returns Option of Node-pair-reply begin paragraph
+    when job.exchange.is-some with nothing then evaluate close-exchange with (job.exchange.unwrap with nothing) end when
+    when job.ticket does not equal 0 then evaluate nil.std.security::keyring_cancel with job.ticket end when
+    evaluate nil.std.io::release_file_lock with job.lock
+    set controller.pairing to Option.None
+    set controller.cleanup-after to present plus cleanup-delay
+    give Option.Some holding (build Node-pair-reply with handle being job.handle, keep-alive being job.keep-alive, result being result)
+end paragraph
+
+pair-error receives controller as Node-controller, job as Node-pair-job, problem as text, present as number returns Option of Node-pair-reply begin paragraph
+    give finish-pair with controller, job, (Result.Error holding problem), present
+end paragraph
+
+pair-connection receives controller as Node-controller, job as Node-pair-job, wall as number, present as number returns Option of Node-pair-reply begin paragraph
+    value offer is job.offer
+    when offer.expires is at most wall then
+        give pair-error with controller, job, "That pairing code has expired. Create a new one on the other box.", present
+    end when
+    value current is node-profile with controller.profile
+    when current.is-error with nothing or (current.unwrap with nothing).identity does not equal job.catalog.root.identity then
+        give pair-error with controller, job, node-store-changed, present
+    end when
+    value name is nil.std.text::trim with (read-kernel-text with "/proc/sys/kernel/hostname", 256)
+    value label is when name equals "" or (the length of name) is greater than 80 give "Antimatter" otherwise give name end when
+    value endpoint is offer.endpoint
+    value headers is add-field with (add-field with [], "Accept", "application/json"), "Content-Type", "application/json"
+    value opened is open-pinned-exchange with endpoint.host, endpoint.port, "POST", "/v1/pair", headers,
+        (node-pair-request with offer, label, controller.version), offer.pin, timeout-ms, maximum-answer
+    when opened.is-error with nothing then give pair-error with controller, job, transport-error, present end when
+    set job.exchange to Option.Some holding (opened.unwrap with nothing)
+    set job.phase to "exchange"
+    give Option.None
+end paragraph
+
+stage-node-grant receives controller as Node-controller, job as Node-pair-job, grant as Node-grant,
+    wall as number, present as number returns Option of Node-pair-reply begin paragraph
+    value key-ref is (random-hex with 16).unwrap-or with ""
+    value catalog is job.catalog
+    value account is node-keyring-account with catalog.root, key-ref
+    when account equals "" then give pair-error with controller, job, node-store-changed, present end when
+    repeat for each peer in catalog.peers
+        when peer.key-ref equals key-ref then give pair-error with controller, job, node-store-changed, present end when
+    end repeat
+    repeat for each retired in catalog.retired
+        when retired equals key-ref then give pair-error with controller, job, node-store-changed, present end when
+    end repeat
+    !!! Record the uncommitted keyring reference before starting a store.
+    !!! A restart can then retry its deletion if publication was interrupted.
+    append key-ref to catalog.retired
+    when not (save-node-catalog with catalog) then give pair-error with controller, job, node-store-changed, present end when
+    value ticket is nil.std.security::keyring_store_begin with node-keyring-application, account, grant.credential
+    when ticket.is-error with nothing then give pair-error with controller, job, secret-error, present end when
+    value offer is job.offer
+    set job.peer to Option.Some holding (build Node-peer with endpoint being offer.endpoint, node-id being offer.node-id,
+        name being grant.name, pin being offer.pin, key-ref being key-ref, scopes being grant.scopes, paired-at being wall,
+        last-seen-at being 0, revoked-at being 0)
+    set job.ticket to ticket.unwrap with nothing
+    set job.deadline to present plus keyring-timeout
+    set job.phase to "store"
+    give Option.None
+end paragraph
+
+publish-node-pair receives controller as Node-controller, job as Node-pair-job, present as number returns Option of Node-pair-reply begin paragraph
+    value peer is job.peer.unwrap with nothing
+    value catalog is job.catalog
+    variable keep as array of Node-peer is []
+    variable retired as array of text is []
+    repeat for each key-ref in catalog.retired
+        when key-ref does not equal peer.key-ref then append key-ref to retired end when
+    end repeat
+    repeat for each previous in catalog.peers
+        when previous.endpoint.key equals peer.endpoint.key then append previous.key-ref to retired
+        otherwise append previous to keep end when
+    end repeat
+    append peer to keep
+    set catalog.peers to keep
+    set catalog.retired to retired
+    when not (save-node-catalog with catalog) then give pair-error with controller, job, node-store-changed, present end when
+    give finish-pair with controller, job, (Result.Ok holding (node-peer-json with peer, no)), present
+end paragraph
+
+advance-pair-job receives controller as Node-controller, job as Node-pair-job, wall as number, present as number returns Option of Node-pair-reply begin paragraph
+    when job.phase equals "exchange" then
+        value polled is poll-exchange with (job.exchange.unwrap with nothing)
+        when polled.is-error with nothing then give pair-error with controller, job, transport-error, present end when
+        value batch is polled.unwrap with nothing
+        when batch.head-ready and batch.status does not equal 200 then
+            value problem is when batch.status equals 401 give "That pairing offer is invalid or expired."
+                otherwise give "That box refused the pairing." end when
+            give pair-error with controller, job, problem, present
+        end when
+        set job.received to job.received plus batch.body
+        when not batch.complete then give Option.None end when
+        value answer is read-node-grant with job.offer, job.received
+        set job.received to ""
+        set job.exchange to Option.None
+        when answer.is-error with nothing then give pair-error with controller, job, (answer.unwrap-error with nothing), present end when
+        set job.offer.secret to ""
+        give stage-node-grant with controller, job, (answer.unwrap with nothing), wall, present
+    end when
+    value polled is nil.std.security::keyring_poll with job.ticket
+    when polled.is-error with nothing then give pair-error with controller, job, secret-error, present end when
+    value reply is polled.unwrap with nothing
+    when reply.status equals "pending" then
+        when present is at least job.deadline then give pair-error with controller, job, secret-error, present end when
+        give Option.None
+    end when
+    set job.ticket to 0
+    when reply.status does not equal "ready" then give pair-error with controller, job, secret-error, present end when
+    when job.phase equals "unlock" then give pair-connection with controller, job, wall, present end when
+    give publish-node-pair with controller, job, present
+end paragraph
+
+begin-cleanup receives controller as Node-controller, present as number returns nothing begin paragraph
+    set controller.cleanup-after to present plus cleanup-delay
+    value checked is node-profile with controller.profile
+    when checked.is-error with nothing then give nothing end when
+    value root is checked.unwrap with nothing
+    value loaded is read-node-catalog with root
+    when loaded.is-error with nothing or (the length of (loaded.unwrap with nothing).retired) equals 0 then give nothing end when
+    value locked is lock-node-catalog with root
+    when locked.is-error with nothing then give nothing end when
+    value lock is locked.unwrap with nothing
+    value current is read-node-catalog with root
+    when current.is-error with nothing or (the length of (current.unwrap with nothing).retired) equals 0 then
+        evaluate nil.std.io::release_file_lock with lock
+        give nothing
+    end when
+    value catalog is current.unwrap with nothing
+    value key-ref is catalog.retired at 0
+    value account is node-keyring-account with root, key-ref
+    value ticket is nil.std.security::keyring_remove_begin with node-keyring-application, account
+    when ticket.is-error with nothing then
+        evaluate nil.std.io::release_file_lock with lock
+        give nothing
+    end when
+    set controller.cleanup to Option.Some holding (build Node-key-cleanup with catalog being catalog, lock being lock,
+        key-ref being key-ref, ticket being (ticket.unwrap with nothing), deadline being (present plus keyring-timeout))
+end paragraph
+
+advance-cleanup receives controller as Node-controller, cleanup as Node-key-cleanup, present as number returns nothing begin paragraph
+    value reply is nil.std.security::keyring_poll with cleanup.ticket
+    when reply.is-ok with nothing then
+        value phase is (reply.unwrap with nothing).status
+        when phase equals "pending" and present is less than cleanup.deadline then give nothing end when
+        when phase equals "pending" then evaluate nil.std.security::keyring_cancel with cleanup.ticket end when
+        when phase equals "ready" or phase equals "missing" then
+            variable remaining as array of text is []
+            repeat for each key-ref in cleanup.catalog.retired
+                when key-ref does not equal cleanup.key-ref then append key-ref to remaining end when
+            end repeat
+            set cleanup.catalog.retired to remaining
+            when save-node-catalog with cleanup.catalog then set controller.cleanup-after to present end when
+        end when
+    end when
+    evaluate nil.std.io::release_file_lock with cleanup.lock
+    set controller.cleanup to Option.None
+end paragraph
+
+public advance-node-controller receives controller as Node-controller, wall as number, present as number returns Option of Node-pair-reply begin paragraph
+    when controller.pairing.is-some with nothing then give advance-pair-job with controller, (controller.pairing.unwrap with nothing), wall, present end when
+    when controller.cleanup.is-some with nothing then evaluate advance-cleanup with controller, (controller.cleanup.unwrap with nothing), present
+    otherwise when controller.keyring and present is at least controller.cleanup-after then evaluate begin-cleanup with controller, present
+    end when
+    give Option.None
+end paragraph
+
+public close-node-controller receives controller as Node-controller returns nothing begin paragraph
+    when controller.pairing.is-some with nothing then
+        evaluate pair-error with controller, (controller.pairing.unwrap with nothing), secret-error, 0
+    end when
+    evaluate stop-node-cleanup with controller
+end paragraph

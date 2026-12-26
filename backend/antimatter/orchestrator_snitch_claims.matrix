@@ -1,0 +1,472 @@
+book antimatter.orchestrator_snitch_claims
+
+read everything from nil.std.core
+read nil.std.datetime
+read nil.std.io
+read nil.std.text
+read random-hex from nil.std.security
+read normalize-state from antimatter.orchestrator_file_tracker
+read Snitch-workflow-target, snitch-frontmatter-text from antimatter.orchestrator_snitch_tracker
+read json-text from antimatter.projects
+read maximum-document-bytes, snitch-record-root, snitch-workflow-claim-field from antimatter.snitch_records
+read local-pipeline-hold-field, local-pipeline-proof-field, local-pipeline-worker-field, snitch-header-key,
+    snitch-header-edit, snitch-local-record-root, valid-snitch-identity from antimatter.snitch_local
+read Confirmed-root, inspect-workspace-folder from antimatter.workspace
+
+constant claim-field as text is snitch-workflow-claim-field
+constant owner-field as text is "pipeline_next_workflow_owner"
+constant lease-field as text is "pipeline_next_workflow_lease"
+constant owner-directory as text is "snitch-workflow-owners/"
+constant owner-unavailable as text is "The Snitch workflow owner's lock is unavailable."
+constant maximum-cycles as number is 3
+constant maximum-failures as number is 3
+constant maximum-generation as number is 9007199254740991
+constant stale as text is "The Snitch workflow claim is stale."
+constant changed as text is "The bound Snitch record changed or is unavailable."
+constant verdict-pattern-text as text is begin text
+    ^\s*`?[Qq][Aa]:\s*([Pp][Aa][Ss][Ss]|[Ff][Aa][Ii][Ll])(?![A-Za-z0-9_])`?\s*(—|:|-)?\s*(.*)$
+end text
+constant verdict-pattern is (nil.std.text::compile_pattern with (nil.std.text::trim with verdict-pattern-text)).unwrap with nothing
+
+public Snitch-workflow-claim begin record
+    field target as Snitch-workflow-target
+    field id as text
+    field worker-generation as text
+    field stage as text
+    field claimed-revision as text
+    field claimed-file-revision as text
+    field owner-lock as number
+    field owner-lease as text
+end record
+
+public Snitch-workflow-owner begin record
+    field profile as Confirmed-root
+    field generation as text
+    field lock as number
+    field revision as text
+end record
+
+public Snitch-workflow-outcome begin record
+    field kind as text
+    field final-text as text
+end record
+
+public Snitch-workflow-state begin record
+    field stage as text
+    field generation as number
+    field attempt-count as number
+    field failures as number
+    field claimed as boolean
+    field revision as text
+    field file-revision as text
+end record
+
+Captured-item begin record
+    field source-header as text
+    field suffix as text
+    field line-break as text
+    field current as Snitch-workflow-state
+    field held as boolean
+    field proof as text
+    field owner as text
+    field lease as text
+end record
+
+QA-verdict begin record
+    field passed as boolean
+    field reason-text as text
+end record
+
+same-root receives left as Confirmed-root, right as Confirmed-root returns boolean begin paragraph
+    give left.root does not equal "" and left.identity does not equal "" and left.root equals right.root and left.identity equals right.identity
+end paragraph
+
+owner-path receives generation as text returns text begin paragraph
+    give owner-directory plus generation plus ".lock"
+end paragraph
+
+public start-snitch-workflow-owner receives state-root as text returns Result of Snitch-workflow-owner, text begin paragraph
+    value opened is inspect-workspace-folder with state-root
+    when opened.is-error with nothing then give Result.Error holding owner-unavailable end when
+    value profile is opened.unwrap with nothing
+    value nonce is random-hex with 24
+    when nonce.is-error with nothing then give Result.Error holding owner-unavailable end when
+    value generation is nonce.unwrap with nothing
+    value path is owner-path with generation
+    value missing is nil.std.io::capture-owned-rooted-missing-revision with profile.root, profile.identity, path
+    when missing.is-error with nothing then give Result.Error holding owner-unavailable end when
+    value created is nil.std.io::create-versioned-owned-rooted-file with profile.root, profile.identity, path, (missing.unwrap with nothing), [], 32
+    when created.is-error with nothing then give Result.Error holding owner-unavailable end when
+    value revision is created.unwrap with nothing
+    value locked is nil.std.io::acquire-versioned-rooted-file-lock with profile.root, profile.identity, path, revision
+    when locked.is-error with nothing then give Result.Error holding owner-unavailable end when
+    give Result.Ok holding (build Snitch-workflow-owner with profile being profile, generation being generation,
+        lock being (locked.unwrap with nothing), revision being revision)
+end paragraph
+
+public close-snitch-workflow-owner receives owner as Snitch-workflow-owner returns boolean begin paragraph
+    give (nil.std.io::release-file-lock with owner.lock).unwrap-or with no
+end paragraph
+
+lease-scope receives revision as text, stage as text, generation as number returns text begin paragraph
+    give revision plus ":" plus stage plus ":" plus (generation becomes text)
+end paragraph
+
+target-root receives state-root as text, target as Snitch-workflow-target returns Result of Confirmed-root, text begin paragraph
+    value located is when target.local give (snitch-local-record-root with state-root) otherwise give (snitch-record-root with state-root) end when
+    when located.is-error with nothing then give Result.Error holding changed end when
+    value root is located.unwrap with nothing
+    when not (same-root with root, target.records-root) then give Result.Error holding changed end when
+    when target.local then
+        value directory is when target.kind equals "issue" give "issues/" otherwise give "requests/" end when
+        when target.project does not equal "Local Snitch" or target.project-file does not equal "" or target.project-revision does not equal ""
+            or target.project-file-revision does not equal "" or not (nil.std.text::starts-with with target.item-path, directory)
+            or (nil.std.text::contains with (nil.std.text::remove-prefix with target.item-path, directory), "/") then
+            give Result.Error holding changed
+        end when
+        give Result.Ok holding root
+    end when
+    value yaml is (nil.std.text::ends-with with target.project-file, ".yaml") or (nil.std.text::ends-with with target.project-file, ".yml")
+    when not yaml or (nil.std.text::contains with target.project-file, "/") then give Result.Error holding changed end when
+    value project is nil.std.io::read_versioned_rooted_snapshot with root.root, root.identity, target.project-file, maximum-document-bytes
+    when project.is-error with nothing then give Result.Error holding changed end when
+    value snapshot is project.unwrap with nothing
+    when snapshot.sha256 does not equal target.project-revision or snapshot.revision does not equal target.project-file-revision then
+        give Result.Error holding changed
+    end when
+    give Result.Ok holding root
+end paragraph
+
+capture-item receives state-root as text, target as Snitch-workflow-target returns Result of Captured-item, text begin paragraph
+    when (target.kind does not equal "issue" and target.kind does not equal "request") or
+        not (nil.std.text::ends-with with target.item-path, ".md") then give Result.Error holding changed end when
+    value admitted is target-root with state-root, target
+    when admitted.is-error with nothing then give Result.Error holding changed end when
+    value root is admitted.unwrap with nothing
+    value opened is nil.std.io::read_versioned_rooted_snapshot with root.root, root.identity, target.item-path, maximum-document-bytes
+    when opened.is-error with nothing then give Result.Error holding changed end when
+    value snapshot is opened.unwrap with nothing
+    when not (nil.std.text::is-valid-utf8 with snapshot.content, no) then give Result.Error holding changed end when
+    value document is nil.std.text::from-bytes with snapshot.content
+    value stripped is nil.std.text::remove-prefix with document, "﻿"
+    value crlf is (nil.std.text::from-byte with 13) plus newline
+    value line-break is when (nil.std.text::starts-with with stripped, ("---" plus crlf)) give crlf otherwise give newline end when
+    when not (nil.std.text::starts-with with stripped, ("---" plus line-break)) then give Result.Error holding changed end when
+    value closing is line-break plus "---"
+    value boundary is nil.std.text::index-of-from with document, closing, ((the length of document) minus (the length of stripped) plus 3)
+    when boundary is less than 3 or boundary is greater than 65536 then give Result.Error holding changed end when
+    value suffix is nil.std.text::substring with document, boundary, ((the length of document) minus boundary)
+    when suffix does not equal closing and not (nil.std.text::starts-with with suffix, (closing plus line-break)) then
+        give Result.Error holding changed
+    end when
+    value header is nil.std.text::replace with (nil.std.text::substring with document, 0, boundary), crlf, newline
+    value pipeline is build Snitch-workflow-state with stage being "idle", generation being 0, attempt-count being 0,
+        failures being 0, claimed being no, revision being snapshot.sha256, file-revision being snapshot.revision
+    value captured is build Captured-item with source-header being header, suffix being suffix, line-break being line-break,
+        current being pipeline, held being no, proof being "", owner being "", lease being ""
+    variable identifier as text is ""
+    variable seen as text is "|"
+    value lines is nil.std.text::split with header, newline
+    repeat for index from 0 to (lines.length with nothing)
+        value line is (lines.get with index).unwrap with nothing
+        value key is snitch-header-key with line
+        when key equals local-pipeline-hold-field or key equals local-pipeline-proof-field or key equals local-pipeline-worker-field then
+            set captured.held to yes
+            continue repeating
+        end when
+        when key does not equal "id" and key does not equal "pipeline" and key does not equal "pipeline_generation"
+            and key does not equal "pipeline_attempt" and key does not equal "pipeline_failures" and key does not equal claim-field
+            and key does not equal owner-field and key does not equal lease-field then continue repeating end when
+        when nil.std.text::contains with seen, ("|" plus key plus "|") then give Result.Error holding changed end when
+        set seen to seen plus key plus "|"
+        value first is (nil.std.text::index-of with line, ":") plus 1
+        value field-text is snitch-frontmatter-text with (nil.std.text::substring with line, first, ((the length of line) minus first))
+        consider key
+            when "id" then set identifier to nil.std.text::trim with field-text
+            when "pipeline" then set pipeline.stage to normalize-state with field-text
+            when "pipeline_generation" then set pipeline.generation to (Convert.try_to_i64 with (nil.std.text::trim with field-text)).unwrap-or with -1
+            when "pipeline_attempt" then set pipeline.attempt-count to (Convert.try_to_i64 with (nil.std.text::trim with field-text)).unwrap-or with -1
+            when "pipeline_failures" then set pipeline.failures to (Convert.try_to_i64 with (nil.std.text::trim with field-text)).unwrap-or with -1
+            otherwise begin block
+                when key equals claim-field then set captured.proof to field-text end when
+                when key equals owner-field then set captured.owner to field-text end when
+                when key equals lease-field then set captured.lease to field-text end when
+            end block
+        end consider
+    end repeat
+    value active is pipeline.stage equals "queued" or pipeline.stage equals "fixing" or pipeline.stage equals "qa"
+    when identifier equals "" or identifier does not equal target.issue.identifier or pipeline.generation does not equal target.generation
+        or pipeline.generation is less than 0 or pipeline.generation is greater than maximum-generation
+        or pipeline.attempt-count is less than 0 or pipeline.attempt-count is greater than maximum-cycles
+        or pipeline.failures is less than 0 or pipeline.failures is greater than maximum-failures
+        or (not active and pipeline.stage does not equal "verified" and pipeline.stage does not equal "failed" and pipeline.stage does not equal "idle")
+        or ((captured.proof equals "") does not equal (captured.owner equals ""))
+        or (captured.proof does not equal "" and (not active or pipeline.stage equals "queued"
+            or not (valid-snitch-identity with captured.proof, 48) or not (valid-snitch-identity with captured.owner, 48))) then
+        give Result.Error holding changed
+    end when
+    set pipeline.claimed to captured.proof does not equal ""
+    when captured.lease does not equal "" then
+        when (the length of captured.lease) is less than 64 then give Result.Error holding changed end when
+        value revision is nil.std.text::substring with captured.lease, 0, 64
+        when not pipeline.claimed or not (valid-snitch-identity with revision, 64)
+            or captured.lease does not equal (lease-scope with revision, pipeline.stage, pipeline.generation) then
+            give Result.Error holding changed
+        end when
+        set captured.lease to revision
+    end when
+    give Result.Ok holding captured
+end paragraph
+
+without-claim receives header as text returns text begin paragraph
+    variable kept as array of text is []
+    value lines is nil.std.text::split with header, newline
+    repeat for index from 0 to (lines.length with nothing)
+        value line is (lines.get with index).unwrap with nothing
+        value key is snitch-header-key with line
+        when key does not equal owner-field and key does not equal claim-field and key does not equal lease-field then append line to kept end when
+    end repeat
+    give nil.std.text::join with (nil.std.collections::vec-from with kept), newline
+end paragraph
+
+publish-item receives state-root as text, target as Snitch-workflow-target, current as Captured-item, header as text
+    returns Result of Captured-item, text begin paragraph
+    value root-result is target-root with state-root, target
+    when root-result.is-error with nothing then give Result.Error holding changed end when
+    value root is root-result.unwrap with nothing
+    value next is (nil.std.text::replace with header, newline, current.line-break) plus current.suffix
+    value bytes is nil.std.text::to-bytes with next
+    when (the length of bytes) is greater than maximum-document-bytes then give Result.Error holding "The Snitch record is too large to update." end when
+    value saved is nil.std.io::replace_versioned_rooted_snapshot with root.root, root.identity, target.item-path,
+        current.current.revision, current.current.file-revision, bytes, maximum-document-bytes
+    when saved.is-error with nothing then give Result.Error holding changed end when
+    value observed is capture-item with state-root, target
+    when observed.is-error with nothing then give observed end when
+    when (observed.unwrap with nothing).current.revision does not equal (saved.unwrap with nothing) then
+        give Result.Error holding changed
+    end when
+    give observed
+end paragraph
+
+!!! The trusted caller must independently authorize writes to this exact records
+!!! root. A planned target, configured repository or worker result is not approval.
+public claim-snitch-workflow receives state-root as text, approved-records-root as Confirmed-root, target as Snitch-workflow-target,
+    worker-generation as text returns Result of Snitch-workflow-claim, text begin paragraph
+    give assign-snitch-workflow with state-root, approved-records-root, target, worker-generation, "", 0
+end paragraph
+
+public claim-snitch-workflow-with-owner receives state-root as text, approved-records-root as Confirmed-root, target as Snitch-workflow-target,
+    owner as Snitch-workflow-owner returns Result of Snitch-workflow-claim, text begin paragraph
+    value profile is inspect-workspace-folder with state-root
+    value held is (nil.std.io::file-lock-is-held with owner.lock).unwrap-or with no
+    when profile.is-error with nothing or not (same-root with (profile.unwrap with nothing), owner.profile)
+        or not (valid-snitch-identity with owner.generation, 48) or not held then
+        give Result.Error holding owner-unavailable
+    end when
+    value witness is nil.std.io::read-versioned-rooted-snapshot with owner.profile.root, owner.profile.identity, (owner-path with owner.generation), 32
+    when witness.is-error with nothing or (witness.unwrap with nothing).revision does not equal owner.revision then
+        give Result.Error holding owner-unavailable
+    end when
+    give assign-snitch-workflow with state-root, approved-records-root, target, owner.generation, owner.revision, owner.lock
+end paragraph
+
+capture-candidate receives state-root as text, target as Snitch-workflow-target returns Result of Captured-item, text begin paragraph
+    value loaded is capture-item with state-root, target
+    when loaded.is-error with nothing then give loaded end when
+    value current is (loaded.unwrap with nothing).current
+    when current.revision does not equal target.item-revision or current.file-revision does not equal target.item-file-revision
+        or current.stage does not equal target.stage or current.attempt-count does not equal target.attempt-count
+        or current.failures does not equal target.failures then give Result.Error holding changed end when
+    give loaded
+end paragraph
+
+assign-snitch-workflow receives state-root as text, approved-records-root as Confirmed-root, target as Snitch-workflow-target,
+    worker-generation as text, owner-lease as text, lock as number returns Result of Snitch-workflow-claim, text begin paragraph
+    when not (same-root with approved-records-root, target.records-root) or not (valid-snitch-identity with worker-generation, 48) then
+        give Result.Error holding "This Snitch workflow has no write approval for the bound records."
+    end when
+    value loaded is capture-candidate with state-root, target
+    when loaded.is-error with nothing then give Result.Error holding changed end when
+    value captured is loaded.unwrap with nothing
+    value current is captured.current
+    when captured.held or current.claimed or (current.stage does not equal "queued" and current.stage does not equal "fixing" and current.stage does not equal "qa")
+        or current.attempt-count is at least maximum-cycles or current.failures is at least maximum-failures then
+        give Result.Error holding "This Snitch stage is held, claimed or ineligible."
+    end when
+    value nonce is random-hex with 24
+    when nonce.is-error with nothing then give Result.Error holding "Could not create a Snitch workflow claim." end when
+    value proof is nonce.unwrap with nothing
+    value stage is when current.stage equals "queued" give "fixing" otherwise give current.stage end when
+    variable header is captured.source-header
+    when stage does not equal current.stage then
+        value stamp is (nil.std.datetime::format-utc-iso8601 with (now in milliseconds)).unwrap with nothing
+        set header to snitch-header-edit with header, "pipeline", stage
+        set header to snitch-header-edit with header, "pipeline_updated", stamp
+        set header to snitch-header-edit with header, "updated", stamp
+    end when
+    set header to snitch-header-edit with header, claim-field, proof
+    set header to snitch-header-edit with header, owner-field, worker-generation
+    when owner-lease does not equal "" then
+        set header to snitch-header-edit with header, lease-field, (lease-scope with owner-lease, stage, current.generation)
+    end when
+    value saved is publish-item with state-root, target, captured, header
+    when saved.is-error with nothing then give Result.Error holding (saved.unwrap-error with nothing) end when
+    value observed is saved.unwrap with nothing
+    give Result.Ok holding (build Snitch-workflow-claim with target being target, id being proof, worker-generation being worker-generation, stage being stage,
+        claimed-revision being observed.current.revision, claimed-file-revision being observed.current.file-revision,
+        owner-lock being lock, owner-lease being owner-lease)
+end paragraph
+
+verify-claim receives state-root as text, claim as Snitch-workflow-claim, worker-generation as text returns Result of Captured-item, text begin paragraph
+    when claim.worker-generation does not equal worker-generation or not (valid-snitch-identity with worker-generation, 48)
+        or not (valid-snitch-identity with claim.id, 48) then give Result.Error holding stale end when
+    value checked is capture-item with state-root, claim.target
+    when checked.is-error with nothing then give Result.Error holding stale end when
+    value captured is checked.unwrap with nothing
+    when captured.held or not captured.current.claimed or captured.proof does not equal claim.id or captured.owner does not equal worker-generation
+        or captured.current.stage does not equal claim.stage or captured.current.revision does not equal claim.claimed-revision
+        or captured.lease does not equal claim.owner-lease
+        or captured.current.file-revision does not equal claim.claimed-file-revision then give Result.Error holding stale end when
+    when claim.owner-lease does not equal "" and not (nil.std.io::file-lock-is-held with claim.owner-lock).unwrap-or with no then
+        give Result.Error holding stale
+    end when
+    give checked
+end paragraph
+
+!!! Only an explicit Resume action may retire an interrupted owner. The caller
+!!! supplies the newly reviewed target and independently confirmed records root.
+!!! Hold the former owner's exact backing inode locked until the CAS completes.
+public recover-interrupted-snitch-workflow receives state-root as text, approved-records-root as Confirmed-root, target as Snitch-workflow-target
+    returns Result of Snitch-workflow-state, text begin paragraph
+    when not (same-root with approved-records-root, target.records-root) then give Result.Error holding changed end when
+    value loaded is capture-candidate with state-root, target
+    when loaded.is-error with nothing then give Result.Error holding changed end when
+    value captured is loaded.unwrap with nothing
+    when captured.held or not captured.current.claimed or captured.lease equals "" then
+        give Result.Error holding "This Snitch claim has no recoverable owner witness."
+    end when
+    value opened is inspect-workspace-folder with state-root
+    when opened.is-error with nothing then give Result.Error holding owner-unavailable end when
+    value profile is opened.unwrap with nothing
+    value guard is nil.std.io::acquire-versioned-rooted-file-lock with profile.root, profile.identity, (owner-path with captured.owner), captured.lease
+    when guard.is-error with nothing then give Result.Error holding owner-unavailable end when
+    value published is publish-item with state-root, target, captured, (without-claim with captured.source-header)
+    evaluate nil.std.io::release-file-lock with (guard.unwrap with nothing)
+    when published.is-error with nothing then give Result.Error holding (published.unwrap-error with nothing) end when
+    give Result.Ok holding (published.unwrap with nothing).current
+end paragraph
+
+public reconcile-snitch-workflow receives state-root as text, claim as Snitch-workflow-claim, worker-generation as text
+    returns Result of Snitch-workflow-state, text begin paragraph
+    value checked is verify-claim with state-root, claim, worker-generation
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    give Result.Ok holding (checked.unwrap with nothing).current
+end paragraph
+
+!!! A fresh observation for a known logical item and generation includes
+!!! terminal stages. It does not renew an exact claim or grant write authority.
+public observe-snitch-workflow-target receives state-root as text, target as Snitch-workflow-target returns Result of Snitch-workflow-state, text begin paragraph
+    value checked is capture-item with state-root, target
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    give Result.Ok holding (checked.unwrap with nothing).current
+end paragraph
+
+tail-handoff receives message as text returns text begin paragraph
+    value clean is nil.std.text::trim with message
+    value total is nil.std.text::utf16-length with clean
+    when total is at most 1600 then give clean end when
+    variable offset is the length of clean
+    variable kept as number is 0
+    repeat while offset is greater than 0 and kept is less than 1600
+        variable first is offset minus 1
+        repeat while (nil.std.text::byte-at with clean, first) is at least 128 and (nil.std.text::byte-at with clean, first) is less than 192
+            set first to first minus 1
+        end repeat
+        value width is when (nil.std.text::byte-at with clean, first) is at least 240 give 2 otherwise give 1 end when
+        when kept plus width is greater than 1600 then stop repeating end when
+        set kept to kept plus width
+        set offset to first
+    end repeat
+    value final is nil.std.text::trim-start with (nil.std.text::substring with clean, offset, ((the length of clean) minus offset))
+    give "…[" plus ((total minus (nil.std.text::utf16-length with final)) becomes text) plus " earlier characters omitted]" plus newline plus final
+end paragraph
+
+read-verdict receives message as text returns QA-verdict begin paragraph
+    value verdict is build QA-verdict with passed being no, reason-text being "The QA run ended without a verdict line."
+    value lines is nil.std.text::split with message, newline
+    repeat for index from 0 to (lines.length with nothing)
+        value line is (lines.get with index).unwrap with nothing
+        value found is (nil.std.text::first-match with verdict-pattern, line).unwrap-or with Option.None
+        when found.is-none with nothing then continue repeating end when
+        value match is found.unwrap with nothing
+        value decision is (nil.std.text::capture-index with match, 1).unwrap-or with ""
+        value raw is (nil.std.text::capture-index with match, 3).unwrap-or with ""
+        value reason is nil.std.text::trim with (nil.std.text::replace with raw, "`", "")
+        set verdict.passed to (normalize-state with decision) equals "pass"
+        set verdict.reason-text to when reason does not equal "" give reason otherwise when verdict.passed give "Verified." otherwise give "No reason given." end when
+    end repeat
+    give verdict
+end paragraph
+
+!!! The caller supplies the explicit final response. Fix completion is a
+!!! trusted producer decision, and QA must already have read-only authority.
+!!! Returned states contain no worker response or model output.
+public settle-snitch-workflow receives state-root as text, claim as Snitch-workflow-claim, worker-generation as text, outcome as Snitch-workflow-outcome
+    returns Result of Snitch-workflow-state, text begin paragraph
+    when outcome.kind does not equal "completed" and outcome.kind does not equal "failed" and outcome.kind does not equal "interrupted" then
+        give Result.Error holding "Invalid Snitch workflow outcome."
+    end when
+    when outcome.kind equals "completed" and ((the length of outcome.final-text) is greater than 1048576 or
+        not (nil.std.text::is-valid-utf8 with (nil.std.text::to-bytes with outcome.final-text), no)) then
+        give Result.Error holding "Invalid Snitch final response."
+    end when
+    value checked is verify-claim with state-root, claim, worker-generation
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    value captured is checked.unwrap with nothing
+    value current is captured.current
+    variable header is without-claim with captured.source-header
+    when outcome.kind does not equal "interrupted" then
+        variable stage is current.stage
+        variable failures is current.failures
+        variable attempts is current.attempt-count
+        variable note-text as text is ""
+        when outcome.kind equals "failed" then
+            set failures to failures plus 1
+            when failures is at least maximum-failures then
+                set stage to "failed"
+                set note-text to "The " plus current.stage plus " stage failed " plus (failures becomes text) plus " times."
+            otherwise
+                set note-text to current.stage plus " attempt failed (" plus (failures becomes text) plus "/3)."
+            end when
+        otherwise when current.stage equals "fixing" then
+            set stage to "qa"
+            set failures to 0
+            set note-text to tail-handoff with outcome.final-text
+            when note-text equals "" then set note-text to "The fix run reported nothing." end when
+        otherwise
+            set failures to 0
+            value verdict is read-verdict with outcome.final-text
+            set note-text to tail-handoff with verdict.reason-text
+            when verdict.passed then
+                set stage to "verified"
+                set header to snitch-header-edit with header, "status", "resolved"
+            otherwise
+                set attempts to attempts plus 1
+                set stage to when attempts is at least maximum-cycles give "failed" otherwise give "fixing" end when
+                when stage equals "failed" then
+                    set note-text to "QA failed " plus (attempts becomes text) plus " times. Last verdict: " plus note-text
+                end when
+            end when
+        end when
+        value stamp is (nil.std.datetime::format-utc-iso8601 with (now in milliseconds)).unwrap with nothing
+        set header to snitch-header-edit with header, "pipeline", stage
+        set header to snitch-header-edit with header, "pipeline_attempt", (attempts becomes text)
+        set header to snitch-header-edit with header, "pipeline_failures", (failures becomes text)
+        set header to snitch-header-edit with header, "pipeline_updated", stamp
+        set header to snitch-header-edit with header, "updated", stamp
+        set header to snitch-header-edit with header, "pipeline_note", (json-text with (nil.std.text::fold-whitespace with note-text, no))
+    end when
+    value saved is publish-item with state-root, claim.target, captured, header
+    when saved.is-error with nothing then give Result.Error holding (saved.unwrap-error with nothing) end when
+    give Result.Ok holding (saved.unwrap with nothing).current
+end paragraph

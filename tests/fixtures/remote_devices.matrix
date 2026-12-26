@@ -1,0 +1,189 @@
+book antimatter.tests.remote_devices
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime.std_time
+read nil.std.io
+read nil.std.system.std_sys
+read nil.std.text
+read nil.std.threading
+read everything from antimatter.remote_devices
+read everything from antimatter.remote_identity
+read everything from antimatter.remote_pairing_offers
+read everything from antimatter.remote_pairing_protocol
+read member-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read remote-offline-state from antimatter.remote_settings
+
+constant owner as text is "111111111111111111111111111111111111111111111111"
+constant endpoint as text is "https://127.0.0.1:43128"
+constant wall as number is 1700000000000
+constant wrong-secret as text is "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+constant legacy-pairing as text is begin text
+    {"version":1,"host":{"id":"legacy-fixture","name":"v55 fixture","createdAt":1700000000000,"secretCiphertext":"legacy-electron-fixture"},"devices":[]}
+end text
+
+identity-fixture receives profile as text returns Result of Verified-remote-identity, text begin paragraph
+    value service is make-remote-identity-service with yes
+    value started is prepare-remote-identity with service, profile, (nil.std.datetime::monotonic_milliseconds with nothing)
+    when started.is-error with nothing then give Result.Error holding "Fixture preparation failed." end when
+    value response is (from-json with (started.unwrap with nothing)).unwrap with nothing
+    value receipt is (text-value with (member-of with response, "receipt")).unwrap with nothing
+    value deadline is (nil.std.datetime::monotonic_milliseconds with nothing) plus 7000
+    repeat while (nil.std.datetime::monotonic_milliseconds with nothing) is less than deadline
+        value present is nil.std.datetime::monotonic_milliseconds with nothing
+        evaluate advance-remote-identity with service, present
+        when not (remote-identity-active with service) then give remote-identity-from-receipt with service, receipt, present end when
+        evaluate sleep-ms with 5
+    end repeat
+    give Result.Error holding "Fixture preparation timed out."
+end paragraph
+
+prepare-fixture receives identity as Verified-remote-identity returns Result of Remote-device-store, text begin paragraph
+    value offers is (make-remote-pairing-offers with identity, endpoint).unwrap with nothing
+    value started is prepare-remote-device-store with offers, yes, (nil.std.datetime::monotonic_milliseconds with nothing)
+    when started.is-error with nothing then give started end when
+    value devices is started.unwrap with nothing
+    value deadline is (nil.std.datetime::monotonic_milliseconds with nothing) plus 8000
+    repeat while (nil.std.datetime::monotonic_milliseconds with nothing) is less than deadline
+        evaluate advance-remote-device-store with devices, (nil.std.datetime::monotonic_milliseconds with nothing)
+        when devices.phase equals "ready" then give Result.Ok holding devices end when
+        when devices.phase equals "closed" then give Result.Error holding devices.problem end when
+        evaluate sleep-ms with 5
+    end repeat
+    give Result.Error holding "Fixture keyring preparation timed out."
+end paragraph
+
+device-request receives devices as Remote-device-store, present as number returns Remote-pairing-exchange begin paragraph
+    value offer is (begin-remote-pairing-offer with devices.offers, owner, wall, present).unwrap with nothing
+    value code is (owned-pairing-code with devices.offers, owner, offer.id, present).unwrap with nothing
+    value start is nil.std.text::index-of with code, "&secret="
+    value secret is nil.std.text::substring with code, (start plus 8), 43
+    value protocol is "{" plus (json-field with "major", "1") plus "," plus (json-field with "minor", "0") plus "}"
+    value body is "{" plus (json-field with "offerId", (json-text with offer.id)) plus ","
+        plus (json-field with "deviceName", (json-text with "Synthetic phone")) plus ","
+        plus (json-field with "clientVersion", (json-text with "0.55")) plus ","
+        plus (json-field with "protocol", protocol) plus ","
+        plus (json-field with "requestedCapabilities", ("[" plus (json-text with "chat") plus "]")) plus "}"
+    give (parse-remote-pairing-exchange with ("Pair " plus secret), body).unwrap with nothing
+end paragraph
+
+device-id receives paired as Remote-issued-device returns text begin paragraph
+    value public-row is (from-json with paired.device).unwrap with nothing
+    give (text-value with (member-of with public-row, "id")).unwrap with nothing
+end paragraph
+
+last-seen receives recorded as text returns number begin paragraph
+    value device is (from-json with recorded).unwrap with nothing
+    give (as-i64 with (member-of with device, "lastSeenAt")).unwrap-or with -1
+end paragraph
+
+test-issued receives identity as Verified-remote-identity, devices as Remote-device-store, paired as Remote-issued-device returns number begin paragraph
+    value id is device-id with paired
+    value raw-secret is nil.std.text::substring with paired.bearer, 23, 43
+    value bearer is "Bearer " plus paired.bearer
+    when (the length of id) does not equal 22 or (the length of paired.bearer) does not equal 66
+        or (nil.std.text::substring with paired.bearer, 0, 23) does not equal (id plus ".")
+        or not (nil.std.text::contains with paired.host, identity.certificate-pin) then give 10 end when
+    value persisted is (nil.std.io::read_text with (identity.root.path plus "/pairing.json")).unwrap with nothing
+    when (nil.std.text::contains with persisted, raw-secret) or (nil.std.text::contains with persisted, devices.key)
+        or (nil.std.text::contains with paired.device, "tokenHash") or (nil.std.text::contains with paired.host, "keyRef")
+        or not (nil.std.text::contains with persisted, "tokenHash") or not (nil.std.text::contains with persisted, "storeMac") then give 11 end when
+    value denied is authenticate-remote-device with devices, bearer, "approvals", "read", wall
+    when (denied.unwrap-error with nothing).code does not equal "CAPABILITY_REQUIRED" then give 12 end when
+    value bad-access is authenticate-remote-device with devices, bearer, "chat", "invalid", wall
+    when (bad-access.unwrap-error with nothing).code does not equal "ACCESS_CEILING" then give 13 end when
+    value bad-token is authenticate-remote-device with devices, ("Bearer " plus id plus "." plus wrong-secret), "chat", "full", wall
+    when (bad-token.unwrap-error with nothing).status does not equal 401 then give 14 end when
+    value before is devices.checksum
+    value validated is (authenticate-remote-device with devices, bearer, "chat", "ask", (wall plus 59999)).unwrap with nothing
+    when (last-seen with validated) does not equal wall or devices.checksum does not equal before then give 15 end when
+    value touched is (authenticate-remote-device with devices, bearer, "chat", "read", (wall plus 60000)).unwrap with nothing
+    when (last-seen with touched) does not equal (wall plus 60000) or devices.checksum equals before then give 16 end when
+    give 0
+end paragraph
+
+test-device-limit receives devices as Remote-device-store returns number begin paragraph
+    repeat for index from 0 to 63
+        value present is 2000 plus (index times 2)
+        value pending is device-request with devices, present
+        when (issue-remote-device with devices, pending, wall, (present plus 1)).is-error with nothing then give 17 end when
+    end repeat
+    value pending is device-request with devices, 2200
+    value denied is issue-remote-device with devices, pending, wall, 2201
+    when (denied.unwrap-error with nothing).code does not equal "DEVICE_LIMIT" then give 18 end when
+    value replayed is issue-remote-device with devices, pending, wall, 2202
+    when (replayed.unwrap-error with nothing).code does not equal "PAIRING_OFFER_INVALID" then give 19 end when
+    give 0
+end paragraph
+
+test-restart receives identity as Verified-remote-identity, devices as Remote-device-store, paired as Remote-issued-device, profile as text
+    returns number begin paragraph
+    value bearer is "Bearer " plus paired.bearer
+    evaluate close-remote-device-store with devices
+    when (authenticate-remote-device with devices, bearer, "chat", "read", wall).is-ok with nothing then give 20 end when
+    value reopened is prepare-fixture with identity
+    when reopened.is-error with nothing then give 21 end when
+    value current is reopened.unwrap with nothing
+    value stale is (prepare-fixture with identity).unwrap with nothing
+    when (authenticate-remote-device with current, bearer, "chat", "full", (wall plus 61000)).is-error with nothing then give 22 end when
+    value revoked is revoke-remote-device with current, (device-id with paired), (wall plus 62000)
+    when not (revoked.unwrap-or with no) or
+        (revoke-remote-device with current, (device-id with paired), (wall plus 62001)).unwrap-or with yes then give 23 end when
+    when (authenticate-remote-device with stale, bearer, "chat", "read", wall).is-ok with nothing
+        or (authenticate-remote-device with current, bearer, "chat", "read", wall).is-ok with nothing then give 24 end when
+    evaluate close-remote-device-store with current
+    value fresh is (prepare-fixture with identity).unwrap with nothing
+    when (authenticate-remote-device with fresh, bearer, "chat", "read", wall).is-ok with nothing then give 25 end when
+    value exchange is device-request with fresh, 5000
+    value second is (issue-remote-device with fresh, exchange, (wall plus 63000), 5001).unwrap with nothing
+    when (device-id with second) equals (device-id with paired) or second.bearer equals paired.bearer then give 26 end when
+    value settings is (remote-offline-state with profile).unwrap with nothing
+    when (nil.std.text::contains with settings, "tokenHash") or (nil.std.text::contains with settings, "keyRef")
+        or not (nil.std.text::contains with settings, (device-id with second))
+        or not (nil.std.text::contains with settings, (device-id with paired)) then give 27 end when
+    value path is identity.root.path
+    value content is (nil.std.io::read_text with (path plus "/pairing.json")).unwrap with nothing
+    value altered is nil.std.text::replace with content, "Synthetic phone", "Altered phone"
+    value changed is nil.std.io::replace_verified_rooted_snapshot with path, identity.root.identity, "pairing.json", fresh.checksum,
+        (nil.std.text::to-bytes with altered), 524288
+    when changed.is-error with nothing then give 28 end when
+    when (authenticate-remote-device with fresh, ("Bearer " plus second.bearer), "chat", "read", wall).is-ok with nothing
+        or (prepare-fixture with identity).is-ok with nothing then give 29 end when
+    value legacy-change is nil.std.io::replace_verified_rooted_snapshot with path, identity.root.identity, "pairing.json",
+        (changed.unwrap with nothing), (nil.std.text::to-bytes with legacy-pairing), 524288
+    when legacy-change.is-error with nothing or (prepare-fixture with identity).is-ok with nothing then give 30 end when
+    when ((nil.std.io::read_text with (path plus "/pairing.json")).unwrap with nothing) does not equal legacy-pairing then give 31 end when
+    value restored is nil.std.io::replace_verified_rooted_snapshot with path, identity.root.identity, "pairing.json",
+        (legacy-change.unwrap with nothing), (nil.std.text::to-bytes with content), 524288
+    when restored.is-error with nothing then give 32 end when
+    value final-store is (prepare-fixture with identity).unwrap with nothing
+    value disabled is prepare-remote-device-store with final-store.offers, no, (nil.std.datetime::monotonic_milliseconds with nothing)
+    when disabled.is-ok with nothing then give 33 end when
+    value changed-certificate is nil.std.io::replace_verified_rooted_snapshot with path, identity.root.identity, "tls.json",
+        identity.checksum, (nil.std.text::to-bytes with "{}"), 32768
+    when changed-certificate.is-error with nothing then give 34 end when
+    when (authenticate-remote-device with final-store, ("Bearer " plus second.bearer), "chat", "read", wall).is-ok with nothing
+        or (make-remote-pairing-offers with identity, endpoint).is-ok with nothing then give 35 end when
+    give 0
+end paragraph
+
+main returns number begin paragraph
+    value profile is nil.std.system::arg with 0
+    value opened is identity-fixture with profile
+    when opened.is-error with nothing then give 1 end when
+    value identity is opened.unwrap with nothing
+    value prepared is prepare-fixture with identity
+    when prepared.is-error with nothing then give 2 end when
+    value devices is prepared.unwrap with nothing
+    value input is device-request with devices, 1000
+    value issued is issue-remote-device with devices, input, wall, 1001
+    when issued.is-error with nothing then give 3 end when
+    value paired is issued.unwrap with nothing
+    when (issue-remote-device with devices, input, wall, 1002).is-ok with nothing then give 4 end when
+    value validated is test-issued with identity, devices, paired
+    when validated does not equal 0 then give validated end when
+    value limited is test-device-limit with devices
+    when limited does not equal 0 then give limited end when
+    give test-restart with identity, devices, paired, profile
+end paragraph

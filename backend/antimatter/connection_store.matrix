@@ -1,0 +1,365 @@
+book antimatter.connection_store
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read RootedDirectory from nil.std.io
+read nil.std.io
+read nil.std.text
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+
+constant store-name as text is "connection-accounts.json"
+constant store-limit as number is 4194304
+constant invalid-store as text is "Connections could not be read. Restore the private settings file before making changes."
+constant revision-limit as number is 9007199254740991
+constant maximum-accounts as number is 50
+constant maximum-grants as number is 10000
+constant maximum-sends as number is 10000
+constant provider-names as array of text is ["discord", "slack", "teams", "outlook", "gmail", "yahoo"]
+constant token-id is (nil.std.text::compile-pattern with "[0-9a-f]{32}").unwrap with nothing
+constant fingerprint-id is (nil.std.text::compile-pattern with "[0-9a-f]{64}").unwrap with nothing
+constant request-id is (nil.std.text::compile-pattern with "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}").unwrap with nothing
+
+public Connection-secret begin record
+    field access-token as text
+    field refresh-token as text
+    field expires-at as number
+    field password as boolean
+end record
+
+public Connection-registration begin record
+    field provider as text
+    field client-id as text
+    field redirect-uri as text
+    field tenant as text
+    field secret-ref as text
+end record
+
+public Connection-grant begin record
+    field project as text
+    field may-read as boolean
+    field may-send as boolean
+end record
+
+public Connection-account begin record
+    field id as text
+    field provider as text
+    field label as text
+    field address as text
+    field guild as text
+    field secret-ref as text
+    field grants as array of Connection-grant
+end record
+
+public Connection-send-receipt begin record
+    field id as text
+    field fingerprint as text
+    field state as text
+    field message-id as text
+end record
+
+public Connection-store begin record
+    field folder as RootedDirectory
+    field revision as number
+    field file-revision as text
+    field sha as text
+    field comms as boolean
+    field email as boolean
+    field accounts as array of Connection-account
+    field registrations as array of Connection-registration
+    field sends as array of Connection-send-receipt
+end record
+
+public connection-provider receives candidate as text returns boolean begin paragraph
+    repeat for each name in provider-names
+        when name equals candidate then give yes end when
+    end repeat
+    give no
+end paragraph
+
+public connection-is-comms receives provider as text returns boolean begin paragraph
+    give provider equals "discord" or provider equals "slack" or provider equals "teams"
+end paragraph
+
+public connection-plugin-enabled receives saved as Connection-store, provider as text returns boolean begin paragraph
+    give when connection-is-comms with provider give saved.comms otherwise give saved.email end when
+end paragraph
+
+public connection-text receives input as text, maximum as number, empty as boolean returns boolean begin paragraph
+    value size is the length of input
+    when size is greater than maximum or (not empty and (nil.std.text::trim with input) equals "") then give no end when
+    repeat for index from 0 to size
+        value code is nil.std.text::byte-at with input, index
+        when code is less than 32 or code equals 127 then give no end when
+    end repeat
+    give yes
+end paragraph
+
+public connection-request-id receives candidate as text returns boolean begin paragraph
+    give ((nil.std.text::full-match with request-id, candidate).unwrap-or with Option.None).is-some with nothing
+end paragraph
+
+valid-ref receives candidate as text returns boolean begin paragraph
+    give ((nil.std.text::full-match with token-id, candidate).unwrap-or with Option.None).is-some with nothing
+end paragraph
+
+valid-fingerprint receives candidate as text returns boolean begin paragraph
+    give ((nil.std.text::full-match with fingerprint-id, candidate).unwrap-or with Option.None).is-some with nothing
+end paragraph
+
+public connection-member receives node as `Value`, key as text returns text begin paragraph
+    give (text-value with (member-of with node, key)).unwrap-or with ""
+end paragraph
+
+public connection-project-id receives folder as RootedDirectory returns text begin paragraph
+    give (nil.std.io::sha256-hex with (nil.std.text::to-bytes with folder.path)).unwrap-or with ""
+end paragraph
+
+public connection-account-index receives saved as Connection-store, id as text returns number begin paragraph
+    repeat for index from 0 to (the length of saved.accounts)
+        when (saved.accounts at index).id equals id then give index end when
+    end repeat
+    give minus 1
+end paragraph
+
+public connection-registration-index receives saved as Connection-store, provider as text returns number begin paragraph
+    repeat for index from 0 to (the length of saved.registrations)
+        when (saved.registrations at index).provider equals provider then give index end when
+    end repeat
+    give minus 1
+end paragraph
+
+public connection-grant-index receives account as Connection-account, project as text returns number begin paragraph
+    repeat for index from 0 to (the length of account.grants)
+        when (account.grants at index).project equals project then give index end when
+    end repeat
+    give minus 1
+end paragraph
+
+public connection-send-index receives saved as Connection-store, id as text returns number begin paragraph
+    repeat for index from 0 to (the length of saved.sends)
+        when (saved.sends at index).id equals id then give index end when
+    end repeat
+    give minus 1
+end paragraph
+
+decode-grant receives account as Connection-account, row as `Value` returns boolean begin paragraph
+    value project is connection-member with row, "project"
+    value reading is bool-value with (member-of with row, "read")
+    value sending is bool-value with (member-of with row, "send")
+    when not (valid-fingerprint with project) or reading.is-error with nothing or sending.is-error with nothing
+        or (connection-grant-index with account, project) is at least 0 then give no end when
+    append (build Connection-grant with project being project, may-read being (reading.unwrap with nothing),
+        may-send being (sending.unwrap with nothing)) to account.grants
+    give yes
+end paragraph
+
+decode-account receives saved as Connection-store, row as `Value` returns boolean begin paragraph
+    value id is connection-member with row, "id"
+    value provider is connection-member with row, "provider"
+    value label is connection-member with row, "label"
+    value address is connection-member with row, "address"
+    value guild is connection-member with row, "guild"
+    value credential-ref is connection-member with row, "secretRef"
+    value grants is array-items-bounded with (member-of with row, "grants"), maximum-grants, store-limit
+    when not (valid-ref with id) or not (valid-ref with credential-ref) or not (connection-provider with provider)
+        or not (connection-text with label, 120, no) or not (connection-text with address, 320, yes)
+        or not (connection-text with guild, 100, yes) or grants.is-error with nothing
+        or (grants.unwrap with nothing).total-length is greater than maximum-grants or (connection-account-index with saved, id) is at least 0 then give no end when
+    value account is build Connection-account with id being id, provider being provider, label being label, address being address,
+        guild being guild, secret-ref being credential-ref, grants being []
+    value entries is grants.unwrap with nothing
+    repeat for index from 0 to entries.total-length
+        when not (decode-grant with account, ((entries.get with index).unwrap with nothing)) then give no end when
+    end repeat
+    append account to saved.accounts
+    give yes
+end paragraph
+
+decode-registration receives saved as Connection-store, row as `Value` returns boolean begin paragraph
+    value provider is connection-member with row, "provider"
+    value client is connection-member with row, "clientId"
+    value redirect is connection-member with row, "redirectUri"
+    value tenant is connection-member with row, "tenant"
+    value credential-ref is connection-member with row, "secretRef"
+    when not (connection-provider with provider) or provider equals "discord"
+        or not (connection-text with client, 500, no) or not (connection-text with redirect, 2048, no)
+        or not (connection-text with tenant, 100, no) or (credential-ref does not equal "" and not (valid-ref with credential-ref))
+        or (connection-registration-index with saved, provider) is at least 0 then give no end when
+    append (build Connection-registration with provider being provider, client-id being client, redirect-uri being redirect,
+        tenant being tenant, secret-ref being credential-ref) to saved.registrations
+    give yes
+end paragraph
+
+decode-send receives saved as Connection-store, row as `Value` returns boolean begin paragraph
+    value id is connection-member with row, "id"
+    value fingerprint is connection-member with row, "fingerprint"
+    value state is connection-member with row, "state"
+    value message is connection-member with row, "messageId"
+    when not (connection-request-id with id) or not (valid-fingerprint with fingerprint)
+        or (state does not equal "pending" and state does not equal "sent" and state does not equal "uncertain")
+        or not (connection-text with message, 1024, yes) or (connection-send-index with saved, id) is at least 0 then give no end when
+    append (build Connection-send-receipt with id being id, fingerprint being fingerprint,
+        state being state, message-id being message) to saved.sends
+    give yes
+end paragraph
+
+load-connection-record receives saved as Connection-store, document as `Value` returns boolean begin paragraph
+    value version is (as-i64 with (member-of with document, "version")).unwrap-or with -1
+    value revision is (as-i64 with (member-of with document, "revision")).unwrap-or with -1
+    value plugins is member-of with document, "plugins"
+    value comms is bool-value with (member-of with plugins, "comms")
+    value email is bool-value with (member-of with plugins, "email")
+    value accounts is array-items-bounded with (member-of with document, "accounts"), maximum-accounts, store-limit
+    value apps is array-items-bounded with (member-of with document, "registrations"), 6, store-limit
+    value sends is array-items-bounded with (member-of with document, "sends"), maximum-sends, store-limit
+    when version does not equal 1 or revision is less than 0 or revision is greater than revision-limit
+        or comms.is-error with nothing or email.is-error with nothing or accounts.is-error with nothing
+        or apps.is-error with nothing or sends.is-error with nothing then give no end when
+    value rows is accounts.unwrap with nothing
+    value registered is apps.unwrap with nothing
+    value outbox is sends.unwrap with nothing
+    when rows.total-length is greater than maximum-accounts or registered.total-length is greater than 6
+        or outbox.total-length is greater than maximum-sends then give no end when
+    repeat for index from 0 to rows.total-length
+        when not (decode-account with saved, ((rows.get with index).unwrap with nothing)) then give no end when
+    end repeat
+    repeat for index from 0 to registered.total-length
+        when not (decode-registration with saved, ((registered.get with index).unwrap with nothing)) then give no end when
+    end repeat
+    repeat for index from 0 to outbox.total-length
+        when not (decode-send with saved, ((outbox.get with index).unwrap with nothing)) then give no end when
+    end repeat
+    set saved.revision to revision
+    set saved.comms to comms.unwrap with nothing
+    set saved.email to email.unwrap with nothing
+    give yes
+end paragraph
+
+public read-connection-store receives root as text returns Result of Connection-store, text begin paragraph
+    value inspected is nil.std.io::inspect-rooted-directory with root
+    when inspected.is-error with nothing then give Result.Error holding invalid-store end when
+    value folder is inspected.unwrap with nothing
+    value kind is nil.std.io::probe-verified-rooted-path with folder.path, folder.identity, store-name
+    when kind.is-error with nothing then give Result.Error holding invalid-store end when
+    value saved is build Connection-store with folder being folder, revision being 0, file-revision being "", sha being "",
+        comms being no, email being no, accounts being [], registrations being [], sends being []
+    when (kind.unwrap with nothing) equals "missing" then
+        value lease is nil.std.io::capture-owned-rooted-missing-revision with folder.path, folder.identity, store-name
+        when lease.is-error with nothing then give Result.Error holding invalid-store end when
+        set saved.file-revision to lease.unwrap with nothing
+        give Result.Ok holding saved
+    end when
+    when (kind.unwrap with nothing) does not equal "file"
+        or not ((nil.std.io::is-private-regular-file with (folder.path plus "/" plus store-name)).unwrap-or with no) then give Result.Error holding invalid-store end when
+    value snapshot is nil.std.io::read-versioned-rooted-snapshot with folder.path, folder.identity, store-name, store-limit
+    when snapshot.is-error with nothing then give Result.Error holding invalid-store end when
+    value file is snapshot.unwrap with nothing
+    value decoded is nil.std.text::decode-utf8 with file.content, no
+    when decoded.is-error with nothing then give Result.Error holding invalid-store end when
+    value parsed is from-json-bounded with (decoded.unwrap with nothing), store-limit
+    when parsed.is-error with nothing or not (load-connection-record with saved, (parsed.unwrap with nothing)) then
+        give Result.Error holding invalid-store
+    end when
+    set saved.sha to file.sha256
+    set saved.file-revision to file.revision
+    give Result.Ok holding saved
+end paragraph
+
+boolean-json receives selected as boolean returns text begin paragraph
+    give when selected give "true" otherwise give "false" end when
+end paragraph
+
+public connection-array-json receives rows as array of text returns text begin paragraph
+    give "[" plus (nil.std.text::join with (nil.std.collections::vec-from with rows), ",") plus "]"
+end paragraph
+
+public connection-grant-json receives may-read as boolean, may-send as boolean returns text begin paragraph
+    give "{" plus (json-field with "read", (boolean-json with may-read)) plus "," plus (json-field with "send", (boolean-json with may-send)) plus "}"
+end paragraph
+
+connection-account-json receives account as Connection-account, metadata-only as boolean returns text begin paragraph
+    value fields is (json-field with "id", (json-text with account.id)) plus "," plus (json-field with "provider", (json-text with account.provider))
+        plus "," plus (json-field with "label", (json-text with account.label)) plus "," plus (json-field with "address", (json-text with account.address))
+        plus "," plus (json-field with "guild", (json-text with account.guild))
+    variable grants as array of text is []
+    variable may-read as boolean is no
+    variable may-send as boolean is no
+    repeat for each grant in account.grants
+        set may-read to may-read or grant.may-read
+        set may-send to may-send or grant.may-send
+        when not metadata-only then
+            value entry is connection-grant-json with grant.may-read, grant.may-send
+            append ("{" plus (json-field with "project", (json-text with grant.project)) plus "," plus (nil.std.text::remove-prefix with entry, "{")) to grants
+        end when
+    end repeat
+    when metadata-only then
+        give "{" plus fields plus "," plus (json-field with "connected", (boolean-json with (account.secret-ref does not equal "")))
+            plus "," plus (json-field with "agentRead", (boolean-json with may-read)) plus "," plus (json-field with "agentSend", (boolean-json with may-send))
+            plus "," plus (json-field with "projectCount", ((the length of account.grants) becomes text)) plus "}"
+    end when
+    give "{" plus fields plus "," plus (json-field with "secretRef", (json-text with account.secret-ref))
+        plus "," plus (json-field with "grants", (connection-array-json with grants)) plus "}"
+end paragraph
+
+connection-registration-json receives app as Connection-registration, metadata-only as boolean returns text begin paragraph
+    value fields is (json-field with "provider", (json-text with app.provider))
+        plus "," plus (json-field with "clientId", (json-text with app.client-id))
+        plus "," plus (json-field with "redirectUri", (json-text with app.redirect-uri)) plus "," plus (json-field with "tenant", (json-text with app.tenant))
+    value credential-ref is when metadata-only give (json-field with "hasSecret", (boolean-json with (app.secret-ref does not equal "")))
+        otherwise give (json-field with "secretRef", (json-text with app.secret-ref)) end when
+    give "{" plus fields plus "," plus credential-ref plus "}"
+end paragraph
+
+public connection-receipt-json receives receipt as Connection-send-receipt returns text begin paragraph
+    value status is when receipt.state equals "pending" give "uncertain" otherwise give receipt.state end when
+    value message is when receipt.message-id equals "" give "" otherwise give ("," plus (json-field with "messageId", (json-text with receipt.message-id))) end when
+    give "{" plus (json-field with "requestId", (json-text with receipt.id)) plus "," plus (json-field with "state", (json-text with status)) plus message plus "}"
+end paragraph
+
+store-json receives saved as Connection-store, metadata-only as boolean, secure as boolean, failure as text returns text begin paragraph
+    variable accounts as array of text is []
+    variable registered as array of text is []
+    repeat for each account in saved.accounts
+        append (connection-account-json with account, metadata-only) to accounts
+    end repeat
+    repeat for each app in saved.registrations
+        append (connection-registration-json with app, metadata-only) to registered
+    end repeat
+    value plugins is "{" plus (json-field with "comms", (boolean-json with saved.comms)) plus "," plus (json-field with "email", (boolean-json with saved.email)) plus "}"
+    value common-fields is (json-field with "plugins", plugins) plus "," plus (json-field with "accounts", (connection-array-json with accounts))
+        plus "," plus (json-field with "registrations", (connection-array-json with registered))
+    when metadata-only then
+        value warning is when failure equals "" give "null" otherwise give (json-text with failure) end when
+        give "{" plus (json-field with "revision", (saved.revision becomes text)) plus "," plus (json-field with "secureStorage", (boolean-json with secure))
+            plus "," plus common-fields plus "," plus (json-field with "error", warning) plus "}"
+    end when
+    variable sends as array of text is []
+    repeat for each receipt in saved.sends
+        append ("{" plus (json-field with "id", (json-text with receipt.id)) plus "," plus (json-field with "fingerprint", (json-text with receipt.fingerprint))
+            plus "," plus (json-field with "state", (json-text with receipt.state)) plus "," plus (json-field with "messageId", (json-text with receipt.message-id)) plus "}") to sends
+    end repeat
+    give "{" plus (json-field with "version", "1") plus "," plus (json-field with "revision", ((saved.revision plus 1) becomes text))
+        plus "," plus common-fields plus "," plus (json-field with "sends", (connection-array-json with sends)) plus "}"
+end paragraph
+
+public connection-public-state receives saved as Connection-store, secure as boolean, failure as text returns text begin paragraph
+    give store-json with saved, yes, secure, failure
+end paragraph
+
+public save-connection-store receives saved as Connection-store returns Result of boolean, text begin paragraph
+    value folder is saved.folder
+    when saved.revision is at least revision-limit or (the length of saved.accounts) is greater than maximum-accounts
+        or (the length of saved.sends) is greater than maximum-sends then give Result.Error holding "Connection storage is full." end when
+    value encoded is store-json with saved, no, no, ""
+    value bytes is nil.std.text::to-bytes with encoded
+    when (the length of bytes) is greater than store-limit then give Result.Error holding "Connection storage is full." end when
+    value published is when saved.sha equals "" give (nil.std.io::create-versioned-owned-rooted-file with folder.path, folder.identity, store-name,
+        saved.file-revision, bytes, store-limit) otherwise give (nil.std.io::replace-versioned-owned-rooted-file with folder.path, folder.identity, store-name,
+        saved.sha, saved.file-revision, bytes, store-limit) end when
+    when published.is-error with nothing then give Result.Error holding "Connection settings changed or could not be saved." end when
+    set saved.revision to saved.revision plus 1
+    set saved.file-revision to published.unwrap with nothing
+    set saved.sha to (nil.std.io::sha256-hex with bytes).unwrap with nothing
+    give Result.Ok holding yes
+end paragraph

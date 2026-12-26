@@ -1,0 +1,628 @@
+book antimatter.connection_yahoo_mail
+
+read everything from nil.std.core
+read nil.std.datetime
+read nil.std.net
+read nil.std.security
+read nil.std.text
+read Verified-stream-opening, start-verified-stream, poll-verified-stream, cancel-verified-stream from nilweb.http.client
+read crlf from nilweb.http.headers
+read before-first, after-first, split-on from nilweb.text.scan
+read mail-utf8-address, mail-utf8-recipients, mail-address-uses-utf8, normalize-mail-utf8-address,
+    read-mail-message, write-utf8-text-mail from nilweb.mail.mime
+read encode-imap-mailbox, decode-imap-mailbox from nilweb.mail.mailbox
+read json-field, json-text from antimatter.projects
+read Connection-account, Connection-secret, connection-array-json, connection-text from antimatter.connection_store
+read Connection-draft from antimatter.connection_providers
+
+constant mail-failure as text is "Yahoo Mail could not complete the request. Check the app password or OAuth permissions."
+constant send-failure as text is "Yahoo Mail could not confirm the send. Check the Sent folder before retrying."
+constant mail-maximum as number is 1048576
+constant transaction-maximum as number is 3145728
+constant line-maximum as number is 65536
+constant max-uid as number is 4294967295
+constant quote-char as text is nil.std.text::from-byte with 34
+constant escape-char as text is nil.std.text::from-byte with 92
+constant zero-byte as text is nil.std.text::from-byte with 0
+constant sasl-field-end as text is nil.std.text::from-byte with 1
+constant ending as text is crlf with nothing
+
+Mail-row begin record
+    field uid as number
+    field document as text
+end record
+
+Imap-record begin record
+    field line as text
+    field literal as Option of text
+end record
+
+public Yahoo-mail begin record
+    field outcome as Option of Result of text, text
+    field opening as Verified-stream-opening
+    field handle as number
+    field deadline as number
+    field phase as text
+    field operation as text
+    field address as text
+    field envelope-sender as text
+    field credential as text
+    field password as boolean
+    field outgoing as text
+    field offset as number
+    field incoming as text
+    field remaining as number
+    field folder as text
+    field cursor as number
+    field requested-uid as number
+    field scanned as number
+    field folders as array of text
+    field rows as array of Mail-row
+    field selected as array of number
+    field found as number
+    field uid-next as number
+    field exists as number
+    field lowest as number
+    field highest as number
+    field next-cursor as number
+    field expected-size as number
+    field full-message as text
+    field serial as number
+    field tag as text
+    field capabilities as text
+    field continuation as text
+    field literal-size as number
+    field literal-head as text
+    field literal as Option of text
+    field smtp-code as number
+    field smtp-lines as number
+    field smtp-utf8 as boolean
+    field smtp-utf8-offered as boolean
+    field recipients as array of text
+    field recipient-slot as number
+    field send-id as text
+    field payload as text
+end record
+
+mail-error receives job as Yahoo-mail returns text begin paragraph
+    give when job.operation equals "send" give send-failure otherwise give mail-failure end when
+end paragraph
+
+settle-mail receives job as Yahoo-mail, outcome as Result of text, text returns nothing begin paragraph
+    when job.handle is greater than 0 then evaluate nil.std.net::close with job.handle
+    otherwise evaluate cancel-verified-stream with job.opening end when
+    set job.handle to 0
+    set job.credential to ""
+    set job.continuation to ""
+    set job.outgoing to ""
+    set job.incoming to ""
+    set job.payload to ""
+    set job.literal to Option.None
+    set job.full-message to ""
+    set job.outcome to Option.Some holding outcome
+end paragraph
+
+public cancel-yahoo-mail receives job as Yahoo-mail returns nothing begin paragraph
+    when job.outcome.is-none with nothing then evaluate settle-mail with job, (Result.Error holding (mail-error with job)) end when
+end paragraph
+
+uid-value receives input as text returns number begin paragraph
+    when (the length of input) is greater than 10 or (the length of input) equals 0 then give 0 end when
+    repeat for index from 0 to (the length of input)
+        value octet is nil.std.text::byte-at with input, index
+        when octet is less than 48 or octet is greater than 57 then give 0 end when
+    end repeat
+    value uid is (Convert.try-to-i64 with input).unwrap-or with 0
+    give when uid is greater than 0 and uid is at most max-uid give uid otherwise give 0 end when
+end paragraph
+
+imap-quoted receives raw as text returns text begin paragraph
+    value escaped is nil.std.text::replace with (nil.std.text::replace with raw, escape-char, (escape-char plus escape-char)),
+        quote-char, (escape-char plus quote-char)
+    give quote-char plus escaped plus quote-char
+end paragraph
+
+wire-base64 receives content as text returns text begin paragraph
+    give (nil.std.security::encode-base64-bytes with (nil.std.text::to-bytes with content)).unwrap-or with ""
+end paragraph
+
+sasl-plain receives job as Yahoo-mail returns text begin paragraph
+    give wire-base64 with (zero-byte plus job.address plus zero-byte plus job.credential)
+end paragraph
+
+sasl-yahoo-token receives job as Yahoo-mail returns text begin paragraph
+    give wire-base64 with ("user=" plus job.address plus sasl-field-end plus "auth=Bearer " plus job.credential
+        plus sasl-field-end plus sasl-field-end)
+end paragraph
+
+public start-yahoo-mail receives account as Connection-account, secret as Connection-secret, operation as text, folder as text,
+    cursor as text, message-id as text, draft as Option of Connection-draft returns Result of Yahoo-mail, text begin paragraph
+    value smtp is operation equals "send"
+    when account.provider does not equal "yahoo" or not (mail-utf8-address with account.address)
+        or not (connection-text with secret.access-token, 32000, no) then give Result.Error holding mail-failure end when
+    when operation does not equal "folders" and operation does not equal "messages" and operation does not equal "message" and not smtp then
+        give Result.Error holding mail-failure
+    end when
+    value requested is uid-value with message-id
+    value before is uid-value with cursor
+    variable mailbox as text is ""
+    when (operation equals "messages" or operation equals "message") and not (connection-text with folder, 1024, no) then
+        give Result.Error holding "Invalid Yahoo Mail folder."
+    end when
+    when operation equals "messages" or operation equals "message" then
+        value encoded-folder is encode-imap-mailbox with folder
+        when encoded-folder.is-error with nothing then give Result.Error holding "Invalid Yahoo Mail folder." end when
+        set mailbox to encoded-folder.unwrap with nothing
+    end when
+    when operation equals "messages" and cursor does not equal "" and before equals 0 then give Result.Error holding "Invalid page cursor." end when
+    when operation equals "message" and requested equals 0 then give Result.Error holding "Invalid Yahoo Mail identifier." end when
+    variable recipients as array of text is []
+    variable payload as text is ""
+    variable identity as text is ""
+    variable utf8-envelope as boolean is no
+    variable envelope-sender as text is ""
+    when smtp then
+        when draft.is-none with nothing then give Result.Error holding send-failure end when
+        value selected is draft.unwrap with nothing
+        value addresses is mail-utf8-recipients with selected.destination
+        when addresses.is-error with nothing then give Result.Error holding (addresses.unwrap-error with nothing) end when
+        value sender is normalize-mail-utf8-address with account.address
+        when sender.is-error with nothing then give Result.Error holding (sender.unwrap-error with nothing) end when
+        set envelope-sender to sender.unwrap with nothing
+        set recipients to addresses.unwrap with nothing
+        set utf8-envelope to mail-address-uses-utf8 with envelope-sender
+        repeat for each recipient in recipients
+            set utf8-envelope to utf8-envelope or (mail-address-uses-utf8 with recipient)
+        end repeat
+        set identity to "<" plus selected.id plus "@antimatter.local>"
+        value references is when selected.reply-to equals "" give [] otherwise give [selected.reply-to] end when
+        value encoded is write-utf8-text-mail with envelope-sender, recipients, selected.subject, selected.content, identity,
+            selected.reply-to, references, (nil.std.datetime::now with nothing)
+        when encoded.is-error with nothing then give Result.Error holding "Check the email message and reply reference." end when
+        set payload to encoded.unwrap with nothing
+    end when
+    value host is when smtp give "smtp.mail.yahoo.com" otherwise give "imap.mail.yahoo.com" end when
+    value port is when smtp give 465 otherwise give 993 end when
+    value opened is start-verified-stream with host, port, "", 15000
+    when opened.is-error with nothing then give Result.Error holding (when smtp give send-failure otherwise give mail-failure end when) end when
+    value deadline is (nil.std.datetime::monotonic-milliseconds with nothing) plus 45000
+    give Result.Ok holding (build Yahoo-mail with outcome being Option.None, opening being (opened.unwrap with nothing), handle being 0,
+        deadline being deadline, phase being "greeting", operation being operation, address being account.address, envelope-sender being envelope-sender,
+        credential being secret.access-token, password being secret.password, outgoing being "", offset being 0, incoming being "",
+        remaining being transaction-maximum, folder being mailbox, cursor being before, requested-uid being requested,
+        scanned being 0, folders being [], rows being [], selected being [], found being 0, uid-next being 0, exists being -1,
+        lowest being 0, highest being 0, next-cursor being 0, expected-size being -1, full-message being "",
+        serial being 0, tag being "", capabilities being "", continuation being "", literal-size being -1, literal-head being "",
+        literal being Option.None, smtp-code being 0, smtp-lines being 0, smtp-utf8 being utf8-envelope, smtp-utf8-offered being no,
+        recipients being recipients, recipient-slot being 0,
+        send-id being identity, payload being payload)
+end paragraph
+
+queue-mail receives job as Yahoo-mail, payload as text returns nothing begin paragraph
+    set job.outgoing to payload plus ending
+    set job.offset to 0
+end paragraph
+
+issue-imap receives job as Yahoo-mail, phase as text, command as text returns nothing begin paragraph
+    set job.serial to job.serial plus 1
+    set job.tag to "A" plus (job.serial becomes text)
+    set job.phase to phase
+    evaluate queue-mail with job, (job.tag plus " " plus command)
+end paragraph
+
+finish-page receives job as Yahoo-mail, rows as array of text returns nothing begin paragraph
+    value cursor is when job.next-cursor is greater than 0
+        give ("," plus (json-field with "cursor", (json-text with (job.next-cursor becomes text)))) otherwise give "" end when
+    evaluate settle-mail with job, (Result.Ok holding ("{" plus (json-field with "items", (connection-array-json with rows)) plus cursor plus "}"))
+end paragraph
+
+message-document receives uid as number, raw as text, brief as boolean returns Result of text, text begin paragraph
+    value decoded is read-mail-message with raw, brief
+    when decoded.is-error with nothing then give Result.Error holding mail-failure end when
+    value row is decoded.unwrap with nothing
+    value reply-field is when row.message-id equals "" give "" otherwise give ("," plus (json-field with "replyTo", (json-text with row.message-id))) end when
+    give Result.Ok holding ("{" plus (json-field with "id", (json-text with (uid becomes text))) plus ","
+        plus (json-field with "from", (json-text with row.sender)) plus "," plus (json-field with "subject", (json-text with row.subject)) plus ","
+        plus (json-field with "text", (json-text with row.content)) plus "," plus (json-field with "date", (json-text with row.date)) plus reply-field plus "}")
+end paragraph
+
+next-line receives job as Yahoo-mail returns Option of text begin paragraph
+    value finish is nil.std.text::index-of with job.incoming, ending
+    when finish is greater than line-maximum or (finish is less than 0 and (the length of job.incoming) is greater than line-maximum) then
+        evaluate cancel-yahoo-mail with job
+        give Option.None
+    end when
+    when finish is less than 0 then give Option.None end when
+    value line is nil.std.text::substring with job.incoming, 0, finish
+    set job.incoming to nil.std.text::substring with job.incoming, (finish plus 2), ((the length of job.incoming) minus finish minus 2)
+    give Option.Some holding line
+end paragraph
+
+next-imap-record receives job as Yahoo-mail returns Option of Imap-record begin paragraph
+    when job.literal-size is at least 0 and job.literal.is-none with nothing then
+        when (the length of job.incoming) is less than job.literal-size then give Option.None end when
+        set job.literal to Option.Some holding (nil.std.text::substring with job.incoming, 0, job.literal-size)
+        set job.incoming to nil.std.text::substring with job.incoming, job.literal-size, ((the length of job.incoming) minus job.literal-size)
+    end when
+    value incoming is next-line with job
+    when incoming.is-none with nothing then give Option.None end when
+    value line is incoming.unwrap with nothing
+    when job.literal.is-some with nothing then
+        value entry is build Imap-record with line being (job.literal-head plus " " plus line), literal being job.literal
+        set job.literal-size to -1
+        set job.literal-head to ""
+        set job.literal to Option.None
+        give Option.Some holding entry
+    end when
+    value start is nil.std.text::last-index-of with line, "{"
+    when start is at least 0 and (nil.std.text::ends-with with line, "}") then
+        value length-text is nil.std.text::substring with line, (start plus 1), ((the length of line) minus start minus 2)
+        value limit is when job.phase equals "message-body" give mail-maximum otherwise give line-maximum end when
+        value literal is (Convert.try-to-i64 with length-text).unwrap-or with -1
+        when literal is less than 0 or literal is greater than limit or (literal becomes text) does not equal length-text then
+            evaluate cancel-yahoo-mail with job
+            give Option.None
+        end when
+        set job.literal-head to line
+        set job.literal-size to literal
+        give next-imap-record with job
+    end when
+    give Option.Some holding (build Imap-record with line being line, literal being Option.None)
+end paragraph
+
+imap-word receives line as text, key as text returns text begin paragraph
+    value found is nil.std.text::index-of with (nil.std.text::to-upper with line), key
+    when found is less than 0 then give "" end when
+    value tail is nil.std.text::substring with line, (found plus (the length of key)), ((the length of line) minus found minus (the length of key))
+    give before-first with (before-first with (before-first with tail, " "), ")"), "]"
+end paragraph
+
+append-folder receives job as Yahoo-mail, entry as Imap-record returns nothing begin paragraph
+    when job.scanned is at least 100 then give nothing end when
+    set job.scanned to job.scanned plus 1
+    value close is nil.std.text::index-of with entry.line, ")"
+    when close is less than 7 then give nothing end when
+    value flags is nil.std.text::to-lower with (nil.std.text::substring with entry.line, 8, (close minus 8))
+    when nil.std.text::contains with flags, (escape-char plus "noselect") then give nothing end when
+    value rest is nil.std.text::trim with (nil.std.text::substring with entry.line, (close plus 1), ((the length of entry.line) minus close minus 1))
+    value first is before-first with rest, " "
+    value tail is nil.std.text::trim with (after-first with rest, " ")
+    value quoted-delimiter is (nil.std.text::starts-with with first, quote-char) and (nil.std.text::ends-with with first, quote-char)
+    value delimiter is when quoted-delimiter give (nil.std.text::substring with first, 1, ((the length of first) minus 2)) otherwise give "" end when
+    variable mailbox is entry.literal.unwrap-or with tail
+    when entry.literal.is-none with nothing and (nil.std.text::starts-with with tail, quote-char)
+        and (nil.std.text::ends-with with tail, quote-char) and (the length of tail) is at least 2 then
+        set mailbox to nil.std.text::substring with tail, 1, ((the length of tail) minus 2)
+        set mailbox to nil.std.text::replace with (nil.std.text::replace with mailbox, (escape-char plus quote-char), quote-char),
+            (escape-char plus escape-char), escape-char
+    end when
+    value decoded is decode-imap-mailbox with mailbox
+    when decoded.is-error with nothing then give nothing end when
+    set mailbox to decoded.unwrap with nothing
+    when not (connection-text with mailbox, 1024, no) then give nothing end when
+    variable label is mailbox
+    when delimiter does not equal "" then
+        value parts is split-on with mailbox, delimiter
+        set label to parts at ((the length of parts) minus 1)
+    end when
+    append ("{" plus (json-field with "id", (json-text with mailbox)) plus "," plus (json-field with "name", (json-text with label)) plus "}") to job.folders
+end paragraph
+
+remember-uid receives job as Yahoo-mail, uid as number returns nothing begin paragraph
+    when uid is less than job.lowest or uid is greater than job.highest or job.found is at least 1000 then give nothing end when
+    variable position as number is 0
+    repeat for each existing in job.selected
+        when existing equals uid then give nothing end when
+        when existing is less than uid then stop repeating end when
+        set position to position plus 1
+    end repeat
+    set job.found to job.found plus 1
+    when position is at least 25 then give nothing end when
+    when (the length of job.selected) is less than 25 then append 0 to job.selected end when
+    variable index is (the length of job.selected) minus 1
+    repeat while index is greater than position
+        set job.selected at index to (job.selected at (index minus 1))
+        set index to index minus 1
+    end repeat
+    set job.selected at position to uid
+end paragraph
+
+metadata-for receives job as Yahoo-mail, uid as number, literal as text returns nothing begin paragraph
+    variable wanted as boolean is no
+    repeat for each selected in job.selected
+        when selected equals uid then set wanted to yes end when
+    end repeat
+    when not wanted then give nothing end when
+    repeat for each existing in job.rows
+        when existing.uid equals uid then give nothing end when
+    end repeat
+    value decoded is message-document with uid, literal, yes
+    when decoded.is-ok with nothing then append (build Mail-row with uid being uid, document being (decoded.unwrap with nothing)) to job.rows end when
+end paragraph
+
+imap-data receives job as Yahoo-mail, entry as Imap-record returns nothing begin paragraph
+    value line is entry.line
+    value upper is nil.std.text::to-upper with line
+    when job.phase equals "capability" and (nil.std.text::starts-with with upper, "* CAPABILITY ") then
+        when (the length of job.capabilities) plus (the length of upper) is greater than 16384 then
+            evaluate cancel-yahoo-mail with job give nothing
+        end when
+        set job.capabilities to job.capabilities plus " " plus upper plus " "
+    end when
+    when job.phase equals "folders" and (nil.std.text::starts-with with upper, "* LIST (") then evaluate append-folder with job, entry end when
+    when job.phase equals "examine" then
+        value future is uid-value with (imap-word with line, "[UIDNEXT ")
+        when future is greater than 0 then set job.uid-next to future end when
+        when (nil.std.text::ends-with with upper, " EXISTS") and (nil.std.text::starts-with with upper, "* ") then
+            set job.exists to (Convert.try-to-i64 with (before-first with (after-first with line, "* "), " ")).unwrap-or with -1
+        end when
+    end when
+    when job.phase equals "search" and (upper equals "* SEARCH" or (nil.std.text::starts-with with upper, "* SEARCH ")) then
+        repeat for each found in (split-on with (after-first with line, "* SEARCH "), " ")
+            evaluate remember-uid with job, (uid-value with found)
+        end repeat
+    end when
+    when (nil.std.text::contains with upper, " FETCH (") then
+        value uid is uid-value with (imap-word with line, "UID ")
+        when job.phase equals "message-metadata" and uid is greater than 0 and entry.literal.is-some with nothing then
+            evaluate metadata-for with job, uid, (entry.literal.unwrap with nothing)
+        end when
+        when job.phase equals "message-size" and uid equals job.requested-uid then
+            set job.expected-size to (Convert.try-to-i64 with (imap-word with line, "RFC822.SIZE ")).unwrap-or with -1
+        end when
+        when job.phase equals "message-body" and uid equals job.requested-uid and entry.literal.is-some with nothing then
+            set job.full-message to entry.literal.unwrap with nothing
+        end when
+    end when
+end paragraph
+
+finish-imap-command receives job as Yahoo-mail returns nothing begin paragraph
+    consider job.phase
+        when "capability" then begin block
+            when job.password and (nil.std.text::contains with job.capabilities, " AUTH=PLAIN ") then
+                set job.continuation to sasl-plain with job
+                evaluate issue-imap with job, "auth", "AUTHENTICATE PLAIN"
+            otherwise when job.password and not (nil.std.text::contains with job.capabilities, " LOGINDISABLED ") then
+                evaluate issue-imap with job, "auth", ("LOGIN " plus (imap-quoted with job.address) plus " " plus (imap-quoted with job.credential))
+            otherwise when not job.password and (nil.std.text::contains with job.capabilities, " AUTH=XOAUTH2 ") then
+                set job.continuation to sasl-yahoo-token with job
+                evaluate issue-imap with job, "auth", "AUTHENTICATE XOAUTH2"
+            otherwise evaluate cancel-yahoo-mail with job end when
+            set job.credential to ""
+        end block
+        when "auth" then begin block
+            set job.continuation to ""
+            when job.operation equals "folders" then
+                evaluate issue-imap with job, "folders", ("LIST " plus (imap-quoted with "") plus " " plus (imap-quoted with "*"))
+            otherwise evaluate issue-imap with job, "examine", ("EXAMINE " plus (imap-quoted with job.folder)) end when
+        end block
+        when "folders" then evaluate finish-page with job, job.folders
+        when "examine" then begin block
+            when job.operation equals "message" then
+                evaluate issue-imap with job, "message-size", ("UID FETCH " plus (job.requested-uid becomes text) plus " (UID RFC822.SIZE)")
+                give nothing
+            end when
+            when job.exists equals 0 or job.uid-next equals 1 then evaluate finish-page with job, [] give nothing end when
+            when job.uid-next is less than 1 then evaluate cancel-yahoo-mail with job give nothing end when
+            set job.highest to job.uid-next minus 1
+            when job.cursor is greater than 0 and job.cursor is less than job.highest then set job.highest to job.cursor end when
+            set job.lowest to when job.highest is greater than 1000 give job.highest minus 999 otherwise give 1 end when
+            evaluate issue-imap with job, "search", ("UID SEARCH UID " plus (job.lowest becomes text) plus ":" plus (job.highest becomes text))
+        end block
+        when "search" then begin block
+            set job.next-cursor to job.lowest minus 1
+            when job.found is greater than 25 then set job.next-cursor to (job.selected at 24) minus 1 end when
+            when (the length of job.selected) equals 0 then evaluate finish-page with job, [] give nothing end when
+            variable identifiers as text is ""
+            repeat for each uid in job.selected
+                when identifiers does not equal "" then set identifiers to identifiers plus "," end when
+                set identifiers to identifiers plus (uid becomes text)
+            end repeat
+            evaluate issue-imap with job, "message-metadata", ("UID FETCH " plus identifiers plus " (UID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)])")
+        end block
+        when "message-metadata" then begin block
+            variable rows as array of text is []
+            repeat for each requested in job.selected
+                repeat for each received-row in job.rows
+                    when received-row.uid equals requested then append received-row.document to rows stop repeating end when
+                end repeat
+            end repeat
+            evaluate finish-page with job, rows
+        end block
+        when "message-size" then begin block
+            when job.expected-size is greater than mail-maximum then
+                evaluate settle-mail with job, (Result.Error holding "This message exceeds the 1 MiB text reader limit. Open it in your mail provider.")
+            otherwise when job.expected-size is less than 1 then evaluate cancel-yahoo-mail with job
+            otherwise evaluate issue-imap with job, "message-body", ("UID FETCH " plus (job.requested-uid becomes text) plus " (UID BODY.PEEK[])") end when
+        end block
+        when "message-body" then begin block
+            when (the length of job.full-message) does not equal job.expected-size then evaluate cancel-yahoo-mail with job
+            otherwise evaluate settle-mail with job, (message-document with job.requested-uid, job.full-message, no) end when
+        end block
+        otherwise evaluate cancel-yahoo-mail with job
+    end consider
+end paragraph
+
+handle-imap receives job as Yahoo-mail, entry as Imap-record returns nothing begin paragraph
+    value line is entry.line
+    value upper is nil.std.text::to-upper with line
+    when job.phase equals "greeting" then
+        when (nil.std.text::starts-with with upper, "* OK ") or upper equals "* OK" then
+            evaluate issue-imap with job, "capability", "CAPABILITY"
+        otherwise evaluate cancel-yahoo-mail with job end when
+        give nothing
+    end when
+    when nil.std.text::starts-with with upper, "* BYE" then evaluate cancel-yahoo-mail with job give nothing end when
+    when nil.std.text::starts-with with line, "+" then
+        when job.phase does not equal "auth" then evaluate cancel-yahoo-mail with job give nothing end when
+        value answer is when job.continuation equals "" give "*" otherwise give job.continuation end when
+        set job.continuation to ""
+        evaluate queue-mail with job, answer
+        give nothing
+    end when
+    when nil.std.text::starts-with with line, (job.tag plus " ") then
+        value status is nil.std.text::to-upper with (before-first with (after-first with line, " "), " ")
+        when status equals "OK" then evaluate finish-imap-command with job otherwise evaluate cancel-yahoo-mail with job end when
+        give nothing
+    end when
+    when nil.std.text::starts-with with line, "* " then evaluate imap-data with job, entry end when
+end paragraph
+
+issue-smtp receives job as Yahoo-mail, phase as text, command as text returns nothing begin paragraph
+    set job.phase to phase
+    set job.smtp-code to 0
+    set job.smtp-lines to 0
+    evaluate queue-mail with job, command
+end paragraph
+
+next-recipient receives job as Yahoo-mail returns nothing begin paragraph
+    when job.recipient-slot equals (the length of job.recipients) then
+        evaluate issue-smtp with job, "data", "DATA"
+        give nothing
+    end when
+    value recipient is job.recipients at job.recipient-slot
+    set job.recipient-slot to job.recipient-slot plus 1
+    evaluate issue-smtp with job, "recipient", ("RCPT TO:<" plus recipient plus ">")
+end paragraph
+
+finish-smtp-reply receives job as Yahoo-mail, code as number returns nothing begin paragraph
+    consider job.phase
+        when "greeting" then begin block
+            when code equals 220 then evaluate issue-smtp with job, "hello", "EHLO antimatter.local"
+            otherwise evaluate cancel-yahoo-mail with job end when
+        end block
+        when "hello" then begin block
+            when code does not equal 250 then evaluate cancel-yahoo-mail with job give nothing end when
+            when job.smtp-utf8 and not job.smtp-utf8-offered then
+                evaluate settle-mail with job, (Result.Error holding "This mail server does not advertise SMTPUTF8 for internationalized addresses.")
+                give nothing
+            end when
+            when job.password and (nil.std.text::contains with job.capabilities, " PLAIN ") then
+                evaluate issue-smtp with job, "auth", ("AUTH PLAIN " plus (sasl-plain with job))
+                set job.credential to ""
+            otherwise when job.password and (nil.std.text::contains with job.capabilities, " LOGIN ") then
+                evaluate issue-smtp with job, "auth-user", "AUTH LOGIN"
+            otherwise when not job.password and (nil.std.text::contains with job.capabilities, " XOAUTH2 ") then
+                evaluate issue-smtp with job, "auth", ("AUTH XOAUTH2 " plus (sasl-yahoo-token with job))
+                set job.credential to ""
+            otherwise evaluate cancel-yahoo-mail with job end when
+        end block
+        when "auth-user" then begin block
+            when code equals 334 then evaluate issue-smtp with job, "auth-password", (wire-base64 with job.address)
+            otherwise evaluate cancel-yahoo-mail with job end when
+        end block
+        when "auth-password" then begin block
+            when code equals 334 then
+                evaluate issue-smtp with job, "auth", (wire-base64 with job.credential)
+                set job.credential to ""
+            otherwise evaluate cancel-yahoo-mail with job end when
+        end block
+        when "auth" then begin block
+            value parameter is when job.smtp-utf8 give " SMTPUTF8" otherwise give "" end when
+            when code equals 235 then evaluate issue-smtp with job, "sender", ("MAIL FROM:<" plus job.envelope-sender plus ">" plus parameter)
+            otherwise when code equals 334 and not job.password then evaluate issue-smtp with job, "auth-rejected", ""
+            otherwise evaluate cancel-yahoo-mail with job end when
+        end block
+        when "sender" then begin block
+            when code equals 250 then evaluate next-recipient with job otherwise evaluate cancel-yahoo-mail with job end when
+        end block
+        when "recipient" then begin block
+            when code equals 250 or code equals 251 or code equals 252 then evaluate next-recipient with job
+            otherwise evaluate cancel-yahoo-mail with job end when
+        end block
+        when "data" then begin block
+            when code equals 354 then
+                !!! The composed body is base64 and its headers are folded with
+                !!! spaces, so no line of the MIME payload starts with a dot.
+                evaluate issue-smtp with job, "accept", (job.payload plus ".")
+                set job.payload to ""
+            otherwise evaluate cancel-yahoo-mail with job end when
+        end block
+        when "accept" then begin block
+            when code equals 250 then
+                value receipt is "{" plus (json-field with "id", (json-text with job.send-id)) plus "}"
+                evaluate settle-mail with job, (Result.Ok holding receipt)
+            otherwise evaluate cancel-yahoo-mail with job end when
+        end block
+        otherwise evaluate cancel-yahoo-mail with job
+    end consider
+end paragraph
+
+handle-smtp receives job as Yahoo-mail, line as text returns nothing begin paragraph
+    when (the length of line) is less than 3 or job.smtp-lines is at least 100 then evaluate cancel-yahoo-mail with job give nothing end when
+    value code is uid-value with (nil.std.text::substring with line, 0, 3)
+    value width is the length of line
+    value marker is when width equals 3 give " " otherwise give (nil.std.text::substring with line, 3, 1) end when
+    when code is less than 200 or code is greater than 599 or (marker does not equal "-" and marker does not equal " ")
+        or (job.smtp-code does not equal 0 and job.smtp-code does not equal code) then
+        evaluate cancel-yahoo-mail with job
+        give nothing
+    end when
+    set job.smtp-code to code
+    set job.smtp-lines to job.smtp-lines plus 1
+    when job.phase equals "hello" and width is greater than 4 then
+        value line-text is nil.std.text::to-upper with (nil.std.text::substring with line, 4, (width minus 4))
+        when job.smtp-lines is greater than 1 and line-text equals "SMTPUTF8" then set job.smtp-utf8-offered to yes end when
+        when (nil.std.text::starts-with with line-text, "AUTH ") or (nil.std.text::starts-with with line-text, "AUTH=") then
+            set job.capabilities to job.capabilities plus " " plus (nil.std.text::substring with line-text, 5, ((the length of line-text) minus 5)) plus " "
+        end when
+    end when
+    when marker equals " " then evaluate finish-smtp-reply with job, code end when
+end paragraph
+
+advance-mail-wire receives job as Yahoo-mail returns nothing begin paragraph
+    when job.outgoing does not equal "" then
+        value sent is nil.std.net::send-some with job.handle, job.outgoing, job.offset
+        when sent.is-error with nothing then evaluate cancel-yahoo-mail with job give nothing end when
+        value count is sent.unwrap with nothing
+        when count is at most 0 then give nothing end when
+        set job.offset to job.offset plus count
+        when job.offset is less than (the length of job.outgoing) then give nothing end when
+        set job.outgoing to ""
+        set job.offset to 0
+    end when
+    value packet is nil.std.net::receive with job.handle, 65536
+    when packet.is-error with nothing then evaluate cancel-yahoo-mail with job give nothing end when
+    value quantity is packet.unwrap with nothing
+    when quantity is greater than job.remaining then evaluate cancel-yahoo-mail with job give nothing end when
+    when quantity is greater than 0 then
+        value body is nil.std.net::received with nothing
+        when body.is-error with nothing then evaluate cancel-yahoo-mail with job give nothing end when
+        set job.incoming to job.incoming plus (body.unwrap with nothing)
+        set job.remaining to job.remaining minus quantity
+    end when
+    repeat for index from 0 to 32
+        when job.outcome.is-some with nothing or job.outgoing does not equal "" then give nothing end when
+        when job.operation equals "send" then
+            value line is next-line with job
+            when line.is-none with nothing then
+                when quantity equals 0 then evaluate cancel-yahoo-mail with job end when
+                give nothing
+            end when
+            evaluate handle-smtp with job, (line.unwrap with nothing)
+        otherwise
+            value entry is next-imap-record with job
+            when entry.is-none with nothing then
+                when quantity equals 0 then evaluate cancel-yahoo-mail with job end when
+                give nothing
+            end when
+            evaluate handle-imap with job, (entry.unwrap with nothing)
+        end when
+    end repeat
+end paragraph
+
+public advance-yahoo-mail receives job as Yahoo-mail returns nothing begin paragraph
+    when job.outcome.is-some with nothing then give nothing end when
+    when (nil.std.datetime::monotonic-milliseconds with nothing) is at least job.deadline then
+        evaluate cancel-yahoo-mail with job
+        give nothing
+    end when
+    when job.handle equals 0 then
+        value opened is poll-verified-stream with job.opening
+        when opened.is-error with nothing then evaluate cancel-yahoo-mail with job give nothing end when
+        value connected is opened.unwrap with nothing
+        when connected.is-none with nothing then give nothing end when
+        set job.handle to connected.unwrap with nothing
+    end when
+    evaluate advance-mail-wire with job
+end paragraph

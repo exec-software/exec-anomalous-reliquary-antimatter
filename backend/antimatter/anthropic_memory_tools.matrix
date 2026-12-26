@@ -1,0 +1,235 @@
+book antimatter.anthropic_memory_tools
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.text
+read Chat-tool-call, json-string, string-member, default-tool-batch-buffer from antimatter.chat_protocol
+read member-of, shape-of from antimatter.preferences
+read json-field from antimatter.projects
+read join-wire-items from antimatter.openai_chat_tools
+
+Anthropic-block begin record
+    field index as number
+    field kind-name as text
+    field original as `Value`
+    field content as text
+    field signature as text
+    field arguments as text
+    field closed as boolean
+end record
+
+public Anthropic-memory-round begin record
+    field blocks as array of Anthropic-block
+    field bytes as number
+    field calls as number
+    field call-limit as number
+    field block-limit as number
+    field reason as text
+    field failure as text
+end record
+
+public Anthropic-memory-answer begin record
+    field calls as array of Chat-tool-call
+    field assistant as text
+end record
+
+public make-anthropic-memory-round receives call-limit as number returns Anthropic-memory-round begin paragraph
+    value block-limit is when call-limit is greater than default-tool-batch-buffer give 224 otherwise give 128 end when
+    give build Anthropic-memory-round with blocks being [], bytes being 0, calls being 0, call-limit being call-limit,
+        block-limit being block-limit, reason being "", failure being ""
+end paragraph
+
+anthropic-content-key receives kind-name as text returns text begin paragraph
+    give consider kind-name
+        when "text" give "text"
+        when "thinking" give "thinking"
+        when "refusal" give "refusal"
+        otherwise give ""
+    end consider
+end paragraph
+
+add-block receives round as Anthropic-memory-round, index as number, original as `Value`, closed as boolean returns nothing begin paragraph
+    value kind-name is string-member with original, "type"
+    when kind-name equals "tool_use" then set round.calls to round.calls plus 1 end when
+    when round.failure does not equal "" then give nothing end when
+    value size is the length of round.blocks
+    when index is less than 0 or index is at least round.block-limit or size is at least round.block-limit
+        or (size is greater than 0 and (round.blocks at (size minus 1)).index is at least index) or round.calls is greater than round.call-limit then
+        set round.failure to "The Messages response exceeded its content block limit or repeated an index."
+        give nothing
+    end when
+    append (build Anthropic-block with index being index, kind-name being kind-name, original being original,
+        content being (string-member with original, (anthropic-content-key with kind-name)), signature being (string-member with original, "signature"),
+        arguments being "", closed being closed) to round.blocks
+end paragraph
+
+find-block receives round as Anthropic-memory-round, index as number returns Option of Anthropic-block begin paragraph
+    repeat for each item in round.blocks
+        when item.index equals index then give Option.Some holding item end when
+    end repeat
+    give Option.None
+end paragraph
+
+extend-block receives round as Anthropic-memory-round, index as number, document as `Value`, closing as boolean returns nothing begin paragraph
+    when round.failure does not equal "" then give nothing end when
+    value found is find-block with round, index
+    when found.is-none with nothing or (found.unwrap with nothing).closed then
+        set round.failure to "The Messages response referred to an unknown or completed content block."
+        give nothing
+    end when
+    value item is found.unwrap with nothing
+    when closing then
+        set item.closed to yes
+        give nothing
+    end when
+    value delta is member-of with document, "delta"
+    value kind-name is string-member with delta, "type"
+    value key is anthropic-content-key with item.kind-name
+    consider kind-name
+        when "input_json_delta" then begin block
+            value part is text-value with (member-of with delta, "partial_json")
+            when item.kind-name does not equal "tool_use" or part.is-error with nothing then
+                set round.failure to "The Messages response returned invalid Memory arguments."
+            otherwise
+                set item.arguments to item.arguments plus (part.unwrap with nothing)
+                when (the length of item.arguments) is greater than 65536 then set round.failure to "A model Memory call exceeded its size limit." end when
+            end when
+        end block
+        when "signature_delta" then set item.signature to item.signature plus (string-member with delta, "signature")
+        otherwise begin block
+            when key does not equal "" and kind-name equals (key plus "_delta") then
+                set item.content to item.content plus (string-member with delta, key)
+            end when
+        end block
+    end consider
+end paragraph
+
+public observe-anthropic-memory-frame receives round as Anthropic-memory-round, document as `Value` returns nothing begin paragraph
+    set round.bytes to round.bytes plus (the length of document.encoded)
+    when round.bytes is greater than 524288 and round.failure equals "" then
+        set round.failure to "The Messages response exceeded its tool continuation size limit."
+    end when
+    value kind-name is string-member with document, "type"
+    value index is (as-i64 with (member-of with document, "index")).unwrap-or with -1
+    consider kind-name
+        when "" then evaluate observe-completed-message with round, document
+        when "message" then evaluate observe-completed-message with round, document
+        when "content_block_start" then evaluate add-block with round, index, (member-of with document, "content_block"), no
+        when "content_block_delta" then evaluate extend-block with round, index, document, no
+        when "content_block_stop" then evaluate extend-block with round, index, document, yes
+        when "message_delta" then begin block
+            value reason is string-member with (member-of with document, "delta"), "stop_reason"
+            when reason does not equal "" then
+                when round.reason does not equal "" and round.reason does not equal reason then
+                    set round.failure to "The Messages response returned conflicting stop reasons."
+                end when
+                set round.reason to reason
+            end when
+        end block
+        otherwise begin block end block
+    end consider
+end paragraph
+
+observe-completed-message receives round as Anthropic-memory-round, document as `Value` returns nothing begin paragraph
+    set round.reason to string-member with document, "stop_reason"
+    value readback is array-items with (member-of with document, "content"), round.block-limit
+    when readback.is-error with nothing or (readback.unwrap with nothing).total-length is greater than round.block-limit then
+        set round.failure to "The Messages response exceeded its content block limit."
+        give nothing
+    end when
+    value items is readback.unwrap with nothing
+    repeat for index from 0 to (items.length with nothing)
+        evaluate add-block with round, index, ((items.get with index).unwrap with nothing), yes
+    end repeat
+end paragraph
+
+public anthropic-memory-has-calls receives round as Anthropic-memory-round returns boolean begin paragraph
+    give round.calls is greater than 0 or round.reason equals "tool_use" or round.reason equals "tool_calls"
+end paragraph
+
+public complete-anthropic-tool-prefix receives round as Anthropic-memory-round, limit as number
+    returns Option of Anthropic-memory-round begin paragraph
+    when round.failure does not equal "" or round.reason does not equal "" or limit is less than 1
+        or round.calls is at most limit then give Option.None end when
+    variable kept as array of Anthropic-block is []
+    variable calls as number is 0
+    repeat for each item in round.blocks
+        when item.kind-name equals "tool_use" then
+            when calls equals limit then stop repeating end when
+            set calls to calls plus 1
+        end when
+        when not item.closed then give Option.None end when
+        append item to kept
+    end repeat
+    give Option.Some holding (build Anthropic-memory-round with blocks being kept, bytes being round.bytes, calls being calls,
+        call-limit being round.call-limit, block-limit being round.block-limit, reason being "tool_use", failure being "")
+end paragraph
+
+wire-block receives item as Anthropic-block returns text begin paragraph
+    value key is anthropic-content-key with item.kind-name
+    when item.kind-name equals "thinking" and item.signature equals "" then give "" end when
+    when key equals "" and item.kind-name does not equal "redacted_thinking" then give "" end when
+    variable wire is item.original
+    when key does not equal "" then set wire to (object-set with wire, key, ((string-value with item.content).unwrap with nothing)).unwrap with nothing end when
+    when item.kind-name equals "thinking" then set wire to (object-set with wire, "signature", ((string-value with item.signature).unwrap with nothing)).unwrap with nothing end when
+    give wire.encoded
+end paragraph
+
+public replay-anthropic-prose receives round as Anthropic-memory-round returns text begin paragraph
+    when round.failure does not equal "" or (anthropic-memory-has-calls with round) then give "" end when
+    variable wire as text is ""
+    repeat for each item in round.blocks
+        when not item.closed then give "" end when
+        value block-text is wire-block with item
+        when block-text does not equal "" then set wire to join-wire-items with wire, block-text end when
+    end repeat
+    when wire equals "" then give "" end when
+    give assistant-message with wire
+end paragraph
+
+assistant-message receives content as text returns text begin paragraph
+    give "{" plus (json-field with "role", (json-string with "assistant"))
+        plus "," plus (json-field with "content", ("[" plus content plus "]")) plus "}"
+end paragraph
+
+public finish-anthropic-memory-round receives round as Anthropic-memory-round, replay-limit as number returns Result of Anthropic-memory-answer, text begin paragraph
+    when round.failure does not equal "" then give nil.std.core::Result.Error holding round.failure end when
+    when (round.reason does not equal "tool_use" and round.reason does not equal "tool_calls") or round.calls equals 0 then
+        give nil.std.core::Result.Error holding "The Messages response ended with an incomplete Memory call."
+    end when
+    variable calls as array of Chat-tool-call is []
+    variable wire as text is ""
+    repeat for each item in round.blocks
+        when not item.closed then give nil.std.core::Result.Error holding "The Messages response left a content block open." end when
+        when item.kind-name does not equal "tool_use" then
+            value block-text is wire-block with item
+            when block-text does not equal "" then set wire to join-wire-items with wire, block-text end when
+            continue repeating
+        end when
+        value source is when item.arguments equals "" give (member-of with item.original, "input").encoded otherwise give item.arguments end when
+        value parsed is from-json with source
+        when parsed.is-error with nothing or (shape-of with (parsed.unwrap with nothing)) does not equal "object" then
+            give nil.std.core::Result.Error holding "The Messages response ended with incomplete Memory arguments."
+        end when
+        value args is parsed.unwrap with nothing
+        when (the length of args.encoded) is greater than 65536 then give nil.std.core::Result.Error holding "A model Memory call exceeded its size limit." end when
+        value identifier is string-member with item.original, "id"
+        value name is string-member with item.original, "name"
+        append (build Chat-tool-call with identifier being identifier, name being name, arguments being args.encoded) to calls
+        when (the length of calls) is greater than replay-limit then continue repeating end when
+        value block-text is (object-set with item.original, "input", args).unwrap with nothing
+        set wire to join-wire-items with wire, block-text.encoded
+    end repeat
+    give nil.std.core::Result.Ok holding (build Anthropic-memory-answer with calls being calls, assistant being (assistant-message with wire))
+end paragraph
+
+public anthropic-tool-result receives identifier as text, content as text, failed as boolean returns text begin paragraph
+    give "{" plus (json-field with "type", (json-string with "tool_result"))
+        plus "," plus (json-field with "tool_use_id", (json-string with identifier))
+        plus "," plus (json-field with "content", (json-string with content))
+        plus "," plus (json-field with "is_error", (when failed give "true" otherwise give "false" end when)) plus "}"
+end paragraph
+
+public anthropic-tool-results-message receives results as text returns text begin paragraph
+    give "{" plus (json-field with "role", (json-string with "user")) plus "," plus (json-field with "content", ("[" plus results plus "]")) plus "}"
+end paragraph

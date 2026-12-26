@@ -1,0 +1,318 @@
+book antimatter.project_board
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read map from nil.std.collections
+read nil.std.io
+read nil.std.text
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read Confirmed-root, relative-to-root from antimatter.workspace
+
+constant board-path as text is ".antimatter/project-board.json"
+constant board-maximum as number is 1048576
+constant maximum-cards as number is 500
+constant maximum-edges as number is 2000
+constant empty-revision as text is "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+constant line-break as text is nil.std.text::from_byte with 10
+
+public Board-card begin record
+    field id as text
+    field path as text
+    field label as text
+    !!! Keep the validated JSON number spelling, including fractional placements.
+    field x as text
+    field y as text
+end record
+
+public Board-edge begin record
+    field from-id as text
+    field to-id as text
+end record
+
+public Project-board begin record
+    field revision as text
+    field cards as array of Board-card
+    field edges as array of Board-edge
+end record
+
+public Board-edit begin record
+    field revision as text
+    field cards as array of Board-card
+    field edges as array of Board-edge
+end record
+
+Graph-node begin record
+    field pending as number
+    field children as array of number
+end record
+
+id-is-valid receives identifier as text returns boolean begin paragraph
+    value width is nil.std.text::length with identifier
+    when width is less than 1 or width is greater than 80 then give no end when
+    repeat for offset from 0 to width
+        value octet is nil.std.text::byte_at with identifier, offset
+        when not ((octet is at least 65 and octet is at most 90) or (octet is at least 97 and octet is at most 122)
+            or (octet is at least 48 and octet is at most 57) or octet equals 45 or octet equals 95) then give no end when
+    end repeat
+    give yes
+end paragraph
+
+bounded-text receives content as text, limit as number returns boolean begin paragraph
+    value width is nil.std.text::length with content
+    when width is at most limit then give yes end when
+    !!! Browser limits count UTF-16 code units. A four-byte character uses two.
+    variable units as number is 0
+    repeat for offset from 0 to width
+        value octet is nil.std.text::byte_at with content, offset
+        when octet is less than 128 or octet is at least 192 then set units to units plus 1 end when
+        when octet is at least 240 then set units to units plus 1 end when
+        when units is greater than limit then give no end when
+    end repeat
+    give yes
+end paragraph
+
+coordinate-receipt receives node as `Value` returns text begin paragraph
+    value spelling is numeric-text with node
+    when spelling.is-error with nothing then give "" end when
+    value token is spelling.unwrap with nothing
+    value estimate is Convert.try_to_f64 with token
+    when estimate.is-error with nothing then give "" end when
+    value coordinate is estimate.unwrap with nothing
+    when coordinate is at least 0.0 and coordinate is at most 20000.0 then give token end when
+    give ""
+end paragraph
+
+read-card receives workspace as Confirmed-root, node as `Value` returns Result of Board-card, text begin paragraph
+    value identifier is (text-value with (member-of with node, "id")).unwrap-or with ""
+    value path is (text-value with (member-of with node, "path")).unwrap-or with ""
+    value label is text-value with (member-of with node, "label")
+    value x is coordinate-receipt with (member-of with node, "x")
+    value y is coordinate-receipt with (member-of with node, "y")
+    when not (id-is-valid with identifier) or path equals "" or not (bounded-text with path, 2048)
+        or label.is-error with nothing or not (bounded-text with (label.unwrap-or with ""), 160) or x equals "" or y equals "" then
+        give nil.std.core::Result.Error holding "Invalid project card."
+    end when
+    value resolved is relative-to-root with workspace.root, path, no
+    when resolved.is-error with nothing then give nil.std.core::Result.Error holding "A card path must be inside the Code workspace." end when
+    give nil.std.core::Result.Ok holding (build Board-card with id being identifier, path being (resolved.unwrap with nothing),
+        label being (label.unwrap with nothing), x being x, y being y)
+end paragraph
+
+read-card-array receives workspace as Confirmed-root, input as `Value` returns Result of array of Board-card, text begin paragraph
+    variable cards as array of Board-card is []
+    when (shape-of with input) does not equal "array" then
+        give nil.std.core::Result.Error holding "Expected a project board card list."
+    end when
+    value count is (nil.std.nildata::size with input).unwrap with nothing
+    when count is greater than maximum-cards then
+        give nil.std.core::Result.Error holding "The board supports up to 500 cards and 2000 connections."
+    end when
+    repeat for offset from 0 to count
+        value node is ((array-get with input, offset).unwrap with nothing).unwrap with nothing
+        value card is read-card with workspace, node
+        when card.is-error with nothing then give nil.std.core::Result.Error holding (card.unwrap-error with nothing) end when
+        append (card.unwrap with nothing) to cards
+    end repeat
+    give nil.std.core::Result.Ok holding cards
+end paragraph
+
+read-edge-array receives input as `Value` returns Result of array of Board-edge, text begin paragraph
+    variable edges as array of Board-edge is []
+    when (shape-of with input) does not equal "array" then
+        give nil.std.core::Result.Error holding "Expected a project board connection list."
+    end when
+    value count is (nil.std.nildata::size with input).unwrap with nothing
+    when count is greater than maximum-edges then
+        give nil.std.core::Result.Error holding "The board supports up to 500 cards and 2000 connections."
+    end when
+    repeat for offset from 0 to count
+        value node is ((array-get with input, offset).unwrap with nothing).unwrap with nothing
+        value source is (text-value with (member-of with node, "from")).unwrap-or with ""
+        value target is (text-value with (member-of with node, "to")).unwrap-or with ""
+        append (build Board-edge with from-id being source, to-id being target) to edges
+    end repeat
+    give nil.std.core::Result.Ok holding edges
+end paragraph
+
+public validate-project-board receives workspace as Confirmed-root, cards as array of Board-card,
+    edges as array of Board-edge returns Result of boolean, text begin paragraph
+    when (the length of cards) is greater than maximum-cards or (the length of edges) is greater than maximum-edges then
+        give nil.std.core::Result.Error holding "The board supports up to 500 cards and 2000 connections."
+    end when
+    variable by-id as map of text, number is map.new with nothing
+    variable by-path as map of text, boolean is map.new with nothing
+    variable nodes as array of Graph-node is []
+    repeat for each card in cards
+        when (by-id.get with card.id).is-some with nothing then give nil.std.core::Result.Error holding "Invalid project card." end when
+        when (by-path.get with card.path).is-some with nothing then
+            give nil.std.core::Result.Error holding "Each source file can appear once on the board."
+        end when
+        value path-kind is nil.std.io::probe_verified_rooted_path with workspace.root, workspace.identity, card.path
+        when path-kind.is-error with nothing then
+            give nil.std.core::Result.Error holding "A card path cannot contain symbolic links or unsafe workspace entries."
+        end when
+        evaluate by-id.insert with card.id, (the length of nodes)
+        evaluate by-path.insert with card.path, yes
+        append (build Graph-node with pending being 0, children being []) to nodes
+    end repeat
+    variable by-edge as map of text, boolean is map.new with nothing
+    repeat for each edge in edges
+        value start-index is (by-id.get with edge.from-id).unwrap-or with -1
+        value end-index is (by-id.get with edge.to-id).unwrap-or with -1
+        value key is edge.from-id plus ":" plus edge.to-id
+        when start-index is less than 0 or end-index is less than 0 or start-index equals end-index
+            or (by-edge.get with key).is-some with nothing then
+            give nil.std.core::Result.Error holding "Invalid project connection."
+        end when
+        evaluate by-edge.insert with key, yes
+        value source is nodes at start-index
+        value dependency is nodes at end-index
+        variable children is source.children
+        append end-index to children
+        set source.children to children
+        set dependency.pending to dependency.pending plus 1
+    end repeat
+    variable ready as array of number is []
+    repeat for index from 0 to (the length of nodes)
+        when (nodes at index).pending equals 0 then append index to ready end when
+    end repeat
+    variable cursor as number is 0
+    repeat while cursor is less than (the length of ready)
+        value node is nodes at (ready at cursor)
+        repeat for each index in node.children
+            value dependency is nodes at index
+            set dependency.pending to dependency.pending minus 1
+            when dependency.pending equals 0 then append index to ready end when
+        end repeat
+        set cursor to cursor plus 1
+    end repeat
+    when cursor does not equal (the length of nodes) then
+        give nil.std.core::Result.Error holding "A source dependency cannot form a cycle."
+    end when
+    give nil.std.core::Result.Ok holding yes
+end paragraph
+
+read-board-content receives workspace as Confirmed-root, input as `Value`, revision as text returns Result of Project-board, text begin paragraph
+    value cards is read-card-array with workspace, (member-of with input, "cards")
+    when cards.is-error with nothing then give nil.std.core::Result.Error holding (cards.unwrap-error with nothing) end when
+    value edges is read-edge-array with (member-of with input, "edges")
+    when edges.is-error with nothing then give nil.std.core::Result.Error holding (edges.unwrap-error with nothing) end when
+    value card-list is cards.unwrap with nothing
+    value edge-list is edges.unwrap with nothing
+    value validated is validate-project-board with workspace, card-list, edge-list
+    when validated.is-error with nothing then give nil.std.core::Result.Error holding (validated.unwrap-error with nothing) end when
+    give nil.std.core::Result.Ok holding (build Project-board with revision being revision, cards being card-list, edges being edge-list)
+end paragraph
+
+public read-project-board receives workspace as Confirmed-root returns Result of Project-board, text begin paragraph
+    value path-kind is nil.std.io::probe_verified_rooted_path with workspace.root, workspace.identity, board-path
+    when path-kind.is-error with nothing then give nil.std.core::Result.Error holding (path-kind.unwrap-error with nothing) end when
+    value entry is path-kind.unwrap with nothing
+    when entry equals "missing" then
+        give nil.std.core::Result.Ok holding (build Project-board with revision being empty-revision, cards being [], edges being [])
+    end when
+    when entry does not equal "file" then give nil.std.core::Result.Error holding "The project board is too large or invalid." end when
+    value snapshot is nil.std.io::read_verified_rooted_snapshot with workspace.root, workspace.identity, board-path, board-maximum
+    when snapshot.is-error with nothing then give nil.std.core::Result.Error holding (snapshot.unwrap-error with nothing) end when
+    value opened is snapshot.unwrap with nothing
+    value parsed is from-json with (nil.std.text::from_bytes with opened.content)
+    when parsed.is-error with nothing then give nil.std.core::Result.Error holding "The project board is too large or invalid." end when
+    value input is parsed.unwrap with nothing
+    value version is (as-i64 with (member-of with input, "version")).unwrap-or with 0
+    when version does not equal 1 then give nil.std.core::Result.Error holding "Unsupported project board format." end when
+    give read-board-content with workspace, input, opened.sha256
+end paragraph
+
+public read-board-edit receives workspace as Confirmed-root, input as `Value` returns Result of Board-edit, text begin paragraph
+    value path is (text-value with (member-of with input, "root")).unwrap-or with ""
+    value revision is text-value with (member-of with input, "expectedRevision")
+    when path does not equal workspace.root or revision.is-error with nothing then
+        give nil.std.core::Result.Error holding "The Code folder changed. Reopen its board."
+    end when
+    value decoded is read-board-content with workspace, input, (revision.unwrap with nothing)
+    when decoded.is-error with nothing then give nil.std.core::Result.Error holding (decoded.unwrap-error with nothing) end when
+    value board is decoded.unwrap with nothing
+    give nil.std.core::Result.Ok holding (build Board-edit with revision being board.revision, cards being board.cards, edges being board.edges)
+end paragraph
+
+card-json receives card as Board-card returns text begin paragraph
+    give "{" plus (json-field with "id", (json-text with card.id)) plus ","
+        plus (json-field with "path", (json-text with card.path)) plus ","
+        plus (json-field with "label", (json-text with card.label)) plus ","
+        plus (json-field with "x", card.x) plus "," plus (json-field with "y", card.y) plus "}"
+end paragraph
+
+edge-json receives edge as Board-edge returns text begin paragraph
+    give "{" plus (json-field with "from", (json-text with edge.from-id)) plus ","
+        plus (json-field with "to", (json-text with edge.to-id)) plus "}"
+end paragraph
+
+array-item receives body as text, item as text returns text begin paragraph
+    give when body equals "" give item otherwise give (body plus "," plus item) end when
+end paragraph
+
+board-content-json receives cards as array of Board-card, edges as array of Board-edge returns text begin paragraph
+    variable card-list as text is ""
+    variable edge-list as text is ""
+    repeat for each card in cards set card-list to array-item with card-list, (card-json with card) end repeat
+    repeat for each edge in edges set edge-list to array-item with edge-list, (edge-json with edge) end repeat
+    give (json-field with "cards", ("[" plus card-list plus "]"))
+        plus "," plus (json-field with "edges", ("[" plus edge-list plus "]"))
+end paragraph
+
+public project-board-json receives workspace as Confirmed-root, board as Project-board returns text begin paragraph
+    give "{" plus (json-field with "root", (json-text with workspace.root)) plus ","
+        plus (json-field with "revision", (json-text with board.revision)) plus ","
+        plus (board-content-json with board.cards, board.edges) plus "}"
+end paragraph
+
+public board-save-json receives workspace as Confirmed-root, saved as boolean, board as Project-board returns text begin paragraph
+    value flag is when saved give "true" otherwise give "false" end when
+    give "{" plus (json-field with "saved", flag) plus ","
+        plus (json-field with "board", (project-board-json with workspace, board)) plus "}"
+end paragraph
+
+unchanged-save-failure receives workspace as Confirmed-root, expected as text, error-text as text returns Result of text, text begin paragraph
+    value latest is read-project-board with workspace
+    when latest.is-ok with nothing then
+        value board is latest.unwrap with nothing
+        when board.revision does not equal expected then
+            give nil.std.core::Result.Ok holding (board-save-json with workspace, no, board)
+        end when
+    end when
+    give nil.std.core::Result.Error holding error-text
+end paragraph
+
+public save-validated-board receives workspace as Confirmed-root, edit as Board-edit returns Result of text, text begin paragraph
+    value current is read-project-board with workspace
+    when current.is-error with nothing then give nil.std.core::Result.Error holding (current.unwrap-error with nothing) end when
+    value board is current.unwrap with nothing
+    when board.revision does not equal edit.revision then give nil.std.core::Result.Ok holding (board-save-json with workspace, no, board) end when
+    value validated is validate-project-board with workspace, edit.cards, edit.edges
+    when validated.is-error with nothing then give nil.std.core::Result.Error holding (validated.unwrap-error with nothing) end when
+    value content is "{" plus (json-field with "version", "1") plus "," plus (board-content-json with edit.cards, edit.edges) plus "}" plus line-break
+    when (nil.std.text::length with content) is greater than board-maximum then give nil.std.core::Result.Error holding "The project board is too large." end when
+    value bytes is nil.std.text::to_bytes with content
+    variable revision as text is ""
+    when board.revision equals empty-revision then
+        value digest is nil.std.io::sha256_hex with bytes
+        when digest.is-error with nothing then give nil.std.core::Result.Error holding (digest.unwrap-error with nothing) end when
+        value created is nil.std.io::create_verified_rooted_file with workspace.root, workspace.identity, board-path, bytes, yes
+        when created.is-error with nothing then give unchanged-save-failure with workspace, edit.revision, (created.unwrap-error with nothing) end when
+        set revision to digest.unwrap with nothing
+    otherwise
+        value replaced is nil.std.io::replace_verified_rooted_snapshot with workspace.root, workspace.identity,
+            board-path, edit.revision, bytes, board-maximum
+        when replaced.is-error with nothing then give unchanged-save-failure with workspace, edit.revision, (replaced.unwrap-error with nothing) end when
+        set revision to replaced.unwrap with nothing
+    end when
+    value updated is build Project-board with revision being revision, cards being edit.cards, edges being edit.edges
+    give nil.std.core::Result.Ok holding (board-save-json with workspace, yes, updated)
+end paragraph
+
+public save-project-board receives workspace as Confirmed-root, input as `Value` returns Result of text, text begin paragraph
+    value edit is read-board-edit with workspace, input
+    when edit.is-error with nothing then give nil.std.core::Result.Error holding (edit.unwrap-error with nothing) end when
+    give save-validated-board with workspace, (edit.unwrap with nothing)
+end paragraph

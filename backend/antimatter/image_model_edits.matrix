@@ -1,0 +1,331 @@
+book antimatter.image_model_edits
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.collections
+read nil.std.math
+read nil.std.text
+read image-text, image-integer, valid-image-id, valid-image-dimensions, image-manifest-limit from antimatter.image_document_schema
+read member-of, shape-of, tool-fields-allowed from antimatter.preferences
+
+public constant image-layer-fields as array of text is ["name", "visible", "locked", "opacity", "blendMode", "x", "y", "width", "height", "rotation"]
+public constant image-text-layer-fields as array of text is ["text", "fontFamily", "fontSize", "fontWeight", "color", "align"]
+public constant image-shape-layer-fields as array of text is ["shape", "fill", "stroke", "strokeWidth"]
+
+Image-model-draft begin record
+    field settings as `Value`
+    field layers as array of `Value`
+    field width as number
+    field height as number
+end record
+
+layer-fields receives layer-kind as text returns array of text begin paragraph
+    variable fields is image-layer-fields
+    value specific as array of text is consider layer-kind
+        when "text" give image-text-layer-fields
+        when "shape" give image-shape-layer-fields
+        otherwise give []
+    end consider
+    repeat for each key in specific
+        append key to fields
+    end repeat
+    give fields
+end paragraph
+
+change-image-fields receives previous as `Value`, patch as `Value`, fields as array of text returns `Value` begin paragraph
+    variable updated is previous
+    repeat for each key in fields
+        value input is object-get with patch, key
+        when input.is-error with nothing or (input.unwrap with nothing).is-none with nothing then continue repeating end when
+        variable cell is (input.unwrap with nothing).unwrap with nothing
+        when key equals "background" or key equals "fill" or key equals "stroke" or key equals "color" then
+            value shade is text-value with cell
+            when shade.is-ok with nothing then
+                set cell to (string-value with (nil.std.text::to_lower with (shade.unwrap with nothing))).unwrap with nothing
+            end when
+        end when
+        set updated to (object-set with updated, key, cell).unwrap with nothing
+    end repeat
+    give updated
+end paragraph
+
+layer-index receives layers as array of `Value`, id as text returns number begin paragraph
+    repeat for index from 0 to (the length of layers)
+        when (image-text with (layers at index), "id") equals id then give index end when
+    end repeat
+    give minus 1
+end paragraph
+
+position-before receives layers as array of `Value`, marker as `Value` returns number begin paragraph
+    when (shape-of with marker) equals "null" then give (the length of layers) end when
+    give layer-index with layers, ((text-value with marker).unwrap-or with "")
+end paragraph
+
+insert-layer receives layers as array of `Value`, layer as `Value`, where as number returns array of `Value` begin paragraph
+    variable ordered as array of `Value` is []
+    repeat for index from 0 to (the length of layers)
+        when index equals where then append layer to ordered end when
+        append (layers at index) to ordered
+    end repeat
+    when where equals (the length of layers) then append layer to ordered end when
+    give ordered
+end paragraph
+
+without-layer receives layers as array of `Value`, removed as number returns array of `Value` begin paragraph
+    variable retained as array of `Value` is []
+    repeat for index from 0 to (the length of layers)
+        when index does not equal removed then append (layers at index) to retained end when
+    end repeat
+    give retained
+end paragraph
+
+checked-stroke receives stroke as `Value` returns Result of `Value`, text begin paragraph
+    when not (tool-fields-allowed with stroke, ["id", "tool", "color", "size", "opacity", "points"])
+        or not (valid-image-id with (image-text with stroke, "id")) then
+        give nil.std.core::Result.Error holding "Provide a brush or eraser stroke with a valid ID."
+    end when
+    value listed is array-items with (member-of with stroke, "points"), 20000
+    when listed.is-error with nothing then give nil.std.core::Result.Error holding "Provide brush points as an array." end when
+    value points is listed.unwrap with nothing
+    when points.total-length is less than 1 or points.total-length is greater than 20000 then
+        give nil.std.core::Result.Error holding "A stroke needs between 1 and 20,000 points."
+    end when
+    repeat for index from 0 to points.total-length
+        when not (tool-fields-allowed with ((points.get with index).unwrap with nothing), ["x", "y", "pressure"]) then
+            give nil.std.core::Result.Error holding "Image stroke points accept x, y, and optional pressure."
+        end when
+    end repeat
+    give nil.std.core::Result.Ok holding (change-image-fields with stroke, stroke, ["color"])
+end paragraph
+
+add-image-layer receives draft as Image-model-draft, edit as `Value` returns Result of boolean, text begin paragraph
+    value layer is member-of with edit, "layer"
+    value id is image-text with layer, "id"
+    value layer-kind is image-text with layer, "kind"
+    when not (valid-image-id with id) or (layer-index with draft.layers, id) is at least 0 then
+        give nil.std.core::Result.Error holding "Choose a new, unused layer ID."
+    end when
+    when (the length of draft.layers) is at least 128 then give nil.std.core::Result.Error holding "This image has reached its layer limit." end when
+    variable fields is layer-fields with layer-kind
+    append "id" to fields
+    append "kind" to fields
+    when layer-kind equals "raster" or layer-kind equals "paint" then
+        append "sourceWidth" to fields
+        append "sourceHeight" to fields
+        append (when layer-kind equals "raster" give "assetId" otherwise give "strokes" end when) to fields
+    end when
+    when not (tool-fields-allowed with layer, fields) then give nil.std.core::Result.Error holding "Unsupported Image layer fields." end when
+    variable normalized is change-image-fields with layer, layer, ["fill", "stroke", "color"]
+    when layer-kind equals "paint" then
+        value listed is array-items with (member-of with layer, "strokes"), 2048
+        when listed.is-error with nothing then give nil.std.core::Result.Error holding "Provide the paint layer's stroke list." end when
+        value strokes is listed.unwrap with nothing
+        when strokes.total-length is greater than 2048 then give nil.std.core::Result.Error holding "This paint layer has too many strokes." end when
+        variable clean is (new-array with nothing).unwrap with nothing
+        repeat for index from 0 to strokes.total-length
+            value stroke is checked-stroke with ((strokes.get with index).unwrap with nothing)
+            when stroke.is-error with nothing then give nil.std.core::Result.Error holding (stroke.unwrap-error with nothing) end when
+            value appended is array-append with clean, (stroke.unwrap with nothing)
+            when appended.is-error with nothing then give nil.std.core::Result.Error holding "These strokes exceed the Image document limit." end when
+            set clean to appended.unwrap with nothing
+        end repeat
+        set normalized to (object-set with normalized, "strokes", clean).unwrap with nothing
+    end when
+    value position is position-before with draft.layers, (member-of with edit, "beforeId")
+    when position is less than 0 then give nil.std.core::Result.Error holding "The layer to insert before is missing." end when
+    set draft.layers to insert-layer with draft.layers, normalized, position
+    give nil.std.core::Result.Ok holding yes
+end paragraph
+
+image-layer-paint receives layer as `Value`, action as text, edit as `Value` returns Result of `Value`, text begin paragraph
+    when (image-text with layer, "kind") does not equal "paint" then give nil.std.core::Result.Error holding "Strokes require a paint layer." end when
+    when action equals "clear-layer" then give object-set with layer, "strokes", ((new-array with nothing).unwrap with nothing) end when
+    value stroke is checked-stroke with (member-of with edit, "stroke")
+    when stroke.is-error with nothing then give stroke end when
+    value data is member-of with layer, "strokes"
+    value listed is array-items with data, 2048
+    when listed.is-error with nothing then give nil.std.core::Result.Error holding "The paint layer could not be read." end when
+    value strokes is listed.unwrap with nothing
+    when strokes.total-length is at least 2048 then give nil.std.core::Result.Error holding "This paint layer has reached its stroke limit." end when
+    value id is image-text with (stroke.unwrap with nothing), "id"
+    repeat for index from 0 to strokes.total-length
+        when (image-text with ((strokes.get with index).unwrap with nothing), "id") equals id then
+            give nil.std.core::Result.Error holding "A stroke with that ID already exists."
+        end when
+    end repeat
+    value appended is array-append with data, (stroke.unwrap with nothing)
+    when appended.is-error with nothing then give nil.std.core::Result.Error holding "This paint layer exceeds the Image document limit." end when
+    give object-set with layer, "strokes", (appended.unwrap with nothing)
+end paragraph
+
+edit-image-layer receives draft as Image-model-draft, action as text, edit as `Value` returns Result of boolean, text begin paragraph
+    value id is image-text with edit, "layerId"
+    value position is layer-index with draft.layers, id
+    when position is less than 0 then give nil.std.core::Result.Error holding "That layer no longer exists." end when
+    value layer is draft.layers at position
+    value locked is (bool-value with (member-of with layer, "locked")).unwrap-or with yes
+    when action equals "update-layer" then
+        value patch is member-of with edit, "patch"
+        when locked and not (tool-fields-allowed with patch, ["locked", "visible"]) then
+            give nil.std.core::Result.Error holding "Unlock this layer before editing it."
+        end when
+        value fields is layer-fields with (image-text with layer, "kind")
+        when not (tool-fields-allowed with patch, fields) then give nil.std.core::Result.Error holding "Unsupported layer patch fields." end when
+        set draft.layers at position to change-image-fields with layer, patch, fields
+        give nil.std.core::Result.Ok holding yes
+    end when
+    when locked then give nil.std.core::Result.Error holding "Unlock this layer before editing it." end when
+    when action equals "remove-layer" then
+        set draft.layers to without-layer with draft.layers, position
+        give nil.std.core::Result.Ok holding yes
+    end when
+    when action equals "reorder-layer" then
+        when not ((object-has with edit, "beforeId").unwrap with nothing) then
+            give nil.std.core::Result.Error holding "Choose the layer to move before, or null for the top."
+        end when
+        value before is member-of with edit, "beforeId"
+        when ((text-value with before).unwrap-or with "") equals id then give nil.std.core::Result.Ok holding yes end when
+        value remaining is without-layer with draft.layers, position
+        value destination is position-before with remaining, before
+        when destination is less than 0 then give nil.std.core::Result.Error holding "The layer to move before is missing." end when
+        set draft.layers to insert-layer with remaining, layer, destination
+        give nil.std.core::Result.Ok holding yes
+    end when
+    value painted is image-layer-paint with layer, action, edit
+    when painted.is-error with nothing then give nil.std.core::Result.Error holding (painted.unwrap-error with nothing) end when
+    set draft.layers at position to painted.unwrap with nothing
+    give nil.std.core::Result.Ok holding yes
+end paragraph
+
+coordinate receives layer as `Value`, key as text returns floating begin paragraph
+    give (Convert.try_to_f64 with ((numeric-text with (member-of with layer, key)).unwrap-or with "")).unwrap-or with (minus 1000000000.0)
+end paragraph
+
+with-coordinate receives layer as `Value`, key as text, amount as floating returns `Value` begin paragraph
+    give (object-set with layer, key, ((decimal-value with (amount becomes text)).unwrap with nothing)).unwrap with nothing
+end paragraph
+
+transform-image-layer receives layer as `Value`, horizontal as floating, vertical as floating, crop-x as floating, crop-y as floating,
+    crop as boolean returns Result of `Value`, text begin paragraph
+    value x is coordinate with layer, "x"
+    value y is coordinate with layer, "y"
+    value width is coordinate with layer, "width"
+    value height is coordinate with layer, "height"
+    value rotation is coordinate with layer, "rotation"
+    repeat for each coordinate-value in [x, y, width, height, rotation]
+        when not (nil.std.math::is-finite with coordinate-value) or (nil.std.math::abs with coordinate-value) is greater than 360000.0 then
+            give nil.std.core::Result.Error holding "This layer's geometry is invalid."
+        end when
+    end repeat
+    when crop then
+        give nil.std.core::Result.Ok holding (with-coordinate with (with-coordinate with layer, "x", (x minus crop-x)), "y", (y minus crop-y))
+    end when
+    value half-turns is rotation over 180.0
+    when (nil.std.math::abs with (horizontal minus vertical)) is greater than 0.000001 and
+        half-turns does not equal (nil.std.math::floor with half-turns) then
+        give nil.std.core::Result.Error holding "Keep the aspect ratio when resizing rotated layers."
+    end when
+    variable transformed is with-coordinate with layer, "x", (x times horizontal)
+    set transformed to with-coordinate with transformed, "y", (y times vertical)
+    set transformed to with-coordinate with transformed, "width", (width times horizontal)
+    set transformed to with-coordinate with transformed, "height", (height times vertical)
+    value layer-kind is image-text with layer, "kind"
+    when layer-kind equals "text" or layer-kind equals "shape" then
+        value key is when layer-kind equals "text" give "fontSize" otherwise give "strokeWidth" end when
+        value current is coordinate with layer, key
+        when not (nil.std.math::is-finite with current) or current is less than 0.0 or current is greater than 2048.0 then
+            give nil.std.core::Result.Error holding "This layer's font size or stroke width is invalid."
+        end when
+        value scale is when layer-kind equals "text" give vertical otherwise give (nil.std.math::sqrt with (horizontal times vertical)) end when
+        set transformed to with-coordinate with transformed, key, (current times scale)
+    end when
+    give nil.std.core::Result.Ok holding transformed
+end paragraph
+
+edit-image-canvas receives draft as Image-model-draft, action as text, edit as `Value` returns Result of boolean, text begin paragraph
+    value width is image-integer with edit, "width"
+    value height is image-integer with edit, "height"
+    when not (valid-image-dimensions with width, height) then give nil.std.core::Result.Error holding "Choose valid Image canvas dimensions." end when
+    when action does not equal "canvas-size" then
+        value crop is action equals "crop"
+        value x is when crop give (image-integer with edit, "x") otherwise give 0 end when
+        value y is when crop give (image-integer with edit, "y") otherwise give 0 end when
+        when crop and (x is less than 0 or y is less than 0 or x plus width is greater than draft.width or y plus height is greater than draft.height) then
+            give nil.std.core::Result.Error holding "Keep the crop inside the current canvas."
+        end when
+        value horizontal is (width becomes floating) over (draft.width becomes floating)
+        value vertical is (height becomes floating) over (draft.height becomes floating)
+        repeat for index from 0 to (the length of draft.layers)
+            value changed is transform-image-layer with (draft.layers at index), horizontal, vertical, (x becomes floating), (y becomes floating), crop
+            when changed.is-error with nothing then give nil.std.core::Result.Error holding (changed.unwrap-error with nothing) end when
+            set draft.layers at index to changed.unwrap with nothing
+        end repeat
+    end when
+    set draft.width to width
+    set draft.height to height
+    give nil.std.core::Result.Ok holding yes
+end paragraph
+
+apply-image-model-edit receives draft as Image-model-draft, edit as `Value` returns Result of boolean, text begin paragraph
+    value action is image-text with edit, "op"
+    value keys as array of text is consider action
+        when "set-document" give ["op", "title", "background"]
+        when "add-layer" give ["op", "layer", "beforeId"]
+        when "update-layer" give ["op", "layerId", "patch"]
+        when "remove-layer" give ["op", "layerId"]
+        when "reorder-layer" give ["op", "layerId", "beforeId"]
+        when "add-stroke" give ["op", "layerId", "stroke"]
+        when "clear-layer" give ["op", "layerId"]
+        when "crop" give ["op", "x", "y", "width", "height"]
+        when "resize" give ["op", "width", "height"]
+        when "canvas-size" give ["op", "width", "height"]
+        otherwise give []
+    end consider
+    when (the length of keys) equals 0 or not (tool-fields-allowed with edit, keys) then
+        give nil.std.core::Result.Error holding "Unsupported Image edit operation or field."
+    end when
+    when action equals "set-document" then
+        set draft.settings to change-image-fields with draft.settings, edit, ["title", "background"]
+        give nil.std.core::Result.Ok holding yes
+    end when
+    when action equals "add-layer" then give add-image-layer with draft, edit end when
+    when action equals "crop" or action equals "resize" or action equals "canvas-size" then give edit-image-canvas with draft, action, edit end when
+    give edit-image-layer with draft, action, edit
+end paragraph
+
+public apply-image-model-edits receives document as `Value`, edits as `Value` returns Result of `Value`, text begin paragraph
+    value parsed is array-items with edits, 100
+    when parsed.is-error with nothing then give nil.std.core::Result.Error holding "Supply between 1 and 100 Image edits." end when
+    value items is parsed.unwrap with nothing
+    when items.total-length is less than 1 or items.total-length is greater than 100 then
+        give nil.std.core::Result.Error holding "Supply between 1 and 100 Image edits."
+    end when
+    value stored is array-items with (member-of with document, "layers"), 128
+    when stored.is-error with nothing then give nil.std.core::Result.Error holding "This Image layer list could not be read." end when
+    value existing is stored.unwrap with nothing
+    variable layers as array of `Value` is []
+    repeat for index from 0 to existing.total-length
+        append ((existing.get with index).unwrap with nothing) to layers
+    end repeat
+    value initial-width is image-integer with document, "width"
+    value initial-height is image-integer with document, "height"
+    when not (valid-image-dimensions with initial-width, initial-height) then
+        give nil.std.core::Result.Error holding "The Image canvas settings are invalid."
+    end when
+    value draft is build Image-model-draft with settings being ((new-object with nothing).unwrap with nothing), layers being layers,
+        width being initial-width, height being initial-height
+    repeat for index from 0 to items.total-length
+        value changed is apply-image-model-edit with draft, ((items.get with index).unwrap with nothing)
+        when changed.is-error with nothing then give nil.std.core::Result.Error holding (changed.unwrap-error with nothing) end when
+    end repeat
+    variable encoded as array of text is []
+    repeat for each layer in draft.layers
+        append layer.encoded to encoded
+    end repeat
+    value rows is "[" plus (nil.std.text::join with (nil.std.collections::vec_from with encoded), ",") plus "]"
+    when (the length of rows) is greater than image-manifest-limit then give nil.std.core::Result.Error holding "This image exceeds its 640 KiB document limit." end when
+    value next is change-image-fields with document, draft.settings, ["title", "background"]
+    value with-width is (object-set with next, "width", ((integer-value with (draft.width becomes text)).unwrap with nothing)).unwrap with nothing
+    value with-height is (object-set with with-width, "height", ((integer-value with (draft.height becomes text)).unwrap with nothing)).unwrap with nothing
+    give object-set with with-height, "layers", ((from-json with rows).unwrap with nothing)
+end paragraph

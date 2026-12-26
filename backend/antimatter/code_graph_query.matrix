@@ -1,0 +1,592 @@
+book antimatter.code_graph_query
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.io
+read nil.std.text
+read nil.std.collections
+read Confirmed-root from antimatter.workspace
+read member-of from antimatter.preferences
+read Code-index, Graph-file from antimatter.code_graph_index
+
+field-text receives row as `Value`, key as text returns text begin paragraph
+    value body is (text-value with (member-of with row, key)).unwrap-or with ""
+    give when (the length of body) is at most 4096 give body otherwise give "" end when
+end paragraph
+
+position receives row as `Value`, key as text returns number begin paragraph
+    value offset is (as-i64 with (member-of with row, key)).unwrap-or with 0
+    give when offset is at least 0 and offset is at most 262145 give offset otherwise give 0 end when
+end paragraph
+
+lines-of receives rows as array of text returns text begin paragraph
+    give nil.std.text::join with (nil.std.collections::vec-from with rows), newline
+end paragraph
+
+!!! All star rows share a spelling. A valid identifier starting with $
+!!! sorts before them, so find the first matching row by lower bound.
+export-offset receives file as Graph-file, name as text returns number begin paragraph
+    variable first is 0
+    variable last is file.exports.length with nothing
+    repeat while first is less than last
+        value middle is first plus ((last minus first) over 2)
+        value row is (file.exports.get with middle).unwrap with nothing
+        value candidate is field-text with row, "name"
+        when candidate is less than name then set first to middle plus 1
+        otherwise set last to middle
+        end when
+    end repeat
+    give first
+end paragraph
+
+export-link receives file as Graph-file, name as text returns Option of `Value` begin paragraph
+    value offset is export-offset with file, name
+    when offset is at least (file.exports.length with nothing) then give Option.None end when
+    value row is (file.exports.get with offset).unwrap with nothing
+    when (field-text with row, "name") does not equal name then give Option.None end when
+    give Option.Some holding row
+end paragraph
+
+!!! Sort the current workspace once. Every outgoing call then uses a binary
+!!! lookup instead of rescanning thousands of cached definitions per call.
+Symbol-table begin record
+    field names as array of text
+    field documents as array of number
+    field rows as array of `Value`
+    field defaults as array of number
+    field visible as array of boolean
+    field order as array of override integer
+end record
+
+symbols-of receives graph as Code-index returns Symbol-table begin paragraph
+    variable names as array of text is []
+    variable documents as array of number is []
+    variable rows as array of `Value` is []
+    variable defaults as array of number is []
+    variable visible as array of boolean is []
+    repeat for i from 0 to (the length of graph.files)
+        value file is graph.files at i
+        variable default-index as number is minus 1
+        repeat for j from 0 to (file.symbols.length with nothing)
+            value row is (file.symbols.get with j).unwrap with nothing
+            value name is field-text with row, "name"
+            when name equals "" then continue repeating end when
+            when (bool-value with (member-of with row, "default")).unwrap-or with no then
+                set default-index to the length of rows
+            end when
+            variable shown is exported with row
+            when not shown and (file.exports.length with nothing) is greater than 0 and (field-text with row, "container") equals "" then
+                value listed is export-link with file, name
+                when listed.is-some with nothing then
+                    value link is listed.unwrap with nothing
+                    set shown to (field-text with link, "source") equals "" and (field-text with link, "target") equals name
+                end when
+            end when
+            append shown to visible
+            append name to names
+            append i to documents
+            append row to rows
+        end repeat
+        append default-index to defaults
+    end repeat
+    give build Symbol-table with names being names, documents being documents, rows being rows,
+        defaults being defaults, visible being visible, order being (stable-sort-indices-text with names, no)
+end paragraph
+
+!!! Stable sorting keeps definitions of one name in document order.
+lower-bound receives symbols as Symbol-table, name as text, document as number returns number begin paragraph
+    variable first is 0
+    variable last is the length of symbols.order
+    repeat while first is less than last
+        value middle is first plus ((last minus first) over 2)
+        value index is symbols.order at middle
+        value candidate is symbols.names at index
+        when candidate is less than name or (candidate equals name and (symbols.documents at index) is less than document) then
+            set first to middle plus 1
+        otherwise set last to middle
+        end when
+    end repeat
+    give first
+end paragraph
+
+exported receives row as `Value` returns boolean begin paragraph
+    give (bool-value with (member-of with row, "exported")).unwrap-or with no
+end paragraph
+
+priority receives row as `Value`, visible as boolean returns text begin paragraph
+    value rank is when visible give "0" otherwise give "1" end when
+    value kind is field-text with row, "kind"
+    when kind equals "function" or kind equals "class" then give rank plus "0" end when
+    when kind equals "interface" or kind equals "type" then give rank plus "1" end when
+    when kind equals "method" then give rank plus "2" end when
+    give rank plus "3"
+end paragraph
+
+definitions receives graph as Code-index, symbols as Symbol-table, name as text, filter as text, limit as number returns array of number begin paragraph
+    variable matches as array of number is []
+    variable ranks as array of text is []
+    variable narrowed is no
+    repeat for i from (lower-bound with symbols, name, 0) to (the length of symbols.order)
+        value index is symbols.order at i
+        when (symbols.names at index) does not equal name then stop repeating end when
+        value file is graph.files at (symbols.documents at index)
+        when filter does not equal "" and (nil.std.text::contains-literal with file.path, filter) then
+            when not narrowed then
+                set narrowed to yes
+                set matches to []
+                set ranks to []
+            end when
+        otherwise when narrowed then continue repeating
+        end when
+        append index to matches
+        append ((priority with (symbols.rows at index), (symbols.visible at index)) plus file.path) to ranks
+    end repeat
+    variable sorted as array of number is []
+    repeat for each offset in (stable-sort-indices-text with ranks, no)
+        append (matches at offset) to sorted
+        when (the length of sorted) is at least limit then stop repeating end when
+    end repeat
+    give sorted
+end paragraph
+
+location receives file as Graph-file, row as `Value` returns text begin paragraph
+    value first is position with row, "startLine"
+    value last is position with row, "endLine"
+    value suffix is when last is greater than first give ("-" plus (last becomes text)) otherwise give "" end when
+    give file.path plus ":" plus (first becomes text) plus suffix
+end paragraph
+
+!!! The record stores TypeScript's UTF-16 offsets, never a copy of the source.
+!!! Confirm the digest a second time before slicing the body returned to Chat.
+source-of receives root as Confirmed-root, file as Graph-file, row as `Value` returns text begin paragraph
+    value opened is nil.std.io::read-verified-rooted-snapshot with root.root, root.identity, file.path, 262144
+    when opened.is-error with nothing or (opened.unwrap with nothing).sha256 does not equal file.digest then
+        give "Source changed during lookup. Run explore_code again."
+    end when
+    value source is (nil.std.text::decode-utf8 with (opened.unwrap with nothing).content, no).unwrap-or with ""
+    value first is position with row, "startOffset"
+    value last is position with row, "endOffset"
+    when last is at most first then give "" end when
+    value start is the length of (nil.std.text::prefix-utf16 with source, first)
+    value end-at is when last minus first is greater than 4000 give first plus 4000 otherwise give last end when
+    value stop-at is the length of (nil.std.text::prefix-utf16 with source, end-at)
+    value suffix is when last is greater than end-at give (newline plus "… [definition continues]") otherwise give "" end when
+    give (nil.std.text::substring with source, start, (stop-at minus start)) plus suffix
+end paragraph
+
+!!! Module resolution is purely lexical against the indexed inventory. An
+!!! import specifier is never used as an argument to the filesystem.
+indexed-document receives graph as Code-index, path as text returns number begin paragraph
+    !!! refresh-code-index appends only in sorted workspace-relative path order.
+    variable first is 0
+    variable last is the length of graph.files
+    repeat while first is less than last
+        value middle is first plus ((last minus first) over 2)
+        value candidate is (graph.files at middle).path
+        when candidate equals path then give middle end when
+        when candidate is less than path then set first to middle plus 1
+        otherwise set last to middle
+        end when
+    end repeat
+    give minus 1
+end paragraph
+
+resolve-module receives graph as Code-index, file as Graph-file, specifier as text returns number begin paragraph
+    when not (nil.std.text::starts-with with specifier, ".") then give minus 1 end when
+    value parent is nil.std.io::dirname with file.path
+    value joined is when parent equals "" give specifier otherwise give (parent plus "/" plus specifier) end when
+    value base is nil.std.io::normalize with joined
+    value folder is when base equals "." or base equals "" give "" otherwise give (base plus "/") end when
+    !!! Resolve the file before looking for the symbol. A sibling module
+    !!! shadows a directory index even when only the latter exports the name.
+    variable candidates as array of text is [base, base plus ".ts", base plus ".tsx", folder plus "index.ts", folder plus "index.tsx"]
+    when nil.std.text::ends-with with base, ".js" then
+        value stem is nil.std.text::substring with base, 0, ((the length of base) minus 3)
+        append (stem plus ".ts") to candidates
+        append (stem plus ".tsx") to candidates
+    end when
+    repeat for each candidate in candidates
+        value document is indexed-document with graph, candidate
+        when document is at least 0 then give document end when
+    end repeat
+    give minus 1
+end paragraph
+
+!!! A module exports its top-level bindings. An identically named method,
+!!! nested declaration or private implementation cannot satisfy an import.
+direct-binding receives symbols as Symbol-table, document as number, name as text, local as boolean returns number begin paragraph
+    when document is less than 0 then give minus 1 end when
+    when name equals "default" then give symbols.defaults at document end when
+    repeat for i from (lower-bound with symbols, name, document) to (the length of symbols.order)
+        value index is symbols.order at i
+        when (symbols.names at index) does not equal name or (symbols.documents at index) does not equal document then stop repeating end when
+        value row is symbols.rows at index
+        when (field-text with row, "container") does not equal "" then continue repeating end when
+        when local or ((exported with row) and not ((bool-value with (member-of with row, "default")).unwrap-or with no)) then give index end when
+    end repeat
+    give minus 1
+end paragraph
+
+!!! A namespace export (export * as api) refers to a module. It has no
+!!! synthetic symbol of its own and cannot be called as a function.
+Module-binding begin record
+    field symbol as number
+    field module-id as number
+end record
+
+!!! Follow the current graph so editing a barrel only invalidates its own
+!!! record. A direct export shadows stars. Two star routes are only safe
+!!! when they reach the same binding. Bound both cycles and wide branches.
+module-export receives graph as Code-index, symbols as Symbol-table, start as number, name as text returns Module-binding begin paragraph
+    value missing is build Module-binding with symbol being (minus 1), module-id being (minus 1)
+    variable found is missing
+    variable documents as array of number is [start]
+    variable names as array of text is [name]
+    variable seen is newline
+    variable cursor is 0
+    repeat while cursor is less than (the length of documents)
+        value document is documents at cursor
+        value wanted is names at cursor
+        set cursor to cursor plus 1
+        when document is less than 0 or wanted equals "" then continue repeating end when
+        value key is (document becomes text) plus "/" plus wanted plus newline
+        when nil.std.text::contains-literal with seen, (newline plus key) then continue repeating end when
+        set seen to seen plus key
+        value file is graph.files at document
+        variable candidate is missing
+        when wanted equals "*" then
+            set candidate to build Module-binding with symbol being (minus 1), module-id being document
+        otherwise
+            value link is export-link with file, wanted
+            when link.is-some with nothing then
+                value row is link.unwrap with nothing
+                value source is field-text with row, "source"
+                value target is field-text with row, "target"
+                when source does not equal "" then
+                    when (the length of documents) is at least 64 then give missing end when
+                    append (resolve-module with graph, file, source) to documents
+                    append target to names
+                    continue repeating
+                end when
+                set candidate to build Module-binding with symbol being (direct-binding with symbols, document, target, yes), module-id being (minus 1)
+            otherwise
+                value direct is direct-binding with symbols, document, wanted, no
+                when direct is less than 0 and wanted does not equal "default" then
+                    repeat for i from (export-offset with file, "*") to (file.exports.length with nothing)
+                        value row is (file.exports.get with i).unwrap with nothing
+                        when (field-text with row, "name") does not equal "*" then stop repeating end when
+                        when (the length of documents) is at least 64 then give missing end when
+                        append (resolve-module with graph, file, (field-text with row, "source")) to documents
+                        append wanted to names
+                    end repeat
+                    continue repeating
+                end when
+                set candidate to build Module-binding with symbol being direct, module-id being (minus 1)
+            end when
+        end when
+        when candidate.symbol is less than 0 and candidate.module-id is less than 0 then continue repeating end when
+        when (found.symbol is at least 0 or found.module-id is at least 0)
+            and (found.symbol does not equal candidate.symbol or found.module-id does not equal candidate.module-id) then give missing end when
+        set found to candidate
+    end repeat
+    give found
+end paragraph
+
+target-location receives graph as Code-index, symbols as Symbol-table, index as number returns text begin paragraph
+    give (graph.files at (symbols.documents at index)).path plus ":" plus ((position with (symbols.rows at index), "startLine") becomes text)
+end paragraph
+
+callee receives graph as Code-index, symbols as Symbol-table, file as Graph-file, name as text, edge as `Value` returns text begin paragraph
+    value member is (bool-value with (member-of with edge, "member")).unwrap-or with no
+    value binding is when member give (field-text with edge, "receiver") otherwise give name end when
+    repeat for i from 0 to (file.imports.length with nothing)
+        value row is (file.imports.get with i).unwrap with nothing
+        when binding equals "" or (field-text with row, "local") does not equal binding then continue repeating end when
+        value imported is field-text with row, "imported"
+        value document is resolve-module with graph, file, (field-text with row, "source")
+        value exported-name is module-export with graph, symbols, document, imported
+        when member and exported-name.module-id is less than 0 and imported does not equal "*" then continue repeating end when
+        value target is when member give (module-export with graph, symbols, exported-name.module-id, name).symbol otherwise give exported-name.symbol end when
+        when target is less than 0 then give "not defined in this workspace" end when
+        give (target-location with graph, symbols, target) plus " (import)"
+    end repeat
+    variable count is 0
+    variable resolved as number is minus 1
+    value imported-receiver is (bool-value with (member-of with edge, "importedReceiver")).unwrap-or with no
+    repeat for i from (lower-bound with symbols, name, 0) to (the length of symbols.order)
+        value index is symbols.order at i
+        when (symbols.names at index) does not equal name then stop repeating end when
+        value row is symbols.rows at index
+        value kind is field-text with row, "kind"
+        value is-member is kind equals "method" or kind equals "property"
+        when (not member and is-member) or (imported-receiver and not is-member) then continue repeating end when
+        set count to count plus 1
+        set resolved to index
+        when (graph.files at (symbols.documents at index)).path equals file.path then
+            give (target-location with graph, symbols, index) plus " (same file)"
+        end when
+    end repeat
+    when count equals 0 then give "not defined in this workspace" end when
+    when count equals 1 then give (target-location with graph, symbols, resolved) plus " (unique name)" end when
+    give (count becomes text) plus " same-named definitions, none imported here"
+end paragraph
+
+calls-from receives graph as Code-index, symbols as Symbol-table, index as number, limit as number returns text begin paragraph
+    value file is graph.files at (symbols.documents at index)
+    value row is symbols.rows at index
+    value first is position with row, "startOffset"
+    value last is position with row, "endOffset"
+    variable seen is newline
+    variable lines as array of text is []
+    repeat for i from 0 to (file.references.length with nothing)
+        value edge is (file.references.get with i).unwrap with nothing
+        value offset is position with edge, "offset"
+        when offset is less than first or offset is at least last then continue repeating end when
+        value kind is field-text with edge, "kind"
+        when kind does not equal "new" and kind does not equal "call" then continue repeating end when
+        value name is field-text with edge, "name"
+        value receiver is field-text with edge, "receiver"
+        value label is when receiver equals "" give name otherwise give (receiver plus "." plus name) end when
+        when name equals "" or label equals (symbols.names at index) or (nil.std.text::contains-literal with seen, (newline plus label plus newline)) then
+            continue repeating
+        end when
+        set seen to seen plus label plus newline
+        append ("  " plus label plus "  " plus (callee with graph, symbols, file, name, edge)) to lines
+        when (the length of lines) is at least limit then stop repeating end when
+    end repeat
+    when (the length of lines) equals 0 then give "" end when
+    give newline plus newline plus "CALLS (" plus ((the length of lines) becomes text) plus ")" plus newline plus (lines-of with lines)
+end paragraph
+
+Incoming begin record
+    field calls as array of text
+    field subtypes as array of text
+    field importers as array of text
+    field call-count as number
+    field subtype-count as number
+    field importer-count as number
+end record
+
+matches-target receives graph as Code-index, symbols as Symbol-table, target as number, name as text, filter as text returns boolean begin paragraph
+    give target is at least 0 and (symbols.names at target) equals name
+        and (filter equals "" or (nil.std.text::contains-literal with (graph.files at (symbols.documents at target)).path, filter))
+end paragraph
+
+!!! An explicit rename may be forwarded again without changing its public
+!!! spelling. Use those spellings as a prefilter and follow only the links
+!!! actually referenced by a consumer, even for a large barrel.
+Export-aliases begin record
+    field names as array of text
+    field order as array of override integer
+end record
+
+aliases-of receives graph as Code-index, defined as boolean returns Export-aliases begin paragraph
+    variable names as array of text is []
+    repeat for each file in graph.files
+        when not defined then stop repeating end when
+        repeat for j from 0 to (file.exports.length with nothing)
+            value row is (file.exports.get with j).unwrap with nothing
+            value alias is field-text with row, "name"
+            when alias does not equal (field-text with row, "target") then append alias to names end when
+        end repeat
+    end repeat
+    give build Export-aliases with names being names, order being (stable-sort-indices-text with names, no)
+end paragraph
+
+known-alias receives forwarded as Export-aliases, name as text returns boolean begin paragraph
+    variable first is 0
+    variable last is the length of forwarded.order
+    repeat while first is less than last
+        value middle is first plus ((last minus first) over 2)
+        value candidate is forwarded.names at (forwarded.order at middle)
+        when candidate equals name then give yes end when
+        when candidate is less than name then set first to middle plus 1
+        otherwise set last to middle
+        end when
+    end repeat
+    give no
+end paragraph
+
+!!! One key per import, even if a namespace supplies thousands of names.
+Import-match begin record
+    field matches as boolean
+    field document as number
+end record
+
+reaches-symbol receives row as `Value`, name as text, keys as array of text, hits as array of Import-match, member-definition as boolean,
+    order as array of override integer, graph as Code-index, symbols as Symbol-table, filter as text, forwarded as Export-aliases returns boolean begin paragraph
+    value spelling is field-text with row, "name"
+    value member is (bool-value with (member-of with row, "member")).unwrap-or with no
+    value key is when member give ((field-text with row, "receiver") plus ".") otherwise give spelling end when
+    variable first is 0
+    variable last is the length of order
+    repeat while first is less than last
+        value middle is first plus ((last minus first) over 2)
+        value offset is order at middle
+        value candidate is keys at offset
+        when candidate equals key then
+            value hit is hits at offset
+            when not member or spelling equals name then give hit.matches end when
+            when not (known-alias with forwarded, spelling) then give no end when
+            value target is (module-export with graph, symbols, hit.document, spelling).symbol
+            give matches-target with graph, symbols, target, name, filter
+        end when
+        when candidate is less than key then set first to middle plus 1
+        otherwise set last to middle
+        end when
+    end repeat
+    !!! A removed or unresolved namespace must not create a new edge to a
+    !!! same-named free function. Retain name-based class method matches.
+    give spelling equals name and (not member or member-definition
+        or not ((bool-value with (member-of with row, "importedReceiver")).unwrap-or with no))
+end paragraph
+
+has-member-definition receives graph as Code-index, symbols as Symbol-table, name as text, filter as text returns boolean begin paragraph
+    repeat for i from (lower-bound with symbols, name, 0) to (the length of symbols.order)
+        value index is symbols.order at i
+        when (symbols.names at index) does not equal name then stop repeating end when
+        value kind is field-text with (symbols.rows at index), "kind"
+        when (kind equals "method" or kind equals "property") and (matches-target with graph, symbols, index, name, filter) then give yes end when
+    end repeat
+    give no
+end paragraph
+
+incoming-edges receives graph as Code-index, symbols as Symbol-table, name as text, filter as text, defined as boolean, limit as number returns Incoming begin paragraph
+    variable calls as array of text is []
+    variable subtypes as array of text is []
+    variable importers as array of text is []
+    variable callers is 0
+    variable derived is 0
+    variable users is 0
+    value needle is ((string-value with name).unwrap with nothing).encoded
+    value forwarded is aliases-of with graph, defined
+    value member-definition is has-member-definition with graph, symbols, name, filter
+    repeat for each file in graph.files
+        variable keys as array of text is []
+        variable hits as array of Import-match is []
+        variable aliases is no
+        repeat for i from 0 to (file.imports.length with nothing)
+            when not defined then stop repeating end when
+            value row is (file.imports.get with i).unwrap with nothing
+            value imported is field-text with row, "imported"
+            value alias is field-text with row, "local"
+            when imported does not equal name and imported does not equal "default" and imported does not equal "*"
+                and alias does not equal name and not (known-alias with forwarded, imported) then continue repeating end when
+            value document is resolve-module with graph, file, (field-text with row, "source")
+            value binding is module-export with graph, symbols, document, imported
+            when imported equals "*" or binding.module-id is at least 0 then
+                value target is (module-export with graph, symbols, binding.module-id, name).symbol
+                value hit is matches-target with graph, symbols, target, name, filter
+                append (alias plus ".") to keys
+                append (build Import-match with matches being hit, document being binding.module-id) to hits
+                when binding.module-id is at least 0 and ((graph.files at binding.module-id).exports.length with nothing) is greater than 0 then set aliases to yes end when
+                continue repeating
+            end when
+            value hit is matches-target with graph, symbols, binding.symbol, name, filter
+            when hit or alias equals name then
+                append alias to keys
+                append (build Import-match with matches being hit, document being document) to hits
+            end when
+            when not hit then continue repeating end when
+            when alias does not equal name then set aliases to yes end when
+            set users to users plus 1
+            when users is greater than (limit times 2) then continue repeating end when
+            value suffix is when alias equals name give "" otherwise give ("  as " plus alias) end when
+            append ("  " plus file.path plus ":" plus ((position with row, "line") becomes text) plus suffix) to importers
+        end repeat
+        value order is stable-sort-indices-text with keys, no
+        repeat for i from 0 to (file.references.length with nothing)
+            value row is (file.references.get with i).unwrap with nothing
+            when not aliases and not (nil.std.text::contains-literal with row.encoded, needle) then continue repeating end when
+            when not (reaches-symbol with row, name, keys, hits, member-definition, order, graph, symbols, filter, forwarded) then continue repeating end when
+            value kind is field-text with row, "kind"
+            value caller is kind equals "call" or kind equals "new"
+            when caller then
+                set callers to callers plus 1
+                when callers is greater than (limit times 2) then continue repeating end when
+            otherwise when kind equals "extends" or kind equals "implements" then
+                set derived to derived plus 1
+                when derived is greater than limit then continue repeating end when
+            otherwise continue repeating
+            end when
+            value owner is field-text with row, "from"
+            value line is "  " plus file.path plus ":" plus ((position with row, "line") becomes text)
+                plus (when owner equals "" give "" otherwise give ("  in " plus owner) end when)
+            when caller then append line to calls
+            otherwise append (line plus "  (" plus kind plus ")") to subtypes
+            end when
+        end repeat
+    end repeat
+    give build Incoming with calls being calls, subtypes being subtypes, importers being importers, call-count being callers,
+        subtype-count being derived, importer-count being users
+end paragraph
+
+section receives title as text, rows as array of text, count as number returns text begin paragraph
+    when count equals 0 then give "" end when
+    value shown is the length of rows
+    value total is when shown is less than count give (" of " plus (count becomes text)) otherwise give "" end when
+    give newline plus newline plus title plus " (" plus (shown becomes text) plus total plus ")" plus newline plus (lines-of with rows)
+end paragraph
+
+suggestions receives graph as Code-index, symbols as Symbol-table, name as text, callers as number returns text begin paragraph
+    variable lines as array of text is ["No definition of " plus name plus " in this workspace."]
+    value needle is nil.std.text::lowercase-unicode with name
+    !!! Match the reference query's exported-first, shortest-name ranking.
+    !!! Apply the ten-result cap after ranking, not while walking the alphabet.
+    variable matches as array of number is []
+    variable ranks as array of text is []
+    repeat for each index in symbols.order
+        value candidate is symbols.names at index
+        when not (nil.std.text::contains-literal with (nil.std.text::lowercase-unicode with candidate), needle) then continue repeating end when
+        value visibility is when symbols.visible at index give "0" otherwise give "1" end when
+        value width is nil.std.text::utf16-length with candidate
+        append (visibility plus (nil.std.text::pad-left-char with (width becomes text), 4, "0")) to ranks
+        append index to matches
+    end repeat
+    when (the length of matches) is greater than 0 then append (newline plus "Names containing it:") to lines end when
+    variable found is 0
+    repeat for each offset in (stable-sort-indices-text with ranks, no)
+        value index is matches at offset
+        value file is graph.files at (symbols.documents at index)
+        value kind is field-text with (symbols.rows at index), "kind"
+        append ("  " plus (symbols.names at index) plus "  " plus kind plus "  " plus file.path) to lines
+        set found to found plus 1
+        when found is at least 10 then stop repeating end when
+    end repeat
+    when callers is greater than 0 then
+        append (newline plus "It is called in " plus (callers becomes text) plus " place(s) without being defined here.") to lines
+    end when
+    give lines-of with lines
+end paragraph
+
+public explore-graph receives root as Confirmed-root, index-data as Code-index, symbol as text, path as text, limit as number returns text begin paragraph
+    value table is symbols-of with index-data
+    value ordered is definitions with index-data, table, symbol, path, limit
+    value count is the length of ordered
+    value narrowed is count is greater than 0 and path does not equal ""
+        and (nil.std.text::contains-literal with (index-data.files at (table.documents at (ordered at 0))).path, path)
+    value edges is incoming-edges with index-data, table, symbol, (when narrowed give path otherwise give "" end when), (count is greater than 0), limit
+    when count equals 0 then give suggestions with index-data, table, symbol, edges.call-count end when
+    value primary is ordered at 0
+    variable lines as array of text is [symbol plus " — " plus (count becomes text)
+        plus (when count equals 1 give " definition" otherwise give " definitions" end when)]
+    repeat for each index in ordered
+        value file is index-data.files at (table.documents at index)
+        value row is table.rows at index
+        value kind is field-text with row, "kind"
+        value owner is field-text with row, "container"
+        value marker is when index equals primary give "* " otherwise give "  " end when
+        value visibility is when table.visible at index give " (exported)" otherwise give "" end when
+        value container is when owner equals "" give "" otherwise give ("  in " plus owner) end when
+        append (marker plus kind plus visibility plus "  " plus (location with file, row) plus container) to lines
+    end repeat
+    value file is index-data.files at (table.documents at primary)
+    value row is table.rows at primary
+    append (newline plus "--- " plus (location with file, row) plus " ---") to lines
+    append (source-of with root, file, row) to lines
+    value called-by is when edges.call-count equals 0 give (newline plus newline plus "CALLED BY: no calls by name in the indexed files.")
+        otherwise give (section with "CALLED BY", edges.calls, edges.call-count) end when
+    give (lines-of with lines) plus called-by plus (calls-from with index-data, table, primary, limit)
+        plus (section with "EXTENDED OR IMPLEMENTED BY", edges.subtypes, edges.subtype-count)
+        plus (section with "IMPORTED BY", edges.importers, edges.importer-count)
+end paragraph

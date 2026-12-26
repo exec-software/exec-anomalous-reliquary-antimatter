@@ -1,0 +1,93 @@
+book antimatter.dap_wire
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.text
+read json-field, json-text from antimatter.projects
+
+constant header-limit as number is 8192
+constant body-limit as number is 1048576
+
+public Dap-reader begin record
+    field buffer as text
+    field expected as number
+end record
+
+public make-dap-reader returns Dap-reader begin paragraph
+    give build Dap-reader with buffer being "", expected being 0
+end paragraph
+
+line-ending returns text begin paragraph
+    give (nil.std.text::from_byte with 13) plus (nil.std.text::from_byte with 10)
+end paragraph
+
+dap-body-length receives header as text returns Result of number, text begin paragraph
+    value delimiter is line-ending with nothing
+    value length is the length of header
+    variable start is 0
+    variable found as number is 0
+    repeat while start is less than length
+        value ending is nil.std.text::index_of_from with header, delimiter, start
+        value boundary is when ending is less than 0 give length otherwise give ending end when
+        value line is nil.std.text::substring with header, start, (boundary minus start)
+        set start to boundary plus 2
+        value colon is nil.std.text::index_of with line, ":"
+        when colon is less than 1 then give Result.Error holding "The NIL debugger sent an invalid protocol header." end when
+        value key is nil.std.text::to_lower with (nil.std.text::substring with line, 0, colon)
+        when key does not equal "content-length" then continue repeating end when
+        when found does not equal 0 then give Result.Error holding "The NIL debugger sent duplicate Content-Length headers." end when
+        value beginning is colon plus 1
+        value token is nil.std.text::trim with (nil.std.text::substring with line, beginning, ((the length of line) minus beginning))
+        when (the length of token) is greater than 7 then give Result.Error holding "The NIL debugger sent an oversized message." end when
+        repeat for index from 0 to (the length of token)
+            value digit is nil.std.text::byte_at with token, index
+            when digit is less than 48 or digit is greater than 57 then give Result.Error holding "The NIL debugger sent an invalid Content-Length." end when
+            set found to (found times 10) plus digit minus 48
+        end repeat
+        when found is less than 1 or found is greater than body-limit then
+            give Result.Error holding "The NIL debugger sent an invalid message length."
+        end when
+    end repeat
+    when found equals 0 then give Result.Error holding "The NIL debugger omitted Content-Length." end when
+    give Result.Ok holding found
+end paragraph
+
+public read-dap-frames receives reader as Dap-reader, chunk as text returns Result of array of `Value`, text begin paragraph
+    set reader.buffer to reader.buffer plus chunk
+    variable messages as array of `Value` is []
+    value separator is (line-ending with nothing) plus (line-ending with nothing)
+    repeat while (the length of reader.buffer) is greater than 0
+        when reader.expected equals 0 then
+            value boundary is nil.std.text::index_of with reader.buffer, separator
+            when boundary is greater than header-limit or (boundary is less than 0 and (the length of reader.buffer) is greater than (header-limit plus 3)) then
+                give Result.Error holding "The NIL debugger sent an oversized protocol header."
+            end when
+            when boundary is less than 0 then stop repeating end when
+            value parsed is dap-body-length with (nil.std.text::substring with reader.buffer, 0, boundary)
+            when parsed.is-error with nothing then give Result.Error holding (parsed.unwrap-error with nothing) end when
+            set reader.expected to parsed.unwrap with nothing
+            value beginning is boundary plus 4
+            set reader.buffer to nil.std.text::substring with reader.buffer, beginning, ((the length of reader.buffer) minus beginning)
+        end when
+        when (the length of reader.buffer) is less than reader.expected then stop repeating end when
+        value body is from-json with (nil.std.text::substring with reader.buffer, 0, reader.expected)
+        when body.is-error with nothing then give Result.Error holding "The NIL debugger sent invalid protocol JSON." end when
+        append (body.unwrap with nothing) to messages
+        set reader.buffer to nil.std.text::substring with reader.buffer, reader.expected, ((the length of reader.buffer) minus reader.expected)
+        set reader.expected to 0
+    end repeat
+    give Result.Ok holding messages
+end paragraph
+
+public frame-json receives body as text returns text begin paragraph
+    give "Content-Length: " plus ((the length of body) becomes text)
+        plus (line-ending with nothing) plus (line-ending with nothing) plus body
+end paragraph
+
+public frame-dap-request receives sequence as number, command as text, arguments as text returns text begin paragraph
+    value body is "{" plus (json-field with "seq", (sequence becomes text)) plus ","
+        plus (json-field with "type", (json-text with "request")) plus ","
+        plus (json-field with "command", (json-text with command)) plus ","
+        plus (json-field with "arguments", arguments) plus "}"
+    give frame-json with body
+end paragraph

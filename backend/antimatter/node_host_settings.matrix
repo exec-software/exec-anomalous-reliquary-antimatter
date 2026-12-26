@@ -1,0 +1,142 @@
+book antimatter.node_host_settings
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read RootedDirectory from nil.std.io
+read nil.std.io
+read nil.std.net
+read nil.std.text
+read member-of, shape-of from antimatter.preferences
+read load-remote-file, private-profile-directory, remote-bind-address-available from antimatter.remote_settings
+read node-profile from antimatter.node_controller_store
+read json-field, json-text from antimatter.projects
+
+constant name as text is "settings.json"
+constant settings-limit as number is 4096
+public constant node-settings-error as text is "The private inference node settings could not be read."
+constant write-error as text is "The inference node settings changed or could not be saved. Try again."
+constant initial as text is begin text
+    {"version":1,"enabled":false,"address":null,"port":43129}
+end text
+
+public Node-host-config begin record
+    field root as RootedDirectory
+    field checksum as text
+    field enabled as boolean
+    field address as text
+    field port as number
+end record
+
+public node-host-directory receives profile as text, create as boolean returns Result of RootedDirectory, text begin paragraph
+    value checked is node-profile with profile
+    when checked.is-error with nothing then give Result.Error holding node-settings-error end when
+    give private-profile-directory with (checked.unwrap with nothing), "node-agent", create, node-settings-error
+end paragraph
+
+public node-host-endpoint receives address as text, port as number returns text begin paragraph
+    when address equals "" then give "" end when
+    value authority is when nil.std.text::contains with address, ":" give ("[" plus address plus "]") otherwise give address end when
+    give "https://" plus authority plus ":" plus (port becomes text)
+end paragraph
+
+public node-valid-port receives port as number returns boolean begin paragraph
+    give port is at least 1024 and port is at most 65535
+end paragraph
+
+public read-node-host-config receives profile as text, create as boolean returns Result of Node-host-config, text begin paragraph
+    value opened is node-host-directory with profile, create
+    when opened.is-error with nothing then give Result.Error holding node-settings-error end when
+    value root is opened.unwrap with nothing
+    value loaded is load-remote-file with root, name, initial, settings-limit, node-settings-error
+    when loaded.is-error with nothing then give Result.Error holding node-settings-error end when
+    value stored is loaded.unwrap with nothing
+    value document is stored.document
+    value enabled is bool-value with (member-of with document, "enabled")
+    value port is (as-i64 with (member-of with document, "port")).unwrap-or with 0
+    value node is member-of with document, "address"
+    value address is (text-value with node).unwrap-or with ""
+    when ((nil.std.nildata::size with document).unwrap-or with 0) does not equal 4 or enabled.is-error with nothing
+        or not (node-valid-port with port) or (address equals "" and (shape-of with node) does not equal "null")
+        or (the length of address) is greater than 45 or ((enabled.unwrap with nothing) and address equals "") then
+        give Result.Error holding node-settings-error
+    end when
+    give Result.Ok holding (build Node-host-config with root being root, checksum being stored.checksum,
+        enabled being (enabled.unwrap with nothing), address being address, port being port)
+end paragraph
+
+public save-node-host-config receives config as Node-host-config returns Result of boolean, text begin paragraph
+    value encoded is "{" plus (json-field with "version", "1") plus ","
+        plus (json-field with "enabled", (when config.enabled give "true" otherwise give "false" end when)) plus ","
+        plus (json-field with "address", (when config.address equals "" give "null" otherwise give (json-text with config.address) end when)) plus ","
+        plus (json-field with "port", (config.port becomes text)) plus "}"
+    value bytes is nil.std.text::to-bytes with encoded
+    value checksum is (nil.std.io::sha256_hex with bytes).unwrap-or with ""
+    when checksum equals "" then give Result.Error holding write-error end when
+    value root is config.root
+    value written is when config.checksum equals ""
+        give ((nil.std.io::create_verified_rooted_file with root.path, root.identity, name, bytes, no).is-ok with nothing)
+        otherwise give ((nil.std.io::replace_verified_rooted_snapshot with root.path, root.identity, name, config.checksum, bytes, settings-limit).is-ok with nothing) end when
+    when not written then give Result.Error holding write-error end when
+    set config.checksum to checksum
+    give Result.Ok holding yes
+end paragraph
+
+public update-node-host-config receives profile as text, patch as `Value` returns Result of Node-host-config, text begin paragraph
+    value fields is (nil.std.nildata::size with patch).unwrap-or with 0
+    when (shape-of with patch) does not equal "object" or fields equals 0 or fields is greater than 3 then
+        give Result.Error holding "Expected inference node settings."
+    end when
+    value loaded is read-node-host-config with profile, yes
+    when loaded.is-error with nothing then give loaded end when
+    value config is loaded.unwrap with nothing
+    variable recognized as number is 0
+    repeat for each key in ["enabled", "address", "port"]
+        when not ((object-has with patch, key).unwrap-or with no) then continue repeating end when
+        set recognized to recognized plus 1
+        value node is member-of with patch, key
+        consider key
+            when "enabled" then begin block
+                value flag is bool-value with node
+                when flag.is-error with nothing then give Result.Error holding "Expected a boolean inference node setting." end when
+                set config.enabled to flag.unwrap with nothing
+            end block
+            when "address" then begin block
+                when (shape-of with node) equals "null" then set config.address to ""
+                otherwise
+                    value address is (text-value with node).unwrap-or with ""
+                    when not (remote-bind-address-available with address) then give Result.Error holding "That network address is not assigned to this computer." end when
+                    set config.address to address
+                end when
+            end block
+            when "port" then begin block
+                value port is (as-i64 with node).unwrap-or with 0
+                when not (node-valid-port with port) then give Result.Error holding "A node agent port must be between 1024 and 65535." end when
+                set config.port to port
+            end block
+            otherwise begin block end block
+        end consider
+    end repeat
+    when recognized does not equal fields then give Result.Error holding "Unexpected inference node settings." end when
+    when config.enabled and not (remote-bind-address-available with config.address) then
+        give Result.Error holding "Choose one network interface before answering as a node."
+    end when
+    value saved is save-node-host-config with config
+    when saved.is-error with nothing then give Result.Error holding (saved.unwrap-error with nothing) end when
+    give Result.Ok holding config
+end paragraph
+
+public node-host-interfaces returns text begin paragraph
+    value listed is nil.std.net::local_interface_addresses with nothing
+    when listed.is-error with nothing then give "[]" end when
+    variable rows as array of text is []
+    repeat for each row in (listed.unwrap with nothing)
+        when not row.up or row.scope-id does not equal 0 or row.address equals "0.0.0.0" or row.address equals "::"
+            or (row.family equals "IPv6" and (nil.std.text::starts-with with row.address, "fe80:")) then continue repeating end when
+        when not (nil.std.text::is_valid_utf8 with (nil.std.text::to-bytes with row.name), no) then continue repeating end when
+        append ("{" plus (json-field with "name", (json-text with row.name)) plus ","
+            plus (json-field with "address", (json-text with row.address)) plus ","
+            plus (json-field with "family", (json-text with row.family)) plus ","
+            plus (json-field with "internal", (when row.loopback give "true" otherwise give "false" end when)) plus "}") to rows
+    end repeat
+    give "[" plus (nil.std.text::join with (nil.std.collections::vec-from with rows), ",") plus "]"
+end paragraph

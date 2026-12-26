@@ -1,0 +1,196 @@
+book antimatter.code_graph_store
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.io
+read RootedDirectory from nil.std.io
+read nil.std.text
+read nil.std.collections
+read Confirmed-root, workspace-root from antimatter.workspace
+read member-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read read-bounded-state, store-state from antimatter.state
+
+!!! The private profile pins directory identities, never just paths. An existing
+!!! original Antimatter store can coexist with a new Next-owned subdirectory.
+constant ledger-name is "code-graph-stores.json"
+constant graph-folder is ".antimatter/codegraph"
+constant nested-folder is ".antimatter/codegraph/next"
+constant invalid-store is "Could not verify this workspace’s private code graph. No foreign store was modified."
+constant marker is "# Antimatter Next code graph" plus newline plus "*" plus newline
+constant graph-off is begin text
+    {"enabled":false}
+end text
+constant graph-on is begin text
+    {"enabled":true}
+end text
+
+public code-graph-settings receives state-root as text returns Result of text, text begin paragraph
+    value stored is read-bounded-state with state-root, "code-graph.json", graph-off, 256
+    when stored.is-error with nothing then give stored end when
+    value parsed is from-json with (stored.unwrap with nothing)
+    when parsed.is-ok with nothing then
+        value enabled is bool-value with (member-of with (parsed.unwrap with nothing), "enabled")
+        when enabled.is-ok with nothing then
+            give Result.Ok holding (when enabled.unwrap with nothing give graph-on otherwise give graph-off end when)
+        end when
+    end when
+    give Result.Error holding "The Code Graph setting is invalid."
+end paragraph
+
+public code-graph-enabled receives state-root as text returns boolean begin paragraph
+    give ((code-graph-settings with state-root).unwrap-or with graph-off) equals graph-on
+end paragraph
+
+ledger receives state-root as text returns Result of ArrayItems, text begin paragraph
+    value saved is read-bounded-state with state-root, ledger-name, "[]", 524288
+    when saved.is-error with nothing then give Result.Error holding invalid-store end when
+    value parsed is from-json-bounded with (saved.unwrap with nothing), 524288
+    when parsed.is-error with nothing then give Result.Error holding invalid-store end when
+    value record-list is array-items-bounded with (parsed.unwrap with nothing), 64, 524288
+    when record-list.is-error with nothing or (record-list.unwrap with nothing).total-length is greater than 64 then
+        give Result.Error holding invalid-store
+    end when
+    give record-list
+end paragraph
+
+item-text receives row as `Value`, key as text returns text begin paragraph
+    give (text-value with (member-of with row, key)).unwrap-or with ""
+end paragraph
+
+valid-marker receives folder as RootedDirectory returns boolean begin paragraph
+    value snapshot is nil.std.io::read-owned-rooted-snapshot with folder.path, folder.identity, ".gitignore", 256
+    give (snapshot.is-ok with nothing) and ((nil.std.text::from-bytes with (snapshot.unwrap with nothing).content) equals marker)
+end paragraph
+
+public graph-entry-name receives path as text returns text begin paragraph
+    value digest is (nil.std.io::sha256-hex with (nil.std.text::to-bytes with ("cg/" plus path))).unwrap-or with ""
+    give when digest equals "" give "" otherwise give (digest plus ".json") end when
+end paragraph
+
+constant file-pattern is (nil.std.text::compile-pattern with "[0-9a-f]{64}[.]json").unwrap with nothing
+
+public graph-entry receives name as text returns boolean begin paragraph
+    give ((nil.std.text::full-match with file-pattern, name).unwrap-or with Option.None).is-some with nothing
+end paragraph
+
+forget-store receives state-root as text, row as `Value` returns boolean begin paragraph
+    value workspace is workspace-root with state-root, (item-text with row, "workspace")
+    when workspace.is-error with nothing then give no end when
+    value admitted is workspace.unwrap with nothing
+    when admitted.identity does not equal (item-text with row, "root") then give no end when
+    value nested is ((bool-value with (member-of with row, "nested")).unwrap-or with no)
+    value parent-name is when nested give graph-folder otherwise give ".antimatter" end when
+    value child is when nested give "next" otherwise give "codegraph" end when
+    when ((nil.std.io::probe-verified-rooted-path with admitted.root, admitted.identity, parent-name).unwrap-or with "") equals "missing" then
+        give yes
+    end when
+    value opened is nil.std.io::inspect-verified-rooted-directory with admitted.root, admitted.identity, parent-name
+    when opened.is-error with nothing then give no end when
+    value parent is opened.unwrap with nothing
+    when parent.identity does not equal (item-text with row, "parent") then give no end when
+    when ((nil.std.io::probe-verified-rooted-path with parent.path, parent.identity, child).unwrap-or with "") equals "missing" then give yes end when
+    value seen is nil.std.io::inspect-verified-rooted-directory with parent.path, parent.identity, child
+    when seen.is-error with nothing then give no end when
+    value folder is seen.unwrap with nothing
+    when folder.identity does not equal (item-text with row, "directory") or not (valid-marker with folder) then give no end when
+    value entries is nil.std.io::list-verified-rooted-directory with folder.path, folder.identity, "", 4096
+    when entries.is-error with nothing then give no end when
+    repeat for each entry in (entries.unwrap with nothing)
+        when entry.kind does not equal "file" or (entry.name does not equal ".gitignore" and not (graph-entry with entry.name)) then
+            give no
+        end when
+    end repeat
+    give (nil.std.io::remove-owned-rooted-directory with parent.path, parent.identity, child, folder.identity).is-ok with nothing
+end paragraph
+
+public code-graph-enable receives state-root as text, input as `Value` returns Result of text, text begin paragraph
+    value enabled is bool-value with input
+    when enabled.is-error with nothing then give Result.Error holding "Choose a boolean Code Graph setting." end when
+    value next is when enabled.unwrap with nothing give graph-on otherwise give graph-off end when
+    value saved is store-state with state-root, "code-graph.json", next
+    when saved.is-error with nothing then give Result.Error holding "Could not save the Code Graph setting." end when
+    when next equals graph-on then give Result.Ok holding graph-on end when
+    !!! Revoke first. An unavailable disk must never keep a tool active.
+    value stores is ledger with state-root
+    when stores.is-error with nothing then give Result.Error holding invalid-store end when
+    variable kept as array of text is []
+    value rows is stores.unwrap with nothing
+    repeat for i from 0 to (rows.length with nothing)
+        value row is (rows.get with i).unwrap with nothing
+        when not (forget-store with state-root, row) then append row.encoded to kept end when
+    end repeat
+    value remaining is "[" plus (nil.std.text::join with (nil.std.collections::vec-from with kept), ",") plus "]"
+    when (store-state with state-root, ledger-name, remaining).is-error with nothing or (the length of kept) is greater than 0 then
+        give Result.Error holding "Code Graph is off. An offline or changed workspace could not be cleaned up."
+    end when
+    give Result.Ok holding graph-off
+end paragraph
+
+public open-graph-store receives state-root as text, root as Confirmed-root returns Result of RootedDirectory, text begin paragraph
+    value private is nil.std.io::inspect-rooted-directory with state-root
+    when private.is-error with nothing then give Result.Error holding invalid-store end when
+    value profile is (private.unwrap with nothing).path
+    value meta is (when root.root equals "/" give "/" otherwise give (root.root plus "/") end when) plus ".antimatter"
+    when meta equals profile or (nil.std.text::starts-with with meta, (profile plus "/"))
+        or (nil.std.text::starts-with with profile, (meta plus "/")) then give Result.Error holding invalid-store end when
+    value stores is ledger with state-root
+    when stores.is-error with nothing then give Result.Error holding invalid-store end when
+    value rows is stores.unwrap with nothing
+    variable retained as array of text is []
+    repeat for i from 0 to (rows.length with nothing)
+        value row is (rows.get with i).unwrap with nothing
+        when (item-text with row, "workspace") does not equal root.root then
+            append row.encoded to retained
+            continue repeating
+        end when
+        when (item-text with row, "root") does not equal root.identity then give Result.Error holding invalid-store end when
+        value nested is (bool-value with (member-of with row, "nested")).unwrap-or with no
+        value folder is when nested give nested-folder otherwise give graph-folder end when
+        !!! An index removed outside the app revokes this project's consent.
+        !!! A subsequent tool call may not silently recreate it.
+        when ((nil.std.io::probe-verified-rooted-path with root.root, root.identity, folder).unwrap-or with "") equals "missing" then
+            give Result.Error holding "This workspace’s Code Graph was removed. Turn Code Graph off and on in Settings to index it again."
+        end when
+        value known is nil.std.io::inspect-verified-rooted-directory with root.root, root.identity, folder
+        when known.is-error with nothing or (known.unwrap with nothing).identity does not equal (item-text with row, "directory")
+            or not (valid-marker with (known.unwrap with nothing)) then give Result.Error holding invalid-store end when
+        give known
+    end repeat
+    when (the length of retained) is at least 64 then give Result.Error holding "The Code Graph workspace limit was reached." end when
+    value base is nil.std.io::probe-verified-rooted-path with root.root, root.identity, ".antimatter"
+    when (base.unwrap-or with "") equals "missing" then
+        value made is nil.std.io::create-verified-rooted-private-directory with root.root, root.identity, ".antimatter"
+        when made.is-error with nothing then give Result.Error holding invalid-store end when
+    end when
+    when ((nil.std.io::probe-verified-rooted-path with root.root, root.identity, ".antimatter/.gitignore").unwrap-or with "") equals "missing" then
+        value ignored is nil.std.io::create-verified-rooted-file with root.root, root.identity, ".antimatter/.gitignore",
+            (nil.std.text::to-bytes with ("*" plus newline)), no
+        when ignored.is-error with nothing then give Result.Error holding invalid-store end when
+    end when
+    value existing is nil.std.io::probe-verified-rooted-path with root.root, root.identity, graph-folder
+    when existing.is-error with nothing then give Result.Error holding invalid-store end when
+    value nested is (existing.unwrap with nothing) equals "directory"
+    value parent-name is when nested give graph-folder otherwise give ".antimatter" end when
+    value child is when nested give "next" otherwise give "codegraph" end when
+    value opened is nil.std.io::inspect-verified-rooted-directory with root.root, root.identity, parent-name
+    when opened.is-error with nothing then give Result.Error holding invalid-store end when
+    value parent is opened.unwrap with nothing
+    value made is nil.std.io::create-verified-rooted-private-directory with parent.path, parent.identity, child
+    when made.is-error with nothing then give Result.Error holding invalid-store end when
+    value folder is made.unwrap with nothing
+    value stamped is nil.std.io::create-verified-rooted-file with folder.path, folder.identity, ".gitignore",
+        (nil.std.text::to-bytes with marker), no
+    value row is "{" plus (json-field with "workspace", (json-text with root.root)) plus ","
+        plus (json-field with "root", (json-text with root.identity)) plus "," plus (json-field with "parent", (json-text with parent.identity))
+        plus "," plus (json-field with "directory", (json-text with folder.identity)) plus ","
+        plus (json-field with "nested", (when nested give "true" otherwise give "false" end when)) plus "}"
+    append row to retained
+    value updated is "[" plus (nil.std.text::join with (nil.std.collections::vec-from with retained), ",") plus "]"
+    when stamped.is-error with nothing or (the length of updated) is greater than 524288
+        or (store-state with state-root, ledger-name, updated).is-error with nothing then
+        evaluate nil.std.io::remove-owned-rooted-directory with parent.path, parent.identity, child, folder.identity
+        give Result.Error holding invalid-store
+    end when
+    give made
+end paragraph

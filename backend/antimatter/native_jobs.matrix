@@ -1,0 +1,800 @@
+book antimatter.native_jobs
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read nil.std.io.file
+read nil.std.io.path
+read RootedDirectory from nil.std.io
+read nil.std.process.process
+read ProcessOutput, ProcessResult from nil.std.process
+read random-hex from nil.std.security
+read everything from nil.std.text
+read member-of from antimatter.preferences
+read Native-project from antimatter.native_projects
+read json-field, json-text, bounded-text from antimatter.projects
+read Project-jobs, Terminal-size, start-native-project-run from antimatter.project_jobs
+read Confirmed-root, relative-to-root from antimatter.workspace
+read editor-root from antimatter.editor_bridge
+
+constant maximum-active as number is 4
+constant maximum-receipts as number is 16
+constant maximum-diagnostics as number is 96
+constant maximum-output as number is 262144
+constant process-output-limit as number is 786432
+constant output-page as number is 16384
+constant retention-ms as number is 60000
+constant line-break as text is from-byte with 10
+
+Native-command begin record
+    field executable as text
+    field arguments as array of text
+end record
+
+Native-artifact begin record
+    field name as text
+    field path as text
+    field executable as boolean
+end record
+
+Native-job begin record
+    field receipt as text
+    field workspace as Confirmed-root
+    field thread as text
+    field project as Native-project
+    field profile as text
+    field build-root as text
+    field build-identity as text
+    field action as text
+    field target as text
+    field run-program as boolean
+    field terminal as Option of Terminal-size
+    field arguments as array of text
+    field commands as array of Native-command
+    field stage as number
+    field handle as number
+    field stdout-offset as number
+    field stderr-offset as number
+    field stdout-tail as text
+    field stderr-tail as text
+    field output as text
+    field output-base as number
+    field artifacts as array of Native-artifact
+    field diagnostics as array of text
+    field exit-code as number
+    field cancelled as boolean
+    field outcome as text
+    field finished-at as number
+end record
+
+public Native-jobs begin record
+    field entries as array of Native-job
+end record
+
+public make-native-jobs returns Native-jobs begin paragraph
+    give build Native-jobs with entries being []
+end paragraph
+
+join-path receives root as text, relative as text returns text begin paragraph
+    give when root equals "/" give (root plus relative) otherwise give (root plus "/" plus relative) end when
+end paragraph
+
+checked-cache-folder receives parent as RootedDirectory, name as text, owner-only as boolean returns Result of RootedDirectory, text begin paragraph
+    value before is nil.std.io::inspect_rooted_directory with parent.path
+    when before.is-error with nothing or (before.unwrap with nothing).identity does not equal parent.identity
+        or (before.unwrap with nothing).path does not equal parent.path then
+        give nil.std.core::Result.Error holding "Native build storage changed."
+    end when
+    value full is join-path with parent.path, name
+    when not (nil.std.io::exists with full) then
+        when owner-only then
+            evaluate nil.std.io::create_private_directory with full
+        otherwise
+            evaluate nil.std.io::create_verified_rooted_tree with parent.path, parent.identity, name, []
+        end when
+    end when
+    when owner-only and not ((nil.std.io::is_private_directory with full).unwrap-or with no) then
+        give nil.std.core::Result.Error holding "Native build storage must be a private directory."
+    end when
+    value physical is nil.std.io::inspect_rooted_directory with full
+    when physical.is-error with nothing then give physical end when
+    value opened is physical.unwrap with nothing
+    value live-parent is nil.std.io::inspect_rooted_directory with parent.path
+    when opened.path does not equal full or live-parent.is-error with nothing
+       or (live-parent.unwrap with nothing).identity does not equal parent.identity then
+        give nil.std.core::Result.Error holding "Native build storage changed on disk."
+    end when
+    give physical
+end paragraph
+
+public prepare-native-cache receives project as Native-project returns Result of RootedDirectory, text begin paragraph
+    value cache is nil.std.io::dirname with project.build-directory
+    value state is nil.std.io::dirname with cache
+    value owner is nil.std.io::is_private_directory with state
+    when not (owner.unwrap-or with no) then give nil.std.core::Result.Error holding "Antimatter state must be a private directory." end when
+    value opened is nil.std.io::inspect_rooted_directory with state
+    when opened.is-error with nothing then give opened end when
+    when (opened.unwrap with nothing).path does not equal state then give nil.std.core::Result.Error holding "Native build storage must use an absolute physical path." end when
+    value cache-root is checked-cache-folder with (opened.unwrap with nothing), (nil.std.io::basename with cache), yes
+    when cache-root.is-error with nothing then give cache-root end when
+    give checked-cache-folder with (cache-root.unwrap with nothing), (nil.std.io::basename with project.build-directory), yes
+end paragraph
+
+prepare-build-folder receives project as Native-project, profile as text returns Result of RootedDirectory, text begin paragraph
+    value project-root is prepare-native-cache with project
+    when project-root.is-error with nothing then give project-root end when
+    value cache-directory is project-root.unwrap with nothing
+    when project.kind equals "cargo" then
+        value listed is nil.std.io::list_verified_rooted_directory with cache-directory.path, cache-directory.identity, "", 4096
+        when listed.is-error with nothing then
+            give nil.std.core::Result.Error holding (listed.unwrap-error with nothing)
+        end when
+        repeat for each item in (listed.unwrap with nothing)
+            when item.name equals profile and item.kind does not equal "directory" then
+                give nil.std.core::Result.Error holding "Cargo's profile output must be a directory inside the native build cache."
+            end when
+        end repeat
+        give project-root
+    end when
+    value build-root is checked-cache-folder with cache-directory, profile, no
+    when build-root.is-error with nothing then give build-root end when
+    when project.kind equals "cmake" then
+        value query is ".cmake/api/v1/query/codemodel-v2"
+        value folder is build-root.unwrap with nothing
+        value created is nil.std.io::create_verified_rooted_entry with folder.path, folder.identity, query, "file", yes
+        when created.is-error with nothing then
+            value existing is nil.std.io::read_verified_rooted_snapshot with folder.path, folder.identity, query, 0
+            when existing.is-error with nothing then give nil.std.core::Result.Error holding "Could not create CMake's build metadata query." end when
+        end when
+    end when
+    give build-root
+end paragraph
+
+target-character receives octet as number returns boolean begin paragraph
+    give (octet is at least 65 and octet is at most 90) or (octet is at least 97 and octet is at most 122)
+         or (octet is at least 48 and octet is at most 57) or octet equals 95 or octet equals 46
+         or octet equals 43 or octet equals 45 or octet equals 58
+end paragraph
+
+public valid-native-target receives target as text returns boolean begin paragraph
+    when (length with target) is greater than 160 or (starts-with with target, "-") then give no end when
+    repeat for index from 0 to (length with target)
+        when not (target-character with (byte-at with target, index)) then give no end when
+    end repeat
+    give yes
+end paragraph
+
+plan-command receives executable as text, arguments as array of text returns Native-command begin paragraph
+    give build Native-command with executable being executable, arguments being arguments
+end paragraph
+
+plan-native-build receives project as Native-project, directory as text, action as text, profile as text, target as text
+    returns Result of array of Native-command, text begin paragraph
+    value release-build is profile equals "release"
+    variable commands as array of Native-command is []
+    when project.kind equals "cargo" then
+        when project.tools.cargo equals "" then give nil.std.core::Result.Error holding "Cargo is not installed or is not on PATH." end when
+        variable arguments is [action, "--manifest-path", (join-path with project.root, "Cargo.toml"), "--target-dir", project.build-directory,
+            "--color", "never", "--message-format=json"]
+        when release-build then append "--release" to arguments end when
+        when target does not equal "" then append "--bin" to arguments append target to arguments end when
+        append (plan-command with project.tools.cargo, arguments) to commands
+        give nil.std.core::Result.Ok holding commands
+    end when
+
+    when project.kind equals "cmake" then
+        value cmake is project.tools.cmake
+        when cmake equals "" then give nil.std.core::Result.Error holding "CMake is not installed or is not on PATH." end when
+        value configuration is when release-build give "Release" otherwise give "Debug" end when
+        append (plan-command with cmake, ["-S", project.root, "-B", directory,
+            ("-DCMAKE_BUILD_TYPE=" plus configuration), "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"]) to commands
+        variable arguments is ["--build", directory, "--config", configuration]
+        when target does not equal "" then append "--target" to arguments append target to arguments end when
+        append (plan-command with cmake, arguments) to commands
+        when action equals "test" then
+            when project.tools.ctest equals "" then give nil.std.core::Result.Error holding "CTest is not installed or is not on PATH." end when
+            append (plan-command with project.tools.ctest,
+                ["--test-dir", directory, "-C", configuration, "--output-on-failure", "--no-tests=error"]) to commands
+        end when
+        give nil.std.core::Result.Ok holding commands
+    end when
+
+    value source is join-path with project.root, project.source
+    value program is join-path with directory, "program"
+    when project.source equals "" then give nil.std.core::Result.Error holding "Choose a Rust or C++ source file." end when
+    when project.kind equals "rust-file" then
+        when project.tools.rustc equals "" then give nil.std.core::Result.Error holding "rustc is not installed or is not on PATH." end when
+        variable arguments is [source, "--edition=2021", "--error-format=json", (when release-build give "-O" otherwise give "-g" end when)]
+        when action equals "check" then
+            append "--emit=metadata" to arguments
+            append "-o" to arguments
+            append (join-path with directory, "program.rmeta") to arguments
+        otherwise
+            append "-o" to arguments append program to arguments
+            when action equals "test" then append "--test" to arguments end when
+        end when
+        append (plan-command with project.tools.rustc, arguments) to commands
+    otherwise
+        value compiler is project.tools.cpp
+        when compiler equals "" then give nil.std.core::Result.Error holding "A C++ compiler is not installed or is not on PATH." end when
+        variable arguments is ["-std=c++20", "-Wall", "-Wextra", "-fdiagnostics-color=never"]
+        when release-build then append "-O2" to arguments otherwise append "-g" to arguments append "-O0" to arguments end when
+        when action equals "check" then append "-fsyntax-only" to arguments
+        otherwise append "-o" to arguments append program to arguments end when
+        append source to arguments
+        append (plan-command with compiler, arguments) to commands
+    end when
+    when action equals "test" then append (plan-command with program, []) to commands end when
+    give nil.std.core::Result.Ok holding commands
+end paragraph
+
+text-member receives document as `Value`, key as text returns text begin paragraph
+    give (text-value with (member-of with document, key)).unwrap-or with ""
+end paragraph
+
+number-member receives document as `Value`, key as text returns number begin paragraph
+    give (as-i64 with (member-of with document, key)).unwrap-or with 0
+end paragraph
+
+array-items receives document as `Value` returns array of `Value` begin paragraph
+    variable entries as array of `Value` is []
+    value count is (size with document).unwrap-or with 0
+    repeat for index from 0 to (when count is at most 512 give count otherwise give 512 end when)
+        consider array-get with document, index
+            when Result.Ok holding item then consider item
+                when Option.Some holding element then append element to entries
+                otherwise begin block end block
+            end consider
+            otherwise begin block end block
+        end consider
+    end repeat
+    give entries
+end paragraph
+
+continuation-byte receives source as text, offset as number returns boolean begin paragraph
+    value octet is byte-at with source, offset
+    give octet is at least 128 and octet is at most 191
+end paragraph
+
+append-output receives job as Native-job, message as text returns nothing begin paragraph
+    when message equals "" then give nothing end when
+    value combined is job.output plus message
+    value width is length with combined
+    when width is at most maximum-output then
+        set job.output to combined
+        give nothing
+    end when
+    variable removed is width minus maximum-output
+    repeat while (continuation-byte with combined, removed)
+        set removed to removed plus 1
+    end repeat
+    set job.output-base to job.output-base plus removed
+    set job.output to substring with combined, removed, width minus removed
+end paragraph
+
+coordinate-json receives line as number, column as number returns text begin paragraph
+    give "{" plus (json-field with "line", ((when line is greater than 0 give line minus 1 otherwise give 0 end when) becomes text))
+        plus "," plus (json-field with "character", ((when column is greater than 0 give column minus 1 otherwise give 0 end when) becomes text)) plus "}"
+end paragraph
+
+add-diagnostic receives job as Native-job, path as text, message as text, severity as number, language as text, range as text returns nothing begin paragraph
+    when (the length of job.diagnostics) is at least maximum-diagnostics or path equals "" then give nothing end when
+    value local is relative-to-root with job.workspace.root, path, no
+    when local.is-error with nothing then give nothing end when
+    value item is "{" plus (json-field with "path", (json-text with (local.unwrap with nothing))) plus ","
+        plus (json-field with "message", (json-text with (bounded-text with message, 512))) plus ","
+        plus (json-field with "severity", (severity becomes text)) plus "," plus (json-field with "source", (json-text with language)) plus ","
+        plus (json-field with "range", range) plus "}"
+    append item to job.diagnostics
+end paragraph
+
+position-range receives start as text, finish as text returns text begin paragraph
+    give "{" plus (json-field with "start", start) plus "," plus (json-field with "end", finish) plus "}"
+end paragraph
+
+rust-diagnostics receives job as Native-job, diagnostic as `Value` returns nothing begin paragraph
+    value message is text-member with diagnostic, "message"
+    value level is text-member with diagnostic, "level"
+    when level does not equal "warning" and level does not equal "error" then give nothing end when
+    value severity is when level equals "warning" give 2 otherwise give 1 end when
+    repeat for each span in (array-items with (member-of with diagnostic, "spans"))
+        when (bool-value with (member-of with span, "is_primary")).unwrap-or with no then
+            value first is coordinate-json with (number-member with span, "line_start"), (number-member with span, "column_start")
+            value last is coordinate-json with (number-member with span, "line_end"), (number-member with span, "column_end")
+            evaluate add-diagnostic with job, (text-member with span, "file_name"), message, severity, "Rust", (position-range with first, last)
+        end when
+    end repeat
+end paragraph
+
+cpp-diagnostic receives job as Native-job, line as text returns nothing begin paragraph
+    when (the length of job.diagnostics) is at least maximum-diagnostics then give nothing end when
+    value first is index-of with line, ":"
+    when first is less than 1 then give nothing end when
+    value remaining is substring with line, first plus 1, (length with line) minus first minus 1
+    value second is index-of with remaining, ":"
+    when second is less than 1 then give nothing end when
+    value location is substring with remaining, second plus 1, (length with remaining) minus second minus 1
+    value third is index-of with location, ":"
+    when third is less than 1 then give nothing end when
+    value row is nil.std.nildata::from-json with (substring with remaining, 0, second)
+    value column is nil.std.nildata::from-json with (substring with location, 0, third)
+    when row.is-error with nothing or column.is-error with nothing then give nothing end when
+    value y is (as-i64 with (row.unwrap with nothing)).unwrap-or with 0
+    value x is (as-i64 with (column.unwrap with nothing)).unwrap-or with 0
+    when x is less than 1 or y is less than 1 then give nothing end when
+    value detail is trim with (substring with location, third plus 1, (length with location) minus third minus 1)
+    value warning is starts-with with detail, "warning:"
+    when not warning and not (starts-with with detail, "error:") and not (starts-with with detail, "fatal error:") then give nothing end when
+    value label-end is index-of with detail, ":"
+    value message is trim with (substring with detail, label-end plus 1, (length with detail) minus label-end minus 1)
+    value first-position is coordinate-json with y, x
+    value last-position is coordinate-json with y, x plus 1
+    evaluate add-diagnostic with job, (substring with line, 0, first), message, (when warning give 2 otherwise give 1 end when),
+        "C++", (position-range with first-position, last-position)
+end paragraph
+
+artifact-path receives root as RootedDirectory, path as text, executable as boolean returns text begin paragraph
+    value checked is relative-to-root with root.path, path, no
+    when checked.is-error with nothing then give "" end when
+    value relative is checked.unwrap with nothing
+    value parent is nil.std.io::dirname with relative
+    value listed is nil.std.io::list_verified_rooted_directory with root.path, root.identity, (when parent equals "." give "" otherwise give parent end when), 4096
+    when listed.is-error with nothing then give "" end when
+    value name is nil.std.io::basename with relative
+    repeat for each item in (listed.unwrap with nothing)
+        when item.name equals name and item.kind equals "file" then
+            value result is join-path with root.path, relative
+            when executable and not (nil.std.io::is_executable with result) then give "" end when
+            give result
+        end when
+    end repeat
+    give ""
+end paragraph
+
+add-artifact receives job as Native-job, root as RootedDirectory, name as text, path as text, executable as boolean returns nothing begin paragraph
+    when (the length of job.artifacts) is at least 128 or path equals "" then give nothing end when
+    value valid is artifact-path with root, path, executable
+    when valid equals "" then give nothing end when
+    repeat for each existing in job.artifacts
+        when existing.path equals valid then give nothing end when
+    end repeat
+    value label is when name equals "" give (nil.std.io::basename with valid) otherwise give (bounded-text with name, 160) end when
+    append (build Native-artifact with name being label, path being valid, executable being executable) to job.artifacts
+end paragraph
+
+process-line receives job as Native-job, line as text returns nothing begin paragraph
+    when (starts-with with line, "{") and (job.project.kind equals "cargo" or job.project.kind equals "rust-file") then
+        value parsed is from-json with line
+        when parsed.is-ok with nothing then
+            value document is parsed.unwrap with nothing
+            value reason is text-member with document, "reason"
+            when reason equals "compiler-artifact" then
+                value is-test is (bool-value with (member-of with (member-of with document, "profile"), "test")).unwrap-or with no
+                value location is text-member with document, "executable"
+                value cache is nil.std.io::inspect_rooted_directory with job.project.build-directory
+                when not is-test and location does not equal "" and cache.is-ok with nothing
+                    and (cache.unwrap with nothing).path equals job.project.build-directory then
+                    evaluate add-artifact with job, (cache.unwrap with nothing),
+                        (text-member with (member-of with document, "target"), "name"), location, yes
+                end when
+                give nothing
+            end when
+            when reason equals "compiler-message" or job.project.kind equals "rust-file" then
+                value diagnostic is when reason equals "compiler-message" give (member-of with document, "message") otherwise give document end when
+                evaluate rust-diagnostics with job, diagnostic
+                value rendered is text-member with diagnostic, "rendered"
+                when rendered does not equal "" then evaluate append-output with job, rendered give nothing end when
+            end when
+            when reason does not equal "" then give nothing end when
+        end when
+    end when
+    when job.project.kind equals "cmake" or job.project.kind equals "cpp-file" then evaluate cpp-diagnostic with job, line end when
+    evaluate append-output with job, line
+end paragraph
+
+consume-text receives job as Native-job, text-with-tail as text returns text begin paragraph
+    variable offset is 0
+    value width is length with text-with-tail
+    repeat while offset is less than width
+        value end-line is index-of-from with text-with-tail, line-break, offset
+        when end-line is less than 0 then
+            value line is substring with text-with-tail, offset, width minus offset
+            when width minus offset is greater than 32768 then
+                evaluate process-line with job, line
+                give ""
+            end when
+            give line
+        end when
+        evaluate process-line with job, (substring with text-with-tail, offset, end-line plus 1 minus offset)
+        set offset to end-line plus 1
+    end repeat
+    give ""
+end paragraph
+
+read-metadata receives root as RootedDirectory, relative as text returns Result of `Value`, text begin paragraph
+    value file is nil.std.io::read_verified_rooted_snapshot with root.path, root.identity, relative, 262144
+    when file.is-error with nothing then give nil.std.core::Result.Error holding (file.unwrap-error with nothing) end when
+    give from-json with (nil.std.text::from_bytes with (file.unwrap with nothing).content)
+end paragraph
+
+cmake-metadata receives root as RootedDirectory, folder as text, name as text returns Result of `Value`, text begin paragraph
+    when name equals "" or name does not equal (nil.std.io::basename with name) then give nil.std.core::Result.Error holding "Invalid CMake metadata filename." end when
+    give read-metadata with root, folder plus "/" plus name
+end paragraph
+
+cmake-artifacts receives job as Native-job, root as RootedDirectory returns nothing begin paragraph
+    value reply is ".cmake/api/v1/reply"
+    value listed is nil.std.io::list_verified_rooted_directory with root.path, root.identity, reply, 4096
+    when listed.is-error with nothing then give nothing end when
+    variable index as text is ""
+    repeat for each entry in (listed.unwrap with nothing)
+        when entry.kind equals "file" and (starts-with with entry.name, "index-") and (ends-with with entry.name, ".json") then
+            set index to entry.name
+        end when
+    end repeat
+    value metadata is cmake-metadata with root, reply, index
+    when metadata.is-error with nothing then give nothing end when
+    variable model-name as text is ""
+    repeat for each object-reference in (array-items with (member-of with (metadata.unwrap with nothing), "objects"))
+        when (text-member with object-reference, "kind") equals "codemodel" and (number-member with (member-of with object-reference, "version"), "major") equals 2 then
+            set model-name to text-member with object-reference, "jsonFile"
+            stop repeating
+        end when
+    end repeat
+    value model is cmake-metadata with root, reply, model-name
+    when model.is-error with nothing then give nothing end when
+    value configurations is array-items with (member-of with (model.unwrap with nothing), "configurations")
+    repeat for each configuration in configurations
+        when (the length of configurations) is greater than 1 and (to-lower with (text-member with configuration, "name")) does not equal job.profile then
+            continue repeating
+        end when
+        repeat for each target in (array-items with (member-of with configuration, "targets"))
+            value detail is cmake-metadata with root, reply, (text-member with target, "jsonFile")
+            when detail.is-error with nothing then continue repeating end when
+            value description is detail.unwrap with nothing
+            repeat for each artifact in (array-items with (member-of with description, "artifacts"))
+                evaluate add-artifact with job, root, (text-member with description, "name"),
+                    (text-member with artifact, "path"), ((text-member with description, "type") equals "EXECUTABLE")
+            end repeat
+        end repeat
+    end repeat
+end paragraph
+
+build-folder receives job as Native-job returns RootedDirectory begin paragraph
+    give build RootedDirectory with path being job.build-root, identity being job.build-identity
+end paragraph
+
+verify-build-folder receives job as Native-job returns boolean begin paragraph
+    value live is nil.std.io::inspect_rooted_directory with job.build-root
+    give live.is-ok with nothing and (live.unwrap with nothing).path equals job.build-root
+        and (live.unwrap with nothing).identity equals job.build-identity
+end paragraph
+
+launch-command receives job as Native-job returns Result of number, text begin paragraph
+    when not (verify-build-folder with job) then give nil.std.core::Result.Error holding "Native build storage changed." end when
+    value command is job.commands at job.stage
+    when command.executable equals (join-path with job.build-root, "program")
+        and (artifact-path with (build-folder with job), "program", yes) equals "" then
+        give nil.std.core::Result.Error holding "The native test binary is unavailable."
+    end when
+    variable description is "$ " plus (json-text with command.executable)
+    repeat for each argument in command.arguments
+        set description to description plus " " plus (json-text with argument)
+    end repeat
+    evaluate append-output with job, description plus line-break
+    set job.stdout-offset to 0
+    set job.stderr-offset to 0
+    set job.stdout-tail to ""
+    set job.stderr-tail to ""
+    give nil.std.process::start_verified with job.workspace.root, job.workspace.identity, command.executable,
+        command.arguments, "", 300000, process-output-limit
+end paragraph
+
+public start-native-job receives jobs as Native-jobs, workspace as Confirmed-root, thread as text, project as Native-project,
+    action as text, profile as text, target as text, arguments as array of text, run as boolean,
+    terminal as Option of Terminal-size returns Result of text, text begin paragraph
+    when (profile does not equal "debug" and profile does not equal "release") or
+        (action does not equal "check" and action does not equal "build" and action does not equal "test")
+        or not (valid-native-target with target) or (run and action does not equal "build") then
+        give nil.std.core::Result.Error holding "Invalid native project action."
+    end when
+    variable active as number is 0
+    variable retained as array of Native-job is []
+    repeat for each existing in jobs.entries
+        when existing.finished-at equals 0 then
+            set active to active plus 1
+            when existing.workspace.identity equals workspace.identity or existing.workspace.root equals workspace.root then
+                give nil.std.core::Result.Error holding "A native project task is already running in this workspace."
+            end when
+        end when
+        append existing to retained
+    end repeat
+    when active is at least maximum-active then give nil.std.core::Result.Error holding "Wait for another native task to finish." end when
+    when (the length of retained) is at least maximum-receipts then
+        set retained to []
+        variable removed as boolean is no
+        repeat for each existing in jobs.entries
+            when not removed and existing.finished-at does not equal 0 then set removed to yes
+            otherwise append existing to retained end when
+        end repeat
+    end when
+    value expected is join-path with project.build-directory, profile
+    value commands is plan-native-build with project, expected, action, profile, target
+    when commands.is-error with nothing then give nil.std.core::Result.Error holding (commands.unwrap-error with nothing) end when
+    value folder is prepare-build-folder with project, profile
+    when folder.is-error with nothing then give nil.std.core::Result.Error holding (folder.unwrap-error with nothing) end when
+    value build-root is folder.unwrap with nothing
+    value receipt is random-hex with 24
+    when receipt.is-error with nothing then give nil.std.core::Result.Error holding (receipt.unwrap-error with nothing) end when
+    value id is receipt.unwrap with nothing
+    value job is build Native-job with receipt being id, workspace being workspace, thread being thread, project being project, profile being profile,
+        build-root being build-root.path, build-identity being build-root.identity, action being action, target being target, run-program being run,
+        terminal being terminal,
+        arguments being arguments, commands being (commands.unwrap with nothing), stage being 0, handle being 0,
+        stdout-offset being 0, stderr-offset being 0, stdout-tail being "", stderr-tail being "", output being "", output-base being 0, artifacts being [],
+        diagnostics being [], exit-code being 0, cancelled being no, outcome being "", finished-at being 0
+    value started is launch-command with job
+    when started.is-error with nothing then give nil.std.core::Result.Error holding (started.unwrap-error with nothing) end when
+    set job.handle to started.unwrap with nothing
+    append job to retained
+    set jobs.entries to retained
+    give nil.std.core::Result.Ok holding ("{" plus (json-field with "done", "false") plus "," plus (json-field with "receipt", (json-text with id)) plus "}")
+end paragraph
+
+collect-output receives job as Native-job, captured as ProcessOutput returns nothing begin paragraph
+    set job.stdout-offset to captured.stdout-next
+    set job.stderr-offset to captured.stderr-next
+    set job.stdout-tail to consume-text with job, job.stdout-tail plus captured.stdout
+    set job.stderr-tail to consume-text with job, job.stderr-tail plus captured.stderr
+    when captured.drained then
+        when job.stdout-tail does not equal "" then evaluate process-line with job, job.stdout-tail end when
+        when job.stderr-tail does not equal "" then evaluate process-line with job, job.stderr-tail end when
+    end when
+end paragraph
+
+array-json receives values as array of text returns text begin paragraph
+    variable body as text is ""
+    repeat for each entry in values
+        when body does not equal "" then set body to body plus "," end when
+        set body to body plus entry
+    end repeat
+    give "[" plus body plus "]"
+end paragraph
+
+flag-json receives flag as boolean returns text begin paragraph
+    give when flag give "true" otherwise give "false" end when
+end paragraph
+
+build-result receives job as Native-job returns text begin paragraph
+    variable artifacts as array of text is []
+    repeat for each artifact in job.artifacts
+        append ("{" plus (json-field with "name", (json-text with artifact.name)) plus ","
+            plus (json-field with "path", (json-text with artifact.path)) plus ","
+            plus (json-field with "executable", (flag-json with artifact.executable)) plus "}") to artifacts
+    end repeat
+    value success is not job.cancelled and job.exit-code equals 0
+    give "{" plus (json-field with "root", (json-text with job.workspace.root)) plus ","
+        plus (json-field with "action", (json-text with job.action)) plus "," plus (json-field with "success", (flag-json with success)) plus ","
+        plus (json-field with "cancelled", (flag-json with job.cancelled)) plus "," plus (json-field with "exitCode", (job.exit-code becomes text)) plus ","
+        plus (json-field with "output", (json-text with job.output)) plus "," plus (json-field with "diagnostics", (array-json with job.diagnostics)) plus ","
+        plus (json-field with "artifacts", (array-json with artifacts)) plus ","
+        plus (json-field with "buildDirectory", (json-text with (join-path with job.project.build-directory, job.profile))) plus "}"
+end paragraph
+
+select-native-program receives job as Native-job returns Result of Native-artifact, text begin paragraph
+    variable selection as text is ""
+    variable name as text is ""
+    variable alternatives as text is ""
+    repeat for each artifact in job.artifacts
+        when artifact.executable and (job.target equals "" or artifact.name equals job.target) then
+            when selection equals "" then
+                set selection to artifact.path
+                set name to artifact.name
+            otherwise
+                set alternatives to alternatives plus ", " plus artifact.name
+            end when
+        end when
+    end repeat
+    when selection equals "" then
+        give nil.std.core::Result.Error holding "This build produced no runnable program. Choose an executable target."
+    end when
+    when alternatives does not equal "" then
+        give nil.std.core::Result.Error holding ("Choose a program target: " plus name plus alternatives plus ".")
+    end when
+    value cache is nil.std.io::inspect_rooted_directory with job.project.build-directory
+    when cache.is-error with nothing or (cache.unwrap with nothing).path does not equal job.project.build-directory
+        or (artifact-path with (cache.unwrap with nothing), selection, yes) equals "" then
+        give nil.std.core::Result.Error holding "The native executable is unavailable."
+    end when
+    give nil.std.core::Result.Ok holding (build Native-artifact with name being name, path being selection, executable being yes)
+end paragraph
+
+enter-run receives job as Native-job, projects as Project-jobs returns Result of text, text begin paragraph
+    value selected is select-native-program with job
+    when selected.is-error with nothing then give nil.std.core::Result.Error holding (selected.unwrap-error with nothing) end when
+    value artifact is selected.unwrap with nothing
+    give start-native-project-run with projects, job.workspace, job.thread, artifact.name, artifact.path, job.arguments, job.terminal
+end paragraph
+
+collect-artifacts receives job as Native-job returns nothing begin paragraph
+    when not (verify-build-folder with job) then
+        set job.exit-code to 1
+        evaluate append-output with job, "Native build storage changed." plus line-break
+        give nothing
+    end when
+    value folder is build-folder with job
+    when job.project.kind equals "cmake" then
+        evaluate cmake-artifacts with job, folder
+        give nothing
+    end when
+    when job.project.kind does not equal "cargo" then
+        evaluate add-artifact with job, folder, (nil.std.io::basename with job.project.source), "program", yes
+    end when
+end paragraph
+
+finish-job receives job as Native-job, projects as Project-jobs, stamp as number returns nothing begin paragraph
+    set job.finished-at to stamp
+    set job.handle to 0
+    when job.exit-code equals 0 and not job.cancelled and job.action does not equal "check" then
+        evaluate collect-artifacts with job
+    end when
+    when not job.run-program then
+        set job.outcome to build-result with job
+        give nothing
+    end when
+    variable run-fields as text is ""
+    when job.exit-code equals 0 and not job.cancelled then
+        value launched is enter-run with job, projects
+        when launched.is-error with nothing then
+            set job.exit-code to 1
+            evaluate append-output with job, (launched.unwrap-error with nothing) plus line-break
+        otherwise
+            value packet is (from-json with (launched.unwrap with nothing)).unwrap with nothing
+            set run-fields to "," plus (json-field with "run", (member-of with packet, "run").encoded) plus ","
+                plus (json-field with "receipt", (member-of with packet, "receipt").encoded)
+        end when
+    end when
+    set job.outcome to "{" plus (json-field with "build", (build-result with job)) plus run-fields plus "}"
+end paragraph
+
+complete-command receives job as Native-job, status as ProcessResult, projects as Project-jobs, stamp as number returns nothing begin paragraph
+    set job.handle to 0
+    set job.exit-code to status.exit-code
+    when status.cancelled or job.cancelled then
+        set job.cancelled to yes
+        when job.exit-code equals 0 then set job.exit-code to 143 end when
+    otherwise when status.timed-out then
+        evaluate append-output with job, "Native command reached its five-minute time limit." plus line-break
+        when job.exit-code equals 0 then set job.exit-code to 124 end when
+    otherwise when status.output-limited then
+        evaluate append-output with job, "Native command reached its output limit." plus line-break
+        when job.exit-code equals 0 then set job.exit-code to 1 end when
+    end when
+    when job.exit-code equals 0 and not job.cancelled and job.stage plus 1 is less than (the length of job.commands) then
+        set job.stage to job.stage plus 1
+        value started is launch-command with job
+        when started.is-ok with nothing then set job.handle to started.unwrap with nothing give nothing end when
+        set job.exit-code to 1
+        evaluate append-output with job, (started.unwrap-error with nothing) plus line-break
+    end when
+    evaluate finish-job with job, projects, stamp
+end paragraph
+
+advance-native-job receives job as Native-job, state-root as text, projects as Project-jobs, stamp as number returns nothing begin paragraph
+    when not job.cancelled then
+        value scope is editor-root with state-root, job.workspace.root, job.thread, job.workspace.identity
+        when scope.is-error with nothing then
+            set job.cancelled to yes
+            evaluate nil.std.process::cancel with job.handle
+            evaluate append-output with job, (scope.unwrap-error with nothing) plus line-break
+        end when
+    end when
+    value captured is nil.std.process::read_output with job.handle, job.stdout-offset, job.stderr-offset, 32768
+    when captured.is-error with nothing then
+        evaluate nil.std.process::cancel with job.handle
+        consider nil.std.process::poll with job.handle
+            when Result.Ok holding finish then begin block
+                when finish.is-none with nothing then give nothing end when
+            end block
+            otherwise begin block end block
+        end consider
+        set job.exit-code to 1
+        evaluate append-output with job, (captured.unwrap-error with nothing) plus line-break
+        evaluate finish-job with job, projects, stamp
+        give nothing
+    end when
+    value chunk is captured.unwrap with nothing
+    evaluate collect-output with job, chunk
+    when not chunk.drained then give nothing end when
+    consider nil.std.process::poll with job.handle
+        when Result.Ok holding finish then consider finish
+            when Option.Some holding status then evaluate complete-command with job, status, projects, stamp
+            otherwise begin block end block
+        end consider
+        when Result.Error holding failure then begin block
+            set job.exit-code to 1
+            evaluate append-output with job, failure plus line-break
+            evaluate finish-job with job, projects, stamp
+        end block
+    end consider
+end paragraph
+
+public advance-native-jobs receives jobs as Native-jobs, state-root as text, projects as Project-jobs returns nothing begin paragraph
+    when (the length of jobs.entries) equals 0 then give nothing end when
+    value stamp is nil.std.datetime::monotonic_milliseconds with nothing
+    variable retained as array of Native-job is []
+    repeat for each job in jobs.entries
+        when job.finished-at equals 0 then evaluate advance-native-job with job, state-root, projects, stamp end when
+        when job.finished-at equals 0 or stamp minus job.finished-at is less than retention-ms then append job to retained end when
+    end repeat
+    set jobs.entries to retained
+end paragraph
+
+public read-native-job receives jobs as Native-jobs, receipt as text, offset as number returns Result of text, text begin paragraph
+    repeat for each job in jobs.entries
+        when job.receipt does not equal receipt then continue repeating end when
+        value total is length with job.output
+        value start is when offset is less than job.output-base give 0 otherwise give offset minus job.output-base end when
+        when offset is less than 0 or start is greater than total or (start is less than total and (continuation-byte with job.output, start)) then
+            give nil.std.core::Result.Error holding "Invalid native task output cursor."
+        end when
+        variable ending is when total minus start is greater than output-page give start plus output-page otherwise give total end when
+        repeat while ending is less than total and (continuation-byte with job.output, ending)
+            set ending to ending minus 1
+        end repeat
+        value page is substring with job.output, start, ending minus start
+        value finished is ending equals total and job.finished-at does not equal 0
+        value result is when finished give ("," plus (json-field with "result", job.outcome)) otherwise give "" end when
+        give nil.std.core::Result.Ok holding ("{" plus (json-field with "done", (flag-json with finished)) plus ","
+            plus (json-field with "output", (json-text with page)) plus "," plus (json-field with "outputBase", (job.output-base becomes text)) plus ","
+            plus (json-field with "outputNext", ((job.output-base plus ending) becomes text)) plus result plus "}")
+    end repeat
+    give nil.std.core::Result.Error holding "This native project task has expired."
+end paragraph
+
+public native-debug-program receives jobs as Native-jobs, receipt as text returns Result of text, text begin paragraph
+    repeat for each job in jobs.entries
+        when job.receipt does not equal receipt then continue repeating end when
+        when job.finished-at equals 0 then give nil.std.core::Result.Ok holding "" end when
+        when job.cancelled then give nil.std.core::Result.Error holding "The native debug build was cancelled." end when
+        when job.exit-code does not equal 0 then
+            value count is length with job.output
+            variable start is when count is greater than 12000 give count minus 12000 otherwise give 0 end when
+            repeat while start is less than count and (continuation-byte with job.output, start)
+                set start to start plus 1
+            end repeat
+            value output is trim with (substring with job.output, start, count minus start)
+            value message is when output equals "" give "The native debug build failed." otherwise give output end when
+            give nil.std.core::Result.Error holding message
+        end when
+        value selection is select-native-program with job
+        when selection.is-error with nothing then give nil.std.core::Result.Error holding (selection.unwrap-error with nothing) end when
+        give nil.std.core::Result.Ok holding (selection.unwrap with nothing).path
+    end repeat
+    give nil.std.core::Result.Error holding "This native debug build has expired."
+end paragraph
+
+public cancel-native-job receives jobs as Native-jobs, receipt as text returns Result of text, text begin paragraph
+    repeat for each job in jobs.entries
+        when job.receipt equals receipt and job.finished-at equals 0 then
+            set job.cancelled to yes
+            value stopped is nil.std.process::cancel with job.handle
+            when stopped.is-error with nothing then give nil.std.core::Result.Error holding (stopped.unwrap-error with nothing) end when
+            stop repeating
+        end when
+    end repeat
+    give nil.std.core::Result.Ok holding "null"
+end paragraph
+
+public stop-native-jobs receives jobs as Native-jobs returns nothing begin paragraph
+    repeat for each job in jobs.entries
+        when job.finished-at equals 0 then evaluate cancel-native-job with jobs, job.receipt end when
+    end repeat
+end paragraph
+
+public has-native-jobs receives jobs as Native-jobs returns boolean begin paragraph
+    repeat for each job in jobs.entries
+        when job.finished-at equals 0 then give yes end when
+    end repeat
+    give no
+end paragraph

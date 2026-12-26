@@ -1,0 +1,175 @@
+book antimatter.cluster_engines
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read RootedDirectory from nil.std.io
+read nil.std.io
+read nil.std.text
+read nil.std.collections
+read engine, pumped from nilweb.server.engine
+read request-method from nilweb.http.method
+read supervised-server-id from antimatter.inference_servers
+read vulkan-provider-id from antimatter.local_provider
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+
+constant receipt-lifetime as number is 600000
+constant maximum-receipts as number is 256
+constant maximum-audit as number is 100
+constant request-pattern is (nil.std.text::compile-pattern with "[A-Za-z0-9_-]{16,80}").unwrap with nothing
+
+public Cluster-local-action begin record
+    field id as text
+    field server-id as text
+    field operation as text
+    field force as boolean
+end record
+
+public engine-management-scope receives server-id as text returns text begin paragraph
+    give when server-id equals vulkan-provider-id give "manage-vulkan" otherwise give "manage-engines" end when
+end paragraph
+
+public Node-engine-request begin record
+    field controller as text
+    field wire as engine
+    field delivery as pumped
+    field verb as request-method
+    field action as Option of Cluster-local-action
+end record
+
+public Cluster-action-waiter begin record
+    field handle as number
+    field keep-alive as boolean
+    field peer as Option of Node-engine-request
+end record
+
+public Cluster-action-receipt begin record
+    field owner as text
+    field action as Cluster-local-action
+    field issued as number
+    field status as number
+    field payload as text
+    field waiting as array of Cluster-action-waiter
+end record
+
+public Cluster-local-controls begin record
+    field root as Option of RootedDirectory
+    field receipts as array of Cluster-action-receipt
+    field pending as Option of Cluster-action-receipt
+    field audit as array of text
+end record
+
+public make-cluster-local-controls receives state-root as text returns Cluster-local-controls begin paragraph
+    value inspected is nil.std.io::inspect_rooted_directory with state-root
+    value rooted is when inspected.is-ok with nothing give (Option.Some holding (inspected.unwrap with nothing))
+        otherwise give Option.None end when
+    give build Cluster-local-controls with root being rooted, receipts being [], pending being Option.None, audit being []
+end paragraph
+
+public cluster-local-root-current receives controls as Cluster-local-controls returns boolean begin paragraph
+    when controls.root.is-none with nothing then give no end when
+    value original is controls.root.unwrap with nothing
+    value fresh is nil.std.io::inspect_rooted_directory with original.path
+    give fresh.is-ok with nothing and (fresh.unwrap with nothing).identity equals original.identity
+end paragraph
+
+text-field receives node as `Value`, name as text returns text begin paragraph
+    give (text-value with (member-of with node, name)).unwrap-or with ""
+end paragraph
+
+public parse-cluster-local-action receives input as `Value` returns Result of Cluster-local-action, text begin paragraph
+    when (shape-of with input) does not equal "object" or ((nil.std.nildata::size with input).unwrap-or with 0) does not equal 4 then
+        give Result.Error holding "Choose a valid Cluster engine action."
+    end when
+    value id is text-field with input, "requestId"
+    value server-id is text-field with input, "serverId"
+    value operation is text-field with input, "action"
+    value force is bool-value with (member-of with input, "force")
+    when not (((nil.std.text::full-match with request-pattern, id).unwrap-or with Option.None).is-some with nothing)
+        or force.is-error with nothing then give Result.Error holding "Choose a valid Cluster engine action." end when
+    when server-id does not equal supervised-server-id and server-id does not equal vulkan-provider-id then
+        give Result.Error holding "That inference server is not available."
+    end when
+    value interrupt is force.unwrap with nothing
+    when operation does not equal "start" and operation does not equal "stop" and operation does not equal "restart" then
+        give Result.Error holding "Choose start, stop, or restart."
+    end when
+    when operation equals "start" and interrupt then give Result.Error holding "A start action cannot interrupt active work." end when
+    give Result.Ok holding (build Cluster-local-action with id being id, server-id being server-id, operation being operation, force being interrupt)
+end paragraph
+
+public find-cluster-action receives controls as Cluster-local-controls, owner as text, id as text, present as number
+    returns Option of Cluster-action-receipt begin paragraph
+    variable current as array of Cluster-action-receipt is []
+    variable found as Option of Cluster-action-receipt is Option.None
+    repeat for each receipt in controls.receipts
+        when receipt.status does not equal 0 and present minus receipt.issued is greater than receipt-lifetime then continue repeating end when
+        append receipt to current
+        when receipt.owner equals owner and receipt.action.id equals id then set found to Option.Some holding receipt end when
+    end repeat
+    set controls.receipts to current
+    give found
+end paragraph
+
+public reserve-cluster-action receives controls as Cluster-local-controls, owner as text, action as Cluster-local-action, present as number
+    returns Result of Cluster-action-receipt, text begin paragraph
+    when (the length of controls.receipts) is at least maximum-receipts then
+        give Result.Error holding "Too many recent Cluster engine requests. Try again later."
+    end when
+    value receipt is build Cluster-action-receipt with owner being owner, action being action, issued being present,
+        status being 0, payload being "", waiting being []
+    append receipt to controls.receipts
+    give Result.Ok holding receipt
+end paragraph
+
+public record-cluster-action receives controls as Cluster-local-controls, receipt as Cluster-action-receipt,
+    status as number, payload as text, wall as number returns nothing begin paragraph
+    set receipt.status to status
+    set receipt.payload to payload
+    evaluate add-cluster-action-audit with controls, "local", receipt.action, status, wall
+end paragraph
+
+public add-cluster-action-audit receives controls as Cluster-local-controls, node as text, action as Cluster-local-action,
+    status as number, wall as number returns nothing begin paragraph
+    variable audit as array of text is ["{" plus (json-field with "at", (wall becomes text))
+        plus "," plus (json-field with "node", (json-text with node))
+        plus "," plus (json-field with "action", (json-text with action.operation))
+        plus "," plus (json-field with "serverId", (json-text with action.server-id))
+        plus "," plus (json-field with "forced", (when action.force give "true" otherwise give "false" end when))
+        plus "," plus (json-field with "outcome", (json-text with (when status equals 200 give "succeeded" otherwise give "failed" end when))) plus "}"]
+    repeat for each entry in controls.audit
+        when (the length of audit) is at least maximum-audit then stop repeating end when
+        append entry to audit
+    end repeat
+    set controls.audit to audit
+end paragraph
+
+public cluster-local-audit receives controls as Cluster-local-controls returns text begin paragraph
+    give "[" plus (nil.std.text::join with (nil.std.collections::vec-from with controls.audit), ",") plus "]"
+end paragraph
+
+public cluster-local-engine-list receives running-state as text, serving as boolean, can-start as boolean returns text begin paragraph
+    value parsed is from-json-bounded with running-state, 262144
+    when parsed.is-error with nothing then give "null" end when
+    value state is parsed.unwrap with nothing
+    value running is (bool-value with (member-of with state, "running")).unwrap-or with no
+    give "[{" plus (json-field with "id", (json-text with supervised-server-id))
+        plus "," plus (json-field with "name", (json-text with "Beholdd (native)"))
+        plus "," plus (json-field with "running", (member-of with state, "running").encoded)
+        plus "," plus (json-field with "ready", (member-of with state, "ready").encoded)
+        plus "," plus (json-field with "ownership", (member-of with state, "ownership").encoded)
+        plus "," plus (json-field with "busy", (when running and serving give "true" otherwise give "false" end when))
+        plus "," plus (json-field with "startable", (when can-start give "true" otherwise give "false" end when)) plus "}]"
+end paragraph
+
+public cluster-engine-projection receives dashboard-row as text returns text begin paragraph
+    value parsed is from-json-bounded with dashboard-row, 262144
+    when parsed.is-error with nothing then give "" end when
+    value row is parsed.unwrap with nothing
+    variable projected as text is "{"
+    repeat for each key in ["id", "name", "running", "ready", "ownership", "busy", "startable"]
+        when projected does not equal "{" then set projected to projected plus "," end when
+        set projected to projected plus (json-field with key, (member-of with row, key).encoded)
+    end repeat
+    give projected plus "}"
+end paragraph

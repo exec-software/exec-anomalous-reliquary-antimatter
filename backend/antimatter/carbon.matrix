@@ -1,0 +1,228 @@
+book antimatter.carbon
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read nil.std.collections
+read sha256_hex, exists, delete from nil.std.io
+read nil.std.text
+read json-field, json-text from antimatter.projects
+read read-bounded-state, store-state from antimatter.state
+
+constant record-limit as number is 256
+constant ledger-byte-limit as number is 65536
+constant empty-ledger as text is begin text
+    {"version":1,"events":[]}
+end text
+constant line-break as text is (nil.std.text::from-byte with 10)
+constant task-identity-pattern is (nil.std.text::compile-pattern with "[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}").unwrap with nothing
+
+Carbon-event begin record
+    field turn as number
+    field timestamp as number
+    field kind as text
+    field round as number
+    field description as text
+    field code as number
+    field result as text
+end record
+
+public Carbon-turn begin record
+    field directory as text
+    field filename as text
+    field ordinal as number
+end record
+
+public carbon-filename receives thread as text returns Result of text, text begin paragraph
+    value digest is sha256-hex with (nil.std.text::to_bytes with thread)
+    when digest.is-error with nothing then give digest end when
+    give nil.std.core::Result.Ok holding ("carbon-" plus (digest.unwrap with nothing) plus ".json")
+end paragraph
+
+public remove-carbon-ledger receives directory as text, thread as text returns nothing begin paragraph
+    value filename is carbon-filename with thread
+    when filename.is-error with nothing then give nothing end when
+    value path is directory plus "/" plus (filename.unwrap with nothing)
+    when exists with path then evaluate delete with path end when
+end paragraph
+
+valid-carbon-event receives event as Carbon-event returns boolean begin paragraph
+    when event.turn is less than 1 or event.turn is greater than 9007199254740991 or event.timestamp is less than 0
+        or event.timestamp is greater than 253402300799999 or event.round is less than 1 or event.round is greater than 64 then give no end when
+    consider event.kind
+        when "admitted" then
+            give (event.description equals "openai-chat" or event.description equals "openai-responses" or event.description equals "anthropic-messages")
+                and (event.result equals "loopback HTTP" or event.result equals "HTTPS") and event.round equals 1 and event.code equals 0
+        when "provider-opened" then give event.description equals "" and event.code equals 0 and event.result equals ""
+        when "provider-response" then give event.description equals "" and event.code is at least 100 and event.code is at most 599 and event.result equals ""
+        when "model-substituted" then give event.description equals "" and event.code equals 0 and event.result equals ""
+        when "memory-executed" then
+            give (event.description equals "remember" or event.description equals "forget" or event.description equals "about_user")
+                and (event.result equals "done" or event.result equals "failed") and event.code equals 0
+        when "scheduled-agent" then
+            give event.code equals 0 and event.round equals 1 and (event.result equals "complete" or event.result equals "failed")
+                and ((nil.std.text::full-match with task-identity-pattern, event.description).unwrap-or with Option.None).is-some with nothing
+        when "chat-agent" then
+            give event.code equals 0 and (event.result equals "done" or event.result equals "failed")
+                and ((nil.std.text::full-match with task-identity-pattern, event.description).unwrap-or with Option.None).is-some with nothing
+        when "guardrail" then
+            give (event.description equals "completion_loop_guard" or event.description equals "recycled_validation") and event.result equals "no-progress" and event.code equals 0
+        when "finished" then
+            give event.description equals "" and event.code equals 0
+                and (event.result equals "complete" or event.result equals "cancelled" or event.result equals "failed")
+        otherwise give no
+    end consider
+end paragraph
+
+carbon-number receives row as `Value`, offset as number returns number begin paragraph
+    give (as-i64 with ((array-get with row, offset).unwrap with nothing).unwrap with nothing).unwrap-or with -1
+end paragraph
+
+carbon-text receives row as `Value`, offset as number returns text begin paragraph
+    give (text-value with ((array-get with row, offset).unwrap with nothing).unwrap with nothing).unwrap-or with "?"
+end paragraph
+
+read-carbon-ledger receives directory as text, filename as text returns Result of array of Carbon-event, text begin paragraph
+    value source is read-bounded-state with directory, filename, empty-ledger, ledger-byte-limit
+    when source.is-error with nothing then give nil.std.core::Result.Error holding "Could not open this conversation's private Carbon." end when
+    value decoded is from-json with (source.unwrap with nothing)
+    when decoded.is-error with nothing then give nil.std.core::Result.Error holding "This Carbon record is invalid." end when
+    value ledger is decoded.unwrap with nothing
+    value version is object-get with ledger, "version"
+    value content is object-get with ledger, "events"
+    when version.is-error with nothing or content.is-error with nothing
+        or (version.unwrap with nothing).is-none with nothing or (content.unwrap with nothing).is-none with nothing then
+        give nil.std.core::Result.Error holding "This Carbon record is invalid."
+    end when
+    when ((as-i64 with ((version.unwrap with nothing).unwrap with nothing)).unwrap-or with 0) does not equal 1 then
+        give nil.std.core::Result.Error holding "This Carbon record uses an unsupported version."
+    end when
+    value batch is array-items with ((content.unwrap with nothing).unwrap with nothing), record-limit
+    when batch.is-error with nothing or (batch.unwrap with nothing).total-length is greater than record-limit then
+        give nil.std.core::Result.Error holding "This Carbon record is invalid."
+    end when
+    value rows is batch.unwrap with nothing
+    variable events as array of Carbon-event is []
+    variable last-turn as number is 0
+    repeat for index from 0 to (rows.length with nothing)
+        value row is (rows.get with index).unwrap with nothing
+        when ((kind with row).unwrap-or with "") does not equal "array" or ((size with row).unwrap-or with 0) does not equal 7 then
+            give nil.std.core::Result.Error holding "This Carbon record is invalid."
+        end when
+        value event is build Carbon-event with turn being (carbon-number with row, 0), timestamp being (carbon-number with row, 1),
+            kind being (carbon-text with row, 2), round being (carbon-number with row, 3),
+            description being (carbon-text with row, 4), code being (carbon-number with row, 5), result being (carbon-text with row, 6)
+        when not (valid-carbon-event with event) or event.turn is less than last-turn then
+            give nil.std.core::Result.Error holding "This Carbon record is invalid."
+        end when
+        append event to events
+        set last-turn to event.turn
+    end repeat
+    give nil.std.core::Result.Ok holding events
+end paragraph
+
+encode-carbon-event receives event as Carbon-event returns text begin paragraph
+    give "[" plus (event.turn becomes text) plus "," plus (event.timestamp becomes text) plus ","
+        plus (json-text with event.kind) plus "," plus (event.round becomes text) plus "," plus (json-text with event.description)
+        plus "," plus (event.code becomes text) plus "," plus (json-text with event.result) plus "]"
+end paragraph
+
+append-carbon-event receives directory as text, filename as text, events as array of Carbon-event, event as Carbon-event returns nothing begin paragraph
+    when not (valid-carbon-event with event) then give nothing end when
+    value count is the length of events
+    when count is greater than 0 and event.turn is less than (events at (count minus 1)).turn then give nothing end when
+    value beginning is when count is at least record-limit give (count minus record-limit plus 1) otherwise give 0 end when
+    variable rows as array of text is []
+    repeat for index from beginning to count
+        append (encode-carbon-event with (events at index)) to rows
+    end repeat
+    append (encode-carbon-event with event) to rows
+    value encoded is nil.std.text::join with (nil.std.collections::vec_from with rows), ","
+    value ledger is "{" plus (json-field with "version", "1") plus "," plus (json-field with "events", ("[" plus encoded plus "]")) plus "}" plus line-break
+    evaluate store-state with directory, filename, ledger
+end paragraph
+
+public record-carbon-event receives carbon as Carbon-turn, kind as text, round as number, description as text, code as number, result as text
+    returns nothing begin paragraph
+    !!! An active turn and a scheduled result share this private ledger. Append to the current
+    !!! record so either can finish while the other is open, without reviving deleted ledgers.
+    when not (exists with (carbon.directory plus "/" plus carbon.filename)) then give nothing end when
+    value found is read-carbon-ledger with carbon.directory, carbon.filename
+    when found.is-error with nothing or (the length of (found.unwrap with nothing)) equals 0 then give nothing end when
+    value event is build Carbon-event with turn being carbon.ordinal, timestamp being (now in milliseconds), kind being kind,
+        round being round, description being description, code being code, result being result
+    evaluate append-carbon-event with carbon.directory, carbon.filename, (found.unwrap with nothing), event
+end paragraph
+
+public admit-carbon-turn receives directory as text, thread as text, protocol as text, secure as boolean returns Option of Carbon-turn begin paragraph
+    value named is carbon-filename with thread
+    when named.is-error with nothing then give nil.std.core::Option.None end when
+    value filename is named.unwrap with nothing
+    value existing is read-carbon-ledger with directory, filename
+    when existing.is-error with nothing then give nil.std.core::Option.None end when
+    value events is existing.unwrap with nothing
+    value count is the length of events
+    value ordinal is when count equals 0 give 1 otherwise give (((events at (count minus 1)).turn) plus 1) end when
+    value carbon is build Carbon-turn with directory being directory, filename being filename, ordinal being ordinal
+    value admission is build Carbon-event with turn being ordinal, timestamp being (now in milliseconds), kind being "admitted", round being 1,
+        description being protocol, code being 0, result being (when secure give "HTTPS" otherwise give "loopback HTTP" end when)
+    evaluate append-carbon-event with directory, filename, events, admission
+    give nil.std.core::Option.Some holding carbon
+end paragraph
+
+public record-scheduled-carbon-result receives directory as text, thread as text, task-id as text, failed as boolean returns nothing begin paragraph
+    value named is carbon-filename with thread
+    when named.is-error with nothing then give nothing end when
+    value filename is named.unwrap with nothing
+    value loaded is read-carbon-ledger with directory, filename
+    when loaded.is-error with nothing then give nothing end when
+    value events is loaded.unwrap with nothing
+    value count is the length of events
+    when count equals 0 then give nothing end when
+    value event is build Carbon-event with turn being (events at (count minus 1)).turn, timestamp being (now in milliseconds),
+        kind being "scheduled-agent", round being 1, description being task-id, code being 0,
+        result being (when failed give "failed" otherwise give "complete" end when)
+    evaluate append-carbon-event with directory, filename, events, event
+end paragraph
+
+event-summary receives event as Carbon-event returns text begin paragraph
+    consider event.kind
+        when "admitted" then give ("Admitted through " plus event.description plus " (" plus event.result plus ")")
+        when "provider-opened" then give "Opened provider exchange"
+        when "provider-response" then give ("Received provider HTTP " plus (event.code becomes text))
+        when "model-substituted" then give "The source answered with a different model"
+        when "memory-executed" then give ("Approved Memory " plus event.description plus " (" plus event.result plus ")")
+        when "scheduled-agent" then
+            give ("Scheduled Agent task " plus (when event.result equals "failed" give "failed" otherwise give "completed" end when)
+                plus " (" plus event.description plus ")")
+        when "chat-agent" then
+            give ("Delegated Agent task " plus (when event.result equals "failed" give "failed" otherwise give "completed" end when)
+                plus " (" plus event.description plus ")")
+        when "guardrail" then
+            value rail is when event.description equals "recycled_validation" give "recycled validation" otherwise give "hollow completion claims" end when
+            give "Guardrail stopped the turn for " plus rail plus " (no-progress)"
+        otherwise give ("Turn " plus event.result)
+    end consider
+end paragraph
+
+public carbon-markdown receives directory as text, filename as text returns Result of text, text begin paragraph
+    value loaded is read-carbon-ledger with directory, filename
+    when loaded.is-error with nothing then give nil.std.core::Result.Error holding (loaded.unwrap-error with nothing) end when
+    value events is loaded.unwrap with nothing
+    when (the length of events) equals 0 then give nil.std.core::Result.Ok holding "" end when
+    variable document as array of text is ["# Carbon", "", "Recorded chat activity. Shows up to 256 recent events.", ""]
+    variable last-turn as number is 0
+    repeat for each event in events
+        when event.turn does not equal last-turn then
+            when last-turn does not equal 0 then append "" to document end when
+            append ("## Turn " plus (event.turn becomes text)) to document
+            append "" to document
+            set last-turn to event.turn
+        end when
+        value stamp is (nil.std.datetime::format_utc_iso8601 with event.timestamp).unwrap-or with (event.timestamp becomes text)
+        value timing is when event.kind equals "scheduled-agent" give " · " otherwise give (" · Round " plus (event.round becomes text) plus " · ") end when
+        append ("- " plus stamp plus timing plus (event-summary with event)) to document
+    end repeat
+    append "" to document
+    give nil.std.core::Result.Ok holding (nil.std.text::join with (nil.std.collections::vec_from with document), line-break)
+end paragraph

@@ -1,0 +1,519 @@
+book antimatter.code_reviews
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read nil.std.io.checksum
+read nil.std.io.file
+read everything from nil.std.text
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read read-bounded-state, store-state, state-bytes from antimatter.state
+read new-uuid from antimatter.identifiers
+read Confirmed-root, workspace-root from antimatter.workspace
+read everything from antimatter.code_review_snapshot
+
+constant review-count as number is 256
+constant title-limit as number is 240
+constant comment-limit as number is 16384
+constant human as text is begin text
+    {"kind":"human","label":"You"}
+end text
+
+Review-summary begin record
+    field timestamp as number
+    field encoded as text
+end record
+
+Review-edit begin record
+    field folder as text
+    field identity as text
+    field digest as text
+    field revision-token as text
+    field record-data as `Value`
+end record
+
+public review-items receives list as `Value` returns number begin paragraph
+    give (size with list).unwrap-or with 0
+end paragraph
+
+public review-item receives list as `Value`, index as number returns `Value` begin paragraph
+    give ((array-get with list, index).unwrap with nothing).unwrap with nothing
+end paragraph
+
+check-text receives actual as text, maximum as number returns boolean begin paragraph
+    when (trim with actual) equals "" or (the length of actual) is greater than maximum then give no end when
+    repeat for index from 0 to (the length of actual)
+        value octet is byte-at with actual, index
+        when (octet is less than 32 and octet does not equal 9 and octet does not equal 10 and octet does not equal 13) or octet equals 127 then
+            give no
+        end when
+    end repeat
+    give yes
+end paragraph
+
+valid-uuid receives token as text returns boolean begin paragraph
+    value form is compile-pattern with "[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
+    value matched is full-match with (form.unwrap with nothing), token
+    give matched.is-ok with nothing and (matched.unwrap with nothing).is-some with nothing
+end paragraph
+
+review-directory receives state-root as text, workspace as Confirmed-root, create as boolean returns Result of text, text begin paragraph
+    value digest is nil.std.io::sha256_hex with (to-bytes with workspace.root)
+    when digest.is-error with nothing then give digest end when
+    value name is "code-review-" plus (digest.unwrap with nothing)
+    value directory is state-root plus "/" plus name
+    value inspected is nil.std.io::inspect_rooted_directory with state-root
+    when inspected.is-error with nothing then give Result.Error holding (inspected.unwrap-error with nothing) end when
+    value parent is inspected.unwrap with nothing
+    value existing is nil.std.io::probe_verified_rooted_path with parent.path, parent.identity, name
+    when existing.is-error with nothing then give Result.Error holding (existing.unwrap-error with nothing) end when
+    when (existing.unwrap with nothing) equals "missing" then
+        when not create then give Result.Ok holding "" end when
+        value created is nil.std.io::create_private_directory with directory
+        when created.is-error with nothing then give Result.Error holding (created.unwrap-error with nothing) end when
+    end when
+    when not ((nil.std.io::is_private_directory with directory).unwrap-or with no) then
+        give Result.Error holding "The Code Review store must be a private directory."
+    end when
+    give Result.Ok holding directory
+end paragraph
+
+load-review receives state-root as text, workspace as Confirmed-root, id as text returns Result of `Value`, text begin paragraph
+    when not (valid-uuid with id) then give Result.Error holding "The review identity is invalid." end when
+    value located is review-directory with state-root, workspace, no
+    when located.is-error with nothing then give Result.Error holding (located.unwrap-error with nothing) end when
+    value directory is located.unwrap with nothing
+    when directory equals "" then give Result.Error holding "This review was not found in the selected workspace." end when
+    value loaded is read-bounded-state with directory, (id plus ".json"), "", review-payload-limit
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    when (loaded.unwrap with nothing) equals "" then give Result.Error holding "This review was not found in the selected workspace." end when
+    give decode-stored-review with workspace, id, (loaded.unwrap with nothing)
+end paragraph
+
+decode-stored-review receives workspace as Confirmed-root, id as text, stored as text returns Result of `Value`, text begin paragraph
+    value decoded is from-json with stored
+    when decoded.is-error with nothing then give Result.Error holding "The stored review could not be read." end when
+    value document is decoded.unwrap with nothing
+    value files is member-of with document, "files"
+    value findings is member-of with document, "findings"
+    when (review-text with document, "id") does not equal id or (review-text with document, "workspace") does not equal workspace.root
+        or (review-number with document, "revision") is less than 1 or (shape-of with files) does not equal "array"
+        or (review-items with files) is less than 1 or (review-items with files) is greater than review-file-count
+        or (shape-of with findings) does not equal "array" or (review-items with findings) is greater than 200 then
+        give Result.Error holding "The stored review is invalid."
+    end when
+    give decoded
+end paragraph
+
+load-review-edit receives state-root as text, workspace as Confirmed-root, id as text, revision as number returns Result of Review-edit, text begin paragraph
+    when not (valid-uuid with id) then give Result.Error holding "The review identity is invalid." end when
+    value located is review-directory with state-root, workspace, no
+    when located.is-error with nothing then give Result.Error holding (located.unwrap-error with nothing) end when
+    value directory is located.unwrap with nothing
+    value filename is id plus ".json"
+    when directory equals "" or not ((nil.std.io::is-private-regular-file with (directory plus "/" plus filename)).unwrap-or with no) then
+        give Result.Error holding "This review was not found in the selected workspace."
+    end when
+    value folder is nil.std.io::inspect-rooted-directory with directory
+    when folder.is-error with nothing then give Result.Error holding (folder.unwrap-error with nothing) end when
+    value pinned is folder.unwrap with nothing
+    value checked is nil.std.io::read-versioned-rooted-snapshot with pinned.path, pinned.identity, filename, review-payload-limit
+    when checked.is-error with nothing then give Result.Error holding "This review could not be opened for editing." end when
+    value stored is checked.unwrap with nothing
+    value decoded is decode-stored-review with workspace, id, (from-bytes with stored.content)
+    when decoded.is-error with nothing then give Result.Error holding (decoded.unwrap-error with nothing) end when
+    value document is decoded.unwrap with nothing
+    when (review-number with document, "revision") does not equal revision then
+        give Result.Error holding "This review changed. Refresh it before saving your edit."
+    end when
+    give Result.Ok holding (build Review-edit with folder being pinned.path, identity being pinned.identity, digest being stored.sha256,
+        revision-token being stored.revision, record-data being document)
+end paragraph
+
+checked-review receives state-root as text, workspace as Confirmed-root, id as text, revision as number returns Result of `Value`, text begin paragraph
+    value loaded is load-review with state-root, workspace, id
+    when loaded.is-error with nothing then give loaded end when
+    when (review-number with (loaded.unwrap with nothing), "revision") does not equal revision then
+        give Result.Error holding "This review changed. Refresh it before saving your edit."
+    end when
+    give loaded
+end paragraph
+
+review-files-fresh receives workspace as Confirmed-root, review as `Value` returns boolean begin paragraph
+    value files is member-of with review, "files"
+    repeat for index from 0 to (review-items with files)
+        when (snapshot-freshness with workspace, (review-item with files, index)) does not equal "unchanged" then give no end when
+    end repeat
+    give yes
+end paragraph
+
+with-freshness receives workspace as Confirmed-root, review as `Value` returns Result of text, text begin paragraph
+    value files is member-of with review, "files"
+    variable fresh as `Value` is files
+    repeat for index from 0 to (review-items with files)
+        value file is review-item with files, index
+        value status is snapshot-freshness with workspace, file
+        value updated is object-set with file, "freshness", ((string-value with status).unwrap with nothing)
+        when updated.is-error with nothing then give Result.Error holding "This review is too large to display." end when
+        value replaced is array-set with fresh, index, (updated.unwrap with nothing)
+        when replaced.is-error with nothing then give Result.Error holding "This review is too large to display." end when
+        set fresh to replaced.unwrap with nothing
+    end repeat
+    value complete is object-set with review, "files", fresh
+    when complete.is-error with nothing then give Result.Error holding "This review is too large to display." end when
+    give to-json with (complete.unwrap with nothing)
+end paragraph
+
+public read-code-review receives state-root as text, workspace as Confirmed-root, id as text returns Result of text, text begin paragraph
+    value loaded is load-review with state-root, workspace, id
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    give with-freshness with workspace, (loaded.unwrap with nothing)
+end paragraph
+
+summarize receives review as `Value` returns Result of text, text begin paragraph
+    value files is member-of with review, "files"
+    value findings is member-of with review, "findings"
+    variable open-count as number is 0
+    variable addressed as number is 0
+    repeat for index from 0 to (review-items with findings)
+        value status is review-text with (review-item with findings, index), "status"
+        when status equals "open" then set open-count to open-count plus 1 end when
+        when status equals "addressed" then set addressed to addressed plus 1 end when
+    end repeat
+    value metadata is object-remove with ((object-remove with review, "files").unwrap with nothing), "findings"
+    value encoded is (metadata.unwrap with nothing).encoded
+    give Result.Ok holding ((substring with encoded, 0, ((the length of encoded) minus 1)) plus ","
+        plus (json-field with "fileCount", ((review-items with files) becomes text)) plus ","
+        plus (json-field with "findingCount", ((review-items with findings) becomes text)) plus ","
+        plus (json-field with "openCount", (open-count becomes text)) plus ","
+        plus (json-field with "addressedCount", (addressed becomes text)) plus "}")
+end paragraph
+
+public list-review-summary-entries receives state-root as text, workspace as Confirmed-root returns Result of array of text, text begin paragraph
+    value located is review-directory with state-root, workspace, no
+    when located.is-error with nothing then give Result.Error holding (located.unwrap-error with nothing) end when
+    value directory is located.unwrap with nothing
+    when directory equals "" then give Result.Ok holding [] end when
+    value listed is nil.std.io::list_rooted_directory with directory, "", review-count
+    when listed.is-error with nothing then give Result.Error holding (listed.unwrap-error with nothing) end when
+    variable entries as array of Review-summary is []
+    repeat for each file in (listed.unwrap with nothing)
+        when not (ends-with with file.name, ".json") then continue repeating end when
+        value id is remove-suffix with file.name, ".json"
+        value saved is load-review with state-root, workspace, id
+        when saved.is-error with nothing then give Result.Error holding (saved.unwrap-error with nothing) end when
+        value decoded is saved.unwrap with nothing
+        value summary is summarize with decoded
+        when summary.is-error with nothing then give Result.Error holding (summary.unwrap-error with nothing) end when
+        value item is build Review-summary with timestamp being (review-number with decoded, "updatedAt"), encoded being (summary.unwrap with nothing)
+        append item to entries
+        variable position as number is (the length of entries) minus 1
+        repeat while position is greater than 0
+            when (entries at (position minus 1)).timestamp is at least item.timestamp then stop repeating end when
+            set entries at position to entries at (position minus 1)
+            set position to position minus 1
+        end repeat
+        set entries at position to item
+    end repeat
+    variable rows as array of text is []
+    repeat for each entry in entries append entry.encoded to rows end repeat
+    give Result.Ok holding rows
+end paragraph
+
+public list-code-reviews receives state-root as text, workspace as Confirmed-root returns Result of text, text begin paragraph
+    value listed is list-review-summary-entries with state-root, workspace
+    when listed.is-error with nothing then give Result.Error holding (listed.unwrap-error with nothing) end when
+    variable encoded as text is "["
+    repeat for each entry in (listed.unwrap with nothing)
+        when encoded does not equal "[" then set encoded to encoded plus "," end when
+        set encoded to encoded plus entry
+    end repeat
+    give Result.Ok holding (encoded plus "]")
+end paragraph
+
+public validate-review-create receives input as `Value` returns Result of `Value`, text begin paragraph
+    when not (check-text with (review-text with input, "title"), title-limit) then give Result.Error holding "Review title must contain text within the 240 byte limit." end when
+    value supplied is object-get with input, "conversationId"
+    when supplied.is-error with nothing then give Result.Error holding "The review input is invalid." end when
+    when (supplied.unwrap with nothing).is-some with nothing and not (check-text with (review-text with input, "conversationId"), 256) then
+        give Result.Error holding "Conversation identity must contain text within the 256 byte limit."
+    end when
+    give review-scope with (member-of with input, "scope")
+end paragraph
+
+public publish-code-review receives state-root as text, workspace as Confirmed-root, input as `Value`,
+    scope as `Value`, files as text returns Result of text, text begin paragraph
+    give publish-attributed-code-review with state-root, workspace, input, scope, files, human
+end paragraph
+
+public publish-attributed-code-review receives state-root as text, workspace as Confirmed-root, input as `Value`,
+    scope as `Value`, files as text, author as text returns Result of text, text begin paragraph
+    value current is workspace-root with state-root, workspace.root
+    when current.is-error with nothing or (current.unwrap with nothing).identity does not equal workspace.identity then
+        give Result.Error holding "The workspace changed during capture. Start the review again."
+    end when
+    value folder is review-directory with state-root, workspace, yes
+    when folder.is-error with nothing then give folder end when
+    value directory is folder.unwrap with nothing
+    value listed is nil.std.io::list_rooted_directory with directory, "", review-count
+    when listed.is-error with nothing or (the length of (listed.unwrap with nothing)) is at least review-count then
+        give Result.Error holding "This workspace has reached its 256 review limit."
+    end when
+    value identity is new-uuid with nothing
+    when identity.is-error with nothing then give identity end when
+    value id is identity.unwrap with nothing
+    value timestamp is (nil.std.datetime::now with nothing) becomes text
+    variable document as text is "{" plus (json-field with "id", (json-text with id)) plus ","
+        plus (json-field with "workspace", (json-text with workspace.root)) plus ","
+        plus (json-field with "title", (json-text with (review-text with input, "title"))) plus ","
+        plus (json-field with "scope", scope.encoded) plus "," plus (json-field with "revision", "1") plus ","
+        plus (json-field with "createdAt", timestamp) plus "," plus (json-field with "updatedAt", timestamp) plus ","
+        plus (json-field with "author", author) plus "," plus (json-field with "decision", (json-text with "open")) plus ","
+        plus (json-field with "files", files) plus "," plus (json-field with "findings", "[]")
+    value conversation is review-text with input, "conversationId"
+    when conversation does not equal "" then set document to document plus "," plus (json-field with "conversationId", (json-text with conversation)) end when
+    set document to document plus "}"
+    value checked is from-json with document
+    when checked.is-error with nothing then give Result.Error holding "The review exceeds the NIL snapshot size limit. Review a smaller selection." end when
+    value reply is with-freshness with workspace, (checked.unwrap with nothing)
+    when reply.is-error with nothing then give reply end when
+    value written is store-state with directory, (id plus ".json"), document
+    when written.is-error with nothing then give Result.Error holding (written.unwrap-error with nothing) end when
+    give reply
+end paragraph
+
+validate-review-anchor receives supplied as `Value`, review as `Value` returns Result of `Value`, text begin paragraph
+    value path is review-text with supplied, "path"
+    value side is review-text with supplied, "side"
+    value start-line is review-number with supplied, "startLine"
+    value end-line is review-number with supplied, "endLine"
+    when not (valid-review-path with path) or (side does not equal "before" and side does not equal "after") or
+        start-line is less than 1 or end-line is less than start-line then give Result.Error holding "The finding line range is invalid." end when
+    value files is member-of with review, "files"
+    repeat for index from 0 to (review-items with files)
+        value file is review-item with files, index
+        when (review-text with file, "path") does not equal path then continue repeating end when
+        value first-name is when side equals "before" give "beforeStartLine" otherwise give "startLine" end when
+        value first is review-number with file, first-name
+        value amount is review-line-count with (review-text with file, side)
+        when start-line is less than first or end-line is greater than (first plus amount minus 1) then
+            give Result.Error holding "The finding range is outside the captured snapshot."
+        end when
+        give from-json with ("{" plus (json-field with "path", (json-text with path)) plus "," plus (json-field with "side", (json-text with side))
+            plus "," plus (json-field with "startLine", (start-line becomes text)) plus "," plus (json-field with "endLine", (end-line becomes text)) plus "}")
+    end repeat
+    give Result.Error holding "The finding must refer to a file in this review snapshot."
+end paragraph
+
+make-review-comment receives body as text, timestamp as text, author as text returns Result of `Value`, text begin paragraph
+    when not (check-text with body, comment-limit) then give Result.Error holding "Comment must contain text within the 16 KiB limit." end when
+    value identity is new-uuid with nothing
+    when identity.is-error with nothing then give Result.Error holding (identity.unwrap-error with nothing) end when
+    give from-json with ("{" plus (json-field with "id", (json-text with (identity.unwrap with nothing))) plus ","
+        plus (json-field with "body", (json-text with body)) plus "," plus (json-field with "author", author) plus ","
+        plus (json-field with "createdAt", timestamp) plus "}")
+end paragraph
+
+make-review-finding receives input as `Value`, review as `Value`, timestamp as text, author as text returns Result of `Value`, text begin paragraph
+    value title is review-text with input, "title"
+    value severity is review-text with input, "severity"
+    when not (check-text with title, title-limit) then give Result.Error holding "Finding title must contain text within the 240 byte limit." end when
+    when severity does not equal "high" and severity does not equal "medium" and severity does not equal "low" and severity does not equal "info" then
+        give Result.Error holding "Choose a valid finding severity."
+    end when
+    value first-comment is make-review-comment with (review-text with input, "body"), timestamp, author
+    when first-comment.is-error with nothing then give first-comment end when
+    value identity is new-uuid with nothing
+    when identity.is-error with nothing then give Result.Error holding (identity.unwrap-error with nothing) end when
+    variable encoded as text is "{" plus (json-field with "id", (json-text with (identity.unwrap with nothing))) plus ","
+        plus (json-field with "title", (json-text with title)) plus "," plus (json-field with "severity", (json-text with severity)) plus ","
+        plus (json-field with "status", (json-text with "open")) plus "," plus (json-field with "author", author) plus ","
+        plus (json-field with "createdAt", timestamp) plus "," plus (json-field with "updatedAt", timestamp) plus ","
+        plus (json-field with "comments", ("[" plus (first-comment.unwrap with nothing).encoded plus "]"))
+    value supplied is object-get with input, "anchor"
+    when (supplied.unwrap with nothing).is-some with nothing then
+        value anchor is validate-review-anchor with ((supplied.unwrap with nothing).unwrap with nothing), review
+        when anchor.is-error with nothing then give anchor end when
+        set encoded to encoded plus "," plus (json-field with "anchor", (anchor.unwrap with nothing).encoded)
+    end when
+    give from-json with (encoded plus "}")
+end paragraph
+
+review-decision receives review as `Value`, decision as text returns Result of `Value`, text begin paragraph
+    value changed is object-set with review, "decision", ((string-value with decision).unwrap with nothing)
+    when changed.is-error with nothing then give changed end when
+    when decision equals "open" then give object-remove with (changed.unwrap with nothing), "decisionBy" end when
+    give object-set with (changed.unwrap with nothing), "decisionBy", ((from-json with human).unwrap with nothing)
+end paragraph
+
+open-finding receives finding as `Value` returns boolean begin paragraph
+    value status is review-text with finding, "status"
+    give status equals "open" or status equals "addressed"
+end paragraph
+
+change-review-note receives finding as `Value`, mutation as `Value`, timestamp as text, author as text returns Result of `Value`, text begin paragraph
+    variable changed as `Value` is finding
+    variable body as text is review-text with mutation, "body"
+    value mode is review-text with mutation, "kind"
+    when mode equals "status" then
+        value previous is review-text with finding, "status"
+        value next is review-text with mutation, "status"
+        when next does not equal "open" and next does not equal "addressed" and next does not equal "resolved" and next does not equal "dismissed" then
+            give Result.Error holding "Choose a valid finding status."
+        end when
+        set body to ""
+        when next does not equal previous then set body to "Changed status from " plus previous plus " to " plus next plus "." end when
+        set changed to (object-set with changed, "status", ((string-value with next).unwrap with nothing)).unwrap with nothing
+    end when
+    when mode equals "reply" or body does not equal "" then
+        value comments is member-of with finding, "comments"
+        when (review-items with comments) is at least 100 then give Result.Error holding "This finding has reached its 100 comment limit." end when
+        value comment is make-review-comment with body, timestamp, author
+        when comment.is-error with nothing then give comment end when
+        value cumulative is array-append with comments, (comment.unwrap with nothing)
+        when cumulative.is-error with nothing then give cumulative end when
+        value next is object-set with changed, "comments", (cumulative.unwrap with nothing)
+        when next.is-error with nothing then give next end when
+        set changed to next.unwrap with nothing
+    end when
+    give object-set with changed, "updatedAt", ((from-json with timestamp).unwrap with nothing)
+end paragraph
+
+change-review-finding receives review as `Value`, mutation as `Value`, timestamp as text, author as text returns Result of `Value`, text begin paragraph
+    value findings is member-of with review, "findings"
+    value mode is review-text with mutation, "kind"
+    variable updated as Result of `Value`, text is Result.Error holding "The finding no longer exists in this review."
+    variable reopen as boolean is no
+    when mode equals "finding" then
+        when (review-items with findings) is at least 200 then give Result.Error holding "This review has reached its 200 finding limit." end when
+        value finding is make-review-finding with (member-of with mutation, "finding"), review, timestamp, author
+        when finding.is-error with nothing then give finding end when
+        set updated to array-append with findings, (finding.unwrap with nothing)
+        set reopen to yes
+    otherwise
+        value id is review-text with mutation, "findingId"
+        when not (valid-uuid with id) then give Result.Error holding "The finding identity is invalid." end when
+        repeat for index from 0 to (review-items with findings)
+            value finding is review-item with findings, index
+            when (review-text with finding, "id") does not equal id then continue repeating end when
+            value next is change-review-note with finding, mutation, timestamp, author
+            when next.is-error with nothing then give next end when
+            set reopen to mode equals "status" and (open-finding with (next.unwrap with nothing))
+            set updated to array-set with findings, index, (next.unwrap with nothing)
+            stop repeating
+        end repeat
+    end when
+    when updated.is-error with nothing then give updated end when
+    value changed is object-set with review, "findings", (updated.unwrap with nothing)
+    when changed.is-error with nothing then give changed end when
+    when reopen and (review-text with review, "decision") equals "approved" then
+        give review-decision with (changed.unwrap with nothing), "open"
+    end when
+    give changed
+end paragraph
+
+check-approval receives workspace as Confirmed-root, review as `Value` returns Result of boolean, text begin paragraph
+    value findings is member-of with review, "findings"
+    repeat for index from 0 to (review-items with findings)
+        when open-finding with (review-item with findings, index) then
+            give Result.Error holding "Resolve or dismiss every finding before approving the review."
+        end when
+    end repeat
+    when not (review-files-fresh with workspace, review) then give Result.Error holding "Source files changed after this snapshot. Start a new review before approving." end when
+    give Result.Ok holding yes
+end paragraph
+
+public requires-review-resnapshot receives state-root as text, workspace as Confirmed-root, id as text, revision as number,
+    mutation as `Value` returns Result of boolean, text begin paragraph
+    when (review-text with mutation, "kind") does not equal "decision" or (review-text with mutation, "decision") does not equal "approved" then
+        give Result.Ok holding no
+    end when
+    value loaded is checked-review with state-root, workspace, id, revision
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    value review is loaded.unwrap with nothing
+    value approval is check-approval with workspace, review
+    when approval.is-error with nothing then give approval end when
+    give Result.Ok holding ((review-text with (member-of with review, "scope"), "kind") equals "changes")
+end paragraph
+
+public mutate-code-review receives state-root as text, workspace as Confirmed-root, id as text, revision as number,
+    mutation as `Value`, resnapshot as text returns Result of text, text begin paragraph
+    give mutate-review-as with state-root, workspace, id, revision, mutation, resnapshot, human
+end paragraph
+
+public review-agent-author receives thread as text, label as text, run-id as text returns text begin paragraph
+    value clipped is prefix-utf16 with (fold-whitespace with label, no), 160
+    value display-name is when clipped equals "" give "AI agent" otherwise give clipped end when
+    give "{" plus (json-field with "kind", (json-text with "agent")) plus "," plus (json-field with "label", (json-text with display-name))
+        plus "," plus (json-field with "threadId", (json-text with thread)) plus "," plus (json-field with "runId", (json-text with run-id)) plus "}"
+end paragraph
+
+public annotate-code-review receives state-root as text, workspace as Confirmed-root, id as text, revision as number,
+    mutation as `Value`, thread as text, label as text, run-id as text returns Result of text, text begin paragraph
+    value mode is review-text with mutation, "kind"
+    when mode equals "status" then
+        value next is review-text with mutation, "status"
+        when next does not equal "open" and next does not equal "addressed" then
+            give Result.Error holding "Only a person can resolve or dismiss a finding."
+        end when
+    otherwise when mode does not equal "finding" and mode does not equal "reply" then
+        give Result.Error holding "Only a person can set the final review decision."
+    end when
+    give mutate-review-as with state-root, workspace, id, revision, mutation, "", (review-agent-author with thread, label, run-id)
+end paragraph
+
+mutate-review-as receives state-root as text, workspace as Confirmed-root, id as text, revision as number,
+    mutation as `Value`, resnapshot as text, author as text returns Result of text, text begin paragraph
+    value checked is load-review-edit with state-root, workspace, id, revision
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    value edit is checked.unwrap with nothing
+    value review is edit.record-data
+    value timestamp is (nil.std.datetime::now with nothing) becomes text
+    value mode is review-text with mutation, "kind"
+    variable revised as Result of `Value`, text is Result.Error holding "Unsupported review operation."
+    consider mode
+        when "finding" then set revised to change-review-finding with review, mutation, timestamp, author
+        when "reply" then set revised to change-review-finding with review, mutation, timestamp, author
+        when "status" then set revised to change-review-finding with review, mutation, timestamp, author
+        when "rename" then begin block
+            value title is review-text with mutation, "title"
+            when not (check-text with title, title-limit) then give Result.Error holding "Review title must contain text within the 240 byte limit." end when
+            set revised to object-set with review, "title", ((string-value with title).unwrap with nothing)
+        end block
+        when "decision" then begin block
+            value decision is review-text with mutation, "decision"
+            when decision does not equal "open" and decision does not equal "approved" and decision does not equal "changes-requested" then
+                give Result.Error holding "Choose a valid review decision."
+            end when
+            when decision equals "approved" then
+                value approval is check-approval with workspace, review
+                when approval.is-error with nothing then give Result.Error holding (approval.unwrap-error with nothing) end when
+                when (review-text with (member-of with review, "scope"), "kind") equals "changes" then
+                    value current-files is from-json with resnapshot
+                    when current-files.is-error with nothing or (current-files.unwrap with nothing).encoded does not equal (member-of with review, "files").encoded then
+                        give Result.Error holding "Working changes differ from this snapshot. Start a new review before approving."
+                    end when
+                end when
+            end when
+            set revised to review-decision with review, decision
+        end block
+        otherwise begin block end block
+    end consider
+    when revised.is-error with nothing then give Result.Error holding (revised.unwrap-error with nothing) end when
+    value numbered is object-set with (revised.unwrap with nothing), "revision", ((from-json with ((revision plus 1) becomes text)).unwrap with nothing)
+    when numbered.is-error with nothing then give Result.Error holding "This review is full." end when
+    value changed is object-set with (numbered.unwrap with nothing), "updatedAt", ((from-json with timestamp).unwrap with nothing)
+    when changed.is-error with nothing then give Result.Error holding "This review is full." end when
+    value complete is changed.unwrap with nothing
+    value reply is with-freshness with workspace, complete
+    when reply.is-error with nothing then give reply end when
+    value current is workspace-root with state-root, workspace.root
+    when current.is-error with nothing or (current.unwrap with nothing).identity does not equal workspace.identity then
+        give Result.Error holding "The confirmed review workspace changed before publication."
+    end when
+    value written is nil.std.io::replace-versioned-owned-rooted-file with edit.folder, edit.identity, (id plus ".json"),
+        edit.digest, edit.revision-token, (state-bytes with complete.encoded), review-payload-limit
+    when written.is-error with nothing then give Result.Error holding "This review changed or could not be saved. Read the current revision before retrying." end when
+    give reply
+end paragraph

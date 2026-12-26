@@ -1,0 +1,272 @@
+book antimatter.recovery_file_edits
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.io
+read nil.std.text
+read new-uuid from antimatter.identifiers
+read member-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read Confirmed-root, relative-to-root from antimatter.workspace
+read Workspace-file-mutation, Workspace-file-review, workspace-mutation-tool, workspace-mutation-arguments,
+    prepare-rooted-workspace-mutation, prepare-rooted-workspace-write-review,
+    publish-rooted-workspace-mutation from antimatter.workspace_edit_tools
+read Recovery-mailbox, Recovery-slot, Recovery-request-witness, open-mailbox, read-slot, save-slot,
+    recovery-request-current, member-text, valid-id from antimatter.recovery_exchange
+
+constant review-name as text is "recovery-file-edit.json"
+constant unavailable as text is "The Recovery file review is no longer available."
+constant changed as text is "The file or workspace changed after the review. Ask Recovery to read it again."
+constant review-limit as number is 4096
+
+public constant recovery-write-definition as text is begin text
+    {"type":"function","function":{"name":"write_file","description":"Create, replace, or append to a UTF-8 file after native Recovery approval. The complete before and after text must together fit within 4096 bytes. Use edit_file for smaller exact changes.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"File path relative to the confirmed Recovery workspace."},"append":{"type":"boolean","description":"With true, append to an existing file. With false or omitted, create a missing file or replace an existing one."},"content":{"type":"string","description":"Complete file contents or the exact suffix to append."}},"required":["path","content"],"additionalProperties":false}}}
+end text
+
+public Recovery-edit-review begin record
+    field id as text
+    field mailbox as Recovery-mailbox
+    field slot as Recovery-slot
+end record
+
+edit-path receives root as Confirmed-root, tool as text, args as `Value` returns Result of text, text begin paragraph
+    value requested is member-text with args, "path"
+    value before is member-text with args, "old_string"
+    value after is member-text with args, (when tool equals "write_file" give "content" otherwise give "new_string" end when)
+    when nil.std.text::starts_with with requested, "/" then give Result.Error holding "Use a path relative to the Recovery workspace." end when
+    when (the length of before) plus (the length of after) is greater than review-limit or
+        (nil.std.text::contains with before, (nil.std.text::from_byte with 0)) or
+        (nil.std.text::contains with after, (nil.std.text::from_byte with 0)) then
+        give Result.Error holding "A Recovery file review must show up to 4096 bytes of text without NUL characters."
+    end when
+    value selected is relative-to-root with root.root, requested, no
+    when selected.is-error with nothing then give selected end when
+    value relative is selected.unwrap with nothing
+    when relative equals ".antimatter-workflow-owner" or
+        (nil.std.text::contains_literal with ("/" plus relative plus "/"), "/.git/") then
+        give Result.Error holding "This private workspace metadata is unavailable to Recovery file tools."
+    end when
+    give selected
+end paragraph
+
+is-file-append receives tool as text, args as `Value` returns boolean begin paragraph
+    give tool equals "write_file" and ((bool-value with (member-of with args, "append")).unwrap-or with no)
+end paragraph
+
+prepare-recovery-mutation receives root as Confirmed-root, relative as text, tool as text, args as `Value`
+    returns Result of Workspace-file-review, text begin paragraph
+    when tool equals "write_file" then
+        give prepare-rooted-workspace-write-review with root, relative, args, review-limit
+    end when
+    value prepared is prepare-rooted-workspace-mutation with root, relative, tool, args
+    when prepared.is-error with nothing then give Result.Error holding (prepared.unwrap-error with nothing) end when
+    give Result.Ok holding (build Workspace-file-review with before being "", mutation being (prepared.unwrap with nothing))
+end paragraph
+
+public request-recovery-file-edit receives witness as Recovery-request-witness, tool as text, input as text returns Result of text, text begin paragraph
+    when not (workspace-mutation-tool with tool) or not (recovery-request-current with witness) then give Result.Error holding unavailable end when
+    value parsed is workspace-mutation-arguments with tool, input
+    when parsed.is-error with nothing then give Result.Error holding (parsed.unwrap-error with nothing) end when
+    value args is parsed.unwrap with nothing
+    value selected is edit-path with witness.root, tool, args
+    when selected.is-error with nothing then give selected end when
+    value relative is selected.unwrap with nothing
+    value prepared is prepare-recovery-mutation with witness.root, relative, tool, args
+    when prepared.is-error with nothing then give Result.Error holding (prepared.unwrap-error with nothing) end when
+    value review is prepared.unwrap with nothing
+    value edit is review.mutation
+    value id is new-uuid with nothing
+    when id.is-error with nothing then give id end when
+    value identifier is id.unwrap with nothing
+    value opened is read-slot with witness.mailbox, review-name
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    value previous is opened.unwrap with nothing
+    when (member-text with previous.payload, "turnId") equals witness.id and (member-text with previous.payload, "phase") equals "pending" then
+        give Result.Error holding "Recovery already has a pending file review."
+    end when
+    value saved-root is when witness.default-state-root equals "" give "false" otherwise give "true" end when
+    value body is "{" plus (json-field with "id", (json-text with identifier)) plus "," plus (json-field with "turnId", (json-text with witness.id))
+        plus "," plus (json-field with "requestSha", (json-text with witness.checksum))
+        plus "," plus (json-field with "workspacePath", (json-text with witness.root.root))
+        plus "," plus (json-field with "workspaceIdentity", (json-text with witness.root.identity))
+        plus "," plus (json-field with "defaultScope", saved-root)
+        plus "," plus (json-field with "relative", (json-text with relative))
+        plus "," plus (json-field with "fileSha", (json-text with edit.expected-sha))
+        plus "," plus (json-field with "fileRevision", (json-text with edit.expected-revision))
+        plus "," plus (json-field with "tool", (json-text with tool))
+        plus "," plus (json-field with "writeBefore", (json-text with review.before))
+        plus "," plus (json-field with "args", args.encoded)
+        plus "," plus (json-field with "phase", (json-text with "pending")) plus "}"
+    when not (recovery-request-current with witness) then give Result.Error holding unavailable end when
+    value stored is save-slot with witness.mailbox, review-name, previous, body
+    when stored.is-error with nothing then give Result.Error holding (stored.unwrap-error with nothing) end when
+    give id
+end paragraph
+
+review-for receives mailbox as Recovery-mailbox, turn as text returns Result of Option of Recovery-edit-review, text begin paragraph
+    value loaded is read-slot with mailbox, review-name
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    value active is loaded.unwrap with nothing
+    value id is member-text with active.payload, "id"
+    when turn equals "" or (member-text with active.payload, "turnId") does not equal turn or not (valid-id with id) then
+        give Result.Ok holding Option.None
+    end when
+    give Result.Ok holding (Option.Some holding (build Recovery-edit-review with id being id, mailbox being mailbox, slot being active))
+end paragraph
+
+public clear-recovery-file-edit receives mailbox as Recovery-mailbox, turn as text returns nothing begin paragraph
+    when turn equals "" then give nothing end when
+    value found is review-for with mailbox, turn
+    when found.is-error with nothing then give nothing end when
+    value active is found.unwrap with nothing
+    when active.is-some with nothing then
+        evaluate save-slot with mailbox, review-name, (active.unwrap with nothing).slot, "{}"
+    end when
+end paragraph
+
+public pending-recovery-file-edit receives exchange as text, turn as text returns Result of Option of Recovery-edit-review, text begin paragraph
+    value opened is open-mailbox with exchange
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    value found is review-for with (opened.unwrap with nothing), turn
+    when found.is-error with nothing then give found end when
+    value active is found.unwrap with nothing
+    when active.is-some with nothing and (member-text with (active.unwrap with nothing).slot.payload, "phase") equals "pending" then give found end when
+    give Result.Ok holding Option.None
+end paragraph
+
+reviewed-write-before receives payload as `Value` returns text begin paragraph
+    value previous is text-value with (member-of with payload, "writeBefore")
+    give previous.unwrap-or with (member-text with payload, "appendBefore")
+end paragraph
+
+public recovery-file-edit-display receives review as Recovery-edit-review returns text begin paragraph
+    value args is member-of with review.slot.payload, "args"
+    value all is (bool-value with (member-of with args, "replace_all")).unwrap-or with no
+    value operation is recovery-file-review-operation with review
+    value before is when operation does not equal "edit" give (reviewed-write-before with review.slot.payload)
+        otherwise give (member-text with args, "old_string") end when
+    value after is consider operation
+        when "append" give before plus (member-text with args, "content")
+        when "creation" give member-text with args, "content"
+        when "replacement" give member-text with args, "content"
+        otherwise give member-text with args, "new_string"
+    end consider
+    give "{" plus (json-field with "id", (json-text with review.id))
+        plus "," plus (json-field with "workspace", (json-text with (member-text with review.slot.payload, "workspacePath")))
+        plus "," plus (json-field with "path", (json-text with (member-text with review.slot.payload, "relative")))
+        plus "," plus (json-field with "before", (json-text with before))
+        plus "," plus (json-field with "after", (json-text with after))
+        plus "," plus (json-field with "operation", (json-text with operation))
+        plus "," plus (json-field with "all", (when all give "true" otherwise give "false" end when)) plus "}"
+end paragraph
+
+public recovery-file-review-operation receives review as Recovery-edit-review returns text begin paragraph
+    value tool is member-text with review.slot.payload, "tool"
+    when tool does not equal "write_file" then give "edit" end when
+    when is-file-append with tool, (member-of with review.slot.payload, "args") then give "append" end when
+    give when (member-text with review.slot.payload, "fileSha") equals "" give "creation" otherwise give "replacement" end when
+end paragraph
+
+set-phase receives review as Recovery-edit-review, phase as text, detail as text returns Result of boolean, text begin paragraph
+    value next is object-set with review.slot.payload, "phase", ((string-value with phase).unwrap with nothing)
+    when next.is-error with nothing then give Result.Error holding unavailable end when
+    value updated is object-set with (next.unwrap with nothing), "detail", ((string-value with detail).unwrap with nothing)
+    when updated.is-error with nothing then give Result.Error holding unavailable end when
+    give save-slot with review.mailbox, review-name, review.slot, (updated.unwrap with nothing).encoded
+end paragraph
+
+public Recovery-edit-ready begin record
+    field witness as Recovery-request-witness
+    field mutation as Workspace-file-mutation
+end record
+
+!!! Prepare the same file operation against its reviewed path and revision.
+public prepare-recovery-file-approval receives review as Recovery-edit-review, turn as text, state-root as text
+    returns Result of Recovery-edit-ready, text begin paragraph
+    value shown is review.slot.payload
+    value active is read-slot with review.mailbox, review-name
+    when active.is-error with nothing or (active.unwrap with nothing).checksum does not equal review.slot.checksum then
+        give Result.Error holding unavailable
+    end when
+    value root is build Confirmed-root with root being (member-text with shown, "workspacePath"),
+        identity being (member-text with shown, "workspaceIdentity")
+    value inherited is (bool-value with (member-of with shown, "defaultScope")).unwrap-or with no
+    value witness is build Recovery-request-witness with mailbox being review.mailbox, id being turn,
+        checksum being (member-text with shown, "requestSha"), root being root, edits being yes,
+        default-state-root being (when inherited give state-root otherwise give "" end when), chat-origin being Option.None
+    when not (recovery-request-current with witness) then give Result.Error holding changed end when
+    value saved-tool is member-text with shown, "tool"
+    value tool is when saved-tool equals "" give "edit_file" otherwise give saved-tool end when
+    when not (workspace-mutation-tool with tool) then give Result.Error holding changed end when
+    value parsed is workspace-mutation-arguments with tool, (member-of with shown, "args").encoded
+    when parsed.is-error with nothing then give Result.Error holding changed end when
+    value args is parsed.unwrap with nothing
+    value selected is edit-path with root, tool, args
+    when selected.is-error with nothing or (selected.unwrap with nothing) does not equal (member-text with shown, "relative") then
+        give Result.Error holding changed
+    end when
+    value prepared is prepare-recovery-mutation with root, (selected.unwrap with nothing), tool, args
+    when prepared.is-error with nothing then give Result.Error holding changed end when
+    value repeated is prepared.unwrap with nothing
+    value edit is repeated.mutation
+    when edit.expected-sha does not equal (member-text with shown, "fileSha")
+        or edit.expected-revision does not equal (member-text with shown, "fileRevision")
+        or repeated.before does not equal (reviewed-write-before with shown) then
+        give Result.Error holding changed
+    end when
+    give Result.Ok holding (build Recovery-edit-ready with witness being witness, mutation being edit)
+end paragraph
+
+public finish-recovery-file-edit receives review as Recovery-edit-review, phase as text, detail as text returns Result of boolean, text begin paragraph
+    give set-phase with review, phase, detail
+end paragraph
+
+!!! The native host calls this synchronously after rechecking the shown presentation.
+public apply-recovery-file-approval receives review as Recovery-edit-review, ready as Recovery-edit-ready
+    returns Result of Recovery-edit-outcome, text begin paragraph
+    when not (recovery-request-current with ready.witness) then
+        evaluate set-phase with review, "failed", changed
+        give Result.Error holding changed
+    end when
+    value claimed is set-phase with review, "applying", ""
+    when claimed.is-error with nothing then give Result.Error holding (claimed.unwrap-error with nothing) end when
+    value refreshed is review-for with review.mailbox, ready.witness.id
+    when refreshed.is-error with nothing or (refreshed.unwrap with nothing).is-none with nothing then
+        give Result.Error holding unavailable
+    end when
+    value publication is (refreshed.unwrap with nothing).unwrap with nothing
+    when publication.id does not equal review.id or (member-text with publication.slot.payload, "phase") does not equal "applying" then
+        give Result.Error holding unavailable
+    end when
+    when not (recovery-request-current with ready.witness) then
+        evaluate set-phase with publication, "failed", changed
+        give Result.Error holding changed
+    end when
+    value written is publish-rooted-workspace-mutation with ready.witness.root, ready.mutation
+    value phase is when written.is-ok with nothing give "done" otherwise give "failed" end when
+    value detail is when written.is-ok with nothing give (written.unwrap with nothing) otherwise give (written.unwrap-error with nothing) end when
+    value delivered is set-phase with publication, phase, detail
+    when delivered.is-error with nothing then
+        give Result.Error holding (detail plus " Recovery could not confirm this outcome to the model.")
+    end when
+    give Result.Ok holding (build Recovery-edit-outcome with phase being phase, detail being detail)
+end paragraph
+
+public Recovery-edit-outcome begin record
+    field phase as text
+    field detail as text
+end record
+
+public poll-recovery-file-edit receives witness as Recovery-request-witness, id as text
+    returns Result of Option of Recovery-edit-outcome, text begin paragraph
+    value found is review-for with witness.mailbox, witness.id
+    when found.is-error with nothing or (found.unwrap with nothing).is-none with nothing then give Result.Error holding unavailable end when
+    value active is (found.unwrap with nothing).unwrap with nothing
+    when active.id does not equal id then give Result.Error holding unavailable end when
+    value phase is member-text with active.slot.payload, "phase"
+    when phase equals "pending" or phase equals "applying" then give Result.Ok holding Option.None end when
+    when phase does not equal "done" and phase does not equal "failed" and phase does not equal "denied" then give Result.Error holding unavailable end when
+    value detail is member-text with active.slot.payload, "detail"
+    evaluate save-slot with witness.mailbox, review-name, active.slot, "{}"
+    give Result.Ok holding (Option.Some holding (build Recovery-edit-outcome with phase being phase, detail being detail))
+end paragraph

@@ -1,0 +1,553 @@
+book antimatter.voice_realtime
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.security.base64
+read nil.std.text
+read everything from nilweb.http.headers
+read encode-component from nilweb.http.uri
+read websocket-client, start-websocket, poll-websocket, websocket-writable,
+    send-websocket, send-websocket-messages, discard-websocket-queued-messages, cancel-websocket from nilweb.websocket.client
+read Provider-target from antimatter.local_provider
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read allowed-voice-source, voice-identifier, voice-text from antimatter.voice_sources
+
+constant message-limit as number is 65536
+constant pcm-chunk-limit as number is 32000
+public constant live-audio-batch-limit as number is 4
+constant utterance-pcm-limit as number is 3840000
+constant transcript-limit as number is 16000
+constant maximum-finals as number is 32
+constant report-batch as number is 8
+constant maximum-item-ids as number is 1024
+public constant live-capture-duration as number is 300000
+constant readiness-timeout as number is 30000
+constant final-timeout as number is 10000
+constant clear-timeout as number is 5000
+constant audio-idle-timeout as number is 15000
+constant muted-idle-timeout as number is 120000
+constant terminal-timeout as number is 15000
+constant hold-final-grace as number is 180
+constant minimum-hold-pcm as number is 3200
+constant disconnected as text is "The live transcription connection ended. Start Voice again."
+constant invalid-audio as text is "Live audio must be bounded base64 PCM16."
+constant invalid-response as text is "The live transcription source sent an invalid response."
+
+public Live-audio-packet begin record
+    field audio as text
+    field audible as boolean
+end record
+
+public Live-voice begin record
+    field connection as websocket-client
+    field model as text
+    field credential as text
+    field phase as text
+    field deadline as number
+    field capture-deadline as number
+    field last-audible-input as number
+    field generation as number
+    field input-mode as text
+    field after-clear as text
+    field hold-bytes as number
+    field hold-text as text
+    field hold-release-after as number
+    field utterance-bytes as number
+    field eligible as boolean
+    field speaking as boolean
+    field item-open as boolean
+    field item-id as text
+    field partial as text
+    field identified as array of text
+    field finals as array of text
+    field acknowledged as number
+    field reported as number
+    field commit-acknowledged as boolean
+    field error as text
+    field notice as text
+end record
+
+public start-live-voice receives target as Provider-target, model as text, allow-remote as boolean, trust-file as text,
+    stamp as number returns Result of Live-voice, text begin paragraph
+    when not (allowed-voice-source with target, allow-remote) or not (voice-identifier with model, 300) then
+        give Result.Error holding "Choose a permitted streaming transcription model in Voice settings."
+    end when
+    value model-query is target.base-path plus "/realtime?model=" plus (encode-component with model)
+    !!! Lemonade checks the api_key query field during upgrade. Keep the target and errors in main.
+    value path is when target.secure give (model-query plus "&api_key=" plus (encode-component with target.credential))
+        otherwise give model-query end when
+    value empty-headers is no-headers with nothing
+    value headers is when target.secure give (add-field with empty-headers, "Authorization", "Bearer " plus target.credential)
+        otherwise give empty-headers end when
+    value started is start-websocket with target.host, target.port, target.secure, path, headers, trust-file, readiness-timeout, message-limit
+    when started.is-error with nothing then give Result.Error holding disconnected end when
+    give Result.Ok holding (build Live-voice with connection being (started.unwrap with nothing), model being model, credential being target.credential,
+        phase being "connecting", deadline being (stamp plus readiness-timeout), capture-deadline being 0, last-audible-input being 0,
+        generation being 0, input-mode being "auto", after-clear being "", hold-bytes being 0, hold-text being "",
+        hold-release-after being 0, utterance-bytes being 0, eligible being no, speaking being no,
+        item-open being no, item-id being "", partial being "", identified being [], finals being [],
+        acknowledged being 0, reported being 0, commit-acknowledged being no, error being "", notice being "")
+end paragraph
+
+public arm-live-capture receives session as Live-voice, stamp as number returns nothing begin paragraph
+    set session.capture-deadline to stamp plus live-capture-duration
+    set session.deadline to stamp plus audio-idle-timeout
+end paragraph
+
+public cancel-live-voice receives session as Live-voice returns nothing begin paragraph
+    evaluate cancel-websocket with session.connection
+    set session.credential to ""
+end paragraph
+
+live-terminal receives session as Live-voice, phase as text, failure as text, stamp as number returns nothing begin paragraph
+    evaluate cancel-live-voice with session
+    set session.phase to phase
+    set session.partial to ""
+    set session.hold-text to ""
+    set session.error to failure
+    set session.deadline to stamp plus terminal-timeout
+end paragraph
+
+public fail-live-voice receives session as Live-voice, failure as text, stamp as number returns nothing begin paragraph
+    when session.phase does not equal "finished" and session.phase does not equal "failed" then
+        evaluate live-terminal with session, "failed", failure, stamp
+    end when
+end paragraph
+
+public revoke-live-voice receives session as Live-voice, failure as text, stamp as number returns nothing begin paragraph
+    when session.phase does not equal "failed" or session.error does not equal failure then
+        evaluate live-terminal with session, "failed", failure, stamp
+    end when
+    set session.finals to []
+    set session.acknowledged to session.reported
+end paragraph
+
+live-send receives session as Live-voice, payload as text, stamp as number returns boolean begin paragraph
+    value sent is send-websocket with session.connection, no, payload
+    when sent.is-error with nothing then evaluate fail-live-voice with session, disconnected, stamp give no end when
+    give yes
+end paragraph
+
+session-update receives model as text returns text begin paragraph
+    value quoted is json-text with model
+    value transcription is "{" plus (json-field with "model", quoted) plus "}"
+    value detection is begin text
+        {"type":"server_vad","threshold":0.01,"silence_duration_ms":500,"prefix_padding_ms":250}
+    end text
+    value settings is "{" plus (json-field with "model", quoted) plus "," plus (json-field with "input_audio_format", (json-text with "pcm16"))
+        plus "," plus (json-field with "input_audio_transcription", transcription) plus "," plus (json-field with "turn_detection", detection) plus "}"
+    give "{" plus (json-field with "type", (json-text with "session.update")) plus "," plus (json-field with "session", settings) plus "}"
+end paragraph
+
+public append-live-voice-batch receives session as Live-voice, generation as number,
+    packets as array of Live-audio-packet, stamp as number returns Result of text, text begin paragraph
+    when session.generation does not equal generation then
+        give Result.Error holding "This live audio was cleared."
+    end when
+    value manual-hold is session.phase equals "manual-holding"
+    when session.phase does not equal "ready" and session.phase does not equal "streaming" and not manual-hold then
+        give Result.Error holding "The live transcription source is not ready to receive audio."
+    end when
+    when session.capture-deadline is at most stamp or session.deadline is at most stamp then
+        give Result.Error holding "The live recording expired."
+    end when
+    value count is the length of packets
+    when count is less than 1 or count is greater than live-audio-batch-limit then
+        give Result.Error holding invalid-audio
+    end when
+    when count is greater than 1 and not (websocket-writable with session.connection) then
+        give Result.Ok holding "false"
+    end when
+    variable size as number is 0
+    variable audible is no
+    variable messages as array of text is []
+    repeat for each packet in packets
+        when (the length of packet.audio) is greater than 42668 then give Result.Error holding invalid-audio end when
+        value decoded is nil.std.security::decode_base64_bytes with packet.audio
+        when decoded.is-error with nothing then give Result.Error holding invalid-audio end when
+        value width is the length of (decoded.unwrap with nothing)
+        when width is less than 2 or width is greater than pcm-chunk-limit or (width remainder 2) does not equal 0 then
+            give Result.Error holding invalid-audio
+        end when
+        set size to size plus width
+        set audible to audible or packet.audible
+        append ("{" plus (json-field with "type", (json-text with "input_audio_buffer.append"))
+            plus "," plus (json-field with "audio", (json-text with packet.audio)) plus "}") to messages
+    end repeat
+    when (manual-hold and session.hold-bytes plus size is greater than utterance-pcm-limit)
+        or (session.speaking and session.utterance-bytes plus size is greater than utterance-pcm-limit) then
+        evaluate fail-live-voice with session, "This live utterance exceeded two minutes. Start Voice again and use shorter utterances.", stamp
+        give Result.Error holding session.error
+    end when
+    when not (websocket-writable with session.connection) then give Result.Ok holding "false" end when
+    value sent is when count equals 1 give (send-websocket with session.connection, no, (messages at 0))
+        otherwise give (send-websocket-messages with session.connection, no, messages) end when
+    when sent.is-error with nothing then
+        evaluate fail-live-voice with session, disconnected, stamp
+        give Result.Error holding disconnected
+    end when
+    when manual-hold then set session.hold-bytes to session.hold-bytes plus size
+    otherwise set session.phase to "streaming" end when
+    set session.deadline to stamp plus audio-idle-timeout
+    when audible then set session.last-audible-input to stamp end when
+    when session.speaking then set session.utterance-bytes to session.utterance-bytes plus size end when
+    set session.eligible to yes
+    give Result.Ok holding "true"
+end paragraph
+
+public append-live-voice receives session as Live-voice, generation as number, audio as text, audible as boolean, stamp as number returns Result of text, text begin paragraph
+    value packet is build Live-audio-packet with audio being audio, audible being audible
+    give append-live-voice-batch with session, generation, [packet], stamp
+end paragraph
+
+public finish-live-voice receives session as Live-voice, stamp as number returns nothing begin paragraph
+    when session.input-mode equals "push-to-talk" or session.phase equals "ready" or (live-paused with session)
+        or (session.phase equals "streaming" and not session.eligible) then
+        evaluate live-terminal with session, "finished", "", stamp
+    otherwise when session.phase equals "streaming" then
+        set session.phase to "commit-pending"
+        set session.deadline to stamp plus final-timeout
+    end when
+end paragraph
+
+live-paused receives session as Live-voice returns boolean begin paragraph
+    give session.phase equals "clear-pending" or session.phase equals "clearing" or session.phase equals "muted"
+end paragraph
+
+utterance-known receives session as Live-voice, id as text returns boolean begin paragraph
+    when id equals "" then give no end when
+    repeat for each finished in session.identified
+        when id equals finished then give yes end when
+    end repeat
+    give no
+end paragraph
+
+retire-utterance-id receives session as Live-voice, id as text, stamp as number returns nothing begin paragraph
+    when id equals "" or (utterance-known with session, id) then give nothing end when
+    when (the length of session.identified) is at least maximum-item-ids then
+        evaluate fail-live-voice with session, "Too many utterances in one Voice session.", stamp
+        give nothing
+    end when
+    append id to session.identified
+end paragraph
+
+public live-voice-controls receives session as Live-voice returns text begin paragraph
+    give "{" plus (json-field with "phase", (json-text with session.phase)) plus ","
+        plus (json-field with "generation", (session.generation becomes text)) plus "}"
+end paragraph
+
+live-input-current receives session as Live-voice, generation as number, stamp as number returns boolean begin paragraph
+    give generation equals session.generation and session.deadline is greater than stamp and session.capture-deadline is greater than stamp
+end paragraph
+
+clear-live-input receives session as Live-voice, next-phase as text, stamp as number returns nothing begin paragraph
+    evaluate retire-utterance-id with session, session.item-id, stamp
+    when session.phase equals "failed" then give nothing end when
+    evaluate discard-websocket-queued-messages with session.connection
+    set session.phase to "clear-pending"
+    set session.after-clear to next-phase
+    set session.deadline to stamp plus clear-timeout
+    set session.generation to session.generation plus 1
+    set session.last-audible-input to 0
+    set session.eligible to no
+    set session.speaking to no
+    set session.item-open to no
+    set session.item-id to ""
+    set session.utterance-bytes to 0
+    set session.partial to ""
+    set session.hold-bytes to 0
+    set session.hold-text to ""
+    set session.hold-release-after to 0
+    set session.commit-acknowledged to no
+end paragraph
+
+public mute-live-voice receives session as Live-voice, generation as number, stamp as number returns Result of text, text begin paragraph
+    when not (live-input-current with session, generation, stamp)
+        or (session.phase does not equal "ready" and session.phase does not equal "streaming"
+            and session.phase does not equal "manual-idle" and session.phase does not equal "manual-holding") then
+        give Result.Error holding "The live recording cannot be muted."
+    end when
+    evaluate clear-live-input with session, "muted", stamp
+    when session.phase equals "failed" then give Result.Error holding session.error end when
+    give Result.Ok holding (live-voice-controls with session)
+end paragraph
+
+public resume-live-voice receives session as Live-voice, generation as number, stamp as number returns Result of text, text begin paragraph
+    when not (live-input-current with session, generation, stamp) or session.phase does not equal "muted" then
+        give Result.Error holding "The live recording is not ready to unmute."
+    end when
+    set session.phase to when session.input-mode equals "auto" give "streaming" otherwise give "manual-idle" end when
+    set session.deadline to when session.phase equals "streaming" give (stamp plus audio-idle-timeout) otherwise give session.capture-deadline end when
+    give Result.Ok holding (live-voice-controls with session)
+end paragraph
+
+public change-live-input-mode receives session as Live-voice, generation as number, mode as text, stamp as number returns Result of text, text begin paragraph
+    value phase is session.phase
+    when not (live-input-current with session, generation, stamp) or (mode does not equal "auto" and mode does not equal "push-to-talk")
+        or (phase does not equal "ready" and phase does not equal "streaming" and phase does not equal "muted"
+            and phase does not equal "manual-idle" and phase does not equal "manual-holding"
+            and phase does not equal "manual-commit-pending" and phase does not equal "manual-finishing") then
+        give Result.Error holding "This live recording cannot change microphone mode."
+    end when
+    when mode does not equal session.input-mode then
+        value next-phase is when phase equals "muted" give "muted"
+            otherwise when mode equals "auto" give "streaming" otherwise give "manual-idle" end when
+        evaluate clear-live-input with session, next-phase, stamp
+        when session.phase equals "failed" then give Result.Error holding session.error end when
+        set session.input-mode to mode
+    end when
+    give Result.Ok holding (live-voice-controls with session)
+end paragraph
+
+public start-live-hold receives session as Live-voice, generation as number, stamp as number returns Result of text, text begin paragraph
+    when not (live-input-current with session, generation, stamp) or session.phase does not equal "manual-idle" then
+        give Result.Error holding "This live recording is not ready for Hold to Talk."
+    end when
+    set session.generation to session.generation plus 1
+    set session.last-audible-input to 0
+    set session.phase to "manual-holding"
+    set session.deadline to stamp plus audio-idle-timeout
+    give Result.Ok holding (live-voice-controls with session)
+end paragraph
+
+public end-live-hold receives session as Live-voice, generation as number, cancelled as boolean, stamp as number returns Result of text, text begin paragraph
+    when not (live-input-current with session, generation, stamp) or session.phase does not equal "manual-holding" then
+        give Result.Error holding "This Hold to Talk recording has ended."
+    end when
+    when cancelled or session.hold-bytes is less than minimum-hold-pcm then
+        evaluate clear-live-input with session, "manual-idle", stamp
+        when session.phase equals "failed" then give Result.Error holding session.error end when
+    otherwise
+        set session.phase to "manual-commit-pending"
+        set session.commit-acknowledged to no
+        set session.deadline to stamp plus final-timeout
+    end when
+    give Result.Ok holding (live-voice-controls with session)
+end paragraph
+
+queue-live-final receives session as Live-voice, words as text, stamp as number returns nothing begin paragraph
+    when words equals "" then give nothing end when
+    when (the length of session.finals) is at least maximum-finals then
+        evaluate fail-live-voice with session, "The chat draft could not keep up with live transcription. Start Voice again.", stamp
+        give nothing
+    end when
+    append words to session.finals
+end paragraph
+
+observe-transcript receives session as Live-voice, packet as `Value`, event-name as text, stamp as number returns nothing begin paragraph
+    when not session.eligible and not (live-paused with session) then give nothing end when
+    value id-node is member-of with packet, "item_id"
+    value id is (text-value with id-node).unwrap-or with ""
+    when (shape-of with id-node) does not equal "null" and not (voice-identifier with id, 200) then
+        evaluate fail-live-voice with session, invalid-response, stamp
+        give nothing
+    end when
+    when live-paused with session then
+        evaluate retire-utterance-id with session, id, stamp
+        give nothing
+    end when
+    when utterance-known with session, id then give nothing end when
+    value started is event-name equals "input_audio_buffer.speech_started"
+    value stopped is event-name equals "input_audio_buffer.speech_stopped"
+    value final is event-name equals "conversation.item.input_audio_transcription.completed"
+    when id does not equal "" and session.item-id does not equal "" and session.item-id does not equal id then give nothing end when
+    when started then
+        when not session.item-open then
+            set session.item-open to yes
+            set session.item-id to id
+        end when
+        set session.speaking to yes
+        give nothing
+    end when
+    when stopped then
+        set session.speaking to no
+        set session.utterance-bytes to 0
+        give nothing
+    end when
+    when final and not session.item-open then give nothing end when
+    value delta is member-of with packet, "delta"
+    value words is when final or (shape-of with delta) equals "null" give (member-of with packet, "transcript") otherwise give delta end when
+    value decoded is text-value with words
+    when decoded.is-error with nothing then evaluate fail-live-voice with session, invalid-response, stamp give nothing end when
+    value transcript is decoded.unwrap with nothing
+    value folded is nil.std.text::to_lower with transcript
+    when (the length of transcript) is greater than transcript-limit
+        or (session.input-mode equals "push-to-talk" and (the length of session.hold-text) plus (the length of transcript) plus 1 is greater than transcript-limit)
+        or (nil.std.text::contains with folded, "<think")
+        or (nil.std.text::contains with folded, "</think")
+        or (session.credential does not equal "" and ((nil.std.text::contains with transcript, session.credential)
+            or (nil.std.text::contains with transcript, (encode-component with session.credential)))) then
+        evaluate fail-live-voice with session, invalid-response, stamp
+        give nothing
+    end when
+    when id does not equal "" then set session.item-id to id end when
+    when not final then
+        set session.item-open to yes
+        set session.partial to transcript
+        give nothing
+    end when
+
+    evaluate retire-utterance-id with session, session.item-id, stamp
+    when session.phase equals "failed" then give nothing end when
+    set session.partial to ""
+    set session.speaking to no
+    set session.item-open to no
+    set session.item-id to ""
+    set session.utterance-bytes to 0
+    value clean is nil.std.text::trim with transcript
+    when session.input-mode equals "push-to-talk" then
+        when clean does not equal "" then
+            set session.hold-text to when session.hold-text equals "" give clean otherwise give (session.hold-text plus " " plus clean) end when
+        end when
+        when session.commit-acknowledged then set session.hold-release-after to stamp plus hold-final-grace end when
+    otherwise
+        evaluate queue-live-final with session, clean, stamp
+    end when
+end paragraph
+
+observe-live-message receives session as Live-voice, payload as text, stamp as number returns nothing begin paragraph
+    value parsed is from-json with payload
+    when parsed.is-error with nothing or (shape-of with (parsed.unwrap with nothing)) does not equal "object" then
+        evaluate fail-live-voice with session, invalid-response, stamp
+        give nothing
+    end when
+    value packet is parsed.unwrap with nothing
+    value event-name is voice-text with packet, "type"
+    when event-name equals "error" then
+        evaluate fail-live-voice with session, "The live transcription source reported an error. Check the selected streaming model.", stamp
+        give nothing
+    end when
+    when event-name equals "session.updated" and session.phase equals "waiting-ready" then
+        set session.phase to "ready"
+        set session.deadline to stamp plus readiness-timeout
+        give nothing
+    end when
+    when event-name equals "input_audio_buffer.cleared" and session.phase equals "clearing" then
+        set session.phase to session.after-clear
+        set session.after-clear to ""
+        set session.deadline to when session.phase equals "muted" give (stamp plus muted-idle-timeout)
+            otherwise when session.phase equals "manual-idle" give session.capture-deadline otherwise give (stamp plus audio-idle-timeout) end when
+        give nothing
+    end when
+    when event-name equals "input_audio_buffer.committed" then
+        when session.phase equals "finishing" then set session.commit-acknowledged to yes end when
+        when session.phase equals "manual-finishing" and not session.commit-acknowledged then
+            value item is voice-text with packet, "item_id"
+            when not session.item-open and (voice-identifier with item, 200) and not (utterance-known with session, item) then
+                set session.item-open to yes
+                set session.item-id to item
+            end when
+            set session.commit-acknowledged to yes
+            set session.hold-release-after to stamp plus hold-final-grace
+        end when
+    end when
+    when event-name equals "input_audio_buffer.speech_started"
+        or event-name equals "input_audio_buffer.speech_stopped"
+        or event-name equals "conversation.item.input_audio_transcription.delta"
+        or event-name equals "conversation.item.input_audio_transcription.completed" then
+        evaluate observe-transcript with session, packet, event-name, stamp
+    end when
+    when session.phase equals "finishing" and session.commit-acknowledged and not session.item-open then
+        evaluate live-terminal with session, "finished", "", stamp
+    end when
+end paragraph
+
+public advance-live-voice receives session as Live-voice, stamp as number returns nothing begin paragraph
+    when session.phase equals "finished" or session.phase equals "failed" then give nothing end when
+    value awaiting-audio is session.phase equals "ready" or session.phase equals "streaming" or session.phase equals "manual-holding"
+    when session.capture-deadline is greater than 0 and session.capture-deadline is at most stamp
+        and (awaiting-audio or (live-paused with session) or session.phase equals "manual-idle") then
+        set session.notice to "The Voice microphone lease ended. Start Voice again to continue."
+        evaluate finish-live-voice with session, stamp
+        when session.phase equals "finished" then give nothing end when
+    end when
+    when session.deadline is at most stamp then
+        when session.phase equals "muted" then
+            set session.notice to "Voice stopped after two minutes muted. Start Voice again to continue."
+            evaluate finish-live-voice with session, stamp
+            give nothing
+        otherwise when session.phase equals "clear-pending" or session.phase equals "clearing" then
+            evaluate fail-live-voice with session, "The live transcription source did not clear its audio buffer in time.", stamp
+            give nothing
+        otherwise when awaiting-audio and session.capture-deadline is greater than 0 then
+            evaluate fail-live-voice with session, "No live microphone audio arrived. Start Voice again.", stamp
+            give nothing
+        otherwise
+            evaluate fail-live-voice with session, "The live transcription source did not respond in time.", stamp
+            give nothing
+        end when
+    end when
+    value observed is poll-websocket with session.connection
+    consider observed.kind
+        when "open" then begin block
+            when live-send with session, (session-update with session.model), stamp then set session.phase to "waiting-ready" end when
+        end block
+        when "text" then evaluate observe-live-message with session, observed.data, stamp
+        when "pending" then begin block end block
+        when "closed" then evaluate fail-live-voice with session, disconnected, stamp
+        when "cancelled" then evaluate fail-live-voice with session, disconnected, stamp
+        otherwise evaluate fail-live-voice with session, invalid-response, stamp
+    end consider
+    when session.phase equals "clear-pending" and (websocket-writable with session.connection) then
+        value command is begin text
+            {"type":"input_audio_buffer.clear"}
+        end text
+        when live-send with session, command, stamp then set session.phase to "clearing" end when
+    otherwise when (session.phase equals "commit-pending" or session.phase equals "manual-commit-pending")
+        and (websocket-writable with session.connection) then
+        value manual is session.phase equals "manual-commit-pending"
+        value command is begin text
+            {"type":"input_audio_buffer.commit"}
+        end text
+        when live-send with session, command, stamp then
+            set session.phase to when manual give "manual-finishing" otherwise give "finishing" end when
+        end when
+    end when
+    when session.phase equals "manual-finishing" and session.commit-acknowledged and not session.item-open
+        and stamp is at least session.hold-release-after then
+        value words is session.hold-text
+        set session.hold-text to ""
+        set session.hold-bytes to 0
+        set session.eligible to no
+        set session.commit-acknowledged to no
+        set session.phase to "manual-idle"
+        set session.deadline to session.capture-deadline
+        evaluate queue-live-final with session, words, stamp
+    end when
+end paragraph
+
+public live-voice-report receives session as Live-voice, after as number returns Result of text, text begin paragraph
+    when after is greater than session.reported then
+        give Result.Error holding "Invalid live Voice transcript cursor."
+    end when
+    !!! Only a cursor previously reported to the owner can acknowledge queued finals.
+    when after is greater than session.acknowledged then
+        value skip is after minus session.acknowledged
+        variable remaining as array of text is []
+        repeat for index from skip to (the length of session.finals)
+            append (session.finals at index) to remaining
+        end repeat
+        set session.finals to remaining
+        set session.acknowledged to after
+    end when
+    value pending is the length of session.finals
+    value count is when pending is greater than report-batch give report-batch otherwise give pending end when
+    value cursor is session.acknowledged plus count
+    when cursor is greater than session.reported then set session.reported to cursor end when
+    variable lines as text is "["
+    repeat for index from 0 to count
+        when lines does not equal "[" then set lines to lines plus "," end when
+        set lines to lines plus (json-text with (session.finals at index))
+    end repeat
+    value caption is when session.hold-text equals "" give session.partial
+        otherwise when session.partial equals "" give session.hold-text otherwise give (session.hold-text plus " " plus session.partial) end when
+    give Result.Ok holding ("{" plus (json-field with "phase", (json-text with session.phase)) plus ","
+        plus (json-field with "captureMode", (json-text with session.input-mode)) plus ","
+        plus (json-field with "partial", (json-text with caption)) plus ","
+        plus (json-field with "error", (json-text with session.error)) plus ","
+        plus (json-field with "notice", (json-text with session.notice)) plus ","
+        plus (json-field with "cursor", (cursor becomes text)) plus ","
+        plus (json-field with "more", (when pending is greater than count give "true" otherwise give "false" end when)) plus ","
+        plus (json-field with "finals", (lines plus "]")) plus "}")
+end paragraph

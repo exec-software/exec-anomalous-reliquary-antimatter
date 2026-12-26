@@ -1,0 +1,281 @@
+book antimatter.audio_model_edits
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.collections
+read nil.std.math
+read nil.std.text
+read audio-member, audio-document-bytes, audio-session-bytes from antimatter.audio_json
+read audio-text, audio-number, valid-audio-id, valid-audio-file from antimatter.audio_document_schema
+read member-of, shape-of, tool-fields-allowed from antimatter.preferences
+
+constant track-fields as array of text is ["name", "color", "gain", "pan", "mute", "solo"]
+constant clip-fields as array of text is ["name", "trackId", "start", "offset", "duration", "gain", "fadeIn", "fadeOut"]
+constant settings-fields as array of text is ["title", "tempo", "timeSignature", "masterGain"]
+
+Audio-model-draft begin record
+    field settings as `Value`
+    field tracks as array of `Value`
+    field clips as array of `Value`
+    field assets as array of `Value`
+end record
+
+row-index receives rows as array of `Value`, id as text returns number begin paragraph
+    repeat for index from 0 to (the length of rows)
+        when (audio-text with (rows at index), "id") equals id then give index end when
+    end repeat
+    give minus 1
+end paragraph
+
+without-rows receives rows as array of `Value`, key as text, id as text returns array of `Value` begin paragraph
+    variable retained as array of `Value` is []
+    repeat for each row in rows
+        when (audio-text with row, key) does not equal id then append row to retained end when
+    end repeat
+    give retained
+end paragraph
+
+listed-rows receives document as `Value`, key as text, maximum as number returns array of `Value` begin paragraph
+    value items is (array-items-bounded with (audio-member with document, key), maximum, audio-document-bytes).unwrap with nothing
+    variable rows as array of `Value` is []
+    repeat for index from 0 to items.total-length
+        append ((items.get with index).unwrap with nothing) to rows
+    end repeat
+    give rows
+end paragraph
+
+rebuild-list receives rows as array of `Value` returns Result of `Value`, text begin paragraph
+    variable pieces as array of text is []
+    repeat for each row in rows
+        append row.encoded to pieces
+    end repeat
+    give from-json-bounded with ("[" plus (nil.std.text::join with (nil.std.collections::vec_from with pieces), ",") plus "]"), audio-document-bytes
+end paragraph
+
+change-fields receives target as `Value`, patch as `Value`, fields as array of text, maximum as number returns `Value` begin paragraph
+    variable updated is target
+    repeat for each key in fields
+        value item is object-get with patch, key
+        when item.is-error with nothing or (item.unwrap with nothing).is-none with nothing then continue repeating end when
+        variable cell is (item.unwrap with nothing).unwrap with nothing
+        when key equals "color" then
+            value color is text-value with cell
+            when color.is-ok with nothing then
+                set cell to (string-value with (nil.std.text::to_lower with (color.unwrap with nothing))).unwrap with nothing
+            end when
+        end when
+        set updated to (object-set-bounded with updated, key, cell, maximum).unwrap with nothing
+    end repeat
+    give updated
+end paragraph
+
+insert-track receives tracks as array of `Value`, row as `Value`, position as number returns array of `Value` begin paragraph
+    variable ordered as array of `Value` is []
+    repeat for index from 0 to (the length of tracks)
+        when index equals position then append row to ordered end when
+        append (tracks at index) to ordered
+    end repeat
+    when position equals (the length of tracks) then append row to ordered end when
+    give ordered
+end paragraph
+
+track-position receives tracks as array of `Value`, previous as `Value` returns number begin paragraph
+    when (shape-of with previous) equals "null" then give (the length of tracks) end when
+    give row-index with tracks, ((text-value with previous).unwrap-or with "")
+end paragraph
+
+new-track receives tracks as array of `Value`, edit as `Value` returns Result of array of `Value`, text begin paragraph
+    value row is member-of with edit, "track"
+    value id is audio-text with row, "id"
+    value fields as array of text is ["id", "name", "color", "gain", "pan", "mute", "solo"]
+    when not (tool-fields-allowed with row, fields) or not (valid-audio-id with id) then
+        give nil.std.core::Result.Error holding "Provide a track with a valid ID and track settings."
+    end when
+    when (row-index with tracks, id) is at least 0 then give nil.std.core::Result.Error holding "That track ID already exists." end when
+    value position is track-position with tracks, (member-of with edit, "beforeId")
+    when position is less than 0 then give nil.std.core::Result.Error holding "The track to insert before is missing." end when
+    value normalized is change-fields with row, row, ["color"], 1048576
+    give nil.std.core::Result.Ok holding (insert-track with tracks, normalized, position)
+end paragraph
+
+edit-tracks receives draft as Audio-model-draft, action as text, edit as `Value` returns Result of boolean, text begin paragraph
+    when action equals "add-track" then
+        value added is new-track with draft.tracks, edit
+        when added.is-error with nothing then give nil.std.core::Result.Error holding (added.unwrap-error with nothing) end when
+        set draft.tracks to added.unwrap with nothing
+        give nil.std.core::Result.Ok holding yes
+    end when
+    value id is audio-text with edit, "trackId"
+    value position is row-index with draft.tracks, id
+    when position is less than 0 then give nil.std.core::Result.Error holding "This track no longer exists. Read the session again." end when
+    when action equals "update-track" then
+        value patch is member-of with edit, "patch"
+        when not (tool-fields-allowed with patch, track-fields) then give nil.std.core::Result.Error holding "Unsupported track edit fields." end when
+        set draft.tracks at position to change-fields with (draft.tracks at position), patch, track-fields, 1048576
+        give nil.std.core::Result.Ok holding yes
+    end when
+    when action equals "remove-track" then
+        set draft.tracks to without-rows with draft.tracks, "id", id
+        set draft.clips to without-rows with draft.clips, "trackId", id
+        give nil.std.core::Result.Ok holding yes
+    end when
+    when not ((object-has with edit, "beforeId").unwrap with nothing) then
+        give nil.std.core::Result.Error holding "Choose the track to move before, or null for last."
+    end when
+    value before is member-of with edit, "beforeId"
+    when ((text-value with before).unwrap-or with "") equals id then give nil.std.core::Result.Ok holding yes end when
+    value remaining is without-rows with draft.tracks, "id", id
+    value destination is track-position with remaining, before
+    when destination is less than 0 then give nil.std.core::Result.Error holding "The track to move before is missing." end when
+    set draft.tracks to insert-track with remaining, (draft.tracks at position), destination
+    give nil.std.core::Result.Ok holding yes
+end paragraph
+
+number-row receives row as `Value`, key as text, amount as floating returns `Value` begin paragraph
+    give (object-set with row, key, ((decimal-value with (amount becomes text)).unwrap with nothing)).unwrap with nothing
+end paragraph
+
+text-row receives row as `Value`, key as text, body as text returns `Value` begin paragraph
+    give (object-set with row, key, ((string-value with body).unwrap with nothing)).unwrap with nothing
+end paragraph
+
+copy-or-split-clip receives draft as Audio-model-draft, position as number, action as text, edit as `Value` returns Result of boolean, text begin paragraph
+    value id is audio-text with edit, "newClipId"
+    when not (valid-audio-id with id) or (row-index with draft.clips, id) is at least 0 then
+        give nil.std.core::Result.Error holding "Choose a new, unused clip ID."
+    end when
+    value clip is draft.clips at position
+    value start is audio-number with (member-of with clip, "start")
+    value duration is audio-number with (member-of with clip, "duration")
+    when not (nil.std.math::is-finite with start) or not (nil.std.math::is-finite with duration)
+        or start is less than 0.0 or start is greater than 7200.0 or duration is at most 0.0 or duration is greater than 7200.0 then
+        give nil.std.core::Result.Error holding "The source clip has invalid timing."
+    end when
+    variable copied is text-row with clip, "id", id
+    when action equals "duplicate-clip" then
+        value label is (nil.std.text::prefix_utf16 with (audio-text with clip, "name"), 155) plus " copy"
+        set copied to text-row with copied, "name", label
+        set copied to number-row with copied, "start", (start plus duration)
+        set copied to change-fields with copied, edit, ["start", "trackId"], 1048576
+    otherwise
+        value at-time is audio-number with (member-of with edit, "at")
+        value split is at-time minus start
+        when not (nil.std.math::is-finite with at-time) or at-time is less than 0.0 or at-time is greater than 7200.0 or split is at most 0.0 or split is at least duration then
+            give nil.std.core::Result.Error holding "Split inside the selected clip."
+        end when
+        value fade-in is audio-number with (member-of with clip, "fadeIn")
+        value fade-out is audio-number with (member-of with clip, "fadeOut")
+        when split is less than fade-in or split is greater than (duration minus fade-out) then
+            give nil.std.core::Result.Error holding "Split outside the clip fades, or shorten the fade first."
+        end when
+        value offset is audio-number with (member-of with clip, "offset")
+        when not (nil.std.math::is-finite with offset) or offset is less than 0.0 or offset is greater than 7200.0 then
+            give nil.std.core::Result.Error holding "The source clip has an invalid offset."
+        end when
+        set copied to number-row with copied, "start", at-time
+        set copied to number-row with copied, "offset", (offset plus split)
+        set copied to number-row with copied, "duration", (duration minus split)
+        set copied to number-row with copied, "fadeIn", 0.0
+        value left is number-row with clip, "duration", split
+        set draft.clips at position to number-row with left, "fadeOut", 0.0
+    end when
+    append copied to draft.clips
+    give nil.std.core::Result.Ok holding yes
+end paragraph
+
+edit-clips receives draft as Audio-model-draft, action as text, edit as `Value` returns Result of boolean, text begin paragraph
+    when action equals "add-clip" then
+        value clip is member-of with edit, "clip"
+        value id is audio-text with clip, "id"
+        value fields as array of text is ["id", "assetId", "name", "trackId", "start", "offset", "duration", "gain", "fadeIn", "fadeOut"]
+        when not (tool-fields-allowed with clip, fields) or not (valid-audio-id with id) or (row-index with draft.clips, id) is at least 0 then
+            give nil.std.core::Result.Error holding "Provide clip settings and an unused clip ID."
+        end when
+        append clip to draft.clips
+        give nil.std.core::Result.Ok holding yes
+    end when
+    value id is audio-text with edit, "clipId"
+    value position is row-index with draft.clips, id
+    when position is less than 0 then give nil.std.core::Result.Error holding "This clip no longer exists. Read the session again." end when
+    when action equals "update-clip" then
+        value patch is member-of with edit, "patch"
+        when not (tool-fields-allowed with patch, clip-fields) then give nil.std.core::Result.Error holding "Unsupported clip edit fields." end when
+        set draft.clips at position to change-fields with (draft.clips at position), patch, clip-fields, 1048576
+    otherwise when action equals "remove-clip" then
+        set draft.clips to without-rows with draft.clips, "id", id
+    otherwise
+        give copy-or-split-clip with draft, position, action, edit
+    end when
+    give nil.std.core::Result.Ok holding yes
+end paragraph
+
+apply-edit receives draft as Audio-model-draft, edit as `Value` returns Result of boolean, text begin paragraph
+    value action is audio-text with edit, "op"
+    value keys as array of text is consider action
+        when "set-document" give ["op", "title", "tempo", "timeSignature", "masterGain"]
+        when "add-track" give ["op", "track", "beforeId"]
+        when "update-track" give ["op", "trackId", "patch"]
+        when "remove-track" give ["op", "trackId"]
+        when "reorder-track" give ["op", "trackId", "beforeId"]
+        when "add-clip" give ["op", "clip"]
+        when "update-clip" give ["op", "clipId", "patch"]
+        when "remove-clip" give ["op", "clipId"]
+        when "split-clip" give ["op", "clipId", "at", "newClipId"]
+        when "duplicate-clip" give ["op", "clipId", "newClipId", "start", "trackId"]
+        when "remove-asset" give ["op", "assetId"]
+        otherwise give []
+    end consider
+    when (the length of keys) equals 0 or not (tool-fields-allowed with edit, keys) then
+        give nil.std.core::Result.Error holding "Unsupported Audio edit operation or field."
+    end when
+    when action equals "set-document" then
+        when (object-has with edit, "timeSignature").unwrap with nothing
+            and not (tool-fields-allowed with (member-of with edit, "timeSignature"), ["numerator", "denominator"]) then
+            give nil.std.core::Result.Error holding "Provide the Audio time signature numerator and denominator."
+        end when
+        set draft.settings to change-fields with draft.settings, edit, settings-fields, 1048576
+        give nil.std.core::Result.Ok holding yes
+    end when
+    when action equals "remove-asset" then
+        value id is audio-text with edit, "assetId"
+        when not (valid-audio-file with id) or (row-index with draft.assets, id) is less than 0 then
+            give nil.std.core::Result.Error holding "This audio asset no longer exists."
+        end when
+        repeat for each clip in draft.clips
+            when (audio-text with clip, "assetId") equals id then give nil.std.core::Result.Error holding "Remove the clips using this asset first." end when
+        end repeat
+        set draft.assets to without-rows with draft.assets, "id", id
+        give nil.std.core::Result.Ok holding yes
+    end when
+    when nil.std.text::ends_with with action, "-track" then give edit-tracks with draft, action, edit end when
+    give edit-clips with draft, action, edit
+end paragraph
+
+public apply-audio-model-edits receives document as `Value`, edits as `Value` returns Result of `Value`, text begin paragraph
+    value parsed is array-items with edits, 100
+    when parsed.is-error with nothing then give nil.std.core::Result.Error holding "Supply between 1 and 100 Audio edits." end when
+    value items is parsed.unwrap with nothing
+    when items.total-length is less than 1 or items.total-length is greater than 100 then
+        give nil.std.core::Result.Error holding "Supply between 1 and 100 Audio edits."
+    end when
+    value draft is build Audio-model-draft with settings being ((new-object with nothing).unwrap with nothing),
+        tracks being (listed-rows with document, "tracks", 32), clips being (listed-rows with document, "clips", 1024), assets being (listed-rows with document, "assets", 128)
+    repeat for index from 0 to items.total-length
+        value applied is apply-edit with draft, ((items.get with index).unwrap with nothing)
+        when applied.is-error with nothing then give nil.std.core::Result.Error holding (applied.unwrap-error with nothing) end when
+    end repeat
+    variable revised is change-fields with document, draft.settings, settings-fields, audio-session-bytes
+    repeat for each key in ["tracks", "clips", "assets"]
+        value rows as array of `Value` is consider key
+            when "tracks" give draft.tracks
+            when "clips" give draft.clips
+            otherwise give draft.assets
+        end consider
+        value rebuilt is rebuild-list with rows
+        when rebuilt.is-error with nothing then give nil.std.core::Result.Error holding "This Audio edit exceeds the timeline limit." end when
+        value next is object-set-bounded with revised, key, (rebuilt.unwrap with nothing), audio-session-bytes
+        when next.is-error with nothing then give nil.std.core::Result.Error holding "This Audio edit exceeds the timeline limit." end when
+        set revised to next.unwrap with nothing
+    end repeat
+    give nil.std.core::Result.Ok holding revised
+end paragraph

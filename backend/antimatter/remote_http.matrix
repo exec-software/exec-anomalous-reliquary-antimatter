@@ -1,0 +1,383 @@
+book antimatter.remote_http
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.core.convert
+read nil.std.text
+read everything from nilweb.http.headers
+read everything from nilweb.http.method
+read everything from nilweb.http.request
+read everything from nilweb.http.response
+read everything from nilweb.server.engine
+read Remote-device-store, issue-remote-device, authenticate-remote-device, revoke-remote-device,
+    remote-device-subscription-current from antimatter.remote_devices
+read Remote-pairing-error, pairing-error, protocol-safe-integer, parse-remote-pairing-exchange from antimatter.remote_pairing_protocol
+read random-remote-token from antimatter.remote_pairing_offers
+read member-of from antimatter.preferences
+read Local-chat from antimatter.local_chat
+read Provider-session from antimatter.local_provider
+read Remote-inference, make-remote-inference, begin-remote-inference, stop-remote-inference, advance-remote-inference, remote-inference-active
+    from antimatter.remote_inference
+read json-field, json-text from antimatter.projects
+read read-remote-bootstrap, read-remote-transcript, remote-read-id, read-live-remote-event-scopes from antimatter.remote_readonly
+read apply-remote-thread-command, remote-thread-command-outcome, command-response from antimatter.remote_thread_commands
+read Remote-event-journal, make-remote-event-journal, append-remote-thread-event, remote-event-cursor, replay-device-remote-events,
+    remote-replay-needs-scopes
+    from antimatter.remote_event_journal
+
+constant decimal-pattern is (nil.std.text::compile-pattern with "[0-9]{1,16}").unwrap with nothing
+constant cursor-pattern is (nil.std.text::compile-pattern with "[A-Za-z0-9_-][A-Za-z0-9._:-]{0,127}").unwrap with nothing
+
+Remote-event-epoch begin record
+    field id as text
+    field epoch as text
+    field baseline as number
+end record
+
+Remote-event-wait begin record
+    field handle as number
+    field keeping as boolean
+    field id as text
+    field epoch as text
+    field baseline as number
+    field after as number
+    field deadline as number
+end record
+
+public Remote-http-session begin record
+    field state-root as text
+    field host-version as text
+    field desktop-chat as Option of Local-chat
+    field providers as Option of Provider-session
+    field trust-file as text
+    field inference as Remote-inference
+    field epochs as array of Remote-event-epoch
+    field waits as array of Remote-event-wait
+    field journal as Remote-event-journal
+    field published-approvals as array of text
+end record
+
+public make-remote-http-session returns Remote-http-session begin paragraph
+    give build Remote-http-session with state-root being "", host-version being "", desktop-chat being Option.None, providers being Option.None, trust-file being "",
+        inference being (make-remote-inference with nothing), epochs being [], waits being [],
+        journal being (make-remote-event-journal with nothing), published-approvals being []
+end paragraph
+
+reply-json receives wire as engine, handle as number, verb as request-method, keeping as boolean,
+    status as number, body as text returns nothing begin paragraph
+    variable response is make-response with status, "application/json; charset=utf-8", body
+    set response to with-header with response, "Cache-Control", "no-store"
+    set response to with-header with response, "X-Content-Type-Options", "nosniff"
+    set response to with-header with response, "Referrer-Policy", "no-referrer"
+    evaluate reply with wire, handle, (render-response with response, verb), keeping
+end paragraph
+
+error-json receives failure as Remote-pairing-error, retryable as boolean returns text begin paragraph
+    give "{" plus (json-field with "error", ("{" plus (json-field with "code", (json-text with failure.code)) plus ","
+        plus (json-field with "message", (json-text with failure.message)) plus ","
+        plus (json-field with "retryable", (when retryable give "true" otherwise give "false" end when)) plus "}")) plus "}"
+end paragraph
+
+reply-error receives wire as engine, handle as number, verb as request-method, failure as Remote-pairing-error, retryable as boolean
+    returns nothing begin paragraph
+    evaluate reply-json with wire, handle, verb, no, failure.status, (error-json with failure, retryable)
+end paragraph
+
+ended returns Remote-pairing-error begin paragraph
+    give pairing-error with "UNAUTHORIZED", 401, "Device authorization ended."
+end paragraph
+
+device-stream receives session as Remote-http-session, id as text, baseline as number returns Option of Remote-event-epoch begin paragraph
+    repeat for each previous in session.epochs
+        when previous.id equals id then give Option.Some holding previous end when
+    end repeat
+    when (the length of session.epochs) is at least 64 then give Option.None end when
+    value epoch is (random-remote-token with 16).unwrap-or with ""
+    value stream is build Remote-event-epoch with id being id, epoch being epoch, baseline being baseline
+    append stream to session.epochs
+    give Option.Some holding stream
+end paragraph
+
+parse-nonnegative receives encoded as text, maximum as number returns number begin paragraph
+    when not (((nil.std.text::full-match with decimal-pattern, encoded).unwrap-or with Option.None).is-some with nothing) then give minus 1 end when
+    value parsed is nil.std.core::parse_i64 with encoded
+    when parsed is less than 0 or parsed is greater than maximum then give minus 1 end when
+    give parsed
+end paragraph
+
+!!! All waits are one per authenticated connection and contain no bearer.
+public cancel-remote-http-device receives session as Remote-http-session, wire as engine, device-id as text returns nothing begin paragraph
+    variable remaining as array of Remote-event-wait is []
+    repeat for each waiter in session.waits
+        when waiter.id equals device-id then
+            evaluate reply-error with wire, waiter.handle, request-method.Get, (ended with nothing), no
+        otherwise append waiter to remaining
+        end when
+    end repeat
+    set session.waits to remaining
+    variable epochs as array of Remote-event-epoch is []
+    repeat for each previous in session.epochs
+        when previous.id does not equal device-id then append previous to epochs end when
+    end repeat
+    set session.epochs to epochs
+    evaluate stop-remote-inference with session.inference, session.desktop-chat, device-id, session.journal
+end paragraph
+
+public advance-remote-http receives session as Remote-http-session, wire as engine, devices as Remote-device-store, wall as number, present as number returns nothing begin paragraph
+    evaluate advance-remote-inference with session.inference, session.desktop-chat, session.state-root, devices.key, session.journal, wall
+    when (the length of session.waits) equals 0 then give nothing end when
+    variable remaining as array of Remote-event-wait is []
+    variable validated as Option of array of text is Option.None
+    repeat for each waiter in session.waits
+        when awaiting-reply with wire, waiter.handle then
+            when present is less than waiter.deadline and (waiter.baseline plus waiter.after) equals session.journal.sequence then
+                append waiter to remaining
+            otherwise when remote-device-subscription-current with devices, waiter.id then
+                when validated.is-none with nothing and
+                    (remote-replay-needs-scopes with session.journal, waiter.epoch, waiter.epoch, waiter.baseline, waiter.after) then
+                    set validated to Option.Some holding (read-live-remote-event-scopes with session.state-root, devices.key)
+                end when
+                value body is replay-device-remote-events with session.journal, waiter.epoch, waiter.epoch, waiter.baseline,
+                    waiter.after, (validated.unwrap-or with []), waiter.id
+                evaluate reply-json with wire, waiter.handle, request-method.Get, waiter.keeping, 200, body
+            otherwise
+                evaluate reply-error with wire, waiter.handle, request-method.Get, (ended with nothing), no
+            end when
+        end when
+    end repeat
+    set session.waits to remaining
+end paragraph
+
+event-reply receives session as Remote-http-session, wire as engine, delivery as pumped, request as http-request,
+    id as text, project-key as text, present as number returns nothing begin paragraph
+    variable epoch-indicator as text is ""
+    variable after-indicator as text is ""
+    variable wait-indicator as text is ""
+    variable parameters as number is 0
+    repeat for each pair in request.parameters
+        consider pair.name
+            when "epoch" then set epoch-indicator to pair.content
+            when "after" then set after-indicator to pair.content
+            when "waitMs" then set wait-indicator to pair.content
+            otherwise continue repeating
+        end consider
+        set parameters to parameters plus 1
+    end repeat
+    value wanted-count is when wait-indicator equals "" give 2 otherwise give 3 end when
+    value after is parse-nonnegative with after-indicator, protocol-safe-integer
+    when parameters does not equal wanted-count or after is less than 0
+        or not (((nil.std.text::full-match with cursor-pattern, epoch-indicator).unwrap-or with Option.None).is-some with nothing) then
+        evaluate reply-error with wire, delivery.handle, request.verb, (pairing-error with "CURSOR_REQUIRED", 409, "An event cursor is required."), yes
+        give nothing
+    end when
+    value interval is when wait-indicator equals "" give 0 otherwise give (parse-nonnegative with wait-indicator, 30000) end when
+    when interval is less than 0 then
+        evaluate reply-error with wire, delivery.handle, request.verb, (pairing-error with "INVALID_REQUEST", 400, "The event wait must be between 0 and 30000 milliseconds."), no
+        give nothing
+    end when
+    value selected is device-stream with session, id, 0
+    when selected.is-none with nothing or (selected.unwrap with nothing).epoch equals "" then
+        evaluate reply-error with wire, delivery.handle, request.verb, (pairing-error with "HOST_BUSY", 503, "The Remote event stream is unavailable."), yes
+        give nothing
+    end when
+    value stream is selected.unwrap with nothing
+    when epoch-indicator does not equal stream.epoch or after does not equal (session.journal.sequence minus stream.baseline) or interval equals 0 then
+        value allowed is when remote-replay-needs-scopes with session.journal, stream.epoch, epoch-indicator, stream.baseline, after
+            give (read-live-remote-event-scopes with session.state-root, project-key) otherwise give [] end when
+        value body is replay-device-remote-events with session.journal, stream.epoch, epoch-indicator, stream.baseline, after, allowed, id
+        evaluate reply-json with wire, delivery.handle, request.verb, delivery.keep-alive, 200, body
+        give nothing
+    end when
+    when (the length of session.waits) is at least 32 or not (defer-reply with wire, delivery.handle, (interval plus 800)) then
+        evaluate reply-error with wire, delivery.handle, request.verb, (pairing-error with "HOST_BUSY", 503, "The Remote event stream is busy."), yes
+        give nothing
+    end when
+    append (build Remote-event-wait with handle being delivery.handle, keeping being delivery.keep-alive,
+        id being id, epoch being stream.epoch, baseline being stream.baseline, after being after,
+        deadline being (present plus interval)) to session.waits
+end paragraph
+
+pair-reply receives session as Remote-http-session, wire as engine, delivery as pumped, devices as Remote-device-store, request as http-request,
+    authorization as text, wall as number, present as number returns nothing begin paragraph
+    value decoded is parse-remote-pairing-exchange with authorization, request.body
+    when decoded.is-error with nothing then
+        evaluate reply-error with wire, delivery.handle, request.verb, (decoded.unwrap-error with nothing), no
+        give nothing
+    end when
+    value result is issue-remote-device with devices, (decoded.unwrap with nothing), wall, present
+    when result.is-error with nothing then
+        value failure is result.unwrap-error with nothing
+        evaluate reply-error with wire, delivery.handle, request.verb, failure, (failure.status equals 503)
+        give nothing
+    end when
+    value issued is result.unwrap with nothing
+    value device is (from-json with issued.device).unwrap with nothing
+    value id is (text-value with (member-of with device, "id")).unwrap with nothing
+    !!! Newly paired readers start at enrollment, while already paired readers
+    !!! can replay this host epoch even if their first request comes later.
+    when remote-device-subscription-current with devices, id then
+        evaluate device-stream with session, id, session.journal.sequence
+    end when
+    value identity is devices.offers.identity
+    value workspace is "{" plus (json-field with "id", (json-text with identity.host-id)) plus "," plus (json-field with "name", (json-text with identity.name)) plus "}"
+    value protocol is "{" plus (json-field with "major", "1") plus "," plus (json-field with "minor", "0") plus "}"
+    value credential is "{" plus (json-field with "scheme", (json-text with "Bearer")) plus "," plus (json-field with "token", (json-text with issued.bearer)) plus "}"
+    value body is "{" plus (json-field with "protocol", protocol) plus "," plus (json-field with "host", issued.host)
+        plus "," plus (json-field with "workspace", workspace) plus "," plus (json-field with "device", issued.device)
+        plus "," plus (json-field with "credential", credential) plus "}"
+    evaluate reply-json with wire, delivery.handle, request.verb, no, 201, body
+end paragraph
+
+read-reply receives session as Remote-http-session, wire as engine, delivery as pumped,
+    request as http-request, devices as Remote-device-store, device as `Value`, route as text returns nothing begin paragraph
+    value method is request.verb
+    variable response as Result of text, text is Result.Ok holding ""
+    when route equals "/v1/bootstrap" then
+        variable selected as text is ""
+        variable count as number is 0
+        repeat for each parameter in request.parameters
+            when parameter.name equals "threadId" then
+                set count to count plus 1
+                set selected to parameter.content
+            end when
+        end repeat
+        when count is greater than 1 or (count equals 1 and not (remote-read-id with selected)) then
+            evaluate reply-error with wire, delivery.handle, method, (pairing-error with "INVALID_REQUEST", 400, "threadId is not a valid identifier."), no
+            give nothing
+        end when
+        value id is (text-value with (member-of with device, "id")).unwrap with nothing
+        value stream-entry is device-stream with session, id, 0
+        when stream-entry.is-none with nothing or (stream-entry.unwrap with nothing).epoch equals "" then
+            evaluate reply-error with wire, delivery.handle, method, (pairing-error with "HOST_BUSY", 503, "The Remote event stream is unavailable."), yes
+            give nothing
+        end when
+        value stream is stream-entry.unwrap with nothing
+        value paired-turns is remote-inference-active with session.inference, session.desktop-chat
+        set response to read-remote-bootstrap with session.state-root, session.host-version, devices.offers, devices.key, device,
+            (remote-event-cursor with stream.epoch, (session.journal.sequence minus stream.baseline)), selected, session.desktop-chat, paired-turns
+    otherwise
+        value id is nil.std.text::remove-prefix with route, "/v1/threads/"
+        when remote-read-id with id then set response to read-remote-transcript with session.state-root, devices.key, id, session.desktop-chat end when
+    end when
+    when response.is-error with nothing then
+        value failed is response.unwrap-error with nothing
+        when failed equals "The Remote response is too large." then
+            evaluate reply-error with wire, delivery.handle, method, (pairing-error with "LIMIT_EXCEEDED", 413, failed), no
+        otherwise
+            evaluate reply-error with wire, delivery.handle, method, (pairing-error with "INTERNAL", 500, "The Remote host could not load this snapshot."), yes
+        end when
+        give nothing
+    end when
+    value encoded is response.unwrap with nothing
+    when encoded equals "" then
+        evaluate reply-error with wire, delivery.handle, method, (pairing-error with "NOT_FOUND", 404, "Conversation not found."), no
+        give nothing
+    end when
+    evaluate reply-json with wire, delivery.handle, method, delivery.keep-alive, 200, encoded
+end paragraph
+
+reply-command-result receives outcome as Result of text, Remote-pairing-error, wire as engine, delivery as pumped,
+    method as request-method, code as number returns nothing begin paragraph
+    when outcome.is-error with nothing then
+        value failure is outcome.unwrap-error with nothing
+        value retryable is failure.status is at least 500 or failure.code equals "MODEL_UNAVAILABLE" or failure.code equals "THREAD_BUSY"
+            or (nil.std.text::starts-with with failure.code, "REVISION_")
+        evaluate reply-error with wire, delivery.handle, method, failure, retryable
+        give nothing
+    end when
+    evaluate reply-json with wire, delivery.handle, method, delivery.keep-alive, code, (outcome.unwrap with nothing)
+end paragraph
+
+public route-remote-http receives session as Remote-http-session, wire as engine, delivery as pumped,
+    devices as Remote-device-store, wall as number, present as number returns nothing begin paragraph
+    when not delivery.found then give nothing end when
+    value request is parse-request with delivery.request
+    when not wire.secure then
+        evaluate reply-error with wire, delivery.handle, request.verb, (pairing-error with "TLS_REQUIRED", 426, "Remote workspaces require HTTPS."), no
+        give nothing
+    end when
+    when (has-field with request.fields, "Origin") then
+        evaluate reply-error with wire, delivery.handle, request.verb, (pairing-error with "INVALID_REQUEST", 403, "Browser-origin requests are not accepted."), no
+        give nothing
+    end when
+    when (nil.std.text::byte-at with request.target, 8192) is at least 0 then
+        evaluate reply-error with wire, delivery.handle, request.verb, (pairing-error with "LIMIT_EXCEEDED", 414, "The request URL is too long."), no
+        give nothing
+    end when
+    when not request.well-formed or not (nil.std.text::starts-with with request.target, "/") then
+        evaluate reply-error with wire, delivery.handle, request.verb, (pairing-error with "INVALID_REQUEST", 400, "The Remote request is invalid."), no
+        give nothing
+    end when
+    value credentials is field-values with request.fields, "Authorization"
+    value authorization is when (the length of credentials) equals 1 give (credentials at 0) otherwise give "" end when
+    value method is method-name with request.verb
+    value query is nil.std.text::index-of with request.target, "?"
+    value route is when query is at least 0 give (nil.std.text::substring with request.target, 0, query) otherwise give request.target end when
+    when method equals "POST" and route equals "/v1/pair" then
+        evaluate pair-reply with session, wire, delivery, devices, request, authorization, wall, present
+        give nothing
+    end when
+    value events is method equals "GET" and route equals "/v1/events"
+    value read-route is session.state-root does not equal "" and method equals "GET"
+        and (route equals "/v1/bootstrap" or (nil.std.text::starts-with with route, "/v1/threads/"))
+    value submit-command is session.state-root does not equal "" and method equals "POST" and route equals "/v1/commands"
+    value command-outcome is session.state-root does not equal "" and method equals "GET" and (nil.std.text::starts-with with route, "/v1/commands/")
+    value checked is authenticate-remote-device with devices, authorization, (when events or read-route give "chat" otherwise give "" end when), "read", wall
+    when checked.is-error with nothing then
+        evaluate reply-error with wire, delivery.handle, request.verb, (checked.unwrap-error with nothing), no
+        give nothing
+    end when
+    value public-device is (from-json with (checked.unwrap with nothing)).unwrap with nothing
+    value id is (text-value with (member-of with public-device, "id")).unwrap with nothing
+    when events then
+        evaluate event-reply with session, wire, delivery, request, id, devices.key, present
+        give nothing
+    end when
+    when submit-command then
+        value applied is apply-remote-thread-command with session.state-root, devices.offers.identity.host-id,
+            devices.key, public-device, request.body, wall, session.desktop-chat, session.inference, session.journal
+        when applied.is-ok with nothing then
+            value change is (applied.unwrap with nothing).change
+            when change.is-some with nothing then
+                value committed is change.unwrap with nothing
+                evaluate append-remote-thread-event with session.journal, devices.offers.identity.host-id, committed.project,
+                    committed.thread, committed.kind, committed.summary, wall
+            end when
+        end when
+        value outcome as Result of text, Remote-pairing-error is when applied.is-ok with nothing
+            give Result.Ok holding (command-response with (applied.unwrap with nothing))
+            otherwise give Result.Error holding (applied.unwrap-error with nothing) end when
+        when applied.is-ok with nothing then
+            value launch is (applied.unwrap with nothing).launch
+            when launch.is-some with nothing then
+                evaluate begin-remote-inference with session.inference, session.desktop-chat, session.providers, session.state-root,
+                    session.trust-file, devices.key, devices.offers.identity.host-id, id,
+                    (launch.unwrap with nothing), session.journal, wall
+            end when
+        end when
+        evaluate reply-command-result with outcome, wire, delivery, request.verb, 202
+        give nothing
+    end when
+    when command-outcome then
+        value command-id is nil.std.text::remove-prefix with route, "/v1/commands/"
+        value outcome as Result of text, Remote-pairing-error is when remote-read-id with command-id
+            give (remote-thread-command-outcome with session.state-root, public-device, command-id, wall)
+            otherwise give Result.Error holding (pairing-error with "NOT_FOUND", 404, "Command outcome not found.") end when
+        evaluate reply-command-result with outcome, wire, delivery, request.verb, 200
+        give nothing
+    end when
+    when read-route then
+        evaluate read-reply with session, wire, delivery, request, devices, public-device, route
+        give nothing
+    end when
+    when method equals "DELETE" and route equals "/v1/session" then
+        value revoked is revoke-remote-device with devices, id, wall
+        when revoked.unwrap-or with no then
+            evaluate cancel-remote-http-device with session, wire, id
+            evaluate reply-json with wire, delivery.handle, request.verb, no, 200, ("{" plus (json-field with "revoked", "true") plus "}")
+        otherwise evaluate reply-error with wire, delivery.handle, request.verb, (ended with nothing), no
+        end when
+        give nothing
+    end when
+    evaluate reply-error with wire, delivery.handle, request.verb, (pairing-error with "NOT_FOUND", 404, "Remote endpoint not found."), no
+end paragraph

@@ -1,0 +1,184 @@
+book antimatter.external_terminal
+
+read everything from nil.std.core
+read nil.std.datetime
+read nil.std.io.file
+read nil.std.process.process
+read nil.std.system.environment
+read nil.std.text
+read random-hex from nil.std.security
+read json-field, json-text from antimatter.projects
+read Confirmed-root, workspace-root from antimatter.workspace
+
+constant receipt-lifetime as number is 15000
+constant startup-window as number is 350
+constant maximum-active as number is 8
+constant notice as text is "No desktop terminal could be opened. Use the built-in Terminal panel (Ctrl+`) instead."
+
+External-candidate begin record
+    field executable as text
+    field arguments as array of text
+end record
+
+External-launch begin record
+    field receipt as text
+    field folder as Confirmed-root
+    field candidates as array of External-candidate
+    field next-candidate as number
+    field handle as number
+    field expires as number
+    field phase as text
+end record
+
+public External-terminals begin record
+    field launches as array of External-launch
+end record
+
+public make-external-terminals returns External-terminals begin paragraph
+    give build External-terminals with launches being []
+end paragraph
+
+valid-directory-text receives path as text returns boolean begin paragraph
+    when not (nil.std.text::starts_with with path, "/") or (the length of path) is greater than 4096 then give no end when
+    repeat for offset from 0 to (the length of path)
+        value octet is nil.std.text::byte_at with path, offset
+        when octet is less than 32 or octet equals 127 then give no end when
+    end repeat
+    give yes
+end paragraph
+
+find-executable receives search-path as text, name as text returns text begin paragraph
+    variable start as number is 0
+    value length is the length of search-path
+    repeat while start is less than length
+        value separator is nil.std.text::index_of_from with search-path, ":", start
+        value ending is when separator is less than 0 give length otherwise give separator end when
+        value directory is nil.std.text::substring with search-path, start, (ending minus start)
+        when nil.std.text::starts_with with directory, "/" then
+            value slash is when nil.std.text::ends_with with directory, "/" give "" otherwise give "/" end when
+            value filename is directory plus slash plus name
+            when nil.std.io::is_executable with filename then give filename end when
+        end when
+        set start to ending plus 1
+    end repeat
+    give ""
+end paragraph
+
+terminal-candidates receives folder as Confirmed-root returns array of External-candidate begin paragraph
+    value search-path is (nil.std.system::get_environment_variable with "PATH").unwrap-or with "/usr/bin:/bin"
+    variable options as array of External-candidate is []
+    repeat for each name in ["gnome-terminal", "konsole", "xfce4-terminal", "kitty", "alacritty", "xterm", "x-terminal-emulator"]
+        value executable is find-executable with search-path, name
+        when executable equals "" then continue repeating end when
+        variable arguments as array of text is []
+        consider name
+            when "konsole" then set arguments to ["--workdir", folder.root]
+            when "kitty" then set arguments to ["--directory", folder.root]
+            when "gnome-terminal" then set arguments to ["--working-directory", folder.root]
+            when "xfce4-terminal" then set arguments to ["--working-directory", folder.root]
+            when "alacritty" then set arguments to ["--working-directory", folder.root]
+            otherwise begin block end block
+        end consider
+        append (build External-candidate with executable being executable, arguments being arguments) to options
+    end repeat
+    give options
+end paragraph
+
+launch-candidate receives launch as External-launch returns nothing begin paragraph
+    repeat while launch.next-candidate is less than (the length of launch.candidates)
+        value candidate is launch.candidates at launch.next-candidate
+        set launch.next-candidate to launch.next-candidate plus 1
+        value started is nil.std.process::start_detached_verified with launch.folder.root, launch.folder.identity,
+            candidate.executable, candidate.arguments, ["ELECTRON_RUN_AS_NODE", "ELECTRON_OVERRIDE*", "CODEX_*"], startup-window
+        when started.is-ok with nothing then
+            set launch.handle to started.unwrap with nothing
+            give nothing
+        end when
+    end repeat
+    set launch.phase to "failed"
+end paragraph
+
+retain-launches receives service as External-terminals, stamp as number returns nothing begin paragraph
+    variable retained as array of External-launch is []
+    repeat for each launch in service.launches
+        when launch.expires is greater than stamp then
+            append launch to retained
+        otherwise when launch.phase equals "starting" then
+            evaluate nil.std.process::poll_detached with launch.handle
+        end when
+    end repeat
+    set service.launches to retained
+end paragraph
+
+public start-external-terminal receives service as External-terminals, state-root as text, path as text returns Result of text, text begin paragraph
+    when not (valid-directory-text with path) then
+        give nil.std.core::Result.Error holding "Choose an existing project directory before opening a terminal."
+    end when
+    value admitted is workspace-root with state-root, path
+    when admitted.is-error with nothing then give nil.std.core::Result.Error holding (admitted.unwrap-error with nothing) end when
+    value folder is admitted.unwrap with nothing
+    when not (valid-directory-text with folder.root) then
+        give nil.std.core::Result.Error holding "The project directory contains unsupported control characters."
+    end when
+    value stamp is nil.std.datetime::monotonic_milliseconds with nothing
+    evaluate retain-launches with service, stamp
+    variable active as number is 0
+    repeat for each launch in service.launches
+        when launch.phase equals "starting" then set active to active plus 1 end when
+    end repeat
+    when active is at least maximum-active then
+        give nil.std.core::Result.Error holding "Wait for the current external terminals to open."
+    end when
+    when (the length of service.launches) is at least 24 then
+        variable retained as array of External-launch is []
+        variable evicted as boolean is no
+        repeat for each launch in service.launches
+            when not evicted and launch.phase does not equal "starting" then
+                set evicted to yes
+            otherwise
+                append launch to retained
+            end when
+        end repeat
+        set service.launches to retained
+    end when
+    value identifier is random-hex with 24
+    when identifier.is-error with nothing then give identifier end when
+    value receipt is identifier.unwrap with nothing
+    value launch is build External-launch with receipt being receipt, folder being folder, candidates being (terminal-candidates with folder),
+        next-candidate being 0, handle being 0, expires being (stamp plus receipt-lifetime), phase being "starting"
+    evaluate launch-candidate with launch
+    when launch.phase equals "failed" then give nil.std.core::Result.Error holding notice end when
+    append launch to service.launches
+    give nil.std.core::Result.Ok holding ("{" plus (json-field with "receipt", (json-text with receipt)) plus "}")
+end paragraph
+
+public read-external-terminal receives service as External-terminals, state-root as text, receipt as text returns Result of text, text begin paragraph
+    evaluate retain-launches with service, (nil.std.datetime::monotonic_milliseconds with nothing)
+    repeat for each launch in service.launches
+        when launch.receipt does not equal receipt then continue repeating end when
+        when launch.phase equals "starting" then
+            value observed is nil.std.process::poll_detached with launch.handle
+            when observed.is-error with nothing then give nil.std.core::Result.Error holding (observed.unwrap-error with nothing) end when
+            value finished is observed.unwrap with nothing
+            when finished.is-some with nothing then
+                when finished.unwrap with nothing then
+                    set launch.phase to "opened"
+                otherwise
+                    value current is workspace-root with state-root, launch.folder.root
+                    when current.is-error with nothing or (current.unwrap with nothing).identity does not equal launch.folder.identity then
+                        set launch.phase to "invalid"
+                    otherwise
+                        evaluate launch-candidate with launch
+                    end when
+                end when
+            end when
+        end when
+        when launch.phase equals "opened" then
+            give nil.std.core::Result.Ok holding ("{" plus (json-field with "done", "true") plus "}")
+        end when
+        when launch.phase equals "invalid" then give nil.std.core::Result.Error holding "The project directory changed before opening a terminal." end when
+        when launch.phase equals "failed" then give nil.std.core::Result.Error holding notice end when
+        give nil.std.core::Result.Ok holding ("{" plus (json-field with "done", "false") plus "}")
+    end repeat
+    give nil.std.core::Result.Error holding "This external terminal request has expired."
+end paragraph

@@ -1,0 +1,107 @@
+book antimatter.audio_project_picker
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read antimatter.editor_bridge
+read portable-audio-title, portable-audio-project, import-portable-audio from antimatter.audio_portable
+read export-file-stem from antimatter.binary_export
+read Local-chat from antimatter.local_chat
+read member-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+
+constant project-filters as text is begin text
+    [{"name":"Antimatter Audio project","extensions":["antaudio"]}]
+end text
+constant invalid-project-receipt as text is "This Audio project selection has expired or belongs to another window."
+constant chooser-lifetime as number is 300000
+
+Project-selection begin record
+    field receipt as text
+    field owner as text
+    field exporting as boolean
+    field document-id as text
+    field revision as number
+    field expires as number
+end record
+
+public Audio-project-picker begin record
+    field selection as Option of Project-selection
+end record
+
+public make-audio-project-picker returns Audio-project-picker begin paragraph
+    give build Audio-project-picker with selection being Option.None
+end paragraph
+
+public begin-audio-project-pick receives picker as Audio-project-picker, editor as Editor-session, state-root as text, owner as text,
+    exporting as boolean, document-id as text, revision as number returns Result of text, text begin paragraph
+    variable suggested-name as text is ""
+    when exporting then
+        value title is portable-audio-title with state-root, document-id, revision
+        when title.is-error with nothing then give title end when
+        set suggested-name to (export-file-stem with (title.unwrap with nothing), "Audio") plus ".antaudio"
+    end when
+    value started is when exporting give (start-native-save-pick with editor, "Export editable audio session", suggested-name,
+        project-filters, "audio-project-save") otherwise give (start-native-open-pick with editor, "Open Antimatter audio project",
+        project-filters, "audio-project-open") end when
+    when started.is-error with nothing then give started end when
+    value receipt is started.unwrap with nothing
+    value current is nil.std.datetime::monotonic_milliseconds with nothing
+    set picker.selection to Option.Some holding (build Project-selection with receipt being receipt, owner being owner, exporting being exporting,
+        document-id being document-id, revision being revision, expires being (current plus chooser-lifetime))
+    give nil.std.core::Result.Ok holding (json-text with receipt)
+end paragraph
+
+poll-project-open receives picker as Audio-project-picker, editor as Editor-session, state-root as text, chat as Local-chat,
+    pending as Project-selection returns Result of text, text begin paragraph
+    value polled is poll-native-open-pick with editor, state-root, chat, pending.receipt, "audio-project-open"
+    when polled.is-error with nothing then
+        set picker.selection to Option.None
+        give polled
+    end when
+    value reply is (from-json with (polled.unwrap with nothing)).unwrap with nothing
+    when not ((bool-value with (member-of with reply, "done")).unwrap-or with no) then give polled end when
+    set picker.selection to Option.None
+    value path is (text-value with (member-of with reply, "path")).unwrap-or with ""
+    variable result as text is "null"
+    when path does not equal "" then
+        value imported is import-portable-audio with state-root, path
+        when imported.is-error with nothing then give imported end when
+        set result to imported.unwrap with nothing
+    end when
+    give nil.std.core::Result.Ok holding ("{" plus (json-field with "done", "true") plus "," plus (json-field with "view", result) plus "}")
+end paragraph
+
+poll-project-save receives picker as Audio-project-picker, editor as Editor-session, state-root as text, pending as Project-selection
+    returns Result of text, text begin paragraph
+    value polled is read-native-save-pick with editor, pending.receipt, "audio-project-save", invalid-project-receipt
+    when polled.problem does not equal "" then
+        set picker.selection to Option.None
+        give nil.std.core::Result.Error holding polled.problem
+    end when
+    when polled.target.is-none with nothing then
+        give nil.std.core::Result.Ok holding ("{" plus (json-field with "done", "false") plus "}")
+    end when
+    set picker.selection to Option.None
+    value target is polled.target.unwrap with nothing
+    when target.path equals "" then
+        give nil.std.core::Result.Ok holding ("{" plus (json-field with "done", "true") plus "," plus (json-field with "saved", "false") plus "}")
+    end when
+    value exported is portable-audio-project with state-root, pending.document-id, pending.revision
+    when exported.is-error with nothing then give exported end when
+    value written is write-native-save-target with target, (exported.unwrap with nothing)
+    when written.is-error with nothing then give written end when
+    give nil.std.core::Result.Ok holding ("{" plus (json-field with "done", "true") plus "," plus (json-field with "saved", "true") plus "}")
+end paragraph
+
+public poll-audio-project-pick receives picker as Audio-project-picker, editor as Editor-session, state-root as text, chat as Local-chat,
+    owner as text, receipt as text returns Result of text, text begin paragraph
+    when picker.selection.is-none with nothing then give nil.std.core::Result.Error holding invalid-project-receipt end when
+    value pending is picker.selection.unwrap with nothing
+    when pending.owner does not equal owner or pending.receipt does not equal receipt or
+        (nil.std.datetime::monotonic_milliseconds with nothing) is at least pending.expires then
+        give nil.std.core::Result.Error holding invalid-project-receipt
+    end when
+    when pending.exporting then give poll-project-save with picker, editor, state-root, pending end when
+    give poll-project-open with picker, editor, state-root, chat, pending
+end paragraph

@@ -1,0 +1,317 @@
+book antimatter.audio_generation_schema
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.collections
+read nil.std.math
+read nil.std.text
+read audio-text, valid-audio-id from antimatter.audio_document_schema
+read ui-length, ui-trim from antimatter.desktop_preferences
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read read-bounded-state from antimatter.state
+
+public constant audio-generation-history-file as text is "audio-generation.json"
+public constant audio-generation-history-limit as number is 1048576
+constant job-limit as number is 30
+constant bad-history as text is "Saved audio generation settings could not be read. Preserve or repair the file before changing it."
+constant audio-kinds as array of text is ["music", "effects", "speech"]
+constant defaults as text is begin text
+    {"music":{"kind":"music","sourceId":"","model":"ACE-Step/acestep-v15-xl-turbo-diffusers","seconds":30,"steps":8,"voice":""},"effects":{"kind":"effects","sourceId":"","model":"OpenMOSS-Team/MOSS-SoundEffect-v2.0","seconds":10,"steps":100,"voice":""},"speech":{"kind":"speech","sourceId":"","model":"hexgrad/Kokoro-82M","seconds":10,"steps":1,"voice":"af_heart"}}
+end text
+
+public Audio-generation-history begin record
+    field profiles as `Value`
+    field jobs as array of `Value`
+end record
+
+public default-audio-generation-profiles returns `Value` begin paragraph
+    give (from-json with defaults).unwrap with nothing
+end paragraph
+
+valid-audio-kind receives capability as text returns boolean begin paragraph
+    give capability equals "music" or capability equals "effects" or capability equals "speech"
+end paragraph
+
+has-field receives document as `Value`, key as text returns boolean begin paragraph
+    give (object-has with document, key).unwrap-or with no
+end paragraph
+
+text-within receives document as `Value`, key as text, maximum as number returns boolean begin paragraph
+    value found is text-value with (member-of with document, key)
+    give found.is-ok with nothing and (ui-length with (found.unwrap with nothing)) is at most maximum
+end paragraph
+
+valid-number receives node as `Value` returns Result of floating, text begin paragraph
+    value syntax is numeric-text with node
+    when syntax.is-error with nothing then give nil.std.core::Result.Error holding "Expected a number." end when
+    value converted is Convert.try_to_f64 with (syntax.unwrap with nothing)
+    when converted.is-error with nothing or not (nil.std.math::is-finite with (converted.unwrap with nothing)) then
+        give nil.std.core::Result.Error holding "Expected a finite number."
+    end when
+    give converted
+end paragraph
+
+number-between receives node as `Value`, lowest as floating, highest as floating returns boolean begin paragraph
+    value checked is valid-number with node
+    when checked.is-error with nothing then give no end when
+    value amount is checked.unwrap with nothing
+    give amount is at least lowest and amount is at most highest
+end paragraph
+
+integer-between receives node as `Value`, lowest as floating, highest as floating returns boolean begin paragraph
+    when not (number-between with node, lowest, highest) then give no end when
+    value checked is (valid-number with node).unwrap with nothing
+    give checked equals (nil.std.math::floor with checked)
+end paragraph
+
+public checked-audio-generation-profile receives input as `Value` returns Result of `Value`, text begin paragraph
+    value capability is audio-text with input, "kind"
+    value model is ui-trim with (audio-text with input, "model")
+    when (shape-of with input) does not equal "object" or not (valid-audio-kind with capability)
+        or not (text-within with input, "sourceId", 200) or model equals "" or not (text-within with input, "model", 200)
+        or not (text-within with input, "voice", 100) then
+        give nil.std.core::Result.Error holding "Choose an audio capability, connection, and model."
+    end when
+    value duration is member-of with input, "seconds"
+    when not (number-between with duration, 1.0, 300.0) then
+        give nil.std.core::Result.Error holding "Generated audio length must be from 1 to 300 seconds."
+    end when
+    value sampling is member-of with input, "steps"
+    when not (integer-between with sampling, 1.0, 100.0) then
+        give nil.std.core::Result.Error holding "Sampling steps must be from 1 to 100."
+    end when
+    value seconds is (valid-number with duration).unwrap with nothing
+    value steps is ((valid-number with sampling).unwrap with nothing) becomes number
+    when capability equals "music" and (seconds is less than 10.0 or seconds is greater than 120.0 or steps is greater than 20) then
+        give nil.std.core::Result.Error holding "Music generation supports 10–120 seconds and 1–20 sampling steps."
+    end when
+    when capability equals "effects" and seconds is greater than 30.0 then
+        give nil.std.core::Result.Error holding "Sound effect generation supports 1–30 seconds."
+    end when
+    give from-json with ("{" plus (json-field with "kind", (json-text with capability)) plus ","
+        plus (json-field with "sourceId", (json-text with (audio-text with input, "sourceId"))) plus ","
+        plus (json-field with "model", (json-text with model)) plus ","
+        plus (json-field with "seconds", duration.encoded) plus "," plus (json-field with "steps", (steps becomes text)) plus ","
+        plus (json-field with "voice", (json-text with (ui-trim with (audio-text with input, "voice")))) plus "}")
+end paragraph
+
+public checked-audio-generation-request receives input as `Value` returns Result of `Value`, text begin paragraph
+    value document-id is audio-text with input, "documentId"
+    value track-id is audio-text with input, "trackId"
+    value capability is audio-text with input, "kind"
+    when (shape-of with input) does not equal "object" or not (valid-audio-id with document-id)
+        or not (valid-audio-id with track-id) or not (valid-audio-kind with capability) then
+        give nil.std.core::Result.Error holding "Choose a session, destination track, and audio generation capability."
+    end when
+    value prompt is ui-trim with (audio-text with input, "prompt")
+    when prompt equals "" or not (text-within with input, "prompt", 4000) then
+        give nil.std.core::Result.Error holding "Enter a prompt or script of 1–4,000 characters."
+    end when
+    value start-at is member-of with input, "start"
+    value position is valid-number with start-at
+    when position.is-error with nothing or (position.unwrap with nothing) is less than 0.0 or (position.unwrap with nothing) is at least 7200.0 then
+        give nil.std.core::Result.Error holding "Insertion time must be within the session."
+    end when
+    value has-seed is has-field with input, "seed"
+    value has-tempo is has-field with input, "bpm"
+    value has-lyrics is has-field with input, "lyrics"
+    value seed is member-of with input, "seed"
+    value tempo is member-of with input, "bpm"
+    when has-seed and not (integer-between with seed, 0.0, 4294967295.0) then
+        give nil.std.core::Result.Error holding "Seed must be an unsigned 32-bit integer."
+    end when
+    when has-tempo and not (number-between with tempo, 30.0, 300.0) then
+        give nil.std.core::Result.Error holding "Generation tempo must be from 30 to 300 BPM."
+    end when
+    when has-lyrics and not (text-within with input, "lyrics", 4096) then
+        give nil.std.core::Result.Error holding "Lyrics must be text of at most 4,096 characters."
+    end when
+    when capability does not equal "music" and (has-tempo or has-lyrics) then
+        give nil.std.core::Result.Error holding "Lyrics and tempo are only supported for music generation."
+    end when
+    when capability equals "speech" and has-seed then
+        give nil.std.core::Result.Error holding "Speech generation does not support a seed."
+    end when
+    variable fields is (json-field with "documentId", (json-text with document-id)) plus ","
+        plus (json-field with "trackId", (json-text with track-id)) plus "," plus (json-field with "kind", (json-text with capability))
+        plus "," plus (json-field with "start", start-at.encoded) plus "," plus (json-field with "prompt", (json-text with prompt))
+    when has-seed then
+        value chosen is ((valid-number with seed).unwrap with nothing) becomes number
+        set fields to fields plus "," plus (json-field with "seed", (chosen becomes text))
+    end when
+    when has-tempo then set fields to fields plus "," plus (json-field with "bpm", tempo.encoded) end when
+    when has-lyrics then set fields to fields plus "," plus (json-field with "lyrics", (json-text with (audio-text with input, "lyrics"))) end when
+    give from-json with ("{" plus fields plus "}")
+end paragraph
+
+public new-audio-generation-job receives id as text, request as `Value`, profile as `Value`, created as text returns `Value` begin paragraph
+    variable fields is (json-field with "id", (json-text with id)) plus "," plus (json-field with "request", request.encoded)
+        plus "," plus (json-field with "profile", profile.encoded) plus "," plus (json-field with "state", (json-text with "running"))
+        plus "," plus (json-field with "phase", (json-text with "connecting")) plus "," plus (json-field with "progress", "0")
+        plus "," plus (json-field with "createdAt", (json-text with created))
+    when has-field with request, "seed" then
+        set fields to fields plus "," plus (json-field with "seed", (member-of with request, "seed").encoded)
+    end when
+    give (from-json with ("{" plus fields plus "}")).unwrap with nothing
+end paragraph
+
+restored-audio-job receives input as `Value` returns Result of `Value`, text begin paragraph
+    value id is audio-text with input, "id"
+    value status is audio-text with input, "state"
+    value recorded as array of text is ["running", "completed", "failed", "cancelled"]
+    variable known as boolean is no
+    repeat for each item in recorded
+        when item equals status then set known to yes end when
+    end repeat
+    when (shape-of with input) does not equal "object" or not (valid-audio-id with id) or not known
+        or not (text-within with input, "createdAt", 64) or not (text-within with input, "phase", 80) then
+        give nil.std.core::Result.Error holding bad-history
+    end when
+    value request is checked-audio-generation-request with (member-of with input, "request")
+    value profile is checked-audio-generation-profile with (member-of with input, "profile")
+    when request.is-error with nothing or profile.is-error with nothing then give nil.std.core::Result.Error holding bad-history end when
+    value interrupted is status equals "running"
+    variable progress is (valid-number with (member-of with input, "progress")).unwrap-or with 0.0
+    set progress to nil.std.math::min with 100.0, (nil.std.math::max with 0.0, progress)
+    variable fields is (json-field with "id", (json-text with id)) plus "," plus (json-field with "request", (request.unwrap with nothing).encoded)
+        plus "," plus (json-field with "profile", (profile.unwrap with nothing).encoded)
+        plus "," plus (json-field with "state", (json-text with (when interrupted give "failed" otherwise give status end when)))
+        plus "," plus (json-field with "phase", (json-text with (when interrupted give "failed" otherwise give (audio-text with input, "phase") end when)))
+        plus "," plus (json-field with "progress", (progress becomes text))
+        plus "," plus (json-field with "createdAt", (json-text with (audio-text with input, "createdAt")))
+    when (has-field with input, "error") and not (text-within with input, "error", 400) then give nil.std.core::Result.Error holding bad-history end when
+    when interrupted or (has-field with input, "error") then
+        value detail is when interrupted give "Audio generation was interrupted when Antimatter closed."
+            otherwise give (audio-text with input, "error") end when
+        set fields to fields plus "," plus (json-field with "error", (json-text with detail))
+    end when
+    when has-field with input, "clipId" then
+        value clip is audio-text with input, "clipId"
+        when not (valid-audio-id with clip) then give nil.std.core::Result.Error holding bad-history end when
+        set fields to fields plus "," plus (json-field with "clipId", (json-text with clip))
+    end when
+    when has-field with input, "seed" then
+        value seed is member-of with input, "seed"
+        when not (integer-between with seed, 0.0, 4294967295.0) then give nil.std.core::Result.Error holding bad-history end when
+        set fields to fields plus "," plus (json-field with "seed", seed.encoded)
+    end when
+    when has-field with input, "seconds" then
+        value seconds is member-of with input, "seconds"
+        when not (number-between with seconds, 0.0, 7200.0) or ((valid-number with seconds).unwrap-or with 0.0) equals 0.0 then
+            give nil.std.core::Result.Error holding bad-history
+        end when
+        set fields to fields plus "," plus (json-field with "seconds", seconds.encoded)
+    end when
+    give from-json with ("{" plus fields plus "}")
+end paragraph
+
+public restore-audio-generation-history receives raw as text returns Result of Audio-generation-history, text begin paragraph
+    when (the length of raw) is greater than audio-generation-history-limit then give nil.std.core::Result.Error holding bad-history end when
+    value parsed is from-json with raw
+    when parsed.is-error with nothing then give nil.std.core::Result.Error holding bad-history end when
+    value document is parsed.unwrap with nothing
+    value stored-profiles is member-of with document, "profiles"
+    variable profiles is (new-object with nothing).unwrap with nothing
+    repeat for each capability in audio-kinds
+        value profile is checked-audio-generation-profile with (member-of with stored-profiles, capability)
+        when profile.is-error with nothing or (audio-text with (profile.unwrap with nothing), "kind") does not equal capability then
+            give nil.std.core::Result.Error holding bad-history
+        end when
+        set profiles to (object-set with profiles, capability, (profile.unwrap with nothing)).unwrap with nothing
+    end repeat
+    variable jobs as array of `Value` is []
+    when has-field with document, "jobs" then
+        value listed is array-items with (member-of with document, "jobs"), job-limit
+        when listed.is-error with nothing then give nil.std.core::Result.Error holding bad-history end when
+        value rows is listed.unwrap with nothing
+        when rows.total-length is greater than job-limit then give nil.std.core::Result.Error holding bad-history end when
+        repeat for index from 0 to rows.total-length
+            value job is restored-audio-job with ((rows.get with index).unwrap with nothing)
+            when job.is-error with nothing then give nil.std.core::Result.Error holding bad-history end when
+            append (job.unwrap with nothing) to jobs
+        end repeat
+    end when
+    give nil.std.core::Result.Ok holding (build Audio-generation-history with profiles being profiles, jobs being jobs)
+end paragraph
+
+public audio-generation-json receives profiles as `Value`, jobs as array of `Value` returns text begin paragraph
+    value head is "{" plus (json-field with "profiles", profiles.encoded) plus "," plus (json-field with "jobs", "[")
+    variable chunks as array of text is []
+    variable bytes is (the length of head) plus 2
+    repeat for each job in jobs
+        when (the length of chunks) equals job-limit then stop repeating end when
+        value serialized is job.encoded
+        value separator is when (the length of chunks) equals 0 give 0 otherwise give 1 end when
+        when bytes plus separator plus (the length of serialized) is greater than audio-generation-history-limit then stop repeating end when
+        set bytes to bytes plus separator plus (the length of serialized)
+        append serialized to chunks
+    end repeat
+    give head plus (nil.std.text::join with (nil.std.collections::vec_from with chunks), ",") plus "]}"
+end paragraph
+
+public load-audio-generation-history receives state-root as text returns Result of Audio-generation-history, text begin paragraph
+    value fallback is audio-generation-json with (default-audio-generation-profiles with nothing), []
+    value data is read-bounded-state with state-root, audio-generation-history-file, fallback, audio-generation-history-limit
+    when data.is-error with nothing then give nil.std.core::Result.Error holding bad-history end when
+    give restore-audio-generation-history with (data.unwrap with nothing)
+end paragraph
+
+member-list-includes receives values as `Value`, expected as text returns boolean begin paragraph
+    value listed is array-items with values, 20000
+    when listed.is-error with nothing then give no end when
+    value items is listed.unwrap with nothing
+    repeat for index from 0 to (items.length with nothing)
+        value item is text-value with ((items.get with index).unwrap with nothing)
+        when item.is-ok with nothing and (item.unwrap with nothing) equals expected then give yes end when
+    end repeat
+    give no
+end paragraph
+
+public audio-generation-maximum-seconds receives profile as `Value` returns floating begin paragraph
+    when (audio-text with profile, "kind") equals "speech" then give 300.0 end when
+    give (valid-number with (member-of with profile, "seconds")).unwrap-or with 0.0
+end paragraph
+
+public audio-generation-post-body receives request-value as `Value`, profile-value as `Value`, advertised as `Value` returns Result of text, text begin paragraph
+    value checked-request is checked-audio-generation-request with request-value
+    value checked-profile is checked-audio-generation-profile with profile-value
+    when checked-request.is-error with nothing then give nil.std.core::Result.Error holding (checked-request.unwrap-error with nothing) end when
+    when checked-profile.is-error with nothing then give nil.std.core::Result.Error holding (checked-profile.unwrap-error with nothing) end when
+    value request is checked-request.unwrap with nothing
+    value profile is checked-profile.unwrap with nothing
+    value model is audio-text with profile, "model"
+    value capability is audio-text with request, "kind"
+    when model equals "" or (audio-text with advertised, "id") does not equal model then
+        give nil.std.core::Result.Error holding "This Beholdd server does not advertise the selected audio model."
+    end when
+    when not (valid-audio-kind with capability) or capability does not equal (audio-text with profile, "kind")
+        or not (member-list-includes with (member-of with advertised, "kinds"), capability) then
+        give nil.std.core::Result.Error holding "The selected model does not support this audio capability."
+    end when
+    variable fields as array of text is when capability equals "speech" give ["voice"] otherwise give ["seconds", "steps"] end when
+    when capability does not equal "speech" and (has-field with request, "seed") then append "seed" to fields end when
+    when capability equals "music" and (has-field with request, "bpm") then append "bpm" to fields end when
+    when capability equals "music" and (has-field with request, "lyrics") then append "lyrics" to fields end when
+    value advertised-fields is member-of with advertised, "supported_fields"
+    repeat for each field-name in fields
+        when not (member-list-includes with advertised-fields, field-name) then
+            give nil.std.core::Result.Error holding "This audio model does not support all of the requested generation settings."
+        end when
+    end repeat
+    when capability equals "speech" and not (member-list-includes with (member-of with advertised, "voices"), (audio-text with profile, "voice")) then
+        give nil.std.core::Result.Error holding "Choose a voice advertised by the selected speech model."
+    end when
+    value position is (valid-number with (member-of with request, "start")).unwrap-or with 7200.0
+    when position plus (audio-generation-maximum-seconds with profile) is greater than 7200.0 then
+        give nil.std.core::Result.Error holding "The generated audio would extend beyond the session timeline."
+    end when
+    variable body is (json-field with "model", (json-text with model)) plus "," plus (json-field with "kind", (json-text with capability))
+        plus "," plus (json-field with "prompt", (json-text with (audio-text with request, "prompt")))
+    repeat for each field-name in fields
+        value item is when field-name equals "voice" or field-name equals "seconds" or field-name equals "steps"
+            give (member-of with profile, field-name) otherwise give (member-of with request, field-name) end when
+        set body to body plus "," plus (json-field with field-name, item.encoded)
+    end repeat
+    give nil.std.core::Result.Ok holding ("{" plus body plus "}")
+end paragraph

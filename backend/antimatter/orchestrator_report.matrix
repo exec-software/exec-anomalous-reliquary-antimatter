@@ -1,0 +1,689 @@
+book antimatter.orchestrator_report
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.io.file
+read nil.std.text
+read nil.std.system.environment
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read active-workspace-thread, workspace-thread from antimatter.threads
+read has-workspace-binding, live-thread-root from antimatter.thread_workspace
+read Confirmed-root from antimatter.workspace
+read File-tracker-issue, File-tracker-plan, file-tracker-byte-limit, plan-file-tracker from antimatter.orchestrator_file_tracker
+read validate-workflow-prompt from antimatter.orchestrator_template
+read plan-snitch-tracker from antimatter.orchestrator_snitch_tracker
+read linear-endpoint, Linear-origin, Linear-preview, Linear-reconciliation, make-linear-origin, start-linear-preview,
+    advance-linear-preview, stop-linear-preview, start-linear-terminal-issues, start-linear-issue-states from antimatter.orchestrator_linear_tracker
+read workflow-hook-script-limit, workflow-hook-timeout-limit from antimatter.orchestrator_hooks
+
+constant workflow-file as text is "WORKFLOW.md"
+constant maximum-file-bytes as number is 262144
+constant maximum-header-bytes as number is 65536
+constant maximum-displayed-issues as number is 80
+
+Workflow-source begin record
+    field config as `Value`
+    field prompt as text
+    field revision as text
+end record
+
+public stopped-orchestrator returns text begin paragraph
+    give begin text
+        {"active":false,"running":[],"retrying":[],"totals":{"inputTokens":0,"outputTokens":0,"totalTokens":0,"secondsRunning":0},"rateLimits":null,"pollIntervalMs":0,"maxConcurrentAgents":0}
+    end text
+end paragraph
+
+encode-labels receives entries as array of text returns text begin paragraph
+    variable encoded is "["
+    repeat for each item in entries
+        when encoded does not equal "[" then set encoded to encoded plus "," end when
+        set encoded to encoded plus (json-text with item)
+    end repeat
+    give encoded plus "]"
+end paragraph
+
+report receives path as text, config as text, problems as array of text, prompt-chars as number returns text begin paragraph
+    value ok is when (the length of problems) equals 0 give "true" otherwise give "false" end when
+    give "{" plus (json-field with "path", (json-text with path)) plus "," plus (json-field with "ok", ok)
+        plus "," plus (json-field with "problems", (encode-labels with problems)) plus "," plus (json-field with "config", config)
+        plus "," plus (json-field with "promptChars", (prompt-chars becomes text)) plus "}"
+end paragraph
+
+failed-report receives path as text, problem as text returns text begin paragraph
+    give report with path, "null", [problem], 0
+end paragraph
+
+bounded-label receives node as `Value`, maximum as number returns text begin paragraph
+    value raw is nil.std.text::trim with ((text-value with node).unwrap-or with "")
+    when (the length of raw) is greater than maximum or (nil.std.text::contains with raw, "$") then give "" end when
+    repeat for index from 0 to (the length of raw)
+        value octet is nil.std.text::byte_at with raw, index
+        when octet is less than 32 or octet equals 127 then give "" end when
+    end repeat
+    give raw
+end paragraph
+
+identifier-character receives octet as number returns boolean begin paragraph
+    give (octet is at least 48 and octet is at most 57) or (octet is at least 65 and octet is at most 90)
+        or (octet is at least 97 and octet is at most 122) or octet equals 45 or octet equals 46 or octet equals 95
+end paragraph
+
+model-label receives node as `Value` returns text begin paragraph
+    value label is bounded-label with node, 120
+    repeat for index from 0 to (the length of label)
+        value octet is nil.std.text::byte_at with label, index
+        when not (identifier-character with octet) and octet does not equal 32 and octet does not equal 47
+            and octet does not equal 58 then give "" end when
+    end repeat
+    give label
+end paragraph
+
+nullable-label receives label as text returns text begin paragraph
+    give when label equals "" give "null" otherwise give (json-text with label) end when
+end paragraph
+
+literal-path receives node as `Value` returns text begin paragraph
+    value label is bounded-label with node, 240
+    when (nil.std.text::contains with label, "://") or (nil.std.text::contains with label, "?")
+        or (nil.std.text::contains with label, "#") or (nil.std.text::contains with label, "@") then give "" end when
+    give label
+end paragraph
+
+!!! Display HTTP(S) metadata only. Cut query and fragment before splitting the
+!!! authority, then retain only the host/port and an ordinary literal path.
+endpoint-label receives node as `Value` returns text begin paragraph
+    value raw is nil.std.text::trim with ((text-value with node).unwrap-or with "")
+    when (the length of raw) is greater than 2048 then give "" end when
+    variable boundary is the length of raw
+    repeat for each mark in ["?", "#"]
+        value found is nil.std.text::index_of with raw, mark
+        when found is at least 0 and found is less than boundary then set boundary to found end when
+    end repeat
+    value clean is nil.std.text::substring with raw, 0, boundary
+    value lowered is nil.std.text::to_lower with clean
+    variable prefix as number is 0
+    when nil.std.text::starts_with with lowered, "https://" then set prefix to 8 end when
+    when nil.std.text::starts_with with lowered, "http://" then set prefix to 7 end when
+    when prefix equals 0 then give "" end when
+    value path-start is nil.std.text::index_of_from with clean, "/", prefix
+    value split is when path-start is less than 0 give (the length of clean) otherwise give path-start end when
+    value authority is nil.std.text::substring with clean, prefix, (split minus prefix)
+    value at-sign is nil.std.text::last_index_of with authority, "@"
+    value host is nil.std.text::substring with authority, (at-sign plus 1), ((the length of authority) minus at-sign minus 1)
+    value path is nil.std.text::substring with clean, split, ((the length of clean) minus split)
+    value bracket is nil.std.text::index_of with host, "]"
+    value port-mark is nil.std.text::index_of_from with host, ":", (bracket plus 1)
+    when port-mark is at least 0 then
+        when port-mark equals 0 or port-mark plus 1 is at least (the length of host) then give "" end when
+        variable port as number is 0
+        repeat for index from (port-mark plus 1) to (the length of host)
+            value digit is nil.std.text::byte_at with host, index
+            when digit is less than 48 or digit is greater than 57 then give "" end when
+            set port to (port times 10) plus digit minus 48
+            when port is greater than 65535 then give "" end when
+        end repeat
+        when port equals 0 then give "" end when
+    end when
+    when host equals "" or (the length of host) is greater than 253 or (the length of path) is greater than 240 then give "" end when
+    repeat for index from 0 to (the length of host)
+        value octet is nil.std.text::byte_at with host, index
+        when not (identifier-character with octet) and octet does not equal 58 and octet does not equal 91 and octet does not equal 93 then give "" end when
+    end repeat
+    repeat for index from 0 to (the length of path)
+        value octet is nil.std.text::byte_at with path, index
+        when not (identifier-character with octet) and octet does not equal 47 and octet does not equal 126 then give "" end when
+    end repeat
+    give (nil.std.text::substring with lowered, 0, prefix) plus host plus path
+end paragraph
+
+positive-field receives node as `Value`, fallback as number, maximum as number returns number begin paragraph
+    value numeric is as-i64 with node
+    when numeric.is-ok with nothing then
+        value amount is numeric.unwrap with nothing
+        give when amount is at least 1 and amount is at most maximum give amount otherwise give fallback end when
+    end when
+    value label is bounded-label with node, 10
+    variable parsed as number is 0
+    repeat for index from 0 to (the length of label)
+        value octet is nil.std.text::byte_at with label, index
+        when octet is less than 48 or octet is greater than 57 then give fallback end when
+        set parsed to (parsed times 10) plus octet minus 48
+        when parsed is greater than maximum then give fallback end when
+    end repeat
+    give when parsed is greater than 0 give parsed otherwise give fallback end when
+end paragraph
+
+labels-field receives node as `Value`, fallback as array of text returns text begin paragraph
+    when (shape-of with node) does not equal "array" then give encode-labels with fallback end when
+    variable labels as array of text is []
+    value opened is array-items with node, 64
+    when opened.is-error with nothing then give encode-labels with fallback end when
+    value items is opened.unwrap with nothing
+    repeat for index from 0 to (items.length with nothing)
+        value label is bounded-label with ((items.get with index).unwrap with nothing), 72
+        when label does not equal "" then append label to labels end when
+        when (the length of labels) equals 16 then stop repeating end when
+    end repeat
+    give encode-labels with (when (the length of labels) equals 0 give fallback otherwise give labels end when)
+end paragraph
+
+inspect-config receives path as text, root as `Value`, prompt-chars as number returns text begin paragraph
+    value tracker is member-of with root, "tracker"
+    value polling is member-of with root, "polling"
+    value workspace is member-of with root, "workspace"
+    value agent is member-of with root, "agent"
+    value runner is member-of with root, "codex"
+    value raw-kind is nil.std.text::to_lower with (bounded-label with (member-of with tracker, "kind"), 32)
+    value supported is raw-kind equals "file" or raw-kind equals "linear" or raw-kind equals "snitch"
+    value kind is when supported give raw-kind otherwise give "" end when
+    value raw-endpoint is member-of with tracker, "endpoint"
+    variable endpoint is when kind equals "file" give (literal-path with raw-endpoint) otherwise give (endpoint-label with raw-endpoint) end when
+    when kind equals "linear" and ((shape-of with raw-endpoint) equals "null"
+        or ((shape-of with raw-endpoint) equals "text" and (nil.std.text::trim with ((text-value with raw-endpoint).unwrap-or with "")) equals "")) then
+        set endpoint to linear-endpoint
+    end when
+    value active is labels-field with (member-of with tracker, "active_states"), ["Todo", "In Progress"]
+    value terminal is labels-field with (member-of with tracker, "terminal_states"), ["Closed", "Cancelled", "Canceled", "Duplicate", "Done"]
+    value interval is positive-field with (member-of with polling, "interval_ms"), 30000, 2147483647
+    value workspace-path is literal-path with (member-of with workspace, "root")
+    value limit is positive-field with (member-of with agent, "max_concurrent_agents"), 10, 2147483647
+    value turns is positive-field with (member-of with agent, "max_turns"), 20, 2147483647
+    value provider-id is member-of with runner, "provider_id"
+    value provider is model-label with (when (shape-of with provider-id) equals "null" give (member-of with runner, "provider") otherwise give provider-id end when)
+    value model is model-label with (member-of with runner, "model")
+    value raw-policy is nil.std.text::to_lower with (bounded-label with (member-of with runner, "approval_policy"), 32)
+    value policy is when raw-policy equals "never" or raw-policy equals "on-request" or raw-policy equals "on-failure"
+        or raw-policy equals "untrusted" or raw-policy equals "ask" give raw-policy otherwise give "" end when
+
+    variable problems as array of text is []
+    when not supported then append "Set tracker.kind to file, linear, or snitch in WORKFLOW.md." to problems end when
+    when kind equals "file" and endpoint equals "" then append "Set tracker.endpoint to the issue file path." to problems end when
+    when kind equals "linear" then
+        when endpoint equals "" then append "Use a literal HTTP or HTTPS URL for tracker.endpoint." to problems end when
+        when (nil.std.text::trim with ((text-value with (member-of with tracker, "api_key")).unwrap-or with "")) equals "" then
+            append "Declare tracker.api_key for the Linear tracker." to problems
+        end when
+        when (nil.std.text::trim with ((text-value with (member-of with tracker, "project_slug")).unwrap-or with "")) equals "" then
+            append "Set tracker.project_slug for the Linear tracker." to problems
+        end when
+    end when
+    when kind equals "snitch" and limit is greater than 1 then append "Set agent.max_concurrent_agents to 1 for the Snitch tracker." to problems end when
+
+    value tracker-view is "{" plus (json-field with "kind", (nullable-label with kind)) plus "," plus (json-field with "endpoint", (json-text with endpoint))
+        plus "," plus (json-field with "activeStates", active) plus "," plus (json-field with "terminalStates", terminal) plus "}"
+    value agent-view is "{" plus (json-field with "maxConcurrentAgents", (limit becomes text)) plus "," plus (json-field with "maxTurns", (turns becomes text)) plus "}"
+    value runner-view is "{" plus (json-field with "approvalPolicy", (nullable-label with policy))
+        plus "," plus (json-field with "providerId", (nullable-label with provider)) plus "," plus (json-field with "model", (nullable-label with model)) plus "}"
+    value config is "{" plus (json-field with "tracker", tracker-view) plus "," plus (json-field with "pollIntervalMs", (interval becomes text))
+        plus "," plus (json-field with "workspaceRoot", (json-text with (when workspace-path equals "" give "symphony_workspaces" otherwise give workspace-path end when)))
+        plus "," plus (json-field with "agent", agent-view) plus "," plus (json-field with "runner", runner-view) plus "}"
+    give report with path, config, problems, prompt-chars
+end paragraph
+
+workflow-prompt receives body as text returns text begin paragraph
+    value carriage-return is nil.std.text::from-byte with 13
+    give nil.std.text::trim with (nil.std.text::replace with body, (carriage-return plus newline), newline)
+end paragraph
+
+decode-workflow receives source as text returns Result of Workflow-source, text begin paragraph
+    value source-width is the length of source
+    value cap is when source-width is greater than maximum-header-bytes give maximum-header-bytes otherwise give source-width end when
+    value start is when nil.std.text::starts_with with source, "﻿" give 3 otherwise give 0 end when
+    value header is nil.std.text::substring with source, start, (cap minus start)
+    value first-newline is nil.std.text::index_of with header, newline
+    value first-line is when first-newline is less than 0 give header otherwise give (nil.std.text::substring with header, 0, first-newline) end when
+    value empty-map is (new-object with nothing).unwrap with nothing
+    when (nil.std.text::trim with first-line) does not equal "---" then
+        value body is nil.std.text::substring with source, start, (source-width minus start)
+        give Result.Ok holding (build Workflow-source with config being empty-map, prompt being (workflow-prompt with body), revision being "")
+    end when
+
+    variable position is when first-newline is less than 0 give (the length of header) otherwise give (first-newline plus 1) end when
+    value beginning is position
+    repeat for line-number from 0 to 1024
+        when position is at least (the length of header) then stop repeating end when
+        value next-line is nil.std.text::index_of_from with header, newline, position
+        value end-of-line is when next-line is less than 0 give (the length of header) otherwise give next-line end when
+        value line is nil.std.text::substring with header, position, (end-of-line minus position)
+        value complete is next-line is at least 0 or source-width equals cap
+        when complete and (nil.std.text::trim with line) equals "---" then
+            value parsed is from-yaml with (nil.std.text::substring with header, beginning, (position minus beginning))
+            when parsed.is-error with nothing then
+                give Result.Error holding ("Fix the YAML front matter. " plus (parsed.unwrap-error with nothing))
+            end when
+            value config is parsed.unwrap with nothing
+            value shape is shape-of with config
+            when shape does not equal "object" and shape does not equal "null" then
+                give Result.Error holding "Use a YAML mapping for the WORKFLOW.md front matter."
+            end when
+            value body-start is when next-line is less than 0 give source-width otherwise give (start plus end-of-line plus 1) end when
+            value prompt is workflow-prompt with (nil.std.text::substring with source, body-start, (source-width minus body-start))
+            give Result.Ok holding (build Workflow-source with config being (when shape equals "null" give empty-map otherwise give config end when), prompt being prompt, revision being "")
+        end when
+        set position to end-of-line plus 1
+    end repeat
+    give Result.Error holding "Close the WORKFLOW.md front matter with --- within its first 64 KiB and 1,024 lines."
+end paragraph
+
+rooted-file-path receives root as Confirmed-root, relative as text returns text begin paragraph
+    value separator is when root.root equals "/" give "" otherwise give "/" end when
+    give root.root plus separator plus relative
+end paragraph
+
+load-workflow-file receives root as Confirmed-root returns Result of Workflow-source, text begin paragraph
+    value probed is nil.std.io::probe_verified_rooted_path with root.root, root.identity, workflow-file
+    when probed.is-error with nothing then give Result.Error holding "Place a regular WORKFLOW.md file inside the confirmed workspace root." end when
+    value kind is probed.unwrap with nothing
+    when kind equals "missing" then give Result.Error holding "Add WORKFLOW.md to the confirmed workspace root." end when
+    when kind does not equal "file" then give Result.Error holding "Place a regular WORKFLOW.md file inside the confirmed workspace root." end when
+    value snapshot is nil.std.io::read_verified_rooted_snapshot with root.root, root.identity, workflow-file, maximum-file-bytes
+    when snapshot.is-error with nothing then give Result.Error holding "Could not safely read WORKFLOW.md. Check that it is a readable file within 256 KiB." end when
+    value bytes is (snapshot.unwrap with nothing).content
+    when not (nil.std.text::is_valid_utf8 with bytes, no) then give Result.Error holding "Save WORKFLOW.md as UTF-8 text." end when
+    value decoded is decode-workflow with (nil.std.text::from_bytes with bytes)
+    when decoded.is-error with nothing then give decoded end when
+    value workflow is decoded.unwrap with nothing
+    set workflow.revision to (snapshot.unwrap with nothing).sha256
+    give Result.Ok holding workflow
+end paragraph
+
+orchestrator-root receives state-root as text returns Result of Confirmed-root, text begin paragraph
+    value active is active-workspace-thread with state-root
+    when active.is-error with nothing then give Result.Error holding "Select a saved conversation with a confirmed workspace." end when
+    value thread is active.unwrap with nothing
+    when not (has-workspace-binding with thread) then give Result.Error holding "Confirm a workspace for the active conversation to inspect WORKFLOW.md." end when
+    value root is live-thread-root with state-root, thread
+    when root.is-error with nothing then give Result.Error holding "Confirm the active conversation’s workspace again before reading WORKFLOW.md." end when
+    give root
+end paragraph
+
+public inspect-orchestrator-workflow receives state-root as text returns text begin paragraph
+    value admitted is orchestrator-root with state-root
+    when admitted.is-error with nothing then give failed-report with workflow-file, (admitted.unwrap-error with nothing) end when
+    value root is admitted.unwrap with nothing
+    value path is rooted-file-path with root, workflow-file
+    value loaded is load-workflow-file with root
+    when loaded.is-error with nothing then give failed-report with path, (loaded.unwrap-error with nothing) end when
+    value workflow is loaded.unwrap with nothing
+    give inspect-config with path, workflow.config, (nil.std.text::utf16-length with workflow.prompt)
+end paragraph
+
+relative-tracker-path receives root as Confirmed-root, location as text returns text begin paragraph
+    value prefix is rooted-file-path with root, ""
+    variable relative is location
+    when nil.std.text::starts_with with location, "/" then
+        when not (nil.std.text::starts_with with location, prefix) then give "" end when
+        set relative to nil.std.text::remove_prefix with location, prefix
+    end when
+    value parts is nil.std.text::split with relative, "/"
+    variable safe as text is ""
+    repeat for index from 0 to (parts.length with nothing)
+        value part is (parts.get with index).unwrap with nothing
+        when part equals ".." then give "" end when
+        when part equals "" or part equals "." then continue repeating end when
+        set safe to safe plus (when safe equals "" give "" otherwise give "/" end when) plus part
+    end repeat
+    give safe
+end paragraph
+
+tracker-states receives tracker as `Value`, key as text returns array of text begin paragraph
+    variable output as array of text is []
+    value values is (array-items with (member-of with tracker, key), 16).unwrap with nothing
+    repeat for index from 0 to (values.length with nothing)
+        append ((text-value with ((values.get with index).unwrap with nothing)).unwrap-or with "") to output
+    end repeat
+    give output
+end paragraph
+
+encode-issues receives entries as array of File-tracker-issue returns text begin paragraph
+    variable encoded is "["
+    value count is the length of entries
+    repeat for index from 0 to count
+        when index equals maximum-displayed-issues then stop repeating end when
+        value issue is entries at index
+        when index is greater than 0 then set encoded to encoded plus "," end when
+        set encoded to encoded plus "{" plus (json-field with "id", (json-text with issue.id)) plus "," plus
+            (json-field with "identifier", (json-text with issue.identifier)) plus "," plus
+            (json-field with "title", (json-text with issue.title)) plus "," plus (json-field with "state", (json-text with issue.state)) plus "}"
+    end repeat
+    give encoded plus "]"
+end paragraph
+
+public plan-orchestrator-workflow receives state-root as text returns Result of text, text begin paragraph
+    value admitted is orchestrator-root with state-root
+    when admitted.is-error with nothing then give Result.Error holding (admitted.unwrap-error with nothing) end when
+    value root is admitted.unwrap with nothing
+    value loaded is load-workflow-file with root
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    value workflow is loaded.unwrap with nothing
+    value path is rooted-file-path with root, workflow-file
+    value prompt-chars is nil.std.text::utf16-length with workflow.prompt
+    value inspected is (from-json with (inspect-config with path, workflow.config, prompt-chars)).unwrap with nothing
+    value tracker is member-of with (member-of with inspected, "config"), "tracker"
+    when ((text-value with (member-of with tracker, "kind")).unwrap-or with "") does not equal "file" then
+        give Result.Error holding "Preview a workflow with tracker.kind set to file."
+    end when
+    value relative is relative-tracker-path with root, ((text-value with (member-of with tracker, "endpoint")).unwrap-or with "")
+    when relative equals "" then give Result.Error holding "Set tracker.endpoint to an issue file inside the confirmed workspace." end when
+    value checked is validate-workflow-prompt with workflow.prompt
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    value planned is read-file-workflow-issues with root, relative, (tracker-states with tracker, "activeStates"),
+        (tracker-states with tracker, "terminalStates")
+    when planned.is-error with nothing then give Result.Error holding (planned.unwrap-error with nothing) end when
+    give Result.Ok holding (encode-plan with path, relative, prompt-chars, (planned.unwrap with nothing))
+end paragraph
+
+read-file-workflow-issues receives root as Confirmed-root, relative as text, active as array of text, terminal as array of text
+    returns Result of File-tracker-plan, text begin paragraph
+    value snapshot is nil.std.io::read_verified_rooted_snapshot with root.root, root.identity, relative, file-tracker-byte-limit
+    when snapshot.is-error with nothing then give Result.Error holding "Could not safely read the local issue file. Use a regular workspace file within 1 MiB." end when
+    value bytes is (snapshot.unwrap with nothing).content
+    when not (nil.std.text::is_valid_utf8 with bytes, no) then give Result.Error holding "Save the local issue file as UTF-8 JSON." end when
+    give plan-file-tracker with (nil.std.text::from_bytes with bytes), active, terminal
+end paragraph
+
+public Workflow-run-config begin record
+    field root as Confirmed-root
+    field thread as text
+    field revision as text
+    field prompt as text
+    field tracker-kind as text
+    field issue-file as text
+    field workspace-directory as text
+    field active as array of text
+    field terminal as array of text
+    field interval as number
+    field max-concurrent as number
+    field max-turns as number
+    field max-backoff as number
+    field turn-timeout as number
+    field stall-timeout as number
+    field max-by-state as `Value`
+    field provider-pin as text
+    field model-pin as text
+    field after-create as text
+    field before-run as text
+    field after-run as text
+    field before-remove as text
+    field hook-timeout as number
+end record
+
+public prepare-workflow-execution receives state-root as text returns Result of Workflow-run-config, text begin paragraph
+    value admitted is orchestrator-root with state-root
+    when admitted.is-error with nothing then give Result.Error holding (admitted.unwrap-error with nothing) end when
+    value root is admitted.unwrap with nothing
+    value thread is active-workspace-thread with state-root
+    when thread.is-error with nothing then give Result.Error holding "Select a saved conversation with a confirmed workspace." end when
+    value loaded is load-workflow-file with root
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    value workflow is loaded.unwrap with nothing
+    value details is (from-json with (inspect-config with (rooted-file-path with root, workflow-file), workflow.config, 0)).unwrap with nothing
+    value config is member-of with details, "config"
+    value tracker is member-of with config, "tracker"
+    value kind is (text-value with (member-of with tracker, "kind")).unwrap-or with ""
+    when kind does not equal "file" and kind does not equal "linear" and kind does not equal "snitch" then
+        give Result.Error holding "Choose a local issue file, Linear, or Snitch to run this workflow."
+    end when
+    when not ((bool-value with (member-of with details, "ok")).unwrap-or with no) then
+        give Result.Error holding "Correct the tracker settings in WORKFLOW.md before starting the workflow."
+    end when
+    value endpoint is relative-tracker-path with root, ((text-value with (member-of with tracker, "endpoint")).unwrap-or with "")
+    when kind equals "file" and endpoint equals "" then give Result.Error holding "Set tracker.endpoint to an issue file inside the confirmed workspace." end when
+    value workspace is member-of with workflow.config, "workspace"
+    value configured-root is nil.std.text::trim with ((text-value with (member-of with workspace, "root")).unwrap-or with "")
+    value workspace-dir is when configured-root equals "" give "symphony_workspaces" otherwise give configured-root end when
+    value valid is validate-workflow-prompt with workflow.prompt
+    when valid.is-error with nothing then give Result.Error holding (valid.unwrap-error with nothing) end when
+    value raw-agent is member-of with workflow.config, "agent"
+    value raw-runner is member-of with workflow.config, "codex"
+    value raw-hooks is member-of with workflow.config, "hooks"
+    repeat for each name in ["after_create", "before_run", "after_run", "before_remove"]
+        value node is member-of with raw-hooks, name
+        value script is text-value with node
+        when (shape-of with node) does not equal "null" and script.is-error with nothing then
+            give Result.Error holding ("The " plus name plus " workflow hook must be a shell script.")
+        end when
+        when (the length of (script.unwrap-or with "")) is greater than workflow-hook-script-limit then
+            give Result.Error holding ("The " plus name plus " workflow hook exceeds 64 KiB.")
+        end when
+    end repeat
+    value before-remove is (text-value with (member-of with raw-hooks, "before_remove")).unwrap-or with ""
+    value after-create is (text-value with (member-of with raw-hooks, "after_create")).unwrap-or with ""
+    value before-run is (text-value with (member-of with raw-hooks, "before_run")).unwrap-or with ""
+    value after-run is (text-value with (member-of with raw-hooks, "after_run")).unwrap-or with ""
+    value hook-timeout-node is member-of with raw-hooks, "timeout_ms"
+    value hook-timeout is when (shape-of with hook-timeout-node) equals "null" give 60000
+        otherwise give ((as-i64 with hook-timeout-node).unwrap-or with 0) end when
+    when hook-timeout is less than 1 or hook-timeout is greater than workflow-hook-timeout-limit then
+        give Result.Error holding "Choose a workflow hook timeout from 1 to 3600000 milliseconds."
+    end when
+    value runner is member-of with config, "runner"
+    value agent is member-of with config, "agent"
+    value id is ((text-value with (member-of with (thread.unwrap with nothing), "id")).unwrap-or with "")
+    value stall is (as-i64 with (member-of with raw-runner, "stall_timeout_ms")).unwrap-or with 300000
+    give Result.Ok holding (build Workflow-run-config with root being root, thread being id,
+        revision being workflow.revision, prompt being workflow.prompt, tracker-kind being kind, issue-file being endpoint, workspace-directory being workspace-dir,
+        active being (tracker-states with tracker, "activeStates"), terminal being (tracker-states with tracker, "terminalStates"),
+        interval being ((as-i64 with (member-of with config, "pollIntervalMs")).unwrap with nothing),
+        max-concurrent being ((as-i64 with (member-of with agent, "maxConcurrentAgents")).unwrap with nothing),
+        max-turns being ((as-i64 with (member-of with agent, "maxTurns")).unwrap with nothing),
+        max-backoff being (positive-field with (member-of with raw-agent, "max_retry_backoff_ms"), 300000, 2147483647),
+        turn-timeout being (positive-field with (member-of with raw-runner, "turn_timeout_ms"), 3600000, 2147483647),
+        stall-timeout being stall, max-by-state being (member-of with raw-agent, "max_concurrent_agents_by_state"),
+        provider-pin being ((text-value with (member-of with runner, "providerId")).unwrap-or with ""),
+        model-pin being ((text-value with (member-of with runner, "model")).unwrap-or with ""),
+        after-create being after-create, before-run being before-run, after-run being after-run, before-remove being before-remove, hook-timeout being hook-timeout)
+end paragraph
+
+verified-workflow-source receives state-root as text, workflow as Workflow-run-config
+    returns Result of Workflow-source, text begin paragraph
+    value owner is workspace-thread with state-root, workflow.thread
+    value changed is "The confirmed workflow or its workspace changed. Start it again after reviewing the current configuration."
+    when owner.is-error with nothing then give Result.Error holding changed end when
+    value current is live-thread-root with state-root, (owner.unwrap with nothing)
+    when current.is-error with nothing then give Result.Error holding changed end when
+    value root is current.unwrap with nothing
+    when root.root does not equal workflow.root.root or root.identity does not equal workflow.root.identity then give Result.Error holding changed end when
+    value current-workflow is load-workflow-file with root
+    when current-workflow.is-error with nothing or (current-workflow.unwrap with nothing).revision does not equal workflow.revision then give Result.Error holding changed end when
+    give current-workflow
+end paragraph
+
+public read-file-workflow-execution receives state-root as text, workflow as Workflow-run-config
+    returns Result of File-tracker-plan, text begin paragraph
+    value current is verified-workflow-source with state-root, workflow
+    when current.is-error with nothing then give Result.Error holding (current.unwrap-error with nothing) end when
+    give read-file-workflow-issues with workflow.root, workflow.issue-file, workflow.active, workflow.terminal
+end paragraph
+
+public open-linear-workflow-execution receives state-root as text, workflow as Workflow-run-config, trust-file as text
+    returns Result of Linear-preview, text begin paragraph
+    value admitted is verified-linear-workflow-origin with state-root, workflow, trust-file
+    when admitted.is-error with nothing then give Result.Error holding (admitted.unwrap-error with nothing) end when
+    value origin is admitted.unwrap with nothing
+    give start-linear-preview with origin.host, origin.port, origin.path, origin.token, origin.trust-file,
+        origin.slug, workflow.active, workflow.terminal, 0, no
+end paragraph
+
+public open-linear-terminal-reconciliation receives state-root as text, workflow as Workflow-run-config, trust-file as text
+    returns Result of Linear-reconciliation, text begin paragraph
+    value origin is verified-linear-workflow-origin with state-root, workflow, trust-file
+    when origin.is-error with nothing then give Result.Error holding (origin.unwrap-error with nothing) end when
+    give start-linear-terminal-issues with (origin.unwrap with nothing), workflow.terminal
+end paragraph
+
+public open-linear-id-reconciliation receives state-root as text, workflow as Workflow-run-config, trust-file as text,
+    ids as array of text returns Result of Linear-reconciliation, text begin paragraph
+    value origin is verified-linear-workflow-origin with state-root, workflow, trust-file
+    when origin.is-error with nothing then give Result.Error holding (origin.unwrap-error with nothing) end when
+    give start-linear-issue-states with (origin.unwrap with nothing), ids
+end paragraph
+
+verified-linear-workflow-origin receives state-root as text, workflow as Workflow-run-config, trust-file as text
+    returns Result of Linear-origin, text begin paragraph
+    when workflow.tracker-kind does not equal "linear" then give Result.Error holding "This workflow does not use Linear." end when
+    value current is verified-workflow-source with state-root, workflow
+    when current.is-error with nothing then give Result.Error holding (current.unwrap-error with nothing) end when
+    value loaded is current.unwrap with nothing
+    value inspected is (from-json with (inspect-config with "", loaded.config, 0)).unwrap with nothing
+    value raw-tracker is member-of with loaded.config, "tracker"
+    value tracker is member-of with (member-of with inspected, "config"), "tracker"
+    give linear-origin-from with tracker, raw-tracker, trust-file
+end paragraph
+
+public workflow-configuration-current receives state-root as text, workflow as Workflow-run-config returns boolean begin paragraph
+    give (verified-workflow-source with state-root, workflow).is-ok with nothing
+end paragraph
+
+encode-plan receives path as text, endpoint as text, prompt-chars as number, plan as File-tracker-plan returns text begin paragraph
+    give "{" plus (json-field with "path", (json-text with path)) plus ","
+        plus (json-field with "endpoint", (json-text with endpoint)) plus "," plus (json-field with "promptChars", (prompt-chars becomes text))
+        plus "," plus (json-field with "candidates", (encode-issues with plan.candidates)) plus "," plus (json-field with "blocked", (encode-issues with plan.blocked))
+        plus "," plus (json-field with "candidateCount", ((the length of plan.candidates) becomes text))
+        plus "," plus (json-field with "blockedCount", ((the length of plan.blocked) becomes text))
+        plus "," plus (json-field with "invalidCount", (plan.skipped becomes text)) plus "}"
+end paragraph
+
+public plan-snitch-workflow receives state-root as text returns Result of text, text begin paragraph
+    value admitted is orchestrator-root with state-root
+    when admitted.is-error with nothing then give Result.Error holding (admitted.unwrap-error with nothing) end when
+    value root is admitted.unwrap with nothing
+    value loaded is load-workflow-file with root
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    value workflow is loaded.unwrap with nothing
+    value path is rooted-file-path with root, workflow-file
+    value prompt-chars is nil.std.text::utf16-length with workflow.prompt
+    value inspected is (from-json with (inspect-config with path, workflow.config, prompt-chars)).unwrap with nothing
+    value tracker is member-of with (member-of with inspected, "config"), "tracker"
+    when not ((bool-value with (member-of with inspected, "ok")).unwrap-or with no)
+        or ((text-value with (member-of with tracker, "kind")).unwrap-or with "") does not equal "snitch" then
+        give Result.Error holding "Check the Snitch settings in WORKFLOW.md before previewing it."
+    end when
+    value checked is validate-workflow-prompt with workflow.prompt
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    value planned is plan-snitch-tracker with state-root, (tracker-states with tracker, "activeStates"),
+        (tracker-states with tracker, "terminalStates")
+    when planned.is-error with nothing then give Result.Error holding (planned.unwrap-error with nothing) end when
+
+    value observed is orchestrator-root with state-root
+    when observed.is-error with nothing then give Result.Error holding "The active workspace changed during the Snitch preview." end when
+    value current is observed.unwrap with nothing
+    when current.root does not equal root.root or current.identity does not equal root.identity then
+        give Result.Error holding "The active workspace changed during the Snitch preview."
+    end when
+    value reloaded is load-workflow-file with root
+    when reloaded.is-error with nothing or (reloaded.unwrap with nothing).revision does not equal workflow.revision then
+        give Result.Error holding "WORKFLOW.md changed during the Snitch preview."
+    end when
+    give Result.Ok holding (encode-plan with path, "Snitch projects", prompt-chars, (planned.unwrap with nothing))
+end paragraph
+
+public Linear-workflow-preview begin record
+    field request as Linear-preview
+    field root as Confirmed-root
+    field path as text
+    field endpoint as text
+    field revision as text
+    field prompt-chars as number
+end record
+
+safe-token receives token as text returns boolean begin paragraph
+    when token equals "" or (the length of token) is greater than 512 then give no end when
+    repeat for index from 0 to (the length of token)
+        value octet is nil.std.text::byte_at with token, index
+        when octet is less than 33 or octet is greater than 126 then give no end when
+    end repeat
+    give yes
+end paragraph
+
+public begin-linear-workflow-preview receives state-root as text, trust-file as text, downstream as number, keep-alive as boolean
+    returns Result of Linear-workflow-preview, text begin paragraph
+    value admitted is orchestrator-root with state-root
+    when admitted.is-error with nothing then give Result.Error holding (admitted.unwrap-error with nothing) end when
+    value root is admitted.unwrap with nothing
+    value loaded is load-workflow-file with root
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    value workflow is loaded.unwrap with nothing
+    value raw-tracker is member-of with workflow.config, "tracker"
+    value path is rooted-file-path with root, workflow-file
+    value prompt-chars is nil.std.text::utf16-length with workflow.prompt
+    value inspected is (from-json with (inspect-config with path, workflow.config, prompt-chars)).unwrap with nothing
+    value tracker is member-of with (member-of with inspected, "config"), "tracker"
+    when (not ((bool-value with (member-of with inspected, "ok")).unwrap-or with no))
+        or ((text-value with (member-of with tracker, "kind")).unwrap-or with "") does not equal "linear" then
+        give Result.Error holding "Check the Linear settings in WORKFLOW.md before previewing it."
+    end when
+    value validated is validate-workflow-prompt with workflow.prompt
+    when validated.is-error with nothing then give Result.Error holding (validated.unwrap-error with nothing) end when
+    value endpoint is (text-value with (member-of with tracker, "endpoint")).unwrap-or with ""
+    value request is open-linear-workflow-query with tracker, raw-tracker, trust-file, downstream, keep-alive
+    when request.is-error with nothing then give Result.Error holding (request.unwrap-error with nothing) end when
+    give Result.Ok holding (build Linear-workflow-preview with request being (request.unwrap with nothing), root being root, path being path,
+        endpoint being endpoint, revision being workflow.revision, prompt-chars being prompt-chars)
+end paragraph
+
+open-linear-workflow-query receives tracker as `Value`, raw-tracker as `Value`, trust-file as text, downstream as number, keep-alive as boolean
+    returns Result of Linear-preview, text begin paragraph
+    value admitted is linear-origin-from with tracker, raw-tracker, trust-file
+    when admitted.is-error with nothing then give Result.Error holding (admitted.unwrap-error with nothing) end when
+    value origin is admitted.unwrap with nothing
+    give start-linear-preview with origin.host, origin.port, origin.path, origin.token, origin.trust-file, origin.slug,
+        (tracker-states with tracker, "activeStates"), (tracker-states with tracker, "terminalStates"), downstream, keep-alive
+end paragraph
+
+linear-origin-from receives tracker as `Value`, raw-tracker as `Value`, trust-file as text returns Result of Linear-origin, text begin paragraph
+    value endpoint is (text-value with (member-of with tracker, "endpoint")).unwrap-or with ""
+    value raw is nil.std.text::trim with ((text-value with (member-of with raw-tracker, "endpoint")).unwrap-or with "")
+    when not (nil.std.text::starts_with with endpoint, "https://") or (raw does not equal "" and raw does not equal endpoint) then
+        give Result.Error holding "Use a literal HTTPS Linear endpoint without credentials, query, or fragment."
+    end when
+    value address is nil.std.text::remove_prefix with endpoint, "https://"
+    value first-slash is nil.std.text::index_of with address, "/"
+    value authority is when first-slash is less than 0 give address otherwise give (nil.std.text::substring with address, 0, first-slash) end when
+    value target-path is when first-slash is less than 0 give "/"
+        otherwise give (nil.std.text::substring with address, first-slash, ((the length of address) minus first-slash)) end when
+    value bracket is nil.std.text::index_of with authority, "]"
+    value port-mark is nil.std.text::index_of_from with authority, ":", (bracket plus 1)
+    value host-portion is when port-mark is less than 0 give authority otherwise give (nil.std.text::substring with authority, 0, port-mark) end when
+    value host is when bracket is at least 0 give (nil.std.text::substring with host-portion, 1, (bracket minus 1)) otherwise give host-portion end when
+    value port is when port-mark is less than 0 give 443 otherwise
+        give ((Convert.try_to_i64 with (nil.std.text::substring with authority, (port-mark plus 1),
+            ((the length of authority) minus port-mark minus 1))).unwrap-or with 0) end when
+    value slug is bounded-label with (member-of with raw-tracker, "project_slug"), 160
+    when slug equals "" then give Result.Error holding "Set tracker.project_slug to the Linear project slug." end when
+    value configured is nil.std.text::trim with ((text-value with (member-of with raw-tracker, "api_key")).unwrap-or with "")
+    variable token is configured
+    when nil.std.text::starts_with with configured, "$" then
+        when endpoint does not equal linear-endpoint or (configured does not equal "$LINEAR_API_KEY" and configured does not equal "${LINEAR_API_KEY}") then
+            give Result.Error holding "The LINEAR_API_KEY environment variable is available for the standard Linear endpoint."
+        end when
+        set token to nil.std.text::trim with ((nil.std.system::get-environment-variable with "LINEAR_API_KEY").unwrap-or with "")
+    end when
+    when not (safe-token with token) then give Result.Error holding "Set a valid Linear API key before using this workflow." end when
+    give Result.Ok holding (make-linear-origin with host, port, target-path, token, trust-file, slug)
+end paragraph
+
+public stop-linear-workflow-preview receives preview as Linear-workflow-preview returns nothing begin paragraph
+    evaluate stop-linear-preview with preview.request
+end paragraph
+
+public poll-linear-workflow-preview receives preview as Linear-workflow-preview, state-root as text returns Option of Result of text, text begin paragraph
+    value polled is advance-linear-preview with preview.request
+    when polled.is-none with nothing then give Option.None end when
+    value result is polled.unwrap with nothing
+    when result.is-error with nothing then give Option.Some holding (Result.Error holding (result.unwrap-error with nothing)) end when
+    value current is orchestrator-root with state-root
+    value failure is "The confirmed workflow changed while Linear was loading. Preview it again."
+    when current.is-error with nothing then give Option.Some holding (Result.Error holding failure) end when
+    value root is current.unwrap with nothing
+    when root.root does not equal preview.root.root or root.identity does not equal preview.root.identity then
+        give Option.Some holding (Result.Error holding failure)
+    end when
+    value loaded is load-workflow-file with root
+    when loaded.is-error with nothing then give Option.Some holding (Result.Error holding failure) end when
+    when (loaded.unwrap with nothing).revision does not equal preview.revision then
+        give Option.Some holding (Result.Error holding failure)
+    end when
+    give Option.Some holding (Result.Ok holding (encode-plan with preview.path, preview.endpoint, preview.prompt-chars, (result.unwrap with nothing)))
+end paragraph

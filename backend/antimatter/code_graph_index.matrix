@@ -1,0 +1,225 @@
+book antimatter.code_graph_index
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read RootedDirectory, VersionedFileSnapshot from nil.std.io
+read nil.std.io
+read nil.std.text
+read nil.std.datetime
+read nil.std.collections
+read Confirmed-root from antimatter.workspace
+read json-field, json-text from antimatter.projects
+read scan-typescript, graph-revision from antimatter.code_graph_scan
+read graph-entry-name, graph-entry from antimatter.code_graph_store
+
+!!! Keep individual scans and aggregate work bounded on the application thread.
+!!! Each query rechecks actual hashes, even for same-size, same-mtime edits.
+constant source-cap as number is 262144
+constant record-cap as number is 2097152
+constant row-cap as number is 65536
+constant record-budget as number is 16777216
+constant skip-directories as array of text is [
+    "node_modules", ".git", ".antimatter", "dist", "dist-electron", "build", "release", "target", "vendor",
+    "coverage", ".next", ".cache", ".venv", "__pycache__"]
+
+public Graph-file begin record
+    field path as text
+    field digest as text
+    field symbols as ArrayItems
+    field references as ArrayItems
+    field imports as ArrayItems
+    field exports as ArrayItems
+end record
+
+public Code-index begin record
+    field files as array of Graph-file
+    field symbols as number
+    field references as number
+    field imports as number
+    field scanned as number
+    field removed as number
+    field skipped as number
+    field deferred as number
+    field unsaved as number
+    field truncated as boolean
+    field elapsed as number
+end record
+
+record-items receives contents as text returns Result of ArrayItems, text begin paragraph
+    give array-items-bounded with (build `Value` with encoded being contents), row-cap, record-cap
+end paragraph
+
+!!! Cache bodies are data, never authority. The path, hash and source snippet
+!!! always come from fresh descriptor-verified workspace observations.
+decode-record receives contents as text, path as text, digest as text returns Option of Graph-file begin paragraph
+    value fields is json-object-fields with contents, record-cap, 11
+    when fields.is-error with nothing then give Option.None end when
+    value parsed is fields.unwrap with nothing
+    variable valid-path is no
+    variable valid-digest is no
+    variable current is no
+    variable symbols as text is ""
+    variable refs as text is ""
+    variable imports as text is ""
+    variable exports as text is ""
+    repeat for i from 0 to (parsed.length with nothing)
+        value item is (parsed.get with i).unwrap with nothing
+        when item.name equals "path" then set valid-path to item.contents equals path end when
+        when item.name equals "hash" then set valid-digest to item.contents equals digest end when
+        when item.name equals "extractor" then set current to item.contents equals (graph-revision becomes text) end when
+        when item.name equals "symbols" then set symbols to item.contents end when
+        when item.name equals "references" then set refs to item.contents end when
+        when item.name equals "imports" then set imports to item.contents end when
+        when item.name equals "exports" then set exports to item.contents end when
+    end repeat
+    when not (valid-path and valid-digest and current) then give Option.None end when
+    value defs is record-items with symbols
+    value edges is record-items with refs
+    value used is record-items with imports
+    value links is record-items with exports
+    when (defs.is-error with nothing) or (edges.is-error with nothing) or (used.is-error with nothing)
+        or (links.is-error with nothing) then give Option.None end when
+    when (defs.unwrap with nothing).total-length is greater than row-cap or (edges.unwrap with nothing).total-length is greater than row-cap
+        or (used.unwrap with nothing).total-length is greater than row-cap
+        or (links.unwrap with nothing).total-length is greater than row-cap then give Option.None end when
+    give Option.Some holding (build Graph-file with path being path, digest being digest, symbols being (defs.unwrap with nothing),
+        references being (edges.unwrap with nothing), imports being (used.unwrap with nothing), exports being (links.unwrap with nothing))
+end paragraph
+
+write-record receives folder as RootedDirectory, name as text, previous as Result of VersionedFileSnapshot, text,
+    body as text returns boolean begin paragraph
+    value data is nil.std.text::to-bytes with body
+    when previous.is-ok with nothing then
+        value snapshot is previous.unwrap with nothing
+        give (nil.std.io::replace-versioned-owned-rooted-file with folder.path, folder.identity, name,
+            snapshot.sha256, snapshot.revision, data, record-cap).is-ok with nothing
+    end when
+    value missing is nil.std.io::capture-owned-rooted-missing-revision with folder.path, folder.identity, name
+    when missing.is-error with nothing then give no end when
+    give (nil.std.io::create-versioned-owned-rooted-file with folder.path, folder.identity, name,
+        (missing.unwrap with nothing), data, record-cap).is-ok with nothing
+end paragraph
+
+prune-stale-records receives folder as RootedDirectory, live as text returns number begin paragraph
+    value listed is nil.std.io::list-verified-rooted-directory with folder.path, folder.identity, "", 4096
+    when listed.is-error with nothing then give 0 end when
+    variable removed is 0
+    repeat for each entry in (listed.unwrap with nothing)
+        when entry.kind does not equal "file" or not (graph-entry with entry.name) or (nil.std.text::contains-literal with live, entry.name) then
+            continue repeating
+        end when
+        value seen is nil.std.io::read-versioned-rooted-snapshot with folder.path, folder.identity, entry.name, record-cap
+        when seen.is-error with nothing then continue repeating end when
+        value old is seen.unwrap with nothing
+        value fields is json-object-fields with (nil.std.text::from-bytes with old.content), record-cap, 11
+        when fields.is-error with nothing then continue repeating end when
+        value parsed is fields.unwrap with nothing
+        repeat for i from 0 to (parsed.length with nothing)
+            value item is (parsed.get with i).unwrap with nothing
+            when item.name equals "path" and (graph-entry-name with item.contents) equals entry.name then
+                value deleted is nil.std.io::unlink-versioned-owned-rooted-file with folder.path, folder.identity, entry.name,
+                    old.sha256, old.revision, record-cap
+                when deleted.is-ok with nothing then set removed to removed plus 1 end when
+                stop repeating
+            end when
+        end repeat
+    end repeat
+    give removed
+end paragraph
+
+public refresh-code-index receives root as Confirmed-root, store as RootedDirectory returns Result of Code-index, text begin paragraph
+    value started is nil.std.datetime::monotonic-milliseconds with nothing
+    variable paths as array of text is []
+    variable truncated is no
+    repeat for each pattern in ["*.ts", "*.tsx"]
+        value found is nil.std.io::discover-verified-rooted-files with root.root, root.identity, pattern, skip-directories, [], no, yes, 1000, 100000
+        when found.is-error with nothing then give Result.Error holding "Could not inspect this confirmed workspace." end when
+        value entries is found.unwrap with nothing
+        when entries.truncated then set truncated to yes end when
+        repeat for each path in entries.paths
+            when not (nil.std.text::ends-with with path, ".d.ts") then append path to paths end when
+        end repeat
+    end repeat
+    variable live as array of text is []
+    variable documents as array of Graph-file is []
+    variable symbols is 0
+    variable references is 0
+    variable imports is 0
+    variable scanned is 0
+    variable skipped is 0
+    variable deferred is 0
+    variable unsaved is 0
+    variable bytes is 0
+    repeat for each i in (stable-sort-indices-text with paths, no)
+        value path is paths at i
+        value key is graph-entry-name with path
+        when key equals "" then
+            set truncated to yes
+            continue repeating
+        end when
+        append key to live
+        when bytes is at least record-budget then
+            set truncated to yes
+            continue repeating
+        end when
+        value opened is nil.std.io::read-verified-rooted-snapshot with root.root, root.identity, path, source-cap
+        when opened.is-error with nothing then
+            set skipped to skipped plus 1
+            continue repeating
+        end when
+        value file is opened.unwrap with nothing
+        value saved is nil.std.io::read-versioned-rooted-snapshot with store.path, store.identity, key, record-cap
+        !!! A pathological input must not consume every refresh's time budget.
+        !!! Retry an omitted file when either its bytes or the extractor change.
+        value omitted is "{" plus (json-field with "path", (json-text with path)) plus "," plus (json-field with "hash", (json-text with file.sha256))
+            plus "," plus (json-field with "extractor", (graph-revision becomes text)) plus "," plus (json-field with "omitted", "true") plus "}"
+        variable indexed as Option of Graph-file is Option.None
+        when saved.is-ok with nothing then
+            value body is nil.std.text::from-bytes with (saved.unwrap with nothing).content
+            when body equals omitted then
+                set skipped to skipped plus 1
+                continue repeating
+            end when
+            set indexed to decode-record with body, path, file.sha256
+            when indexed.is-some with nothing then set bytes to bytes plus (the length of body) end when
+        end when
+        when indexed.is-none with nothing then
+            when scanned is greater than 0 and ((nil.std.datetime::monotonic-milliseconds with nothing) minus started) is greater than 1500 then
+                set deferred to deferred plus 1
+                continue repeating
+            end when
+            value decoded is nil.std.text::decode-utf8 with file.content, no
+            when decoded.is-error with nothing then
+                set skipped to skipped plus 1
+                continue repeating
+            end when
+            value scan is scan-typescript with path, (decoded.unwrap with nothing), file.sha256
+            when scan.is-error with nothing or (the length of (scan.unwrap with nothing)) is greater than record-cap then
+                set skipped to skipped plus 1
+                set scanned to scanned plus 1
+                when not (write-record with store, key, saved, omitted) then set unsaved to unsaved plus 1 end when
+                continue repeating
+            end when
+            value body is scan.unwrap with nothing
+            set indexed to decode-record with body, path, file.sha256
+            when indexed.is-none with nothing then
+                set skipped to skipped plus 1
+                continue repeating
+            end when
+            set scanned to scanned plus 1
+            set bytes to bytes plus (the length of body)
+            when not (write-record with store, key, saved, body) then set unsaved to unsaved plus 1 end when
+        end when
+        value record-value is indexed.unwrap with nothing
+        set symbols to symbols plus record-value.symbols.total-length
+        set references to references plus record-value.references.total-length
+        set imports to imports plus record-value.imports.total-length
+        append record-value to documents
+    end repeat
+    value removed is when truncated give 0 otherwise give (prune-stale-records with store, (nil.std.text::join with
+        (nil.std.collections::vec-from with live), newline)) end when
+    value elapsed is (nil.std.datetime::monotonic-milliseconds with nothing) minus started
+    give Result.Ok holding (build Code-index with files being documents, symbols being symbols, references being references,
+        imports being imports, scanned being scanned, skipped being skipped, removed being removed, truncated being truncated,
+        deferred being deferred, unsaved being unsaved, elapsed being elapsed)
+end paragraph

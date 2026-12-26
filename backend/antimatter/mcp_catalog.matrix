@@ -1,0 +1,245 @@
+book antimatter.mcp_catalog
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read RootedDirectory from nil.std.io
+read nil.std.io
+read nil.std.text
+read nilweb.crypto.sha256
+read registered-local-plugins-for from antimatter.local_plugins
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read native-tool-annotations from antimatter.mcp_annotations
+
+constant server-file as text is "mcp-servers.json"
+constant maximum-config-bytes as number is 262144
+constant maximum-config-servers as number is 128
+constant beholder-root as text is ".beholder/mcp"
+constant invalid-catalog as text is "The saved MCP server list must be a private v55 configuration."
+constant identifier-pattern is (nil.std.text::compile-pattern with "[A-Za-z0-9][A-Za-z0-9._-]{0,127}").unwrap with nothing
+
+public Mcp-catalog-row begin record
+    field identifier as text
+    field name as text
+    field enabled as boolean
+    field origin as text
+    field definition as `Value`
+    field fingerprint as text
+    field launch-fingerprint as text
+    field directory as Option of RootedDirectory
+end record
+
+public Mcp-status begin record
+    field identifier as text
+    field connected as boolean
+    field connecting as boolean
+    field error-message as text
+    field server-info as text
+    field tools as text
+end record
+
+text-member receives node as `Value`, name as text returns text begin paragraph
+    give (text-value with (member-of with node, name)).unwrap-or with ""
+end paragraph
+
+valid-identifier receives identifier as text returns boolean begin paragraph
+    give ((nil.std.text::full-match with identifier-pattern, identifier).unwrap-or with Option.None).is-some with nothing
+end paragraph
+
+visible-name receives name as text, fallback as text returns text begin paragraph
+    value label is nil.std.text::trim with name
+    when label equals "" or (nil.std.text::utf16_length with label) is greater than 160 then give fallback end when
+    repeat for offset from 0 to (the length of label)
+        value octet is nil.std.text::byte-at with label, offset
+        when octet is less than 32 or octet equals 127 then give fallback end when
+    end repeat
+    give label
+end paragraph
+
+row-present receives rows as array of Mcp-catalog-row, identifier as text returns boolean begin paragraph
+    repeat for each row in rows
+        when row.identifier equals identifier then give yes end when
+    end repeat
+    give no
+end paragraph
+
+read-configured-servers receives root as RootedDirectory returns Result of array of Mcp-catalog-row, text begin paragraph
+    value kind is (nil.std.io::probe-verified-rooted-path with root.path, root.identity, server-file).unwrap-or with ""
+    when kind equals "missing" then give Result.Ok holding [] end when
+    when kind does not equal "file" then give Result.Error holding invalid-catalog end when
+    value opened is nil.std.io::read-verified-rooted-snapshot-with-permissions with root.path, root.identity, server-file, maximum-config-bytes
+    when opened.is-error with nothing then give Result.Error holding invalid-catalog end when
+    value snapshot is opened.unwrap with nothing
+    when snapshot.permissions does not equal 384 or not (nil.std.text::is-valid-utf8 with snapshot.content, no) then
+        give Result.Error holding invalid-catalog
+    end when
+    value decoded is from-json-bounded with (nil.std.text::from-bytes with snapshot.content), maximum-config-bytes
+    when decoded.is-error with nothing then give Result.Error holding invalid-catalog end when
+    value document is decoded.unwrap with nothing
+    when ((as-i64 with (member-of with document, "version")).unwrap-or with 0) does not equal 1 then
+        give Result.Error holding invalid-catalog
+    end when
+    value listed is array-items with (member-of with document, "servers"), maximum-config-servers
+    when listed.is-error with nothing or (listed.unwrap with nothing).total-length is greater than maximum-config-servers then
+        give Result.Error holding invalid-catalog
+    end when
+    value entries is listed.unwrap with nothing
+    variable rows as array of Mcp-catalog-row is []
+    repeat for offset from 0 to entries.total-length
+        value item is (entries.get with offset).unwrap with nothing
+        value identifier is text-member with item, "id"
+        when identifier equals "antimatter" or (managed-mcp-id with identifier) or not (valid-identifier with identifier) then continue repeating end when
+        when row-present with rows, identifier then
+            repeat for each first-row in rows
+                when first-row.identifier equals identifier then set first-row.fingerprint to "" end when
+            end repeat
+            continue repeating
+        end when
+        value label is visible-name with (text-member with item, "name"), identifier
+        value enabled is (bool-value with (member-of with item, "enabled")).unwrap-or with no
+        value fingerprint is nilweb.crypto.sha256::sha256-hex with item.encoded
+        value configured is object-remove-bounded with item, "disabledTools", maximum-config-bytes
+        value launch-fingerprint is when configured.is-ok with nothing
+            give (nilweb.crypto.sha256::sha256-hex with (configured.unwrap with nothing).encoded)
+            otherwise give "" end when
+        append (build Mcp-catalog-row with identifier being identifier, name being label, enabled being enabled,
+            origin being "configured", definition being item, fingerprint being fingerprint, launch-fingerprint being launch-fingerprint,
+            directory being Option.None) to rows
+    end repeat
+    give Result.Ok holding rows
+end paragraph
+
+inspect-installed-servers receives home as text, configured as array of Mcp-catalog-row returns array of Mcp-catalog-row begin paragraph
+    value admitted is nil.std.io::inspect-rooted-directory with home
+    when admitted.is-error with nothing or (admitted.unwrap with nothing).path does not equal home then give [] end when
+    value root is admitted.unwrap with nothing
+    value found is nil.std.io::list-verified-rooted-directory with root.path, root.identity, beholder-root, maximum-config-servers
+    when found.is-error with nothing then give [] end when
+    variable installed as array of Mcp-catalog-row is []
+    repeat for each entry in (found.unwrap with nothing)
+        when entry.kind does not equal "directory" or entry.name equals "antimatter" or not (valid-identifier with entry.name)
+            or (managed-mcp-id with entry.name) or (row-present with configured, entry.name) then continue repeating end when
+        value path is beholder-root plus "/" plus entry.name plus "/dist/index.js"
+        value kind is nil.std.io::probe-verified-rooted-path with root.path, root.identity, path
+        when (kind.unwrap-or with "") equals "file" then
+            append (build Mcp-catalog-row with identifier being entry.name, name being entry.name, enabled being no, origin being "installed", definition being ((from-json with "null").unwrap with nothing), fingerprint being "", launch-fingerprint being "", directory being Option.None) to installed
+        end when
+    end repeat
+    give installed
+end paragraph
+
+public read-mcp-catalog-configs receives state-root as text returns Result of array of Mcp-catalog-row, text begin paragraph
+    value opened is nil.std.io::inspect-rooted-directory with state-root
+    when opened.is-error with nothing then give Result.Error holding invalid-catalog end when
+    give read-configured-servers with (opened.unwrap with nothing)
+end paragraph
+
+public managed-mcp-id receives identifier as text returns boolean begin paragraph
+    give nil.std.text::starts_with with identifier, "plugin."
+end paragraph
+
+public read-mcp-discovery-configs receives state-root as text, servers as array of text returns Result of array of Mcp-catalog-row, text begin paragraph
+    value configured is read-mcp-catalog-configs with state-root
+    when configured.is-error with nothing then give configured end when
+    variable rows is configured.unwrap with nothing
+    value plugins is registered-local-plugins-for with state-root, servers
+    when plugins.is-error with nothing then give configured end when
+    repeat for each plugin in (plugins.unwrap with nothing)
+        when not plugin.enabled or not (plugin.anchor.is-some with nothing) then continue repeating end when
+        value anchor is plugin.anchor.unwrap with nothing
+        value directory is build RootedDirectory with path being anchor.root, identity being anchor.identity
+        repeat for each server in plugin.servers
+            value definition is from-json-bounded with ("{" plus (json-field with "command", (json-text with server.command))
+                plus "," plus (json-field with "args", server.arguments) plus "," plus (json-field with "env", server.environment) plus "}"), 2097152
+            when definition.is-error with nothing then continue repeating end when
+            value fingerprint is nilweb.crypto.sha256::sha256-hex with (anchor.identity plus newline plus plugin.fingerprint plus newline plus server.id)
+            append (build Mcp-catalog-row with identifier being server.id, name being (visible-name with (plugin.name plus ": " plus server.name), server.id),
+                enabled being yes, origin being "plugin", definition being (definition.unwrap with nothing), fingerprint being fingerprint,
+                launch-fingerprint being fingerprint, directory being (Option.Some holding directory)) to rows
+        end repeat
+    end repeat
+    give Result.Ok holding rows
+end paragraph
+
+public mcp-configurable receives row as Mcp-catalog-row returns boolean begin paragraph
+    give row.origin equals "configured" and row.fingerprint does not equal "" and row.launch-fingerprint does not equal ""
+        and not (managed-mcp-id with row.identifier)
+        and (text-member with row.definition, "command") does not equal ""
+end paragraph
+
+public mcp-connectable receives row as Mcp-catalog-row returns boolean begin paragraph
+    give row.enabled and ((mcp-configurable with row) or (row.origin equals "plugin" and (row.directory.is-some with nothing)))
+end paragraph
+
+json-switch receives flag as boolean returns text begin paragraph
+    give when flag give "true" otherwise give "false" end when
+end paragraph
+
+catalog-json receives identifier as text, name as text, origin as text, enabled as boolean, connectable as boolean, configurable as boolean,
+    states as array of Mcp-status, default-tools as text returns text begin paragraph
+    variable connected is no
+    variable connecting is no
+    variable complaint is "null"
+    variable info is "null"
+    variable tools is default-tools
+    repeat for each status in states
+        when status.identifier equals identifier and connectable then
+            set connected to status.connected
+            set connecting to status.connecting
+            set complaint to when status.error-message equals "" give "null"
+                otherwise give (json-text with status.error-message) end when
+            set info to status.server-info
+            set tools to status.tools
+            stop repeating
+        end when
+    end repeat
+    give "{" plus (json-field with "id", (json-text with identifier)) plus "," plus (json-field with "name", (json-text with name))
+        plus "," plus (json-field with "catalogKind", (json-text with origin))
+        plus "," plus (json-field with "enabled", (json-switch with enabled))
+        plus "," plus (json-field with "canConnect", (json-switch with connectable))
+        plus "," plus (json-field with "canConfigure", (json-switch with configurable))
+        plus "," plus (json-field with "connected", (json-switch with connected))
+        plus "," plus (json-field with "connecting", (json-switch with connecting))
+        plus "," plus (json-field with "error", complaint) plus "," plus (json-field with "serverInfo", info)
+        plus "," plus (json-field with "tools", tools) plus "}"
+end paragraph
+
+native-tools-json receives definitions as text returns text begin paragraph
+    value parsed is from-json-bounded with definitions, maximum-config-bytes
+    when parsed.is-error with nothing then give "[]" end when
+    value listed is array-items with (parsed.unwrap with nothing), 128
+    when listed.is-error with nothing then give "[]" end when
+    value entries is listed.unwrap with nothing
+    variable rows as array of text is []
+    repeat for offset from 0 to (entries.length with nothing)
+        value item is (entries.get with offset).unwrap with nothing
+        value tool is member-of with item, "function"
+        value title is text-member with tool, "name"
+        value schema is member-of with tool, "parameters"
+        when title equals "" or (shape-of with schema) does not equal "object" then continue repeating end when
+        append ("{" plus (json-field with "name", (json-text with title)) plus ","
+            plus (json-field with "description", (json-text with (text-member with tool, "description"))) plus ","
+            plus (json-field with "inputSchema", schema.encoded) plus ","
+            plus (json-field with "annotations", (native-tool-annotations with title)) plus "," plus quote plus "enabled" plus quote plus ":true}") to rows
+    end repeat
+    give "[" plus (nil.std.text::join with (nil.std.collections::vec-from with rows), ",") plus "]"
+end paragraph
+
+public mcp-catalog receives configured as Result of array of Mcp-catalog-row, text, home as text, definitions as text,
+    statuses as array of Mcp-status returns Result of text, text begin paragraph
+    when configured.is-error with nothing then give Result.Error holding (configured.unwrap-error with nothing) end when
+    value rows is configured.unwrap with nothing
+    variable output as array of text is [(catalog-json with "antimatter", "Antimatter tools", "native", yes, no, no, [], (native-tools-json with definitions))]
+    repeat for each row in rows
+        append (catalog-json with row.identifier, row.name, row.origin, row.enabled, (mcp-connectable with row), (mcp-configurable with row), statuses, "[]") to output
+    end repeat
+    repeat for each row in (inspect-installed-servers with home, rows)
+        append (catalog-json with row.identifier, row.name, row.origin, row.enabled, (mcp-connectable with row), (mcp-configurable with row), statuses, "[]") to output
+    end repeat
+    give Result.Ok holding ("[" plus (nil.std.text::join with (nil.std.collections::vec-from with output), ",") plus "]")
+end paragraph
+
+public mcp-catalog-store receives state-root as text returns text begin paragraph
+    give "{" plus (json-field with "path", (json-text with (state-root plus "/" plus server-file)))
+        plus "," plus quote plus "inspectionOnly" plus quote plus ":true}"
+end paragraph

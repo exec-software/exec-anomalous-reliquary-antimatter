@@ -1,0 +1,1102 @@
+book antimatter.language_server
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read nil.std.io.file
+read nil.std.io.path
+read nil.std.process.process
+read nil.std.text
+read random-hex from nil.std.security
+read encode-component from nilweb.http.uri
+read Dap-reader, make-dap-reader, read-dap-frames, frame-json from antimatter.dap_wire
+read member-of, shape-of from antimatter.preferences
+read bounded-text, json-field, json-text from antimatter.projects
+read Confirmed-root, relative-to-root from antimatter.workspace
+read editor-root from antimatter.editor_bridge
+read Native-project from antimatter.native_projects
+read prepare-native-cache from antimatter.native_jobs
+read native-completion-result, native-diagnostic-result, native-hover-result, native-location-result from antimatter.native_language_results
+
+constant query-lifetime as number is 60000
+constant request-timeout as number is 8000
+constant process-lifetime as number is 3600000
+constant idle-lifetime as number is 90000
+constant close-grace as number is 500
+constant capture-limit as number is 8388608
+constant rotation-threshold as number is 4194304
+constant document-limit as number is 16
+constant native-document-limit as number is 64
+constant input-limit as number is 800000
+constant encoded-limit as number is 950000
+constant result-limit as number is 524288
+constant queued-bytes-limit as number is 2097152
+constant pending-limit as number is 8
+constant receipt-limit as number is 24
+constant native-diagnostic-timeout as number is 2000
+constant native-retry-limit as number is 5
+
+Language-buffer begin record
+    field path as text
+    field uri as text
+    field language as text
+    field encoded-source as text
+end record
+
+Language-document begin record
+    field path as text
+    field uri as text
+    field encoded-source as text
+    field version as number
+    field diagnostics as text
+    field reported as boolean
+end record
+
+Language-query begin record
+    field receipt as text
+    field method as text
+    field primary as Language-buffer
+    field overlays as array of Language-buffer
+    field byte-count as number
+    field line as number
+    field character as number
+    field deadline as number
+    field ready-at as number
+    field retries as number
+    field synchronized as boolean
+    field finished-at as number
+    field outcome as Result of text, text
+end record
+
+Language-connection begin record
+    field handle as number
+    field phase as text
+    field reader as Dap-reader
+    field stdout-offset as number
+    field stderr-offset as number
+    field next-id as number
+    field pending-id as number
+    field pending-receipt as text
+    field deadline as number
+    field last-activity as number
+    field documents as array of Language-document
+    field document-ceiling as number
+    field pull-diagnostics as boolean
+    field diagnostic-identifier as text
+    field diagnostic-version as number
+end record
+
+public Language-server begin record
+    field scope as Confirmed-root
+    field executable as text
+    field connection as Language-connection
+    field jobs as array of Language-query
+    field profile as text
+    field thread as text
+    field build-directory as text
+    field cache-identity as text
+    field detached-source as text
+end record
+
+public Native-language-server begin record
+    field rust as Language-server
+    field c as Language-server
+    field cpp as Language-server
+end record
+
+new-scope returns Confirmed-root begin paragraph
+    give build Confirmed-root with root being "", identity being ""
+end paragraph
+
+new-connection returns Language-connection begin paragraph
+    give build Language-connection with handle being 0, phase being "", reader being (make-dap-reader with nothing),
+        stdout-offset being 0, stderr-offset being 0, next-id being 1, pending-id being 0,
+        pending-receipt being "", deadline being 0, last-activity being 0, documents being [], document-ceiling being document-limit,
+        pull-diagnostics being no, diagnostic-identifier being "", diagnostic-version being 0
+end paragraph
+
+public make-language-server returns Language-server begin paragraph
+    give build Language-server with scope being (new-scope with nothing), executable being "",
+        connection being (new-connection with nothing), jobs being [], profile being "", thread being "",
+        build-directory being "", cache-identity being "", detached-source being ""
+end paragraph
+
+public make-native-language-server returns Native-language-server begin paragraph
+    give build Native-language-server with rust being (make-language-server with nothing), c being (make-language-server with nothing),
+        cpp being (make-language-server with nothing)
+end paragraph
+
+language-now returns number begin paragraph
+    give nil.std.datetime::monotonic_milliseconds with nothing
+end paragraph
+
+member-text receives node as `Value`, key as text returns text begin paragraph
+    give (text-value with (member-of with node, key)).unwrap-or with ""
+end paragraph
+
+language-of receives path as text returns text begin paragraph
+    value normalized is nil.std.text::to_lower with path
+    when nil.std.text::ends_with with normalized, ".ny" then give "ny" end when
+    when (nil.std.text::ends_with with normalized, ".matrix") or (nil.std.text::ends_with with normalized, ".mat") then give "matrix" end when
+    give ""
+end paragraph
+
+source-available receives scope as Confirmed-root, path as text returns boolean begin paragraph
+    value divider is nil.std.text::last_index_of with path, "/"
+    value folder is when divider is less than 0 give "" otherwise give (nil.std.text::substring with path, 0, divider) end when
+    value name is nil.std.text::substring with path, divider plus 1, ((the length of path) minus divider minus 1)
+    value listed is nil.std.io::list_verified_rooted_directory with scope.root, scope.identity, folder, 4096
+    when listed.is-error with nothing then give no end when
+    repeat for each entry in (listed.unwrap with nothing)
+        when entry.name equals name then give entry.kind equals "file" end when
+    end repeat
+    give no
+end paragraph
+
+public language-file-uri receives path as text returns text begin paragraph
+    variable rendered as text is "file://"
+    value length is the length of path
+    variable start as number is 0
+    repeat while start is less than length
+        value divider is nil.std.text::index_of_from with path, "/", start
+        when divider is less than 0 then
+            set rendered to rendered plus (encode-component with (nil.std.text::substring with path, start, length minus start))
+            stop repeating
+        end when
+        set rendered to rendered plus (encode-component with (nil.std.text::substring with path, start, divider minus start)) plus "/"
+        set start to divider plus 1
+    end repeat
+    give rendered
+end paragraph
+
+absolute-source receives root as text, path as text returns text begin paragraph
+    give when root equals "/" give (root plus path) otherwise give (root plus "/" plus path) end when
+end paragraph
+
+method-name receives method as text returns text begin paragraph
+    consider method
+        when "completion" then give "textDocument/completion"
+        when "hover" then give "textDocument/hover"
+        when "definition" then give "textDocument/definition"
+        when "symbols" then give "textDocument/documentSymbol"
+        when "documentSymbol" then give "textDocument/documentSymbol"
+        when "diagnostics" then give "textDocument/documentSymbol"
+        otherwise give ""
+    end consider
+end paragraph
+
+finish-query receives job as Language-query, resolution as Result of text, text returns nothing begin paragraph
+    set job.primary.encoded-source to ""
+    set job.overlays to []
+    set job.byte-count to 0
+    set job.finished-at to language-now with nothing
+    set job.outcome to resolution
+end paragraph
+
+close-language-connection receives connection as Language-connection returns nothing begin paragraph
+    when connection.handle equals 0 or connection.phase equals "closing" then give nothing end when
+    set connection.phase to "closing"
+    set connection.documents to []
+    set connection.pending-id to 0
+    set connection.pending-receipt to ""
+    set connection.deadline to (language-now with nothing) plus close-grace
+    value closed is nil.std.process::close_input with connection.handle
+    when closed.is-error with nothing then evaluate nil.std.process::cancel with connection.handle end when
+end paragraph
+
+fail-language-connection receives service as Language-server, failure as text returns nothing begin paragraph
+    repeat for each job in service.jobs
+        when job.finished-at equals 0 then evaluate finish-query with job, (nil.std.core::Result.Error holding failure) end when
+    end repeat
+    evaluate close-language-connection with service.connection
+end paragraph
+
+public stop-language-server receives service as Language-server returns nothing begin paragraph
+    evaluate close-language-connection with service.connection
+    set service.scope to new-scope with nothing
+    set service.executable to ""
+    set service.jobs to []
+end paragraph
+
+public stop-native-language-server receives service as Native-language-server returns nothing begin paragraph
+    repeat for each active in [service.rust, service.c, service.cpp]
+        evaluate stop-language-server with active
+    end repeat
+end paragraph
+
+retain-queries receives service as Language-server returns nothing begin paragraph
+    value cutoff is (language-now with nothing) minus query-lifetime
+    variable remaining as array of Language-query is []
+    repeat for each job in service.jobs
+        when job.finished-at equals 0 or job.finished-at is greater than cutoff then append job to remaining end when
+    end repeat
+    set service.jobs to remaining
+end paragraph
+
+evict-language-result receives service as Language-server returns nothing begin paragraph
+    variable retained as array of Language-query is []
+    variable removed as boolean is no
+    repeat for each job in service.jobs
+        when job.finished-at does not equal 0 and not removed then
+            set removed to yes
+        otherwise
+            append job to retained
+        end when
+    end repeat
+    set service.jobs to retained
+end paragraph
+
+public submit-language-query receives service as Language-server, workspace as Confirmed-root, executable as text,
+    method as text, relative-path as text, source as text, line as number, character as number returns Result of text, text begin paragraph
+    when executable equals "" then give nil.std.core::Result.Error holding "The selected NIL SDK does not provide nillsp." end when
+    when (method-name with method) equals "" then give nil.std.core::Result.Error holding "Choose a supported NIL language query." end when
+    when line is less than 0 or line is greater than 2147483647 or character is less than 0 or character is greater than 2147483647 then
+        give nil.std.core::Result.Error holding "NIL language queries require nonnegative UTF-16 positions."
+    end when
+    when (the length of source) is greater than input-limit then give nil.std.core::Result.Error holding "The file exceeds the live NIL language service size limit." end when
+    value relative is relative-to-root with workspace.root, relative-path, no
+    when relative.is-error with nothing then give relative end when
+    value path is relative.unwrap with nothing
+    when (language-of with path) equals "" or not (source-available with workspace, path) then
+        give nil.std.core::Result.Error holding "Choose a regular Ny or Matrix source file inside the confirmed workspace."
+    end when
+    value encoded is string-value with source
+    when encoded.is-error with nothing then give nil.std.core::Result.Error holding "NIL language queries require valid UTF-8 source text." end when
+    value safe-source is (encoded.unwrap with nothing).encoded
+    when (the length of safe-source) is greater than encoded-limit then
+        give nil.std.core::Result.Error holding "The file exceeds the live NIL language service size limit."
+    end when
+    when service.scope.root does not equal workspace.root or service.scope.identity does not equal workspace.identity
+        or service.executable does not equal executable then
+        evaluate stop-language-server with service
+        set service.scope to workspace
+        set service.executable to executable
+    end when
+    value uri is language-file-uri with (absolute-source with workspace.root, path)
+    value primary is build Language-buffer with path being path, uri being uri, language being (language-of with path), encoded-source being safe-source
+    give queue-language-query with service, method, primary, [], (the length of safe-source), line, character
+end paragraph
+
+queue-language-query receives service as Language-server, method as text, primary as Language-buffer, overlays as array of Language-buffer,
+    byte-count as number, line as number, character as number returns Result of text, text begin paragraph
+    evaluate retain-queries with service
+    variable open as number is 0
+    variable bytes as number is byte-count
+    repeat for each job in service.jobs
+        when job.finished-at equals 0 then
+            set open to open plus 1
+            set bytes to bytes plus job.byte-count
+        end when
+    end repeat
+    when open is at least pending-limit or bytes is greater than queued-bytes-limit then
+        give nil.std.core::Result.Error holding "Language tools are busy. Try again shortly."
+    end when
+    when (the length of service.jobs) is at least receipt-limit then evaluate evict-language-result with service end when
+    value generated is random-hex with 24
+    when generated.is-error with nothing then give generated end when
+    value receipt is generated.unwrap with nothing
+    append (build Language-query with receipt being receipt, method being method, primary being primary, overlays being overlays,
+        byte-count being byte-count, line being line, character being character,
+        deadline being ((language-now with nothing) plus (request-timeout times 2)), finished-at being 0,
+        ready-at being 0, retries being 0, synchronized being no,
+        outcome being (nil.std.core::Result.Ok holding "")) to service.jobs
+    give nil.std.core::Result.Ok holding (json-text with receipt)
+end paragraph
+
+public read-language-query receives service as Language-server, receipt as text returns Result of text, text begin paragraph
+    repeat for each job in service.jobs
+        when job.receipt does not equal receipt then continue repeating end when
+        when job.finished-at equals 0 then give nil.std.core::Result.Ok holding ("{" plus (json-field with "done", "false") plus "}") end when
+        when (language-now with nothing) minus job.finished-at is at least query-lifetime then stop repeating end when
+        value outcome is job.outcome
+        when outcome.is-error with nothing then give outcome end when
+        when not (language-source-available with service, job.primary.path) then give nil.std.core::Result.Error holding "The source file changed or is outside the confirmed workspace." end when
+        give nil.std.core::Result.Ok holding ("{" plus (json-field with "done", "true") plus "," plus (json-field with "result", (outcome.unwrap with nothing)) plus "}")
+    end repeat
+    give nil.std.core::Result.Error holding "This NIL language query has expired."
+end paragraph
+
+native-language-of receives path as text returns text begin paragraph
+    value normalized is nil.std.text::to_lower with path
+    when nil.std.text::ends_with with normalized, ".rs" then give "rust" end when
+    when nil.std.text::ends_with with normalized, ".c" then give "c" end when
+    repeat for each suffix in [".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx"]
+        when nil.std.text::ends_with with normalized, suffix then give "cpp" end when
+    end repeat
+    give ""
+end paragraph
+
+regular-native-source receives workspace as Confirmed-root, path as text returns boolean begin paragraph
+    value entry is nil.std.io::probe_verified_rooted_path with workspace.root, workspace.identity, path
+    give (entry.unwrap-or with "") equals "file"
+end paragraph
+
+language-source-available receives service as Language-server, path as text returns boolean begin paragraph
+    when service.profile equals "" then give source-available with service.scope, path end when
+    give regular-native-source with service.scope, path
+end paragraph
+
+native-buffer receives workspace as Confirmed-root, document as `Value` returns Result of Language-buffer, text begin paragraph
+    value filename is member-text with document, "path"
+    value source is text-value with (member-of with document, "text")
+    when filename equals "" or source.is-error with nothing then
+        give nil.std.core::Result.Error holding "Native language tools require a source path and UTF-8 text."
+    end when
+    value checked is relative-to-root with workspace.root, filename, no
+    when checked.is-error with nothing then give nil.std.core::Result.Error holding (checked.unwrap-error with nothing) end when
+    value path is checked.unwrap with nothing
+    value item-language is native-language-of with path
+    when item-language equals "" or not (regular-native-source with workspace, path) then
+        give nil.std.core::Result.Error holding "Choose a regular Rust, C, or C++ source file inside the confirmed workspace."
+    end when
+    value contents is source.unwrap with nothing
+    when (the length of contents) is greater than input-limit then
+        give nil.std.core::Result.Error holding "The file exceeds the live native language service size limit."
+    end when
+    value encoded is string-value with contents
+    when encoded.is-error with nothing then give nil.std.core::Result.Error holding "Native language tools require valid UTF-8 source text." end when
+    value safe-source is (encoded.unwrap with nothing).encoded
+    when (the length of safe-source) is greater than encoded-limit then
+        give nil.std.core::Result.Error holding "The file exceeds the live native language service size limit."
+    end when
+    value uri is language-file-uri with (absolute-source with workspace.root, path)
+    give nil.std.core::Result.Ok holding (build Language-buffer with path being path, uri being uri, language being item-language, encoded-source being safe-source)
+end paragraph
+
+native-position receives document as `Value`, key as text returns number begin paragraph
+    value item is member-of with document, key
+    when (shape-of with item) equals "null" then give 0 end when
+    give (as-i64 with item).unwrap-or with -1
+end paragraph
+
+valid-native-position receives contents as text, line as number, character as number returns boolean begin paragraph
+    when line is less than 0 or character is less than 0 or character is greater than input-limit then give no end when
+    value line-break is nil.std.text::from_byte with 10
+    when line is greater than (nil.std.text::count with contents, line-break) then give no end when
+    variable beginning as number is 0
+    repeat for index from 0 to line
+        set beginning to (nil.std.text::index_of_from with contents, line-break, beginning) plus 1
+    end repeat
+    value next is nil.std.text::index_of_from with contents, line-break, beginning
+    value limit is when next is less than 0 give (the length of contents) otherwise give next end when
+    variable units as number is 0
+    repeat for offset from beginning to limit
+        when units is at least character then give yes end when
+        value octet is nil.std.text::byte_at with contents, offset
+        when octet is less than 128 or octet is at least 192 then set units to units plus 1 end when
+        when octet is at least 240 then set units to units plus 1 end when
+    end repeat
+    give units is at least character
+end paragraph
+
+native-overlays receives workspace as Confirmed-root, document as `Value`, primary as Language-buffer returns Result of array of Language-buffer, text begin paragraph
+    variable overlays as array of Language-buffer is []
+    value supplied is member-of with document, "documents"
+    value shape is shape-of with supplied
+    when shape equals "null" then give nil.std.core::Result.Ok holding overlays end when
+    when shape does not equal "array" then give nil.std.core::Result.Error holding "Expected an array of open source buffers." end when
+    value count is (nil.std.nildata::size with supplied).unwrap with nothing
+    when count is greater than native-document-limit then give nil.std.core::Result.Error holding "There are too many open native source buffers." end when
+    variable bytes as number is the length of primary.encoded-source
+    repeat for index from 0 to count
+        value item is ((array-get with supplied, index).unwrap with nothing).unwrap with nothing
+        value filename is member-text with item, "path"
+        when filename equals "" or (shape-of with (member-of with item, "text")) does not equal "text" then
+            give nil.std.core::Result.Error holding "Expected open source paths and UTF-8 text."
+        end when
+        value item-language is native-language-of with filename
+        when item-language equals "" or (item-language equals "rust") does not equal (primary.language equals "rust") then continue repeating end when
+        value checked is native-buffer with workspace, item
+        when checked.is-error with nothing then give nil.std.core::Result.Error holding (checked.unwrap-error with nothing) end when
+        value overlay is checked.unwrap with nothing
+        when overlay.path equals primary.path then continue repeating end when
+        repeat for each prior in overlays
+            when prior.path equals overlay.path then give nil.std.core::Result.Error holding "An open source buffer was supplied more than once." end when
+        end repeat
+        set bytes to bytes plus (the length of overlay.encoded-source)
+        when bytes is greater than queued-bytes-limit or (the length of overlays) is at least native-document-limit minus 1 then
+            give nil.std.core::Result.Error holding "Open source buffers exceed the live native language service limit."
+        end when
+        append overlay to overlays
+    end repeat
+    give nil.std.core::Result.Ok holding overlays
+end paragraph
+
+native-language-connection receives group as Native-language-server, item-language as text returns Language-server begin paragraph
+    consider item-language
+        when "rust" then give group.rust
+        when "c" then give group.c
+        otherwise give group.cpp
+    end consider
+end paragraph
+
+public retire-native-language-server receives group as Native-language-server, root as text, thread as text, identity as text returns nothing begin paragraph
+    repeat for each service in [group.rust, group.c, group.cpp]
+        when service.scope.root does not equal "" and (service.scope.root does not equal root
+            or service.scope.identity does not equal identity or service.thread does not equal thread) then
+            evaluate stop-language-server with service
+        end when
+    end repeat
+end paragraph
+
+public submit-native-language-query receives group as Native-language-server, workspace as Confirmed-root, thread as text,
+    executable as text, method as text, document as `Value`, project as Native-project returns Result of text, text begin paragraph
+    when method does not equal "completion" and method does not equal "hover" and method does not equal "definition" and method does not equal "diagnostics" then
+        give nil.std.core::Result.Error holding "Choose a supported native language query."
+    end when
+    value checked is native-buffer with workspace, document
+    when checked.is-error with nothing then give nil.std.core::Result.Error holding (checked.unwrap-error with nothing) end when
+    value primary is checked.unwrap with nothing
+    value item-language is primary.language
+    value label is when item-language equals "rust" give "rust-analyzer" otherwise give "clangd" end when
+    when executable equals "" then give nil.std.core::Result.Error holding (label plus " is not installed or is not on PATH.") end when
+    value line is native-position with document, "line"
+    value character is native-position with document, "character"
+    when not (valid-native-position with (member-text with document, "text"), line, character) then
+        give nil.std.core::Result.Error holding "Native language queries require UTF-16 positions in the current buffer."
+    end when
+    value supplied is native-overlays with workspace, document, primary
+    when supplied.is-error with nothing then give nil.std.core::Result.Error holding (supplied.unwrap-error with nothing) end when
+    value overlays is supplied.unwrap with nothing
+    variable bytes as number is the length of primary.encoded-source
+    repeat for each overlay in overlays
+        set bytes to bytes plus (the length of overlay.encoded-source)
+    end repeat
+    evaluate retire-native-language-server with group, workspace.root, thread, workspace.identity
+    value service is native-language-connection with group, item-language
+    value detached is when item-language equals "rust" and not (regular-native-source with workspace, "Cargo.toml")
+        give (absolute-source with workspace.root, primary.path) otherwise give "" end when
+    when service.scope.root equals "" or service.executable does not equal executable or service.detached-source does not equal detached then
+        value cache is prepare-native-cache with project
+        when cache.is-error with nothing then give nil.std.core::Result.Error holding (cache.unwrap-error with nothing) end when
+        value directory is cache.unwrap with nothing
+        evaluate stop-language-server with service
+        set service.scope to workspace
+        set service.thread to thread
+        set service.executable to executable
+        set service.profile to item-language
+        set service.build-directory to directory.path
+        set service.cache-identity to directory.identity
+        set service.detached-source to detached
+    end when
+    give queue-language-query with service, method, primary, overlays, bytes, line, character
+end paragraph
+
+public read-native-language-query receives group as Native-language-server, state-root as text, receipt as text returns Result of text, text begin paragraph
+    repeat for each service in [group.rust, group.c, group.cpp]
+        repeat for each job in service.jobs
+            when job.receipt does not equal receipt then continue repeating end when
+            value scope is editor-root with state-root, service.scope.root, service.thread, service.scope.identity
+            when scope.is-error with nothing then give nil.std.core::Result.Error holding "The Code workspace changed. Reopen the source file." end when
+            give read-language-query with service, receipt
+        end repeat
+    end repeat
+    give nil.std.core::Result.Error holding "This native language query has expired."
+end paragraph
+
+write-language-json receives connection as Language-connection, body as text returns Result of number, text begin paragraph
+    give nil.std.process::write_input with connection.handle, (frame-json with body)
+end paragraph
+
+rpc-notify receives connection as Language-connection, method as text, payload as text returns Result of number, text begin paragraph
+    give write-language-json with connection, ("{" plus (json-field with "jsonrpc", (json-text with "2.0")) plus ","
+        plus (json-field with "method", (json-text with method)) plus "," plus (json-field with "params", payload) plus "}")
+end paragraph
+
+rpc-request receives connection as Language-connection, method as text, payload as text returns Result of number, text begin paragraph
+    value id is connection.next-id
+    value sent is write-language-json with connection, ("{" plus (json-field with "jsonrpc", (json-text with "2.0")) plus ","
+        plus (json-field with "id", (id becomes text)) plus "," plus (json-field with "method", (json-text with method))
+        plus "," plus (json-field with "params", payload) plus "}")
+    when sent.is-error with nothing then give sent end when
+    set connection.pending-id to id
+    set connection.next-id to id plus 1
+    set connection.last-activity to language-now with nothing
+    set connection.deadline to connection.last-activity plus request-timeout
+    give nil.std.core::Result.Ok holding id
+end paragraph
+
+language-is-native receives service as Language-server returns boolean begin paragraph
+    give service.profile does not equal ""
+end paragraph
+
+language-tool-name receives service as Language-server returns text begin paragraph
+    consider service.profile
+        when "rust" then give "rust-analyzer"
+        when "c" then give "clangd"
+        when "cpp" then give "clangd"
+        otherwise give "The NIL language server"
+    end consider
+end paragraph
+
+native-workspace-folders receives service as Language-server returns text begin paragraph
+    value uri is language-file-uri with service.scope.root
+    value name is nil.std.io::basename with service.scope.root
+    give "[{" plus (json-field with "uri", (json-text with uri)) plus "," plus (json-field with "name", (json-text with name)) plus "}]"
+end paragraph
+
+rust-configuration receives service as Language-server returns text begin paragraph
+    value path is service.build-directory plus "/language"
+    value options is begin text
+        ,"buildScripts":{"enable":false},"autoreload":false},"checkOnSave":false,"procMacro":{"enable":false},"completion":{"autoimport":{"enable":false}}
+    end text
+    give "{" plus quote plus "cargo" plus quote plus ":{" plus (json-field with "targetDir", (json-text with path)) plus options plus "}"
+end paragraph
+
+native-initialization-options receives service as Language-server returns text begin paragraph
+    when service.profile equals "rust" then
+        value settings is rust-configuration with service
+        when service.detached-source equals "" then give settings end when
+        value prefix is nil.std.text::substring with settings, 0, ((the length of settings) minus 1)
+        give prefix plus "," plus (json-field with "detachedFiles", ("[" plus (json-text with service.detached-source) plus "]")) plus "}"
+    end when
+    value flag is when service.profile equals "c" give "-std=c17" otherwise give "-std=c++20" end when
+    give "{" plus (json-field with "fallbackFlags", ("[" plus (json-text with flag) plus "]")) plus "," plus (json-field with "clangdFileStatus", "false") plus "}"
+end paragraph
+
+native-process-arguments receives service as Language-server returns Result of array of text, text begin paragraph
+    variable args as array of text is []
+    when not (language-is-native with service) then give nil.std.core::Result.Ok holding args end when
+    value cache is nil.std.io::inspect_rooted_directory with service.build-directory
+    when cache.is-error with nothing or (cache.unwrap with nothing).path does not equal service.build-directory
+        or (cache.unwrap with nothing).identity does not equal service.cache-identity then
+        give nil.std.core::Result.Error holding "The private native build cache changed. Restart language tools."
+    end when
+    when service.profile equals "rust" then
+        value target is nil.std.io::probe_verified_rooted_path with service.build-directory, service.cache-identity, "language"
+        when target.is-error with nothing then give nil.std.core::Result.Error holding "The native language cache is unavailable." end when
+        value kind is target.unwrap with nothing
+        when kind does not equal "missing" and kind does not equal "directory" then
+            give nil.std.core::Result.Error holding "The native language cache is unavailable."
+        end when
+        give nil.std.core::Result.Ok holding args
+    end when
+    set args to ["--background-index=false", "--clang-tidy=false", "--header-insertion=never", "--enable-config=false", "-j=2"]
+    repeat for each profile in ["debug", "release"]
+        value commands is nil.std.io::probe_verified_rooted_path with service.build-directory, service.cache-identity, (profile plus "/compile_commands.json")
+        when (commands.unwrap-or with "") equals "file" then
+            append ("--compile-commands-dir=" plus service.build-directory plus "/" plus profile) to args
+            stop repeating
+        end when
+    end repeat
+    give nil.std.core::Result.Ok holding args
+end paragraph
+
+native-capabilities receives service as Language-server returns text begin paragraph
+    value fields is begin text
+        {"general":{"positionEncodings":["utf-16"]},"offsetEncoding":["utf-16"],"workspace":{"configuration":true,"workspaceFolders":true,"applyEdit":false},"textDocument":{"completion":{"completionItem":{"snippetSupport":true,"insertReplaceSupport":true,"documentationFormat":["plaintext","markdown"]}},"hover":{"contentFormat":["plaintext","markdown"]},"publishDiagnostics":{"versionSupport":true}
+    end text
+    !!! Rust Analyzer publishes syntax and semantic diagnostics in push mode.
+    !!! Several versions respond to pull requests with an empty report for these buffers.
+    value diagnostic is when service.profile equals "rust" give "" otherwise give ("," plus (json-field with "diagnostic", "{}")) end when
+    give fields plus diagnostic plus "}}"
+end paragraph
+
+start-language-process receives service as Language-server returns nothing begin paragraph
+    value scope is service.scope
+    value launch is native-process-arguments with service
+    when launch.is-error with nothing then
+        evaluate fail-language-connection with service, (launch.unwrap-error with nothing)
+        give nothing
+    end when
+    value started is nil.std.process::start_duplex_verified with scope.root, scope.identity, service.executable,
+        (launch.unwrap with nothing), process-lifetime, capture-limit
+    when started.is-error with nothing then
+        value message is started.unwrap-error with nothing
+        when not (nil.std.text::contains with message, "no process job handles are available") then
+            evaluate fail-language-connection with service, message
+        end when
+        give nothing
+    end when
+    value connection is new-connection with nothing
+    set connection.handle to started.unwrap with nothing
+    set connection.phase to "initializing"
+    set service.connection to connection
+    variable capabilities as text is begin text
+        {"general":{"positionEncodings":["utf-16"]},"textDocument":{"completion":{"completionItem":{"snippetSupport":false}},"documentSymbol":{"hierarchicalDocumentSymbolSupport":true}}}
+    end text
+    variable extra as text is ""
+    when language-is-native with service then
+        set connection.document-ceiling to native-document-limit
+        set capabilities to native-capabilities with service
+        set extra to "," plus (json-field with "workspaceFolders", (native-workspace-folders with service)) plus ","
+            plus (json-field with "initializationOptions", (native-initialization-options with service))
+    end when
+    value arguments is "{" plus (json-field with "processId", "null") plus ","
+        plus (json-field with "rootUri", (json-text with (language-file-uri with scope.root))) plus ","
+        plus (json-field with "capabilities", capabilities) plus extra plus "}"
+    value offered is rpc-request with connection, "initialize", arguments
+    when offered.is-error with nothing then evaluate fail-language-connection with service, (offered.unwrap-error with nothing) end when
+end paragraph
+
+document-payload receives uri as text returns text begin paragraph
+    give "{" plus (json-field with "uri", (json-text with uri)) plus "}"
+end paragraph
+
+evict-language-document receives connection as Language-connection returns Result of number, text begin paragraph
+    value oldest is connection.documents at 0
+    value sent is rpc-notify with connection, "textDocument/didClose",
+        ("{" plus (json-field with "textDocument", (document-payload with oldest.uri)) plus "}")
+    when sent.is-error with nothing then give sent end when
+    variable retained as array of Language-document is []
+    repeat for index from 1 to (the length of connection.documents)
+        append (connection.documents at index) to retained
+    end repeat
+    set connection.documents to retained
+    give sent
+end paragraph
+
+update-language-document receives connection as Language-connection, buffer as Language-buffer returns Result of number, text begin paragraph
+    repeat for each existing in connection.documents
+        when existing.uri does not equal buffer.uri then continue repeating end when
+        when existing.encoded-source equals buffer.encoded-source then give nil.std.core::Result.Ok holding 0 end when
+        value version is existing.version plus 1
+        value document is "{" plus (json-field with "uri", (json-text with buffer.uri)) plus ","
+            plus (json-field with "version", (version becomes text)) plus "}"
+        value changes is "[{" plus (json-field with "text", buffer.encoded-source) plus "}]"
+        value updated is rpc-notify with connection, "textDocument/didChange",
+            ("{" plus (json-field with "textDocument", document) plus "," plus (json-field with "contentChanges", changes) plus "}")
+        when updated.is-ok with nothing then
+            set existing.version to version
+            set existing.encoded-source to buffer.encoded-source
+            set existing.diagnostics to "[]"
+            set existing.reported to no
+        end when
+        give updated
+    end repeat
+    when (the length of connection.documents) is at least connection.document-ceiling then
+        value evicted is evict-language-document with connection
+        when evicted.is-error with nothing then give evicted end when
+    end when
+    value document is "{" plus (json-field with "uri", (json-text with buffer.uri)) plus ","
+        plus (json-field with "languageId", (json-text with buffer.language)) plus ","
+        plus (json-field with "version", "1") plus "," plus (json-field with "text", buffer.encoded-source) plus "}"
+    value opened is rpc-notify with connection, "textDocument/didOpen", ("{" plus (json-field with "textDocument", document) plus "}")
+    when opened.is-ok with nothing then
+        append (build Language-document with path being buffer.path, uri being buffer.uri, encoded-source being buffer.encoded-source,
+            version being 1, diagnostics being "[]", reported being no) to connection.documents
+    end when
+    give opened
+end paragraph
+
+start-language-query receives service as Language-server, job as Language-query returns nothing begin paragraph
+    value connection is service.connection
+    when not job.synchronized then
+        repeat for each buffer in job.overlays
+            value updated is update-language-document with connection, buffer
+            when updated.is-error with nothing then
+                evaluate fail-language-connection with service, (updated.unwrap-error with nothing)
+                give nothing
+            end when
+        end repeat
+        value updated is update-language-document with connection, job.primary
+        when updated.is-error with nothing then
+            evaluate fail-language-connection with service, (updated.unwrap-error with nothing)
+            give nothing
+        end when
+        set job.primary.encoded-source to ""
+        set job.overlays to []
+        set job.byte-count to 0
+        set job.synchronized to yes
+    end when
+    set connection.pending-receipt to job.receipt
+    variable params is "{" plus (json-field with "textDocument", (document-payload with job.primary.uri))
+    variable routed is method-name with job.method
+    when job.method equals "diagnostics" and (language-is-native with service) then
+        when not connection.pull-diagnostics then
+            evaluate wait-native-diagnostics with connection, job
+            give nothing
+        end when
+        set routed to "textDocument/diagnostic"
+        when connection.diagnostic-identifier does not equal "" then
+            set params to params plus "," plus (json-field with "identifier", (json-text with connection.diagnostic-identifier))
+        end when
+    end when
+    when routed does not equal "textDocument/documentSymbol" and routed does not equal "textDocument/diagnostic" then
+        value position is "{" plus (json-field with "line", (job.line becomes text)) plus ","
+            plus (json-field with "character", (job.character becomes text)) plus "}"
+        set params to params plus "," plus (json-field with "position", position)
+    end when
+    value requested is rpc-request with connection, routed, (params plus "}")
+    when requested.is-error with nothing then
+        evaluate fail-language-connection with service, (requested.unwrap-error with nothing)
+        give nothing
+    end when
+end paragraph
+
+wait-native-diagnostics receives connection as Language-connection, job as Language-query returns nothing begin paragraph
+    repeat for each document in connection.documents
+        when document.uri does not equal job.primary.uri then continue repeating end when
+        when document.reported then
+            evaluate finish-query with job, (nil.std.core::Result.Ok holding document.diagnostics)
+            set connection.pending-receipt to ""
+            give nothing
+        end when
+        set connection.diagnostic-version to document.version
+        set connection.deadline to (language-now with nothing) plus native-diagnostic-timeout
+        give nothing
+    end repeat
+    evaluate finish-query with job, (nil.std.core::Result.Error holding "The source buffer is unavailable for native diagnostics.")
+    set connection.pending-receipt to ""
+end paragraph
+
+encode-value receives node as `Value`, fallback as text returns text begin paragraph
+    give (to-json with node).unwrap-or with fallback
+end paragraph
+
+document-path receives connection as Language-connection, uri as text returns text begin paragraph
+    repeat for each document in connection.documents
+        when document.uri equals uri then give document.path end when
+    end repeat
+    give ""
+end paragraph
+
+append-location receives encoded as text, location as `Value`, service as Language-server returns text begin paragraph
+    value uri is member-text with location, "uri"
+    value path is document-path with service.connection, uri
+    value range is member-of with location, "range"
+    when path equals "" or (shape-of with range) does not equal "object" or not (source-available with service.scope, path) then give encoded end when
+    value separator is when encoded equals "" give "" otherwise give "," end when
+    give encoded plus separator plus "{" plus (json-field with "uri", (json-text with uri)) plus ","
+        plus (json-field with "path", (json-text with path)) plus "," plus (json-field with "range", (encode-value with range, "{}")) plus "}"
+end paragraph
+
+location-result receives node as `Value`, service as Language-server returns text begin paragraph
+    variable encoded as text is ""
+    consider shape-of with node
+        when "object" then set encoded to append-location with encoded, node, service
+        when "array" then begin block
+            value count is (size with node).unwrap-or with 0
+            value ceiling is when count is less than 128 give count otherwise give 128 end when
+            repeat for index from 0 to ceiling
+                value item is (array-get with node, index).unwrap-or with Option.None
+                when item.is-some with nothing then set encoded to append-location with encoded, (item.unwrap with nothing), service end when
+            end repeat
+        end block
+        otherwise begin block end block
+    end consider
+    give "[" plus encoded plus "]"
+end paragraph
+
+array-result receives node as `Value` returns text begin paragraph
+    give when (shape-of with node) equals "array" give (encode-value with node, "[]") otherwise give "[]" end when
+end paragraph
+
+query-result receives service as Language-server, job as Language-query, node as `Value` returns text begin paragraph
+    when language-is-native with service then
+        consider job.method
+            when "completion" then give native-completion-result with node
+            when "definition" then give native-location-result with node, service.scope
+            when "diagnostics" then give native-diagnostic-result with (member-of with node, "items"), job.primary.path, (language-tool-name with service)
+            when "hover" then give native-hover-result with node
+            otherwise give "null"
+        end consider
+    end when
+    consider job.method
+        when "completion" then begin block
+            when (shape-of with node) equals "array" then give array-result with node end when
+            give array-result with (member-of with node, "items")
+        end block
+        when "definition" then give location-result with node, service
+        when "diagnostics" then begin block
+            !!! The pinned server publishes diagnostics for a buffer before answering the subsequent symbol request.
+            repeat for each document in service.connection.documents
+                when document.uri equals job.primary.uri then give document.diagnostics end when
+            end repeat
+            give "[]"
+        end block
+        when "hover" then give when (shape-of with node) equals "object" give (encode-value with node, "null") otherwise give "null" end when
+        otherwise give array-result with node
+    end consider
+end paragraph
+
+rust-section receives settings as `Value`, title as text returns text begin paragraph
+    value prefix is "rust-analyzer."
+    variable section is title
+    when title equals "rust-analyzer" or title equals "" then give encode-value with settings, "null" end when
+    when nil.std.text::starts_with with title, prefix then
+        set section to nil.std.text::substring with title, (the length of prefix), ((the length of title) minus (the length of prefix))
+    end when
+    variable node is settings
+    variable start as number is 0
+    value length is the length of section
+    when length is greater than 256 then give "null" end when
+    repeat while start is less than length
+        value divider is nil.std.text::index_of_from with section, ".", start
+        value ending is when divider is less than 0 give length otherwise give divider end when
+        set node to member-of with node, (nil.std.text::substring with section, start, (ending minus start))
+        set start to ending plus 1
+    end repeat
+    give encode-value with node, "null"
+end paragraph
+
+native-server-configuration receives service as Language-server, params as `Value` returns text begin paragraph
+    value items is member-of with params, "items"
+    when (shape-of with items) does not equal "array" then give "[]" end when
+    value count is (nil.std.nildata::size with items).unwrap-or with 0
+    variable settings is (null-value with nothing).unwrap with nothing
+    when service.profile equals "rust" then set settings to (from-json with (rust-configuration with service)).unwrap-or with settings end when
+    variable output as text is ""
+    repeat for index from 0 to (when count is less than 64 give count otherwise give 64 end when)
+        when index is greater than 0 then set output to output plus "," end when
+        value item is ((array-get with items, index).unwrap with nothing).unwrap with nothing
+        set output to output plus (rust-section with settings, (member-text with item, "section"))
+    end repeat
+    give "[" plus output plus "]"
+end paragraph
+
+reply-language-request receives service as Language-server, method as text, params as `Value`, id-node as `Value` returns nothing begin paragraph
+    variable response as text is ""
+    when language-is-native with service then
+        consider method
+            when "workspace/configuration" then set response to native-server-configuration with service, params
+            when "workspace/workspaceFolders" then set response to native-workspace-folders with service
+            when "window/workDoneProgress/create" then set response to "null"
+            when "client/registerCapability" then set response to "null"
+            when "client/unregisterCapability" then set response to "null"
+            when "workspace/applyEdit" then set response to begin text
+                {"applied":false,"failureReason":"Use an explicit editor action to change files."}
+            end text
+            otherwise begin block end block
+        end consider
+    end when
+    value error-body is begin text
+        {"code":-32601,"message":"Method not supported"}
+    end text
+    value reply-field is when response equals "" give (json-field with "error", error-body) otherwise give (json-field with "result", response) end when
+    value sent is write-language-json with service.connection, ("{" plus (json-field with "jsonrpc", (json-text with "2.0")) plus ","
+        plus (json-field with "id", (encode-value with id-node, "null")) plus "," plus reply-field plus "}")
+    when sent.is-error with nothing then evaluate fail-language-connection with service, (sent.unwrap-error with nothing) end when
+end paragraph
+
+publish-language-diagnostics receives service as Language-server, params as `Value` returns nothing begin paragraph
+    value connection is service.connection
+    value uri is member-text with params, "uri"
+    value diagnostic-node is member-of with params, "diagnostics"
+    value version-node is member-of with params, "version"
+    value version is (as-i64 with version-node).unwrap-or with -1
+    repeat for each document in connection.documents
+        when document.uri does not equal uri then continue repeating end when
+        when not (language-is-native with service) then
+            set document.diagnostics to array-result with diagnostic-node
+        otherwise when (shape-of with version-node) equals "null" or version equals document.version then
+            set document.diagnostics to native-diagnostic-result with diagnostic-node, document.path, (language-tool-name with service)
+            set document.reported to yes
+        end when
+        give nothing
+    end repeat
+end paragraph
+
+advance-native-diagnostics receives service as Language-server returns nothing begin paragraph
+    value connection is service.connection
+    when connection.pending-id does not equal 0 or connection.pending-receipt equals "" then give nothing end when
+    repeat for each job in service.jobs
+        when job.receipt does not equal connection.pending-receipt or job.finished-at does not equal 0 then continue repeating end when
+        repeat for each document in connection.documents
+            when document.uri equals job.primary.uri and document.version equals connection.diagnostic-version and document.reported then
+                evaluate finish-query with job, (nil.std.core::Result.Ok holding document.diagnostics)
+                set connection.pending-receipt to ""
+                give nothing
+            end when
+        end repeat
+        when (language-now with nothing) is at least connection.deadline then
+            evaluate finish-query with job, (nil.std.core::Result.Error holding "Native language analysis is still running.")
+            set connection.pending-receipt to ""
+        end when
+        give nothing
+    end repeat
+    set connection.pending-receipt to ""
+end paragraph
+
+initialized-language-server receives service as Language-server, message as `Value` returns nothing begin paragraph
+    value connection is service.connection
+    when language-is-native with service then
+        value result is member-of with message, "result"
+        value capabilities is member-of with result, "capabilities"
+        variable encoding is member-text with capabilities, "positionEncoding"
+        when encoding equals "" then set encoding to member-text with result, "offsetEncoding" end when
+        when encoding does not equal "" and encoding does not equal "utf-16" then
+            evaluate fail-language-connection with service, "The native language server selected an unsupported position encoding."
+            give nothing
+        end when
+        value provider is member-of with capabilities, "diagnosticProvider"
+        set connection.pull-diagnostics to service.profile does not equal "rust" and (shape-of with provider) equals "object"
+        set connection.diagnostic-identifier to member-text with provider, "identifier"
+    end when
+    value ready is rpc-notify with connection, "initialized", "{}"
+    when ready.is-error with nothing then
+        evaluate fail-language-connection with service, (ready.unwrap-error with nothing)
+        give nothing
+    end when
+    when service.profile equals "rust" then
+        value settings is "{" plus (json-field with "settings", ("{" plus (json-field with "rust-analyzer", (rust-configuration with service)) plus "}")) plus "}"
+        value sent is rpc-notify with connection, "workspace/didChangeConfiguration", settings
+        when sent.is-error with nothing then
+            evaluate fail-language-connection with service, (sent.unwrap-error with nothing)
+            give nothing
+        end when
+    end when
+    set connection.phase to "ready"
+end paragraph
+
+receive-language-message receives service as Language-server, message as `Value` returns nothing begin paragraph
+    value connection is service.connection
+    value method is member-text with message, "method"
+    value id-node is member-of with message, "id"
+    value id is (as-i64 with id-node).unwrap-or with 0
+    when method does not equal "" then
+        when (shape-of with id-node) does not equal "null" then
+            evaluate reply-language-request with service, method, (member-of with message, "params"), id-node
+        otherwise when method equals "textDocument/publishDiagnostics" then
+            evaluate publish-language-diagnostics with service, (member-of with message, "params")
+        end when
+        give nothing
+    end when
+    when id equals 0 or id does not equal connection.pending-id then give nothing end when
+    set connection.pending-id to 0
+    set connection.last-activity to language-now with nothing
+    value error-node is member-of with message, "error"
+    value message-text is bounded-text with (member-text with error-node, "message"), 2000
+    when connection.phase equals "initializing" then
+        when (shape-of with error-node) equals "object" then
+            evaluate fail-language-connection with service, ((language-tool-name with service) plus " could not initialize. " plus message-text)
+            give nothing
+        end when
+        evaluate initialized-language-server with service, message
+        give nothing
+    end when
+    repeat for each job in service.jobs
+        when job.receipt does not equal connection.pending-receipt or job.finished-at does not equal 0 then continue repeating end when
+        when (shape-of with error-node) equals "object" then
+            value code is (as-i64 with (member-of with error-node, "code")).unwrap-or with 0
+            when (language-is-native with service) and (code equals -32801 or code equals -32802) then
+                when job.retries is less than native-retry-limit then
+                    set job.retries to job.retries plus 1
+                    set job.ready-at to (language-now with nothing) plus (job.retries times 80)
+                otherwise
+                    value empty-response is when job.method equals "hover" give "null" otherwise give "[]" end when
+                    evaluate finish-query with job, (nil.std.core::Result.Ok holding empty-response)
+                end when
+                set connection.pending-receipt to ""
+                give nothing
+            end when
+            when (language-is-native with service) and job.method equals "diagnostics"
+                and code equals -32601 then
+                set connection.pull-diagnostics to no
+                evaluate wait-native-diagnostics with connection, job
+                give nothing
+            end when
+            evaluate finish-query with job, (nil.std.core::Result.Error holding ("Language query failed. " plus message-text))
+        otherwise
+            value payload is query-result with service, job, (member-of with message, "result")
+            when (the length of payload) is greater than result-limit then
+                evaluate finish-query with job, (nil.std.core::Result.Error holding "The NIL language result exceeds the response size limit.")
+            otherwise
+                evaluate finish-query with job, (nil.std.core::Result.Ok holding payload)
+            end when
+        end when
+        stop repeating
+    end repeat
+    set connection.pending-receipt to ""
+end paragraph
+
+pump-language-process receives service as Language-server returns nothing begin paragraph
+    value connection is service.connection
+    when connection.handle equals 0 then give nothing end when
+    when connection.phase equals "closing" then
+        when (language-now with nothing) is at least connection.deadline then
+            evaluate nil.std.process::cancel with connection.handle
+        end when
+        value retired is nil.std.process::poll with connection.handle
+        when retired.is-error with nothing or (retired.unwrap with nothing).is-some with nothing then
+            set service.connection to new-connection with nothing
+        end when
+        give nothing
+    end when
+    value captured is nil.std.process::read_output with connection.handle, connection.stdout-offset, connection.stderr-offset, 32768
+    when captured.is-error with nothing then
+        evaluate fail-language-connection with service, (captured.unwrap-error with nothing)
+        give nothing
+    end when
+    value output is captured.unwrap with nothing
+    set connection.stdout-offset to output.stdout-next
+    set connection.stderr-offset to output.stderr-next
+    when output.stdout does not equal "" then
+        value decoded is read-dap-frames with connection.reader, output.stdout
+        when decoded.is-error with nothing then
+            evaluate fail-language-connection with service, ((language-tool-name with service) plus " sent an invalid JSON-RPC frame.")
+            give nothing
+        end when
+        repeat for each message in (decoded.unwrap with nothing)
+            evaluate receive-language-message with service, message
+            when connection.phase equals "closing" then give nothing end when
+        end repeat
+    end when
+    when output.drained then
+        evaluate nil.std.process::poll with connection.handle
+        set connection.handle to 0
+        value detail is bounded-text with (nil.std.text::trim with output.stderr), 2000
+        evaluate fail-language-connection with service, ((language-tool-name with service) plus " stopped. " plus detail)
+        set service.connection to new-connection with nothing
+        give nothing
+    end when
+    when connection.pending-id does not equal 0 and (language-now with nothing) is at least connection.deadline then
+        evaluate fail-language-connection with service, ((language-tool-name with service) plus " did not answer in time.")
+    end when
+end paragraph
+
+public language-server-active receives service as Language-server returns boolean begin paragraph
+    when service.connection.phase equals "closing" then give yes end when
+    repeat for each job in service.jobs
+        when job.finished-at equals 0 then give yes end when
+    end repeat
+    give no
+end paragraph
+
+public advance-language-server receives service as Language-server returns nothing begin paragraph
+    evaluate pump-language-process with service
+    value connection is service.connection
+    when connection.phase equals "closing" or connection.pending-id does not equal 0 then give nothing end when
+    when (language-is-native with service) and connection.pending-receipt does not equal "" then
+        evaluate advance-native-diagnostics with service
+        when connection.pending-receipt does not equal "" then give nothing end when
+    end when
+    value stamp is language-now with nothing
+    repeat for each job in service.jobs
+        when job.finished-at does not equal 0 then continue repeating end when
+        when stamp is at least job.deadline then
+            evaluate finish-query with job, (nil.std.core::Result.Error holding "The language query expired in the queue.")
+            continue repeating
+        end when
+        when stamp is less than job.ready-at then give nothing end when
+        when connection.handle equals 0 then
+            evaluate start-language-process with service
+        otherwise when not job.synchronized and connection.stdout-offset plus connection.stderr-offset is at least rotation-threshold then
+            evaluate close-language-connection with connection
+        otherwise
+            evaluate start-language-query with service, job
+        end when
+        give nothing
+    end repeat
+    when connection.handle does not equal 0 and stamp minus connection.last-activity is at least idle-lifetime then
+        evaluate retain-queries with service
+        evaluate close-language-connection with connection
+    end when
+end paragraph
+
+public native-language-server-active receives group as Native-language-server returns boolean begin paragraph
+    repeat for each service in [group.rust, group.c, group.cpp]
+        when language-server-active with service then give yes end when
+    end repeat
+    give no
+end paragraph
+
+public advance-native-language-server receives group as Native-language-server, state-root as text returns nothing begin paragraph
+    repeat for each service in [group.rust, group.c, group.cpp]
+        when service.scope.root does not equal "" and (language-server-active with service) then
+            value scope is editor-root with state-root, service.scope.root, service.thread, service.scope.identity
+            when scope.is-error with nothing then evaluate stop-language-server with service end when
+        end when
+        evaluate advance-language-server with service
+    end repeat
+end paragraph

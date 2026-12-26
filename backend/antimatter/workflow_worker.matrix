@@ -1,0 +1,116 @@
+book antimatter.workflow_worker
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.io
+read nil.std.text
+read member-of from antimatter.preferences
+read Confirmed-root, relative-to-root from antimatter.workspace
+read Recovery-request-witness, recovery-request-current from antimatter.recovery_exchange
+read recovery-write-definition from antimatter.recovery_file_edits
+read workspace-read-file-definition, workspace-read-tool, workspace-tool-definitions, workspace-tool-arguments,
+    read-rooted-workspace-text, inspect-rooted-workspace from antimatter.workspace_read_tools
+read workspace-git-tool from antimatter.workspace_git_queries
+read workspace-edit-definition, workspace-mutation-arguments, prepare-rooted-workspace-mutation,
+    publish-rooted-workspace-mutation from antimatter.workspace_edit_tools
+
+constant create-definition as text is begin text
+{"type":"function","function":{"name":"write_file","description":"Create a new UTF-8 text file in the current issue workspace. To change an existing file, use edit_file.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Path relative to the current issue workspace."},"content":{"type":"string","description":"Complete contents of the new file."}},"required":["path","content"],"additionalProperties":false}}}
+end text
+public constant workflow-workspace-changed as text is "The workflow issue workspace changed or is unavailable."
+
+public Workflow-worker begin record
+    field root as Confirmed-root
+    field limit as number
+    field remaining as number
+    field allow-writes as boolean
+    field recovery as Option of Recovery-request-witness
+end record
+
+public workflow-root-current receives worker as Workflow-worker returns boolean begin paragraph
+    when worker.recovery.is-some with nothing and not (recovery-request-current with (worker.recovery.unwrap with nothing)) then
+        give no
+    end when
+    value confirmed is nil.std.io::inspect_rooted_directory with worker.root.root
+    when confirmed.is-error with nothing then give no end when
+    value live is confirmed.unwrap with nothing
+    give live.path equals worker.root.root and live.identity equals worker.root.identity
+end paragraph
+
+public admit-workflow-worker receives state-root as text, root as Confirmed-root, call-limit as number,
+    allow-writes as boolean returns Result of Workflow-worker, text begin paragraph
+    when call-limit is less than 1 or call-limit is greater than 32 then
+        give Result.Error holding "Choose a workflow budget of 1 to 32 tool calls."
+    end when
+    value profile-root is nil.std.io::inspect_rooted_directory with state-root
+    when profile-root.is-error with nothing then give Result.Error holding "The private profile is unavailable." end when
+    value profile is (profile-root.unwrap with nothing).path
+    when root.root equals "/" or root.root equals profile or (nil.std.text::starts_with with profile, (root.root plus "/")) then
+        give Result.Error holding "The workflow issue workspace cannot contain the Antimatter profile."
+    end when
+    value worker is build Workflow-worker with root being (build Confirmed-root with root being root.root,
+        identity being root.identity), limit being call-limit, remaining being call-limit, allow-writes being allow-writes, recovery being Option.None
+    when not (workflow-root-current with worker) then give Result.Error holding workflow-workspace-changed end when
+    give Result.Ok holding worker
+end paragraph
+
+public renew-workflow-worker receives worker as Workflow-worker returns Workflow-worker begin paragraph
+    give build Workflow-worker with root being worker.root, limit being worker.limit,
+        remaining being worker.limit, allow-writes being worker.allow-writes, recovery being worker.recovery
+end paragraph
+
+public workflow-tool-definitions receives worker as Workflow-worker returns text begin paragraph
+    when worker.remaining is at most 0 then give "" end when
+    when worker.recovery.is-some with nothing then
+        value definitions is workspace-tool-definitions with nothing
+        when (worker.recovery.unwrap with nothing).edits then
+            give "[" plus definitions plus "," plus workspace-edit-definition plus "," plus recovery-write-definition plus "]"
+        end when
+        give "[" plus definitions plus "]"
+    end when
+    when not worker.allow-writes then give "[" plus workspace-read-file-definition plus "]" end when
+    give "[" plus workspace-read-file-definition plus "," plus workspace-edit-definition plus "," plus create-definition plus "]"
+end paragraph
+
+public run-workflow-workspace-tool receives worker as Workflow-worker, tool as text, input as text returns Result of text, text begin paragraph
+    when not (workflow-root-current with worker) then give Result.Error holding workflow-workspace-changed end when
+    when worker.recovery.is-some with nothing and (workspace-read-tool with tool) and not (workspace-git-tool with tool) then
+        value parsed is workspace-tool-arguments with tool, input
+        when parsed.is-error with nothing then give Result.Error holding (parsed.unwrap-error with nothing) end when
+        give (inspect-rooted-workspace with worker.root, tool, (parsed.unwrap with nothing), yes).outcome
+    end when
+    when tool does not equal "read_file" and (not worker.allow-writes or (tool does not equal "edit_file" and tool does not equal "write_file")) then
+        give Result.Error holding "This tool is unavailable to a workflow worker."
+    end when
+    value checked is when tool equals "read_file" give (workspace-tool-arguments with tool, input)
+        otherwise give (workspace-mutation-arguments with tool, input) end when
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    value args is checked.unwrap with nothing
+    value requested is (text-value with (member-of with args, "path")).unwrap-or with ""
+    when nil.std.text::starts_with with requested, "/" then give Result.Error holding "Use a path relative to this issue workspace." end when
+    value selected is relative-to-root with worker.root.root, requested, no
+    when selected.is-error with nothing then give Result.Error holding (selected.unwrap-error with nothing) end when
+    value path is selected.unwrap with nothing
+    when path equals ".antimatter-workflow-owner" then
+        give Result.Error holding "The workflow workspace owner record is unavailable to file tools."
+    end when
+    when nil.std.text::contains_literal with ("/" plus path plus "/"), "/.git/" then
+        give Result.Error holding "Git metadata is unavailable to workflow file tools."
+    end when
+    when tool equals "read_file" then give read-rooted-workspace-text with worker.root, path, args end when
+    when tool equals "write_file" then
+        value destination is nil.std.io::probe_verified_rooted_path with worker.root.root, worker.root.identity, path
+        when (destination.unwrap-or with "") does not equal "missing" or
+            ((bool-value with (member-of with args, "append")).unwrap-or with no) then
+            give Result.Error holding "Write file can only create a new workflow file. Use edit_file for existing files."
+        end when
+    end when
+    value planned is prepare-rooted-workspace-mutation with worker.root, path, tool, args
+    when planned.is-error with nothing then give Result.Error holding (planned.unwrap-error with nothing) end when
+    value change is planned.unwrap with nothing
+    when tool equals "write_file" and change.expected-sha does not equal "" then
+        give Result.Error holding "The new file path already exists. No file was overwritten."
+    end when
+    when not (workflow-root-current with worker) then give Result.Error holding workflow-workspace-changed end when
+    give publish-rooted-workspace-mutation with worker.root, change
+end paragraph

@@ -1,0 +1,229 @@
+book antimatter.chat_shell
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.io
+read RootedDirectory from nil.std.io
+read nil.std.process
+read nil.std.text
+read nil.std.system.environment
+read Confirmed-root, relative-to-root from antimatter.workspace
+read member-of, shape-of, tool-fields-allowed from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read Vault-command-grants, vault-command-environment, spend-vault-command-environment, redact-vault-text from antimatter.vault_command_grants
+read Chat-command-terminal, Chat-command-terminals, admit-chat-command-terminal, retain-chat-command-terminal,
+    sample-chat-command-terminal, complete-chat-command-terminal, revoke-chat-command-terminal, chat-terminal-history
+    from antimatter.chat_command_terminals
+
+constant command-limit as number is 16384
+constant output-limit as number is 24000
+constant maximum-timeout as number is 300000
+constant terminal-control-source as text is begin text
+\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-_])
+end text
+constant terminal-control is (nil.std.text::compile-pattern with (nil.std.text::trim with terminal-control-source)).unwrap with nothing
+
+public constant chat-command-tool as text is "run_command"
+public constant chat-command-definition as text is begin text
+{"type":"function","function":{"name":"run_command","description":"Run Bash in the confirmed workspace or a directory allowed for this session and wait for its exit status. The user can interact in Antimatter's terminal. Never ask for passwords in Chat or pass them in arguments. Use an approved Vault environment variable when available. If the user types into the terminal, only status is returned and all terminal output stays out of the model and transcript. Use launch_program for long-running programs.","parameters":{"type":"object","properties":{"command":{"type":"string"},"cwd":{"type":"string","description":"Directory relative to the confirmed workspace, or an absolute directory allowed for this desktop session."},"timeout_ms":{"type":"integer","minimum":1,"maximum":300000}},"required":["command"],"additionalProperties":false}}}
+end text
+
+public constant launch-program-tool as text is "launch_program"
+public constant launch-program-definition as text is begin text
+{"type":"function","function":{"name":"launch_program","description":"Start a long-running program from the confirmed workspace or a directory allowed for this session. Observe its startup and return its process and log. Use for servers or desktop applications that should stay open.","parameters":{"type":"object","properties":{"command":{"type":"string"},"cwd":{"type":"string","description":"Directory relative to the confirmed workspace, or an absolute directory allowed for this desktop session."},"watch_ms":{"type":"integer","minimum":250,"maximum":60000,"description":"Startup observation time. Defaults to 5000 milliseconds."}},"required":["command"],"additionalProperties":false}}}
+end text
+
+public Chat-command-plan begin record
+    field command as text
+    field cwd as text
+    field timeout as number
+    field display as text
+end record
+
+public Chat-command-job begin record
+    field terminal as Chat-command-terminal
+    field display as text
+    field credential-revision as text
+    field next-check as number
+    field masks as array of text
+    field revoked as boolean
+    field captured as text
+    field clipped as boolean
+end record
+
+public parse-chat-command receives raw as text returns Result of Chat-command-plan, text begin paragraph
+    give parse-shell-input with raw, "timeout_ms", 60000, 1, maximum-timeout,
+        "Choose a workspace or allowed directory and a timeout from 1 to 300000 milliseconds."
+end paragraph
+
+public parse-program-launch receives raw as text returns Result of Chat-command-plan, text begin paragraph
+    give parse-shell-input with raw, "watch_ms", 5000, 250, 60000,
+        "Choose a workspace or allowed directory and a startup observation from 250 to 60000 milliseconds."
+end paragraph
+
+parse-shell-input receives raw as text, clock-property as text, fallback as number, minimum as number, maximum as number,
+    invalid as text returns Result of Chat-command-plan, text begin paragraph
+    value decoded is from-json-bounded with raw, command-limit plus 8192
+    when decoded.is-error with nothing then give Result.Error holding "Provide a command in a JSON object." end when
+    value fields is decoded.unwrap with nothing
+    when not (tool-fields-allowed with fields, ["command", "cwd", clock-property]) then
+        give Result.Error holding ("Use command, cwd and " plus clock-property plus " for this tool.")
+    end when
+    value command is nil.std.text::trim with ((text-value with (member-of with fields, "command")).unwrap-or with "")
+    when command equals "" or (the length of command) is greater than command-limit then
+        give Result.Error holding "The command is empty or exceeds its limit."
+    end when
+    value directory is member-of with fields, "cwd"
+    value raw-timeout is member-of with fields, clock-property
+    value cwd is when (shape-of with directory) equals "null" give "." otherwise give ((text-value with directory).unwrap-or with "") end when
+    value timeout is when (shape-of with raw-timeout) equals "null" give fallback otherwise give ((as-i64 with raw-timeout).unwrap-or with 0) end when
+    when cwd equals "" or (the length of cwd) is greater than 4096 or timeout is less than minimum or timeout is greater than maximum then
+        give Result.Error holding invalid
+    end when
+    give Result.Ok holding (build Chat-command-plan with command being command, cwd being cwd, timeout being timeout, display being fields.encoded)
+end paragraph
+
+public confirmed-command-directory receives workspace as Confirmed-root, cwd as text returns Result of RootedDirectory, text begin paragraph
+    value requested is when cwd equals "." give "" otherwise give cwd end when
+    value selected is relative-to-root with workspace.root, requested, yes
+    when selected.is-error with nothing then give Result.Error holding "The command directory must stay inside the confirmed workspace." end when
+    value relative is selected.unwrap with nothing
+    value prefix is when workspace.root equals "/" give "/" otherwise give (workspace.root plus "/") end when
+    value absolute is when relative equals "" give workspace.root otherwise give (prefix plus relative) end when
+    when relative does not equal "" then
+        value exists is nil.std.io::probe-verified-rooted-path with workspace.root, workspace.identity, relative
+        when (exists.unwrap-or with "") does not equal "directory" then give Result.Error holding "The command directory is unavailable." end when
+    end when
+    value inspected is nil.std.io::inspect-rooted-directory with absolute
+    when inspected.is-error with nothing then give Result.Error holding "The command directory is unavailable." end when
+    value location is inspected.unwrap with nothing
+    when location.path does not equal absolute or (relative equals "" and location.identity does not equal workspace.identity) then
+        give Result.Error holding "The verified command directory changed."
+    end when
+    give Result.Ok holding location
+end paragraph
+
+public start-chat-command receives grants as Vault-command-grants, registry as Chat-command-terminals,
+    page as text, turn as text, thread as text, activity as text, workspace as Confirmed-root,
+    plan as Chat-command-plan, credential-revision as text returns Result of Chat-command-job, text begin paragraph
+    value checked is confirmed-command-directory with workspace, plan.cwd
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    value location is checked.unwrap with nothing
+    value path is (nil.std.system::get_environment_variable with "PATH").unwrap-or with "/usr/bin:/bin"
+    value home is (nil.std.system::get_environment_variable with "HOME").unwrap-or with workspace.root
+    variable bindings is ["PATH=" plus path, "HOME=" plus home, "LANG=C.UTF-8"]
+    when (redact-vault-text with grants, plan.command) does not equal plan.command then
+        give Result.Error holding "Use the approved Vault variable for the command."
+    end when
+    value supplied is vault-command-environment with grants, turn, plan.command
+    when (the length of supplied) is greater than 0 and credential-revision equals "" then
+        give Result.Error holding "The command's Vault authorization expired."
+    end when
+    variable masks as array of text is []
+    repeat for each binding in supplied
+        append binding to bindings
+        value separator is nil.std.text::index_of with binding, "="
+        append (nil.std.text::substring with binding, separator plus 1, (the length of binding) minus separator minus 1) to masks
+    end repeat
+    value admitted is admit-chat-command-terminal with registry, page, turn, thread, activity,
+        (redact-vault-text with grants, plan.command), location.path, plan.command
+    when admitted.is-error with nothing then give Result.Error holding (admitted.unwrap-error with nothing) end when
+    value terminal is admitted.unwrap with nothing
+    value started is nil.std.process::start_streaming_terminal_environment_verified with location.path, location.identity,
+        "/bin/bash", ["--noprofile", "--norc", "-c", plan.command], bindings, terminal.columns, terminal.rows, plan.timeout, chat-terminal-history
+    when started.is-error with nothing then give Result.Error holding "The confirmed local command could not start." end when
+    set terminal.handle to started.unwrap with nothing
+    evaluate retain-chat-command-terminal with registry, terminal
+    when (the length of supplied) is greater than 0 then evaluate spend-vault-command-environment with grants, turn, plan.command end when
+    value revision is when (the length of supplied) is greater than 0 give credential-revision otherwise give "" end when
+    give Result.Ok holding (build Chat-command-job with terminal being terminal, display being (redact-vault-text with grants, plan.display),
+        credential-revision being revision, next-check being 0, masks being masks, revoked being no, captured being "", clipped being no)
+end paragraph
+
+public cancel-chat-command receives job as Chat-command-job returns nothing begin paragraph
+    when not job.revoked then
+        set job.revoked to yes
+        set job.masks to []
+        set job.captured to ""
+        evaluate revoke-chat-command-terminal with job.terminal
+    end when
+end paragraph
+
+public reap-chat-command receives job as Chat-command-job returns boolean begin paragraph
+    when job.terminal.handle equals 0 then give yes end when
+    value progress is nil.std.process::poll with job.terminal.handle
+    when progress.is-error with nothing or (progress.unwrap with nothing).is-some with nothing then
+        evaluate complete-chat-command-terminal with job.terminal, -1, 0
+        set job.masks to []
+        give yes
+    end when
+    give no
+end paragraph
+
+public poll-chat-command receives job as Chat-command-job, grants as Vault-command-grants returns Option of Result of text, text begin paragraph
+    when job.terminal.private-input then set job.captured to "" end when
+    when not job.revoked then
+        variable drained as boolean is no
+        repeat for index from 0 to 4
+            value cursor is job.terminal.cursor
+            value observed is sample-chat-command-terminal with job.terminal
+            when observed.is-error with nothing then
+                evaluate cancel-chat-command with job
+                stop repeating
+            end when
+            value sample is observed.unwrap with nothing
+            when not job.terminal.private-input and not job.clipped then
+                when sample.start is greater than cursor then set job.clipped to yes end when
+                value combined is job.captured plus sample.data
+                set job.captured to nil.std.text::prefix_utf16 with combined, output-limit
+                when job.captured does not equal combined then set job.clipped to yes end when
+            end when
+            when sample.finished and sample.drained then set drained to yes end when
+            when sample.drained or sample.next equals cursor then stop repeating end when
+        end repeat
+        when not drained and not job.revoked then give Option.None end when
+    end when
+    value progress is nil.std.process::poll with job.terminal.handle
+    when progress.is-error with nothing then
+        evaluate complete-chat-command-terminal with job.terminal, -1, 0
+        set job.masks to []
+        set job.captured to ""
+        give Option.Some holding (Result.Error holding "The local command could not be observed.")
+    end when
+    value observed is progress.unwrap with nothing
+    when observed.is-none with nothing then give Option.None end when
+    value result is observed.unwrap with nothing
+    evaluate complete-chat-command-terminal with job.terminal, result.exit-code, result.signal
+    value masks is job.masks
+    set job.masks to []
+    value captured is job.captured
+    set job.captured to ""
+    when job.revoked then give Option.Some holding (Result.Error holding "The local command was stopped.") end when
+    variable status as text is "Exit status " plus (result.exit-code becomes text)
+    when result.signal does not equal 0 then set status to "The local command stopped on signal " plus (result.signal becomes text) plus "." end when
+    when result.cancelled and not job.terminal.closing then set status to "The local command was stopped." end when
+    when result.timed-out then set status to "The local command timed out." end when
+    when job.terminal.closing and not result.timed-out then
+        set status to "[closed] The local command was stopped. Check for changes before retrying." plus newline plus status
+    end when
+    value failed is job.terminal.closing or result.timed-out or result.cancelled or result.signal does not equal 0 or result.exit-code does not equal 0
+    when job.terminal.private-input then
+        value private-result is status plus newline plus "[private interaction] The user entered input directly in the terminal. All terminal output is withheld from the model and conversation transcript. Never ask for a password in Chat."
+        when failed then give Option.Some holding (Result.Error holding private-result) end when
+        give Option.Some holding (Result.Ok holding private-result)
+    end when
+    when job.credential-revision does not equal "" and (job.clipped or result.timed-out) then
+        give Option.Some holding (Result.Error holding "The command reached its time or output limit while using a Vault credential.")
+    end when
+    variable clean is (nil.std.text::replace-matches with terminal-control, captured, "").unwrap-or with "[Terminal output unavailable.]"
+    value carriage is nil.std.text::from_byte with 13
+    set clean to nil.std.text::replace with clean, (carriage plus newline), newline
+    repeat for each secret in masks
+        set clean to nil.std.text::replace with clean, secret, "[redacted]"
+    end repeat
+    set clean to redact-vault-text with grants, clean
+    value shown is status plus newline plus "--- terminal output ---" plus newline plus clean
+        plus (when job.clipped give (newline plus "--- output truncated ---") otherwise give "" end when)
+    when failed then give Option.Some holding (Result.Error holding shown) end when
+    give Option.Some holding (Result.Ok holding shown)
+end paragraph

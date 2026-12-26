@@ -1,0 +1,236 @@
+book antimatter.binary_export
+
+read everything from nil.std.core
+read nil.std.audio.wav
+read nil.std.datetime
+read nil.std.image.raster
+read nil.std.security
+read nil.std.text
+read random-hex from nil.std.security
+read Editor-session, start-native-save-pick, read-native-save-pick from antimatter.editor_bridge
+read Save-target from antimatter.folder_handoff
+read json-field, json-text from antimatter.projects
+
+constant maximum-png-bytes as number is 16777216
+constant maximum-mix-frames as number is 28800000
+constant maximum-mix-bytes as number is 115200044
+constant upload-timeout-ms as number is 45000
+constant chooser-timeout-ms as number is 300000
+constant maximum-chunks as number is 2048
+constant png-filters as text is begin text
+    [{"name":"PNG image","extensions":["png"]}]
+end text
+constant wav-filters as text is begin text
+    [{"name":"WAV audio","extensions":["wav"]}]
+end text
+
+Pending-binary begin record
+    field owner as text
+    field id as text
+    field receipt as text
+    field expires as number
+    field declared-bytes as number
+    field received as number
+    field chunks as array of text
+    field bytes as array of override byte
+    field filename as text
+    field document-id as text
+    field revision as number
+end record
+
+public Binary-exports begin record
+    field wav as boolean
+    field active as Option of Pending-binary
+end record
+
+Binary-save begin record
+    field target as Save-target
+    field bytes as array of override byte
+    field document-id as text
+    field revision as number
+end record
+
+public Binary-poll begin record
+    field problem as text
+    field selection as Option of Binary-save
+end record
+
+public make-binary-exports receives wav as boolean returns Binary-exports begin paragraph
+    give build Binary-exports with wav being wav, active being Option.None
+end paragraph
+
+export-ticks returns number begin paragraph
+    give nil.std.datetime::monotonic_milliseconds with nothing
+end paragraph
+
+public expire-binary-export receives exports as Binary-exports returns nothing begin paragraph
+    when exports.active.is-some with nothing and (export-ticks with nothing) is at least (exports.active.unwrap with nothing).expires then
+        set exports.active to Option.None
+    end when
+end paragraph
+
+format-name receives exports as Binary-exports returns text begin paragraph
+    give when exports.wav give "WAV" otherwise give "PNG" end when
+end paragraph
+
+picker-purpose receives exports as Binary-exports returns text begin paragraph
+    give when exports.wav give "audio-wav-export" otherwise give "image-png-export" end when
+end paragraph
+
+invalid-export receives exports as Binary-exports returns text begin paragraph
+    give "This " plus (format-name with exports) plus " export has expired or belongs to another window."
+end paragraph
+
+public export-file-stem receives title as text, fallback as text returns text begin paragraph
+    variable label as text is ""
+    value limit is when (the length of title) is greater than 96 give 96 otherwise give (the length of title) end when
+    repeat for index from 0 to limit
+        value octet is nil.std.text::byte_at with title, index
+        value accepted is (octet is at least 48 and octet is at most 57) or (octet is at least 65 and octet is at most 90)
+            or (octet is at least 97 and octet is at most 122) or octet equals 45 or octet equals 95 or octet equals 32
+        when accepted then set label to label plus (nil.std.text::from_byte with octet) end when
+    end repeat
+    value trimmed is nil.std.text::trim with label
+    give when trimmed equals "" give fallback otherwise give trimmed end when
+end paragraph
+
+export-filename receives exports as Binary-exports, title as text returns text begin paragraph
+    value fallback is when exports.wav give "Audio mix" otherwise give "Image" end when
+    value suffix is when exports.wav give ".wav" otherwise give ".png" end when
+    give (export-file-stem with title, fallback) plus suffix
+end paragraph
+
+public begin-binary-export receives exports as Binary-exports, owner as text, title as text, declared-bytes as number,
+    document-id as text, revision as number returns Result of text, text begin paragraph
+    evaluate expire-binary-export with exports
+    when exports.active.is-some with nothing then
+        give nil.std.core::Result.Error holding (when exports.wav give "A WAV mix export is already open." otherwise give "An image export is already open." end when)
+    end when
+    when exports.wav and (declared-bytes is less than 48 or declared-bytes is greater than maximum-mix-bytes) then
+        give nil.std.core::Result.Error holding "Export a WAV mix of up to ten minutes."
+    end when
+    when not exports.wav and (declared-bytes is less than 1 or declared-bytes is greater than maximum-png-bytes) then
+        give nil.std.core::Result.Error holding "Export a PNG of up to 16 MiB."
+    end when
+    value minted is random-hex with 24
+    when minted.is-error with nothing then give minted end when
+    value id is minted.unwrap with nothing
+    set exports.active to Option.Some holding (build Pending-binary with owner being owner, id being id, receipt being "",
+        expires being ((export-ticks with nothing) plus upload-timeout-ms), declared-bytes being declared-bytes,
+        received being 0, chunks being [], bytes being [], filename being (export-filename with exports, title),
+        document-id being document-id, revision being revision)
+    give nil.std.core::Result.Ok holding (json-text with id)
+end paragraph
+
+active-export receives exports as Binary-exports, owner as text, id as text returns Result of Pending-binary, text begin paragraph
+    evaluate expire-binary-export with exports
+    when exports.active.is-none with nothing then give nil.std.core::Result.Error holding (invalid-export with exports) end when
+    value pending is exports.active.unwrap with nothing
+    when pending.owner does not equal owner or pending.id does not equal id then
+        give nil.std.core::Result.Error holding (invalid-export with exports)
+    end when
+    give nil.std.core::Result.Ok holding pending
+end paragraph
+
+public upload-binary-chunk receives exports as Binary-exports, owner as text, id as text, offset as number, encoded as text
+    returns Result of text, text begin paragraph
+    value active is active-export with exports, owner, id
+    when active.is-error with nothing then give nil.std.core::Result.Error holding (active.unwrap-error with nothing) end when
+    value pending is active.unwrap with nothing
+    value name is format-name with exports
+    when pending.receipt does not equal "" or offset does not equal pending.received or encoded equals ""
+        or (the length of encoded) is greater than 262144 or (the length of pending.chunks) is at least maximum-chunks then
+        give nil.std.core::Result.Error holding ("This " plus name plus " export chunk is out of order or too large.")
+    end when
+    value decoded is nil.std.security::decode_base64_bytes with encoded
+    when decoded.is-error with nothing then give nil.std.core::Result.Error holding ("The " plus name plus " contains an invalid data chunk.") end when
+    value bytes is decoded.unwrap with nothing
+    value received is (the length of bytes) plus offset
+    when (the length of bytes) is less than 1 or received is greater than pending.declared-bytes then
+        give nil.std.core::Result.Error holding ("This " plus name plus " contains more data than its stated size.")
+    end when
+    append (nil.std.text::from_bytes with bytes) to pending.chunks
+    set pending.received to received
+    set pending.expires to (export-ticks with nothing) plus upload-timeout-ms
+    give nil.std.core::Result.Ok holding (received becomes text)
+end paragraph
+
+!!! Join the binary fragments once, in a balanced tree, so a long WAV does not
+!!! repeatedly copy its entire accumulated prefix on every upload request.
+merge-fragments receives fragments as array of text, first as number, count as number returns text begin paragraph
+    when count equals 1 then give fragments at first end when
+    value half is count over 2
+    give (merge-fragments with fragments, first, half) plus (merge-fragments with fragments, (first plus half), (count minus half))
+end paragraph
+
+public join-export-fragments receives fragments as array of text returns text begin paragraph
+    value count is the length of fragments
+    when count equals 0 then give "" end when
+    give merge-fragments with fragments, 0, count
+end paragraph
+
+verify-payload receives exports as Binary-exports, bytes as array of override byte returns boolean begin paragraph
+    when exports.wav then
+        value inspected is nil.std.audio::inspect_pcm_wav with bytes, maximum-mix-frames
+        when inspected.is-error with nothing then give no end when
+        value wav is inspected.unwrap with nothing
+        give wav.encoding equals "pcm" and wav.sample-rate equals 48000 and wav.channels equals 2 and wav.bits-per-sample equals 16
+    end when
+    value inspected is nil.std.image::inspect_png_jpeg with bytes, 8192, 16777216
+    give inspected.is-ok with nothing and (inspected.unwrap with nothing).media-type equals "image/png"
+end paragraph
+
+public choose-binary-destination receives exports as Binary-exports, editor as Editor-session, owner as text, id as text returns Result of text, text begin paragraph
+    value active is active-export with exports, owner, id
+    when active.is-error with nothing then give nil.std.core::Result.Error holding (active.unwrap-error with nothing) end when
+    value pending is active.unwrap with nothing
+    when pending.receipt does not equal "" or pending.received does not equal pending.declared-bytes then
+        give nil.std.core::Result.Error holding ("Finish uploading this " plus (format-name with exports) plus " before choosing its destination.")
+    end when
+    value bytes is nil.std.text::to_bytes with (join-export-fragments with pending.chunks)
+    when not (verify-payload with exports, bytes) then
+        set exports.active to Option.None
+        give nil.std.core::Result.Error holding (when exports.wav give "Export a valid 48 kHz stereo PCM16 WAV mix of up to ten minutes."
+            otherwise give "The exported image is not a supported PNG." end when)
+    end when
+    value title is when exports.wav give "Export WAV mix" otherwise give "Export PNG" end when
+    value filters is when exports.wav give wav-filters otherwise give png-filters end when
+    value opened is start-native-save-pick with editor, title, pending.filename, filters, (picker-purpose with exports)
+    when opened.is-error with nothing then
+        set exports.active to Option.None
+        give opened
+    end when
+    set pending.bytes to bytes
+    set pending.chunks to []
+    set pending.receipt to opened.unwrap with nothing
+    set pending.expires to (export-ticks with nothing) plus chooser-timeout-ms
+    give nil.std.core::Result.Ok holding "true"
+end paragraph
+
+public poll-binary-export receives exports as Binary-exports, editor as Editor-session, owner as text, id as text returns Binary-poll begin paragraph
+    value active is active-export with exports, owner, id
+    when active.is-error with nothing then
+        give build Binary-poll with problem being (active.unwrap-error with nothing), selection being Option.None
+    end when
+    value pending is active.unwrap with nothing
+    when pending.receipt equals "" then
+        give build Binary-poll with problem being ("Choose a destination for this " plus (format-name with exports) plus "."), selection being Option.None
+    end when
+    value picked is read-native-save-pick with editor, pending.receipt, (picker-purpose with exports), (invalid-export with exports)
+    when picked.problem does not equal "" then
+        set exports.active to Option.None
+        give build Binary-poll with problem being picked.problem, selection being Option.None
+    end when
+    when picked.target.is-none with nothing then give build Binary-poll with problem being "", selection being Option.None end when
+    set exports.active to Option.None
+    value saved is build Binary-save with target being (picked.target.unwrap with nothing),
+        bytes being pending.bytes, document-id being pending.document-id, revision being pending.revision
+    give build Binary-poll with problem being "", selection being (Option.Some holding saved)
+end paragraph
+
+public discard-binary-export receives exports as Binary-exports, owner as text, id as text returns Result of text, text begin paragraph
+    value active is active-export with exports, owner, id
+    when active.is-error with nothing then give nil.std.core::Result.Error holding (active.unwrap-error with nothing) end when
+    when (active.unwrap with nothing).receipt equals "" then set exports.active to Option.None end when
+    give nil.std.core::Result.Ok holding "true"
+end paragraph

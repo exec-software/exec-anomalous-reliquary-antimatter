@@ -1,0 +1,549 @@
+book antimatter.orchestrator_linear_tracker
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read nil.std.text
+read start-https-client from nilweb.http.client
+read no-headers, add-field from nilweb.http.headers
+read make-response-decoder from nilweb.http.response_framing
+read Local-exchange, poll-exchange, close-exchange from antimatter.local_exchange
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read File-tracker-issue, File-tracker-plan, file-tracker-byte-limit, normalize-state, state-listed, tracker-issue, finish-tracker-plan from antimatter.orchestrator_file_tracker
+
+public constant linear-endpoint as text is "https://api.linear.app/graphql"
+constant request-timeout as number is 30000
+constant response-limit as number is 2097152
+constant page-width as number is 50
+constant issue-limit as number is 1024
+constant label-limit as number is 1024
+constant request-limit as number is 100
+constant unavailable as text is "Could not read the Linear issue tracker."
+constant malformed as text is "Linear returned an invalid issue or blocker page."
+constant reconciliation-malformed as text is "Linear returned invalid reconciliation records."
+
+constant issues-query as text is begin text
+    query SymphonyIssuesByStates($projectSlug: String!, $stateNames: [String!]!, $first: Int!, $relationFirst: Int!, $after: String) {
+      issues(filter: { project: { slugId: { eq: $projectSlug } }, state: { name: { in: $stateNames } } }, first: $first, after: $after) {
+        nodes {
+          id identifier title description priority state { name } branchName url
+          labels { nodes { name } }
+          inverseRelations(first: $relationFirst) {
+            nodes { type issue { id identifier state { name } } }
+            pageInfo { hasNextPage endCursor }
+          }
+          createdAt updatedAt
+        }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+end text
+
+constant relations-query as text is begin text
+    query SymphonyIssueRelations($issueId: String!, $first: Int!, $after: String) {
+      issue(id: $issueId) {
+        inverseRelations(first: $first, after: $after) {
+          nodes { type issue { id identifier state { name } } }
+          pageInfo { hasNextPage endCursor }
+        }
+      }
+    }
+end text
+
+constant terminal-query as text is begin text
+    query SymphonyTerminalIssues($projectSlug: String!, $stateNames: [String!]!, $first: Int!, $after: String) {
+      issues(filter: { project: { slugId: { eq: $projectSlug } }, state: { name: { in: $stateNames } } }, first: $first, after: $after) {
+        nodes { id identifier title state { name } priority createdAt updatedAt project { slugId } }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+end text
+
+constant states-query as text is begin text
+    query SymphonyIssueStates($issueIds: [ID!]!, $projectSlug: String!, $first: Int!, $after: String) {
+      issues(filter: { id: { in: $issueIds }, project: { slugId: { eq: $projectSlug } } }, first: $first, after: $after) {
+        nodes { id state { name } project { slugId } }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+end text
+
+public Linear-origin begin record
+    field host as text
+    field port as number
+    field path as text
+    field token as text
+    field trust-file as text
+    field slug as text
+end record
+
+public Linear-issue-state begin record
+    field id as text
+    field state as text
+end record
+
+public Linear-reconciliation-result begin record
+    field terminal as array of File-tracker-issue
+    field states as array of Linear-issue-state
+end record
+
+public Linear-reconciliation begin record
+    field origin as Linear-origin
+    field mode as text
+    field wanted-states as array of text
+    field wanted-ids as array of text
+    field batch-start as number
+    field batch-ids as array of text
+    field exchange as Option of Local-exchange
+    field deadline as number
+    field body as text
+    field requests as number
+    field cursors as array of text
+    field known-ids as array of text
+    field result as Linear-reconciliation-result
+    field finalized as boolean
+end record
+
+public Linear-preview begin record
+    field downstream as number
+    field keep-alive as boolean
+    field host as text
+    field port as number
+    field path as text
+    field token as text
+    field trust-file as text
+    field slug as text
+    field active as array of text
+    field terminal as array of text
+    field exchange as Local-exchange
+    field deadline as number
+    field body as text
+    field count as number
+    field requests as number
+    field issue-cursors as array of text
+    field relation-cursors as array of text
+    field rows as array of `Value`
+    field row-index as number
+    field pending as Option of File-tracker-issue
+    field pending-labels as text
+    field pending-blockers as array of text
+    field pending-blocker-bytes as number
+    field pending-hold as boolean
+    field eligible as array of File-tracker-issue
+    field blocked as array of File-tracker-issue
+    field skipped as number
+end record
+
+Linear-page begin record
+    field rows as array of `Value`
+    field cursor as text
+end record
+
+public make-linear-origin receives host as text, port as number, path as text, token as text, trust-file as text, slug as text
+    returns Linear-origin begin paragraph
+    give build Linear-origin with host being host, port being port, path being path, token being token, trust-file being trust-file, slug being slug
+end paragraph
+
+tick returns number begin paragraph
+    give nil.std.datetime::monotonic_milliseconds with nothing
+end paragraph
+
+field-text receives node as `Value`, key as text returns text begin paragraph
+    give nil.std.text::trim with ((text-value with (member-of with node, key)).unwrap-or with "")
+end paragraph
+
+state-name receives state as `Value` returns text begin paragraph
+    give when (shape-of with state) equals "text" give (nil.std.text::trim with ((text-value with state).unwrap-or with ""))
+        otherwise give (field-text with state, "name") end when
+end paragraph
+
+encode-text-array receives values as array of text returns text begin paragraph
+    variable encoded as array of text is []
+    repeat for each item in values
+        append (json-text with item) to encoded
+    end repeat
+    give "[" plus (nil.std.text::join with (nil.std.collections::vec-from with encoded), ",") plus "]"
+end paragraph
+
+open-request receives host as text, port as number, path as text, token as text, trust-file as text, left as number,
+    query as text, variables as text returns Result of Local-exchange, text begin paragraph
+    variable headers is add-field with (no-headers with nothing), "Accept", "application/json"
+    set headers to add-field with headers, "Content-Type", "application/json"
+    set headers to add-field with headers, "Authorization", token
+    value body is "{" plus (json-field with "query", (json-text with query)) plus "," plus (json-field with "variables", variables) plus "}"
+    value opened is start-https-client with host, port, "POST", path, headers, body, trust-file, left
+    when opened.is-error with nothing then give Result.Error holding unavailable end when
+    give Result.Ok holding (build Local-exchange with upstream being (opened.unwrap with nothing),
+        decoder being (make-response-decoder with response-limit))
+end paragraph
+
+issue-variables receives slug as text, active as array of text, cursor as text returns text begin paragraph
+    value after is when cursor equals "" give "null" otherwise give (json-text with cursor) end when
+    give "{" plus (json-field with "projectSlug", (json-text with slug)) plus "," plus
+        (json-field with "stateNames", (encode-text-array with active)) plus "," plus
+        (json-field with "first", (page-width becomes text)) plus "," plus
+        (json-field with "relationFirst", (page-width becomes text)) plus "," plus (json-field with "after", after) plus "}"
+end paragraph
+
+public start-linear-preview receives host as text, port as number, path as text, token as text, trust-file as text, slug as text,
+    active as array of text, terminal as array of text, downstream as number, keep-alive as boolean
+    returns Result of Linear-preview, text begin paragraph
+    value deadline is (tick with nothing) plus request-timeout
+    value opened is open-request with host, port, path, token, trust-file, request-timeout, issues-query, (issue-variables with slug, active, "")
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    give Result.Ok holding (build Linear-preview with downstream being downstream, keep-alive being keep-alive, host being host,
+        port being port, path being path, token being token, trust-file being trust-file, slug being slug, active being active,
+        terminal being terminal, exchange being (opened.unwrap with nothing), deadline being deadline, body being "", count being 0,
+        requests being 1, issue-cursors being [], relation-cursors being [], rows being [], row-index being 0, pending being Option.None,
+        pending-labels being "[]", pending-blockers being [], pending-blocker-bytes being 0, pending-hold being no,
+        eligible being [], blocked being [], skipped being 0)
+end paragraph
+
+public stop-linear-preview receives job as Linear-preview returns nothing begin paragraph
+    evaluate close-exchange with job.exchange
+    set job.token to ""
+end paragraph
+
+next-request receives job as Linear-preview, query as text, variables as text returns Result of boolean, text begin paragraph
+    value left is job.deadline minus (tick with nothing)
+    when left is less than 1 then give Result.Error holding "Linear issue preview timed out." end when
+    when job.requests is at least request-limit then give Result.Error holding "Linear issue preview exceeded 100 pages." end when
+    value opened is open-request with job.host, job.port, job.path, job.token, job.trust-file, left, query, variables
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    set job.exchange to opened.unwrap with nothing
+    set job.requests to job.requests plus 1
+    set job.body to ""
+    give Result.Ok holding no
+end paragraph
+
+page-from receives connection as `Value` returns Result of Linear-page, text begin paragraph
+    value info is member-of with connection, "pageInfo"
+    value continuation is bool-value with (member-of with info, "hasNextPage")
+    value data is member-of with connection, "nodes"
+    when continuation.is-error with nothing or (shape-of with data) does not equal "array" then give Result.Error holding malformed end when
+    value after is when continuation.unwrap with nothing give (field-text with info, "endCursor") otherwise give "" end when
+    when (continuation.unwrap with nothing) and (after equals "" or (the length of after) is greater than 1024) then
+        give Result.Error holding "Linear pagination did not provide a valid cursor."
+    end when
+    value parsed is array-items-bounded with data, page-width, response-limit
+    when parsed.is-error with nothing then give Result.Error holding malformed end when
+    value nodes is parsed.unwrap with nothing
+    when nodes.total-length is greater than page-width then give Result.Error holding malformed end when
+    variable rows as array of `Value` is []
+    repeat for index from 0 to nodes.total-length
+        append ((nodes.get with index).unwrap with nothing) to rows
+    end repeat
+    give Result.Ok holding (build Linear-page with rows being rows, cursor being after)
+end paragraph
+
+contains-text receives item as text, previous as array of text returns boolean begin paragraph
+    repeat for each entry in previous
+        when entry equals item then give yes end when
+    end repeat
+    give no
+end paragraph
+
+prompt-labels receives row as `Value` returns Result of text, text begin paragraph
+    value nodes is member-of with (member-of with row, "labels"), "nodes"
+    when (shape-of with nodes) does not equal "array" then give Result.Ok holding "[]" end when
+    value parsed is array-items-bounded with nodes, label-limit, response-limit
+    when parsed.is-error with nothing then give Result.Error holding malformed end when
+    value entries is parsed.unwrap with nothing
+    when entries.total-length is greater than label-limit then give Result.Error holding malformed end when
+    variable names as array of text is []
+    repeat for index from 0 to entries.total-length
+        value entry is (entries.get with index).unwrap with nothing
+        value label is nil.std.text::lowercase-unicode with (field-text with entry, "name")
+        when label does not equal "" and not (contains-text with label, names) then append label to names end when
+    end repeat
+    give Result.Ok holding (encode-text-array with names)
+end paragraph
+
+blocker-issue receives relation as `Value` returns `Value` begin paragraph
+    value issue is member-of with relation, "issue"
+    when (shape-of with issue) does not equal "null" then give issue end when
+    value source is member-of with relation, "sourceIssue"
+    when (shape-of with source) does not equal "null" then give source end when
+    give member-of with relation, "relatedIssue"
+end paragraph
+
+nullable-text receives source as text returns text begin paragraph
+    give when source equals "" give "null" otherwise give (json-text with source) end when
+end paragraph
+
+finish-row receives job as Linear-preview returns Result of boolean, text begin paragraph
+    value issue is job.pending.unwrap with nothing
+    value blockers is "[" plus (nil.std.text::join with (nil.std.collections::vec-from with job.pending-blockers), ",") plus "]"
+    value patches is "{" plus (json-field with "labels", job.pending-labels) plus "," plus (json-field with "blockedBy", blockers) plus "}"
+    value fields is build `Value` with encoded being patches
+    value projected is object-set-fields-bounded with issue.prompt-issue, fields, file-tracker-byte-limit
+    when projected.is-error with nothing then give Result.Error holding "Linear returned too much issue detail." end when
+    set issue.prompt-issue to projected.unwrap with nothing
+    when job.pending-hold then append issue to job.blocked otherwise append issue to job.eligible end when
+    set job.pending to Option.None
+    set job.pending-labels to "[]"
+    set job.pending-blockers to []
+    set job.pending-blocker-bytes to 0
+    set job.pending-hold to no
+    give Result.Ok holding yes
+end paragraph
+
+follow-relations receives job as Linear-preview, connection as `Value` returns Result of boolean, text begin paragraph
+    value decoded is page-from with connection
+    when decoded.is-error with nothing then give Result.Error holding (decoded.unwrap-error with nothing) end when
+    value page is decoded.unwrap with nothing
+    value issue is job.pending.unwrap with nothing
+    value todo is (normalize-state with issue.state) equals "todo"
+    repeat for each relation in page.rows
+        when (normalize-state with (field-text with relation, "type")) does not equal "blocks" then continue repeating end when
+        value blocker is blocker-issue with relation
+        value state is state-name with (member-of with blocker, "state")
+        value entry is "{" plus (json-field with "id", (nullable-text with (field-text with blocker, "id"))) plus "," plus
+            (json-field with "identifier", (nullable-text with (field-text with blocker, "identifier"))) plus "," plus
+            (json-field with "state", (nullable-text with state)) plus "}"
+        set job.pending-blocker-bytes to job.pending-blocker-bytes plus (the length of entry) plus 1
+        when job.pending-blocker-bytes is greater than file-tracker-byte-limit then
+            give Result.Error holding "Linear returned too much issue detail."
+        end when
+        append entry to job.pending-blockers
+        when todo and (state equals "" or not (state-listed with (normalize-state with state), job.terminal)) then
+            set job.pending-hold to yes
+        end when
+    end repeat
+    when page.cursor equals "" then give finish-row with job end when
+    when contains-text with page.cursor, job.relation-cursors then give Result.Error holding "Linear repeated a blocker page cursor." end when
+    append page.cursor to job.relation-cursors
+    value variables is "{" plus (json-field with "issueId", (json-text with issue.id)) plus "," plus
+        (json-field with "first", (page-width becomes text)) plus "," plus (json-field with "after", (json-text with page.cursor)) plus "}"
+    give next-request with job, relations-query, variables
+end paragraph
+
+preview-rows receives job as Linear-preview returns Result of boolean, text begin paragraph
+    repeat for index from job.row-index to (the length of job.rows)
+        value row is job.rows at index
+        set job.row-index to index plus 1
+        value state is state-name with (member-of with row, "state")
+        value issue is tracker-issue with row, state
+        when issue.is-none with nothing then
+            set job.skipped to job.skipped plus 1
+            continue repeating
+        end when
+        value label is normalize-state with state
+        when not (state-listed with label, job.active) or (state-listed with label, job.terminal) then continue repeating end when
+        value labels is prompt-labels with row
+        when labels.is-error with nothing then give Result.Error holding (labels.unwrap-error with nothing) end when
+        set job.pending to issue
+        set job.pending-labels to labels.unwrap with nothing
+        set job.relation-cursors to []
+        value relations is member-of with row, "inverseRelations"
+        value next is when label does not equal "todo" and (shape-of with relations) equals "null" give (finish-row with job)
+            otherwise give (follow-relations with job, relations) end when
+        when next.is-error with nothing then give next end when
+        when not (next.unwrap with nothing) then give next end when
+    end repeat
+    when (the length of job.issue-cursors) equals 0 then give Result.Ok holding yes end when
+    value cursor is job.issue-cursors at ((the length of job.issue-cursors) minus 1)
+    when cursor equals "" then give Result.Ok holding yes end when
+    give next-request with job, issues-query, (issue-variables with job.slug, job.active, cursor)
+end paragraph
+
+decode-linear-data receives body as text returns Result of `Value`, text begin paragraph
+    value packet is from-json-bounded with body, response-limit
+    when packet.is-error with nothing then give Result.Error holding "Linear returned invalid JSON." end when
+    value envelope is packet.unwrap with nothing
+    value errors is member-of with envelope, "errors"
+    when (shape-of with errors) equals "array" and ((nil.std.nildata::size with errors).unwrap-or with 0) is greater than 0 then
+        give Result.Error holding "Linear rejected the issue query. Check its project and API key."
+    end when
+    give Result.Ok holding (member-of with envelope, "data")
+end paragraph
+
+receive-page receives job as Linear-preview returns Result of boolean, text begin paragraph
+    value parsed is decode-linear-data with job.body
+    when parsed.is-error with nothing then give Result.Error holding (parsed.unwrap-error with nothing) end when
+    value data is parsed.unwrap with nothing
+    when job.pending.is-some with nothing then
+        value next is follow-relations with job, (member-of with (member-of with data, "issue"), "inverseRelations")
+        when next.is-error with nothing then give next end when
+        when not (next.unwrap with nothing) then give next end when
+    otherwise
+        value decoded is page-from with (member-of with data, "issues")
+        when decoded.is-error with nothing then give Result.Error holding (decoded.unwrap-error with nothing) end when
+        value page is decoded.unwrap with nothing
+        set job.count to job.count plus (the length of page.rows)
+        when job.count is greater than issue-limit then give Result.Error holding "Linear issue preview supports up to 1,024 issues." end when
+        when page.cursor does not equal "" and (contains-text with page.cursor, job.issue-cursors) then
+            give Result.Error holding "Linear repeated an issue page cursor."
+        end when
+        append page.cursor to job.issue-cursors
+        set job.rows to page.rows
+        set job.row-index to 0
+    end when
+    give preview-rows with job
+end paragraph
+
+public start-linear-terminal-issues receives origin as Linear-origin, states as array of text
+    returns Result of Linear-reconciliation, text begin paragraph
+    give start-linear-reconciliation with origin, "terminal", states, []
+end paragraph
+
+public start-linear-issue-states receives origin as Linear-origin, ids as array of text
+    returns Result of Linear-reconciliation, text begin paragraph
+    when (the length of ids) is greater than issue-limit then give Result.Error holding "Linear can reconcile up to 1,024 active issue IDs." end when
+    variable unique as array of text is []
+    repeat for each raw in ids
+        value id is nil.std.text::trim with raw
+        when (the length of id) is greater than 160 then give Result.Error holding "A Linear issue ID exceeds its limit." end when
+        when id does not equal "" and not (contains-text with id, unique) then append id to unique end when
+    end repeat
+    give start-linear-reconciliation with origin, "ids", [], unique
+end paragraph
+
+start-linear-reconciliation receives origin as Linear-origin, mode as text, states as array of text, ids as array of text
+    returns Result of Linear-reconciliation, text begin paragraph
+    value scope is make-linear-origin with origin.host, origin.port, origin.path, origin.token, origin.trust-file, origin.slug
+    value result is build Linear-reconciliation-result with terminal being [], states being []
+    value job is build Linear-reconciliation with origin being scope, mode being mode, wanted-states being states, wanted-ids being ids,
+        batch-start being 0, batch-ids being [], exchange being Option.None, deadline being ((tick with nothing) plus request-timeout),
+        body being "", requests being 0, cursors being [], known-ids being [], result being result, finalized being no
+    when (the length of states) is greater than 0 or (the length of ids) is greater than 0 then
+        value started is next-reconciliation-page with job, ""
+        when started.is-error with nothing then give Result.Error holding (started.unwrap-error with nothing) end when
+    end when
+    give Result.Ok holding job
+end paragraph
+
+next-reconciliation-page receives job as Linear-reconciliation, cursor as text returns Result of boolean, text begin paragraph
+    value left is job.deadline minus (tick with nothing)
+    when left is less than 1 then give Result.Error holding "Linear issue reconciliation timed out." end when
+    when job.requests is at least request-limit then give Result.Error holding "Linear issue reconciliation exceeded 100 pages." end when
+    value terminal is job.mode equals "terminal"
+    when not terminal and cursor equals "" then
+        set job.batch-ids to []
+        repeat for index from job.batch-start to (the length of job.wanted-ids)
+            when (the length of job.batch-ids) is at least page-width then stop repeating end when
+            append (job.wanted-ids at index) to job.batch-ids
+        end repeat
+        set job.batch-start to job.batch-start plus (the length of job.batch-ids)
+        set job.cursors to []
+    end when
+    value key is when terminal give "stateNames" otherwise give "issueIds" end when
+    value selected is when terminal give job.wanted-states otherwise give job.batch-ids end when
+    value first is when terminal give page-width otherwise give (the length of job.batch-ids) end when
+    value after is when cursor equals "" give "null" otherwise give (json-text with cursor) end when
+    value variables is "{" plus (json-field with "projectSlug", (json-text with job.origin.slug)) plus "," plus
+        (json-field with key, (encode-text-array with selected)) plus "," plus
+        (json-field with "first", (first becomes text)) plus "," plus (json-field with "after", after) plus "}"
+    value query is when terminal give terminal-query otherwise give states-query end when
+    value scope is job.origin
+    value opened is open-request with scope.host, scope.port, scope.path, scope.token, scope.trust-file, left, query, variables
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    set job.exchange to Option.Some holding (opened.unwrap with nothing)
+    set job.body to ""
+    set job.requests to job.requests plus 1
+    give Result.Ok holding no
+end paragraph
+
+read-reconciliation-page receives job as Linear-reconciliation returns Result of boolean, text begin paragraph
+    value parsed is decode-linear-data with job.body
+    when parsed.is-error with nothing then give Result.Error holding (parsed.unwrap-error with nothing) end when
+    value decoded is page-from with (member-of with (parsed.unwrap with nothing), "issues")
+    when decoded.is-error with nothing then give Result.Error holding (decoded.unwrap-error with nothing) end when
+    value page is decoded.unwrap with nothing
+    value terminal is job.mode equals "terminal"
+    value result is job.result
+    repeat for each row in page.rows
+        value id is field-text with row, "id"
+        value state is state-name with (member-of with row, "state")
+        value project is field-text with (member-of with row, "project"), "slugId"
+        when id equals "" or (the length of id) is greater than 160 or state equals "" or (the length of state) is greater than 96
+            or project does not equal job.origin.slug or (contains-text with id, job.known-ids) then
+            give Result.Error holding reconciliation-malformed
+        end when
+        when (the length of job.known-ids) is at least issue-limit then give Result.Error holding "Linear returned more than 1,024 reconciliation records." end when
+        append id to job.known-ids
+        when terminal then
+            when not (state-listed with (normalize-state with state), job.wanted-states) then give Result.Error holding reconciliation-malformed end when
+            value issue is tracker-issue with row, state
+            when issue.is-none with nothing then give Result.Error holding reconciliation-malformed end when
+            append (issue.unwrap with nothing) to result.terminal
+            continue repeating
+        end when
+        when not (contains-text with id, job.batch-ids) then give Result.Error holding reconciliation-malformed end when
+        append (build Linear-issue-state with id being id, state being state) to result.states
+    end repeat
+    when page.cursor does not equal "" then
+        when contains-text with page.cursor, job.cursors then give Result.Error holding "Linear repeated a reconciliation page cursor." end when
+        append page.cursor to job.cursors
+        give next-reconciliation-page with job, page.cursor
+    end when
+    when not terminal and job.batch-start is less than (the length of job.wanted-ids) then give next-reconciliation-page with job, "" end when
+    give Result.Ok holding yes
+end paragraph
+
+close-linear-reconciliation receives job as Linear-reconciliation returns nothing begin paragraph
+    when job.exchange.is-some with nothing then evaluate close-exchange with (job.exchange.unwrap with nothing) end when
+    set job.exchange to Option.None
+    set job.body to ""
+    set job.origin.token to ""
+    set job.finalized to yes
+end paragraph
+
+public stop-linear-reconciliation receives job as Linear-reconciliation returns nothing begin paragraph
+    evaluate close-linear-reconciliation with job
+    set job.result to build Linear-reconciliation-result with terminal being [], states being []
+end paragraph
+
+public advance-linear-reconciliation receives job as Linear-reconciliation returns Option of Result of Linear-reconciliation-result, text begin paragraph
+    when job.finalized then give Option.None end when
+    when job.exchange.is-none with nothing then
+        evaluate close-linear-reconciliation with job
+        give Option.Some holding (Result.Ok holding job.result)
+    end when
+    value polled is poll-exchange with (job.exchange.unwrap with nothing)
+    when polled.is-error with nothing then
+        evaluate stop-linear-reconciliation with job
+        give Option.Some holding (Result.Error holding unavailable)
+    end when
+    value batch is polled.unwrap with nothing
+    when batch.head-ready and batch.status does not equal 200 then
+        evaluate stop-linear-reconciliation with job
+        give Option.Some holding (Result.Error holding ("Linear returned HTTP " plus (batch.status becomes text) plus "."))
+    end when
+    set job.body to job.body plus batch.body
+    when not batch.complete then give Option.None end when
+    evaluate close-exchange with (job.exchange.unwrap with nothing)
+    set job.exchange to Option.None
+    value next is read-reconciliation-page with job
+    when next.is-error with nothing then
+        evaluate stop-linear-reconciliation with job
+        give Option.Some holding (Result.Error holding (next.unwrap-error with nothing))
+    end when
+    when not (next.unwrap with nothing) then give Option.None end when
+    evaluate close-linear-reconciliation with job
+    give Option.Some holding (Result.Ok holding job.result)
+end paragraph
+
+public advance-linear-preview receives job as Linear-preview returns Option of Result of File-tracker-plan, text begin paragraph
+    value polled is poll-exchange with job.exchange
+    when polled.is-error with nothing then
+        evaluate stop-linear-preview with job
+        give Option.Some holding (Result.Error holding unavailable)
+    end when
+    value batch is polled.unwrap with nothing
+    when batch.head-ready and batch.status does not equal 200 then
+        evaluate stop-linear-preview with job
+        give Option.Some holding (Result.Error holding ("Linear returned HTTP " plus (batch.status becomes text) plus "."))
+    end when
+    set job.body to job.body plus batch.body
+    when not batch.complete then give Option.None end when
+    value next is receive-page with job
+    when next.is-error with nothing then
+        evaluate stop-linear-preview with job
+        give Option.Some holding (Result.Error holding (next.unwrap-error with nothing))
+    end when
+    when not (next.unwrap with nothing) then give Option.None end when
+    evaluate stop-linear-preview with job
+    give Option.Some holding (Result.Ok holding (finish-tracker-plan with job.eligible, job.blocked, job.skipped))
+end paragraph

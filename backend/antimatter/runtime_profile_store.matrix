@@ -1,0 +1,334 @@
+book antimatter.runtime_profile_store
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read RootedDirectory from nil.std.io
+read nil.std.io
+read nil.std.text
+read random-hex from nil.std.security
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read Runtime-evidence from antimatter.runtime_units
+
+constant store-dir as text is "engine-profile-captures"
+constant store-error as text is "The saved engine profile could not be verified."
+constant digest-pattern is (nil.std.text::compile-pattern with "[0-9a-f]{64}").unwrap with nothing
+constant identity-pattern is (nil.std.text::compile-pattern with "[0-9a-f]{32}").unwrap with nothing
+
+public Runtime-allocation begin record
+    field context-tokens as number
+    field parallel as number
+end record
+
+public Runtime-saved-profile begin record
+    field id as text
+    field label as text
+    field weight-key as text
+    field created as number
+    field allocation as Runtime-allocation
+    field stamp as number
+    field revision as text
+end record
+
+public Runtime-profile-catalog begin record
+    field rows as array of Runtime-saved-profile
+    field revision as text
+    field sha256 as text
+end record
+
+public runtime-profile-option receives catalog as Runtime-profile-catalog, id as text returns Option of Runtime-saved-profile begin paragraph
+    repeat for each row in catalog.rows
+        when row.id equals id then give Option.Some holding row end when
+    end repeat
+    give Option.None
+end paragraph
+
+public Runtime-profile-capture begin record
+    field source-id as text
+    field model-id as text
+    field binding-kind as text
+    field endpoint as text
+    field source-fingerprint as text
+    field unit-name as text
+    field unit-fingerprint as text
+    field executable-identity as text
+    field command-fingerprint as text
+    field stamp as number
+    field baseline-id as text
+    field orchestration-id as text
+    field single-slot-id as text
+    field allocation as Runtime-allocation
+end record
+
+public Runtime-profile-record begin record
+    field saved as Option of Runtime-profile-capture
+    field sha256 as text
+end record
+
+public runtime-allocation-valid receives context-tokens as number, parallel as number returns boolean begin paragraph
+    give context-tokens is at least 512 and context-tokens is at most 2097152 and parallel is at least 1 and parallel is at most 16
+        and context-tokens times parallel is at most 8388608
+end paragraph
+
+public runtime-fingerprint receives data as text returns text begin paragraph
+    give (nil.std.io::sha256_hex with (nil.std.text::to-bytes with data)).unwrap-or with ""
+end paragraph
+
+read-text receives document as `Value`, key as text returns text begin paragraph
+    give (text-value with (member-of with document, key)).unwrap-or with ""
+end paragraph
+
+match-pattern receives value-text as text, pattern as Pattern returns boolean begin paragraph
+    give ((nil.std.text::full-match with pattern, value-text).unwrap-or with Option.None).is-some with nothing
+end paragraph
+
+capture-file receives source-id as text, model-id as text returns text begin paragraph
+    give (runtime-fingerprint with ((json-text with source-id) plus newline plus (json-text with model-id))) plus ".json"
+end paragraph
+
+decode-capture receives raw as text, source-id as text, model-id as text returns Result of Runtime-profile-capture, text begin paragraph
+    value decoded is from-json-bounded with raw, 16384
+    when decoded.is-error with nothing then give Result.Error holding store-error end when
+    value item is decoded.unwrap with nothing
+    value context-tokens is (as-i64 with (member-of with item, "contextTokens")).unwrap-or with 0
+    value parallel is (as-i64 with (member-of with item, "parallel")).unwrap-or with 0
+    value stamp is (as-i64 with (member-of with item, "capturedAt")).unwrap-or with 0
+    value baseline-id is read-text with item, "baselineId"
+    value orchestration is read-text with item, "orchestrationId"
+    value single-slot is read-text with item, "singleSlotId"
+    value source is read-text with item, "sourceFingerprint"
+    value binding-field is member-of with item, "bindingKind"
+    value binding is when binding-field.encoded equals "null" give "direct"
+        otherwise give ((text-value with binding-field).unwrap-or with "") end when
+    value unit-name is read-text with item, "unit"
+    value unit is read-text with item, "unitFingerprint"
+    value executable is read-text with item, "executableIdentity"
+    value command is read-text with item, "commandFingerprint"
+    value valid-evidence is consider binding
+        when "direct" give (match-pattern with unit, digest-pattern) and (match-pattern with command, digest-pattern)
+        when "beholdd" give unit-name equals "" and unit equals "" and executable equals "" and command equals ""
+        otherwise give no
+    end consider
+    when ((as-i64 with (member-of with item, "version")).unwrap-or with 0) does not equal 1 then give Result.Error holding store-error end when
+    when (read-text with item, "sourceId") does not equal source-id or (read-text with item, "modelId") does not equal model-id
+        or not (runtime-allocation-valid with context-tokens, parallel) or stamp is less than 1 or stamp is greater than 8640000000000000
+        or not (match-pattern with baseline-id, identity-pattern) or not (match-pattern with orchestration, identity-pattern)
+        or baseline-id equals orchestration or not (match-pattern with source, digest-pattern) or not valid-evidence
+        or (single-slot does not equal "" and (single-slot equals baseline-id or single-slot equals orchestration
+            or not (match-pattern with single-slot, identity-pattern))) then
+        give Result.Error holding store-error
+    end when
+    give Result.Ok holding (build Runtime-profile-capture with source-id being source-id, model-id being model-id, binding-kind being binding,
+        endpoint being (read-text with item, "endpoint"), source-fingerprint being source, unit-name being unit-name,
+        unit-fingerprint being unit, executable-identity being executable, command-fingerprint being command,
+        stamp being stamp, baseline-id being baseline-id, orchestration-id being orchestration, single-slot-id being single-slot,
+        allocation being (build Runtime-allocation with context-tokens being context-tokens, parallel being parallel))
+end paragraph
+
+public read-runtime-capture receives root as RootedDirectory, source-id as text, model-id as text returns Result of Runtime-profile-record, text begin paragraph
+    value relative is store-dir plus "/" plus (capture-file with source-id, model-id)
+    value checked is nil.std.io::probe_verified_rooted_path with root.path, root.identity, relative
+    when checked.is-error with nothing then give Result.Error holding store-error end when
+    when (checked.unwrap with nothing) equals "missing" then
+        give Result.Ok holding (build Runtime-profile-record with saved being Option.None, sha256 being "")
+    end when
+    when not ((nil.std.io::is-private-directory with (root.path plus "/" plus store-dir)).unwrap-or with no)
+        or not ((nil.std.io::is-private-regular-file with (root.path plus "/" plus relative)).unwrap-or with no) then
+        give Result.Error holding store-error
+    end when
+    value loaded is nil.std.io::read_verified_rooted_snapshot_with_permissions with root.path, root.identity, relative, 16384
+    when loaded.is-error with nothing or (loaded.unwrap with nothing).permissions does not equal 384 then give Result.Error holding store-error end when
+    value parsed is decode-capture with (nil.std.text::from-bytes with (loaded.unwrap with nothing).content), source-id, model-id
+    when parsed.is-error with nothing then give Result.Error holding (parsed.unwrap-error with nothing) end when
+    give Result.Ok holding (build Runtime-profile-record with saved being (Option.Some holding (parsed.unwrap with nothing)),
+        sha256 being (loaded.unwrap with nothing).sha256)
+end paragraph
+
+public runtime-capture-current receives item as Runtime-profile-capture, endpoint as text, source as text, verified as Runtime-evidence,
+    allocation as Runtime-allocation returns boolean begin paragraph
+    give item.binding-kind equals "direct" and item.endpoint equals endpoint and item.source-fingerprint equals source and item.unit-name equals verified.unit.id
+        and item.unit-fingerprint equals verified.unit-fingerprint and item.executable-identity equals verified.process.executable-identity
+        and item.command-fingerprint equals (runtime-fingerprint with verified.process.arguments)
+        and item.allocation.context-tokens equals allocation.context-tokens and item.allocation.parallel equals allocation.parallel
+end paragraph
+
+public persist-runtime-capture receives root as RootedDirectory, source-id as text, model-id as text, endpoint as text, source as text,
+    evidence as Runtime-evidence, allocation as Runtime-allocation returns Result of Runtime-profile-capture, text begin paragraph
+    give save-runtime-capture with root, source-id, model-id, endpoint, source, "direct", evidence.unit.id, evidence.unit-fingerprint,
+        evidence.process.executable-identity, (runtime-fingerprint with evidence.process.arguments), allocation
+end paragraph
+
+public persist-beholdd-runtime-capture receives root as RootedDirectory, source-id as text, model-id as text, endpoint as text,
+    source as text, allocation as Runtime-allocation returns Result of Runtime-profile-capture, text begin paragraph
+    give save-runtime-capture with root, source-id, model-id, endpoint, source, "beholdd", "", "", "", "", allocation
+end paragraph
+
+save-runtime-capture receives root as RootedDirectory, source-id as text, model-id as text, endpoint as text, source as text,
+    binding as text, unit as text, unit-fingerprint as text, executable as text, command as text, allocation as Runtime-allocation
+    returns Result of Runtime-profile-capture, text begin paragraph
+    value base-id is random-hex with 16
+    value other-id is random-hex with 16
+    value single-slot is random-hex with 16
+    when base-id.is-error with nothing or other-id.is-error with nothing or single-slot.is-error with nothing then
+        give Result.Error holding store-error
+    end when
+    value checked is nil.std.io::probe_verified_rooted_path with root.path, root.identity, store-dir
+    when checked.is-error with nothing then give Result.Error holding store-error end when
+    when (checked.unwrap with nothing) equals "missing" then
+        when (nil.std.io::create_verified_rooted_private_directory with root.path, root.identity, store-dir).is-error with nothing then
+            give Result.Error holding store-error
+        end when
+    end when
+    when not ((nil.std.io::is-private-directory with (root.path plus "/" plus store-dir)).unwrap-or with no) then give Result.Error holding store-error end when
+    value existing is nil.std.io::list_verified_rooted_directory with root.path, root.identity, store-dir, 128
+    when existing.is-error with nothing or (the length of (existing.unwrap with nothing)) is at least 128 then give Result.Error holding "Too many saved engine profiles." end when
+    value stamp is nil.std.datetime::now with nothing
+    value document is "{" plus (json-field with "version", "1") plus "," plus (json-field with "sourceId", (json-text with source-id))
+        plus "," plus (json-field with "modelId", (json-text with model-id)) plus "," plus (json-field with "endpoint", (json-text with endpoint))
+        plus "," plus (json-field with "sourceFingerprint", (json-text with source))
+        plus "," plus (json-field with "bindingKind", (json-text with binding))
+        plus "," plus (json-field with "unit", (json-text with unit))
+        plus "," plus (json-field with "unitFingerprint", (json-text with unit-fingerprint))
+        plus "," plus (json-field with "executableIdentity", (json-text with executable))
+        plus "," plus (json-field with "commandFingerprint", (json-text with command))
+        plus "," plus (json-field with "capturedAt", (stamp becomes text))
+        plus "," plus (json-field with "baselineId", (json-text with (base-id.unwrap with nothing)))
+        plus "," plus (json-field with "orchestrationId", (json-text with (other-id.unwrap with nothing)))
+        plus "," plus (json-field with "singleSlotId", (json-text with (single-slot.unwrap with nothing)))
+        plus "," plus (json-field with "contextTokens", (allocation.context-tokens becomes text))
+        plus "," plus (json-field with "parallel", (allocation.parallel becomes text)) plus "}"
+    value captured is decode-capture with document, source-id, model-id
+    when captured.is-error with nothing then give captured end when
+    value relative is store-dir plus "/" plus (capture-file with source-id, model-id)
+    value saved is nil.std.io::create-verified-rooted-file with root.path, root.identity, relative, (nil.std.text::to-bytes with document), no
+    when saved.is-error with nothing then give Result.Error holding "Could not save Engine profiles. Refresh the card before retrying." end when
+    give captured
+end paragraph
+
+public allocation-json receives allocation as Runtime-allocation returns text begin paragraph
+    give "{" plus (json-field with "contextTokens", (allocation.context-tokens becomes text))
+        plus "," plus (json-field with "parallel", (allocation.parallel becomes text)) plus "}"
+end paragraph
+
+runtime-allocation-label receives allocation as Runtime-allocation returns text begin paragraph
+    value tokens is allocation.context-tokens
+    value window is when tokens is at least 1048576 and (tokens remainder 1048576) equals 0
+        give (((tokens over 1048576) becomes text) plus "M")
+        otherwise when tokens is at least 1024 and (tokens remainder 1024) equals 0
+        give (((tokens over 1024) becomes text) plus "K")
+        otherwise give (tokens becomes text) end when
+    value noun is when allocation.parallel equals 1 give " slot" otherwise give " slots" end when
+    give window plus ", " plus (allocation.parallel becomes text) plus noun
+end paragraph
+
+seeded-runtime-profile receives id as text, name as text, capture as Runtime-profile-capture, allocation as Runtime-allocation,
+    revision as text returns Runtime-saved-profile begin paragraph
+    give build Runtime-saved-profile with id being id, label being name, weight-key being "", created being capture.stamp,
+        allocation being allocation, stamp being capture.stamp, revision being revision
+end paragraph
+
+multi-slot-seed receives capture as Runtime-profile-capture returns boolean begin paragraph
+    give capture.allocation.parallel is greater than 1 and capture.single-slot-id does not equal ""
+end paragraph
+
+public orchestration-allocation receives baseline as Runtime-allocation returns Runtime-allocation begin paragraph
+    value tokens is when baseline.context-tokens is at most 32768 give baseline.context-tokens otherwise give 32768 end when
+    give build Runtime-allocation with context-tokens being tokens, parallel being 2
+end paragraph
+
+public default-runtime-profiles receives capture as Runtime-profile-capture, revision as text returns array of Runtime-saved-profile begin paragraph
+    value tokens is capture.allocation.context-tokens
+    when not (multi-slot-seed with capture) then
+        value orchestration is orchestration-allocation with capture.allocation
+        give [(seeded-runtime-profile with capture.orchestration-id, "Orchestration", capture, orchestration, revision)]
+    end when
+    value half is capture.allocation.parallel over 2
+    value intermediate is build Runtime-allocation with context-tokens being tokens, parallel being half
+    value toward-one is seeded-runtime-profile with capture.orchestration-id, (runtime-allocation-label with intermediate), capture, intermediate, revision
+    when half equals 1 then give [toward-one] end when
+    value single-slot is build Runtime-allocation with context-tokens being tokens, parallel being 1
+    give [toward-one, (seeded-runtime-profile with capture.single-slot-id, (runtime-allocation-label with single-slot), capture, single-slot, revision)]
+end paragraph
+
+public baseline-runtime-profile receives capture as Runtime-profile-capture, revision as text returns Runtime-saved-profile begin paragraph
+    value label is when multi-slot-seed with capture give (runtime-allocation-label with capture.allocation) otherwise give "Straight shot" end when
+    give seeded-runtime-profile with capture.baseline-id, label, capture, capture.allocation, revision
+end paragraph
+
+profile-json receives id as text, name as text, baseline as boolean, context-tokens as number, parallel as number, stamp as number, updated as number, key as text returns text begin paragraph
+    give "{" plus (json-field with "id", (json-text with id)) plus "," plus (json-field with "name", (json-text with name))
+        plus "," plus (json-field with "baseline", (when baseline give "true" otherwise give "false" end when))
+        plus "," plus (json-field with "contextTokens", (context-tokens becomes text)) plus "," plus (json-field with "parallel", (parallel becomes text))
+        plus "," plus (json-field with "createdAt", (stamp becomes text)) plus "," plus (json-field with "updatedAt", (updated becomes text))
+        plus (when key equals "" give "" otherwise give ("," plus (json-field with "weightKey", (json-text with key))) end when) plus "}"
+end paragraph
+
+public runtime-profile-state-with-weights receives source-id as text, model-id as text, saved as Option of Runtime-profile-capture,
+    actual as Option of Runtime-allocation, busy as boolean, reason as text, selected as text, catalog as Option of Runtime-profile-catalog,
+    writable as boolean, weights as text, live-model-path as text returns text begin paragraph
+    value bound is saved.is-some with nothing
+    variable profiles as text is "[]"
+    variable active as text is "null"
+    when bound then
+        value captured is saved.unwrap with nothing
+        value original is baseline-runtime-profile with captured, "default"
+        value baseline is original.allocation
+        set profiles to "[" plus (profile-json with original.id, original.label, yes, baseline.context-tokens, baseline.parallel,
+            captured.stamp, captured.stamp, "")
+        value rows is when catalog.is-some with nothing give (catalog.unwrap with nothing).rows
+            otherwise give (default-runtime-profiles with captured, "default") end when
+        repeat for each row in rows
+            set profiles to profiles plus "," plus (profile-json with row.id, row.label, no, row.allocation.context-tokens,
+                row.allocation.parallel, row.created, row.stamp, row.weight-key)
+        end repeat
+        set profiles to profiles plus "]"
+        when actual.is-some with nothing and selected does not equal "none" then
+            value id is when selected equals "" give captured.baseline-id otherwise give selected end when
+            set active to json-text with id
+        end when
+    end when
+    variable generation as text is ""
+    when writable and catalog.is-some with nothing then
+        value revision is (catalog.unwrap with nothing).revision
+        set generation to "," plus (json-field with "profileRevision", (json-text with revision))
+        when saved.is-some with nothing and selected equals (saved.unwrap with nothing).baseline-id then
+            set generation to generation plus "," plus (json-field with "allocationRevision", (json-text with revision))
+        end when
+    end when
+    variable allocation-json-value as text is "null"
+    when actual.is-some with nothing then
+        set allocation-json-value to allocation-json with (actual.unwrap with nothing)
+        when live-model-path does not equal "" then
+            set allocation-json-value to (nil.std.text::remove-suffix with allocation-json-value, "}") plus ","
+                plus (json-field with "modelPath", (json-text with live-model-path)) plus "}"
+        end when
+    end when
+    give "{" plus (json-field with "sourceId", (json-text with source-id)) plus "," plus (json-field with "modelId", (json-text with model-id))
+        plus "," plus (json-field with "captured", (when bound give "true" otherwise give "false" end when))
+        plus "," plus (json-field with "supported", (when actual.is-some with nothing give "true" otherwise give "false" end when))
+        plus "," plus (json-field with "reason", (json-text with reason))
+        plus "," plus (json-field with "busy", (when busy give "true" otherwise give "false" end when))
+        plus "," plus (json-field with "profiles", profiles) plus "," plus (json-field with "activeProfileId", active)
+        plus "," plus (json-field with "actual", allocation-json-value)
+        plus begin text
+            ,"applying":false,"readOnly":true,
+        end text
+        plus (json-field with "quantizations", weights) plus generation plus "}"
+end paragraph
+
+public runtime-profile-state-with-catalog receives source-id as text, model-id as text, saved as Option of Runtime-profile-capture,
+    actual as Option of Runtime-allocation, busy as boolean, reason as text, selected as text, catalog as Option of Runtime-profile-catalog,
+    writable as boolean returns text begin paragraph
+    give runtime-profile-state-with-weights with source-id, model-id, saved, actual, busy, reason, selected, catalog, writable, "[]", ""
+end paragraph
+
+public runtime-profile-state-with-selection receives source-id as text, model-id as text, saved as Option of Runtime-profile-capture,
+    actual as Option of Runtime-allocation, busy as boolean, reason as text, selected as text returns text begin paragraph
+    give runtime-profile-state-with-catalog with source-id, model-id, saved, actual, busy, reason, selected, Option.None, no
+end paragraph
+
+public runtime-profile-state receives source-id as text, model-id as text, saved as Option of Runtime-profile-capture,
+    actual as Option of Runtime-allocation, busy as boolean, reason as text returns text begin paragraph
+    give runtime-profile-state-with-selection with source-id, model-id, saved, actual, busy, reason, ""
+end paragraph

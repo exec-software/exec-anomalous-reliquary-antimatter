@@ -1,0 +1,164 @@
+book antimatter.configured_vision
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.security
+read nil.std.text
+read no-headers, add-field from nilweb.http.headers
+read Agent-model-target, Provider-session, provider-target-current from antimatter.local_provider
+read Local-exchange, open-exchange-path, open-bounded-post-exchange, close-exchange, poll-exchange from antimatter.local_exchange
+read member-of from antimatter.preferences
+read Confirmed-root from antimatter.workspace
+read Vulkan-look-arguments, image-look-request, image-look-report, image-look-report-length,
+    image-look-scope-current, image-look-raster from antimatter.vulkan_vision
+
+public Vision-destination begin record
+    field target as Agent-model-target
+    field session as Provider-session
+end record
+
+public Configured-look begin record
+    field destination as Vision-destination
+    field workspace as Option of Confirmed-root
+    field state-root as text
+    field thread-id as text
+    field parameters as Vulkan-look-arguments
+    field exchange as Local-exchange
+    field body as text
+    field dimensions as text
+    field raster-prefix as text
+end record
+
+public Vision-capability-probe begin record
+    field destination as Vision-destination
+    field exchange as Local-exchange
+    field body as text
+end record
+
+constant changed as text is "The image or configured vision destination changed before this look completed."
+constant no-report as text is "The configured vision model did not return a readable image description."
+constant props-version-suffix is (nil.std.text::compile-pattern with "^v[0-9]+$").unwrap with nothing
+
+public start-vision-capability-probe receives destination as Vision-destination, trust-file as text
+    returns Result of Vision-capability-probe, text begin paragraph
+    value endpoint is destination.target.endpoint
+    value segments is nil.std.text::split with endpoint.base-path, "/"
+    value last is (segments.get with ((segments.length with nothing) minus 1)).unwrap-or with ""
+    value version is ((nil.std.text::full-match with props-version-suffix, last).unwrap-or with Option.None).is-some with nothing
+    value base is when version give (nil.std.text::remove-suffix with endpoint.base-path, ("/" plus last)) otherwise give endpoint.base-path end when
+    value headers is add-field with (no-headers with nothing), "Accept", "application/json"
+    value opened is open-exchange-path with endpoint, "GET", (base plus "/props"), headers, "", trust-file, 4000, 65536
+    when opened.is-error with nothing then give Result.Error holding "Could not check the configured model's image capability." end when
+    give Result.Ok holding (build Vision-capability-probe with destination being destination, exchange being (opened.unwrap with nothing), body being "")
+end paragraph
+
+public stop-vision-capability-probe receives probe as Vision-capability-probe returns nothing begin paragraph
+    evaluate close-exchange with probe.exchange
+    set probe.body to ""
+end paragraph
+
+public poll-vision-capability-probe receives probe as Vision-capability-probe, state-root as text returns Option of boolean begin paragraph
+    when not (provider-target-current with probe.destination.session, state-root, probe.destination.target.endpoint) then
+        evaluate stop-vision-capability-probe with probe
+        give Option.Some holding no
+    end when
+    value polled is poll-exchange with probe.exchange
+    when polled.is-error with nothing then
+        evaluate stop-vision-capability-probe with probe
+        give Option.Some holding no
+    end when
+    value packet is polled.unwrap with nothing
+    when packet.head-ready and packet.status does not equal 200 then
+        evaluate stop-vision-capability-probe with probe
+        give Option.Some holding no
+    end when
+    set probe.body to probe.body plus packet.body
+    when not packet.complete then give Option.None end when
+    value decoded is from-json-bounded with probe.body, 65536
+    set probe.body to ""
+    when decoded.is-error with nothing then give Option.Some holding no end when
+    value modalities is member-of with (decoded.unwrap with nothing), "modalities"
+    give Option.Some holding ((bool-value with (member-of with modalities, "vision")).unwrap-or with no)
+end paragraph
+
+public configured-vision-label receives destination as Vision-destination returns text begin paragraph
+    value endpoint is destination.target.endpoint
+    value source is (from-json with endpoint.source-snapshot).unwrap with nothing
+    value provider is (text-value with (member-of with source, "name")).unwrap-or with ""
+    give quote plus (nil.std.text::prefix-utf16 with provider, 240) plus quote plus ", model "
+        plus quote plus (nil.std.text::prefix-utf16 with destination.target.model, 240) plus quote plus ", at " plus endpoint.base-url
+end paragraph
+
+protected-text receives destination as Vision-destination, text-to-check as text returns boolean begin paragraph
+    value key is destination.target.endpoint.credential
+    give key does not equal "" and (nil.std.text::contains with text-to-check, key)
+end paragraph
+
+public configured-look-current receives destination as Vision-destination, workspace as Option of Confirmed-root,
+    state-root as text, thread-id as text, parameters as Vulkan-look-arguments returns boolean begin paragraph
+    give (provider-target-current with destination.session, state-root, destination.target.endpoint)
+        and (image-look-scope-current with workspace, state-root, thread-id, parameters)
+end paragraph
+
+public start-configured-look receives destination as Vision-destination, workspace as Option of Confirmed-root,
+    state-root as text, thread-id as text, parameters as Vulkan-look-arguments, trust-file as text returns Result of Configured-look, text begin paragraph
+    when (protected-text with destination, parameters.encoded) or
+        not (configured-look-current with destination, workspace, state-root, thread-id, parameters) then give Result.Error holding changed end when
+    value loaded is image-look-raster with workspace, state-root, parameters
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    value raster is loaded.unwrap with nothing
+    value encoded is nil.std.security::encode-base64-bytes with raster.content
+    when encoded.is-error with nothing then give Result.Error holding "Could not encode the image." end when
+    value base64 is encoded.unwrap with nothing
+    value request is image-look-request with destination.target.model, ("data:" plus raster.mime plus ";base64," plus base64), parameters.question
+    variable headers is add-field with (no-headers with nothing), "Accept", "application/json"
+    set headers to add-field with headers, "Content-Type", "application/json"
+    value opened is open-bounded-post-exchange with destination.target.endpoint, "/chat/completions", headers, request,
+        trust-file, 180000, 2097152, 23068672
+    when opened.is-error with nothing then give Result.Error holding "Could not reach the configured vision destination." end when
+    give Result.Ok holding (build Configured-look with destination being destination, workspace being workspace, state-root being state-root,
+        thread-id being thread-id, parameters being parameters, exchange being (opened.unwrap with nothing), body being "",
+        dimensions being ((raster.width becomes text) plus "×" plus (raster.height becomes text)),
+        raster-prefix being (nil.std.text::prefix-utf16 with base64, 64))
+end paragraph
+
+public stop-configured-look receives pending as Configured-look returns nothing begin paragraph
+    evaluate close-exchange with pending.exchange
+    set pending.body to ""
+end paragraph
+
+public poll-configured-look receives pending as Configured-look, current as boolean returns Option of Result of text, text begin paragraph
+    when not current or (pending.exchange.upstream.outgoing does not equal "" and
+        not (configured-look-current with pending.destination, pending.workspace, pending.state-root, pending.thread-id, pending.parameters)) then
+        evaluate stop-configured-look with pending
+        give Option.Some holding (Result.Error holding changed)
+    end when
+    value progress is poll-exchange with pending.exchange
+    when progress.is-error with nothing then
+        evaluate stop-configured-look with pending
+        give Option.Some holding (Result.Error holding "The configured vision request did not complete successfully.")
+    end when
+    value packet is progress.unwrap with nothing
+    when packet.head-ready and packet.status does not equal 200 then
+        evaluate stop-configured-look with pending
+        give Option.Some holding (Result.Error holding "The configured vision request did not complete successfully.")
+    end when
+    set pending.body to pending.body plus packet.body
+    when not packet.complete then give Option.None end when
+    value document is from-json-bounded with pending.body, 2097152
+    set pending.body to ""
+    when not (configured-look-current with pending.destination, pending.workspace, pending.state-root, pending.thread-id, pending.parameters) then
+        give Option.Some holding (Result.Error holding changed)
+    end when
+    when document.is-error with nothing then give Option.Some holding (Result.Error holding no-report) end when
+    value response is document.unwrap with nothing
+    value model is pending.destination.target.model
+    value reported is (text-value with (member-of with response, "model")).unwrap-or with ""
+    value answer is image-look-report with response
+    when (reported does not equal "" and reported does not equal model) or answer equals ""
+        or (the length of answer) is greater than image-look-report-length or (protected-text with pending.destination, answer)
+        or (nil.std.text::contains with (nil.std.text::to-lower with answer), "data:image/")
+        or (nil.std.text::contains with answer, pending.raster-prefix) then give Option.Some holding (Result.Error holding no-report) end when
+    value location is when pending.parameters.image-asset equals "" give pending.parameters.path otherwise give "the chat screenshot" end when
+    give Option.Some holding (Result.Ok holding (model plus " on " plus location plus " (" plus pending.dimensions plus "):" plus newline plus newline plus answer))
+end paragraph

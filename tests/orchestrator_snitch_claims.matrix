@@ -1,0 +1,165 @@
+book tests.orchestrator_snitch_claims
+
+read everything from nil.std.core
+read text-value from nil.std.nildata
+read nil.std.io
+read nil.std.text
+read arg from nil.std.system
+read member-of from antimatter.preferences
+read Confirmed-root, inspect-workspace-folder from antimatter.workspace
+read Snitch-workflow-target, read-snitch-workflow-plan from antimatter.orchestrator_snitch_tracker
+read Snitch-workflow-claim, Snitch-workflow-outcome, Snitch-workflow-state, claim-snitch-workflow, reconcile-snitch-workflow,
+    observe-snitch-workflow-target, settle-snitch-workflow, start-snitch-workflow-owner, claim-snitch-workflow-with-owner,
+    recover-interrupted-snitch-workflow, close-snitch-workflow-owner from antimatter.orchestrator_snitch_claims
+
+constant owner as text is "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+constant other-owner as text is "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+constant external-id as text is "BUG-FIXTURE"
+constant local-id as text is "BUG-DEADBEEF"
+
+require receives condition as boolean, reason as text returns nothing begin paragraph
+    when not condition then evaluate panic with reason end when
+end paragraph
+
+target-for receives state-root as text, identifier as text returns Snitch-workflow-target begin paragraph
+    value result is read-snitch-workflow-plan with state-root, ["Fixing", "QA"], ["Verified", "Failed"]
+    when result.is-error with nothing then evaluate panic with (result.unwrap-error with nothing) end when
+    value source is result.unwrap with nothing
+    repeat for each target in source.targets
+        when target.issue.identifier equals identifier then give target end when
+    end repeat
+    evaluate panic with ("Missing synthetic Snitch target " plus identifier)
+    give source.targets at 0
+end paragraph
+
+claim-target receives state-root as text, approved as Confirmed-root, identifier as text returns Snitch-workflow-claim begin paragraph
+    value targeted is target-for with state-root, identifier
+    value result is claim-snitch-workflow with state-root, approved, targeted, owner
+    when result.is-error with nothing then evaluate panic with (result.unwrap-error with nothing) end when
+    give result.unwrap with nothing
+end paragraph
+
+settle receives state-root as text, lease as Snitch-workflow-claim, kind as text, final-text as text returns Snitch-workflow-state begin paragraph
+    value outcome is build Snitch-workflow-outcome with kind being kind, final-text being final-text
+    value result is settle-snitch-workflow with state-root, lease, owner, outcome
+    when result.is-error with nothing then evaluate panic with (result.unwrap-error with nothing) end when
+    give result.unwrap with nothing
+end paragraph
+
+validate-state receives status as Snitch-workflow-state, stage as text, attempts as number, failures as number, claimed as boolean
+    returns nothing begin paragraph
+    evaluate require with (status.stage equals stage and status.generation equals 7 and status.attempt-count equals attempts
+        and status.failures equals failures and status.claimed equals claimed), ("Wrong synthetic state for " plus stage)
+end paragraph
+
+wait-for-fixture returns nothing begin paragraph
+    say "ready"
+    evaluate nil.std.io::flush with nothing
+    evaluate nil.std.io::read-line with nothing
+end paragraph
+
+main returns number begin paragraph
+    value mode is arg with 0
+    value state-root is arg with 1
+    value approved is (inspect-workspace-folder with (arg with 2)).unwrap with nothing
+    value identifier is (arg with 3)
+    value targeted is target-for with state-root, identifier
+    when mode equals "recover" then
+        value recovered is recover-interrupted-snitch-workflow with state-root, approved, targeted
+        when recovered.is-error with nothing then say "refused" give 0 end when
+        evaluate validate-state with (recovered.unwrap with nothing), "fixing", 0, 0, no
+        say "recovered"
+        give 0
+    end when
+    when mode equals "owned-crash" or mode equals "owned-stop" or mode equals "owner-fence" then
+        value started is start-snitch-workflow-owner with state-root
+        when started.is-error with nothing then evaluate panic with (started.unwrap-error with nothing) end when
+        value lifetime is started.unwrap with nothing
+        value claimed is claim-snitch-workflow-with-owner with state-root, approved, targeted, lifetime
+        when claimed.is-error with nothing then evaluate panic with (claimed.unwrap-error with nothing) end when
+        value active is claimed.unwrap with nothing
+        when mode equals "owned-crash" then evaluate wait-for-fixture with nothing end when
+        when mode equals "owned-stop" then
+            value stop-result is build Snitch-workflow-outcome with kind being "interrupted", final-text being ""
+            value stopped is settle-snitch-workflow with state-root, active, lifetime.generation, stop-result
+            evaluate validate-state with (stopped.unwrap with nothing), "fixing", 0, 0, no
+        end when
+        evaluate require with (close-snitch-workflow-owner with lifetime), "Could not retire the synthetic owner."
+        value stale is reconcile-snitch-workflow with state-root, active, lifetime.generation
+        evaluate require with (stale.is-error with nothing), "A closed owner retained its claim authority."
+        say "owner-closed"
+        give 0
+    end when
+    when mode equals "race" or mode equals "preclaim-stale" or mode equals "held" then
+        when mode does not equal "held" then evaluate wait-for-fixture with nothing end when
+        value result is claim-snitch-workflow with state-root, approved, targeted, owner
+        say (when result.is-ok with nothing give "claimed" otherwise give "refused" end when)
+        give 0
+    end when
+
+    value invalid-root is claim-snitch-workflow with state-root, (build Confirmed-root with root being "/elsewhere", identity being "wrong"), targeted, owner
+    evaluate require with (invalid-root.is-error with nothing), "The candidate alone could authorize a write."
+    value run is claim-target with state-root, approved, identifier
+    value interrupted is build Snitch-workflow-outcome with kind being "interrupted", final-text being ""
+    value invalid-owner is settle-snitch-workflow with state-root, run, other-owner, interrupted
+    evaluate require with (invalid-owner.is-error with nothing), "A different worker settled the claim."
+    when mode equals "claimed-stale" then
+        evaluate wait-for-fixture with nothing
+        value current is reconcile-snitch-workflow with state-root, run, owner
+        value released is settle-snitch-workflow with state-root, run, owner, interrupted
+        evaluate require with (current.is-error with nothing and released.is-error with nothing), "A stale callback could affect a replacement."
+        say "stale"
+        give 0
+    end when
+
+    value live is (reconcile-snitch-workflow with state-root, run, owner).unwrap with nothing
+    value duplicate-target is target-for with state-root, identifier
+    value duplicate is claim-snitch-workflow with state-root, approved, duplicate-target, other-owner
+    evaluate require with (duplicate.is-error with nothing), "A freshly planned row acquired a second claim."
+    evaluate validate-state with live, "fixing", 0, 0, yes
+    value released is settle with state-root, run, "interrupted", "PRIVATE-CANCELLATION-DETAIL"
+    evaluate validate-state with released, "fixing", 0, 0, no
+    value replay is settle-snitch-workflow with state-root, run, owner, interrupted
+    evaluate require with (replay.is-error with nothing), "Replaying a released claim succeeded."
+    value current-run is claim-target with state-root, approved, identifier
+    when mode equals "pass" then
+        value final is (nil.std.text::repeat with "x", 1610) plus newline plus "PRIVATE-APPROVED-FILE-SUMMARY ⊕"
+        evaluate validate-state with (settle with state-root, current-run, "completed", final), "qa", 0, 0, no
+        value qa-target is target-for with state-root, identifier
+        evaluate require with (qa-target.issue.id does not equal current-run.target.issue.id and qa-target.issue.identifier equals identifier),
+            "QA needs a new stage identity with the same underlying item."
+        value qa-prompt is (text-value with (member-of with qa-target.issue.prompt-issue, "description")).unwrap with nothing
+        evaluate require with ((nil.std.text::contains with qa-prompt, "earlier characters omitted]") and
+            (nil.std.text::contains with qa-prompt, "PRIVATE-APPROVED-FILE-SUMMARY ⊕")), "The private QA prompt needs the supplied final handoff."
+        value qa is claim-target with state-root, approved, identifier
+        value response is "QA: FAIL — obsolete reasoning" plus newline plus "This is reasoning, QA: FAIL" plus newline plus
+            "  `qa: PaSs` — actually fixed"
+        evaluate validate-state with (settle with state-root, qa, "completed", response), "verified", 0, 0, no
+        value terminal is (observe-snitch-workflow-target with state-root, targeted).unwrap with nothing
+        evaluate validate-state with terminal, "verified", 0, 0, no
+        say "passed"
+        give 0
+    end when
+    when mode equals "qa-failure" then
+        variable fixing is current-run
+        repeat for round from 0 to 3
+            evaluate validate-state with (settle with state-root, fixing, "completed", "Synthetic edit evidence."), "qa", round, 0, no
+            value qa is claim-target with state-root, approved, identifier
+            value response is when round equals 0 give "Discussion only, no standalone verdict."
+                otherwise give ("QA: PASSING is not a vote." plus newline plus "QA: FAIL — Still broken.") end when
+            value next-stage is when round equals 2 give "failed" otherwise give "fixing" end when
+            evaluate validate-state with (settle with state-root, qa, "completed", response), next-stage, (round plus 1), 0, no
+            when round is less than 2 then set fixing to claim-target with state-root, approved, identifier end when
+        end repeat
+        say "qa-failed"
+        give 0
+    end when
+    variable failing is current-run
+    repeat for index from 0 to 3
+        value next-stage is when index equals 2 give "failed" otherwise give "fixing" end when
+        evaluate validate-state with (settle with state-root, failing, "failed", "PRIVATE-REMOTE-ERROR"), next-stage, 0, (index plus 1), no
+        when index is less than 2 then set failing to claim-target with state-root, approved, identifier end when
+    end repeat
+    say "stage-failed"
+    give 0
+end paragraph

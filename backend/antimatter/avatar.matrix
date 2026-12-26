@@ -1,0 +1,173 @@
+book antimatter.avatar
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read read-bounded-state, store-state from antimatter.state
+read Local-chat, local-chat-activity from antimatter.local_chat
+read avatar-settings-message, avatar-native-state, avatar-native-command, avatar-exchange-value,
+    avatar-flag, avatar-text, avatar-coordinate from antimatter.avatar_exchange
+
+constant profile-file as text is "desktop-avatar.json"
+Avatar-preferences begin record
+    field enabled as boolean
+    field kind-name as text
+    field x as Option of number
+    field y as Option of number
+end record
+
+public Avatar-service begin record
+    field exchange as text
+    field state-root as text
+    field settings as Avatar-preferences
+    field revision as number
+    field next-read as number
+    field last-command as text
+    field last-published as text
+    field pending-position as text
+    field position-after as number
+end record
+
+avatar-kind receives name as text returns boolean begin paragraph
+    give name equals "atom" or name equals "robot" or name equals "cat"
+end paragraph
+
+encode-coordinate receives coordinate as Option of number returns text begin paragraph
+    give when coordinate.is-none with nothing give "null" otherwise give ((coordinate.unwrap with nothing) becomes text) end when
+end paragraph
+
+read-avatar receives state-root as text returns Avatar-preferences begin paragraph
+    value storage is (read-bounded-state with state-root, profile-file, "{}", 8192).unwrap-or with "{}"
+    value parsed is (from-json with storage).unwrap-or with ((new-object with nothing).unwrap with nothing)
+    value kind-name is avatar-text with parsed, "kind"
+    give build Avatar-preferences with enabled being ((bool-value with (member-of with parsed, "enabled")).unwrap-or with no),
+        kind-name being (when avatar-kind with kind-name give kind-name otherwise give "atom" end when),
+        x being (avatar-coordinate with parsed, "x"), y being (avatar-coordinate with parsed, "y")
+end paragraph
+
+avatar-fields receives prefs as Avatar-preferences returns text begin paragraph
+    give (json-field with "enabled", (avatar-flag with prefs.enabled)) plus "," plus (json-field with "kind", (json-text with prefs.kind-name))
+        plus "," plus (json-field with "x", (encode-coordinate with prefs.x))
+        plus "," plus (json-field with "y", (encode-coordinate with prefs.y))
+end paragraph
+
+public make-avatar-service receives state-root as text, exchange as text returns Avatar-service begin paragraph
+    give build Avatar-service with exchange being exchange, state-root being state-root, settings being (read-avatar with state-root),
+        revision being 0, next-read being 0, last-command being "", last-published being "", pending-position being "", position-after being 0
+end paragraph
+
+avatar-state-fields receives prefs as Avatar-preferences, native as `Value`, chat as Local-chat returns text begin paragraph
+    value native-ready is (bool-value with (member-of with native, "available")).unwrap-or with no
+    value activity is local-chat-activity with chat
+    give (avatar-fields with prefs)
+        plus "," plus (json-field with "available", (avatar-flag with native-ready))
+        plus "," plus (json-field with "visible", (avatar-flag with ((bool-value with (member-of with native, "visible")).unwrap-or with no)))
+        plus "," plus (json-field with "transparent", (avatar-flag with ((bool-value with (member-of with native, "transparent")).unwrap-or with no)))
+        plus "," plus (json-field with "error", (json-text with (avatar-text with native, "error")))
+        plus "," plus (json-field with "running", (activity.running becomes text))
+        plus "," plus (json-field with "approvals", (activity.approvals becomes text))
+end paragraph
+
+public avatar-state receives service as Avatar-service, chat as Local-chat returns text begin paragraph
+    give "{" plus (avatar-state-fields with service.settings, (avatar-exchange-value with service.exchange, avatar-native-state), chat) plus "}"
+end paragraph
+
+save-avatar receives service as Avatar-service, settings as Avatar-preferences returns Result of boolean, text begin paragraph
+    value wrote is store-state with service.state-root, profile-file, ("{" plus (avatar-fields with settings) plus "}")
+    when wrote.is-ok with nothing then set service.settings to settings end when
+    give wrote
+end paragraph
+
+consume-avatar-command receives service as Avatar-service returns nothing begin paragraph
+    value event is avatar-exchange-value with service.exchange, avatar-native-command
+    value identifier is avatar-text with event, "id"
+    when identifier equals "" or identifier equals service.last-command then give nothing end when
+    value prefs is service.settings
+    value action is avatar-text with event, "kind"
+    value visibility is avatar-text with event, "visibility"
+    when visibility equals "show" then
+        value native is avatar-exchange-value with service.exchange, avatar-native-state
+        when not ((bool-value with (member-of with native, "available")).unwrap-or with no) then give nothing end when
+    end when
+    when visibility equals "" and not (avatar-kind with action) then give nothing end when
+    when visibility does not equal "" and visibility does not equal "show" and visibility does not equal "hide" then give nothing end when
+    value enabled is visibility equals "show" or (prefs.enabled and visibility does not equal "hide")
+    value updated is build Avatar-preferences with enabled being enabled,
+        kind-name being (when avatar-kind with action give action otherwise give prefs.kind-name end when), x being prefs.x, y being prefs.y
+    value saved is save-avatar with service, updated
+    when saved.is-ok with nothing then
+        set service.last-command to identifier
+        set service.revision to service.revision plus 1
+    end when
+end paragraph
+
+public avatar-update receives service as Avatar-service, patch as `Value`, chat as Local-chat returns Result of text, text begin paragraph
+    when (shape-of with patch) does not equal "object" then give nil.std.core::Result.Error holding "Choose desktop avatar settings." end when
+    evaluate consume-avatar-command with service
+    value prefs is service.settings
+    variable enabled is prefs.enabled
+    variable requesting-enable as boolean is no
+    variable kind-name is prefs.kind-name
+    repeat for index from 0 to ((size with patch).unwrap with nothing)
+        value key is ((object-key with patch, index).unwrap with nothing).unwrap with nothing
+        consider key
+            when "enabled" then begin block
+                value checked is bool-value with (member-of with patch, key)
+                when checked.is-error with nothing then give nil.std.core::Result.Error holding "Choose whether to show the desktop avatar." end when
+                set enabled to checked.unwrap with nothing
+                set requesting-enable to enabled
+            end block
+            when "kind" then begin block
+                set kind-name to avatar-text with patch, key
+                when not (avatar-kind with kind-name) then give nil.std.core::Result.Error holding "Choose Atom, Robot, or Cat." end when
+            end block
+            otherwise give nil.std.core::Result.Error holding "Unknown avatar setting."
+        end consider
+    end repeat
+    value native is avatar-exchange-value with service.exchange, avatar-native-state
+    when requesting-enable and not ((bool-value with (member-of with native, "available")).unwrap-or with no) then
+        give nil.std.core::Result.Error holding "The desktop avatar requires a supported X11 window manager."
+    end when
+    value saved is save-avatar with service, (build Avatar-preferences with enabled being enabled,
+        kind-name being kind-name, x being prefs.x, y being prefs.y)
+    when saved.is-error with nothing then give nil.std.core::Result.Error holding (saved.unwrap-error with nothing) end when
+    set service.revision to service.revision plus 1
+    set service.next-read to 0
+    give nil.std.core::Result.Ok holding (avatar-state with service, chat)
+end paragraph
+
+capture-position receives service as Avatar-service, native as `Value`, stamp as number, force as boolean returns nothing begin paragraph
+    value x is avatar-coordinate with native, "x"
+    value y is avatar-coordinate with native, "y"
+    when x.is-none with nothing or y.is-none with nothing then give nothing end when
+    value current is (encode-coordinate with x) plus "," plus (encode-coordinate with y)
+    when current does not equal service.pending-position then
+        set service.pending-position to current
+        set service.position-after to stamp plus 400
+    end when
+    value prefs is service.settings
+    when current equals ((encode-coordinate with prefs.x) plus "," plus (encode-coordinate with prefs.y)) then give nothing end when
+    when force or stamp is at least service.position-after then
+        evaluate save-avatar with service, (build Avatar-preferences with enabled being prefs.enabled, kind-name being prefs.kind-name, x being x, y being y)
+    end when
+end paragraph
+
+public advance-avatar-service receives service as Avatar-service, chat as Local-chat, force as boolean returns nothing begin paragraph
+    when service.exchange equals "" then give nothing end when
+    value stamp is nil.std.datetime::monotonic_milliseconds with nothing
+    when not force and stamp is less than service.next-read then give nothing end when
+    set service.next-read to stamp plus 125
+    value native is avatar-exchange-value with service.exchange, avatar-native-state
+    value visible is (bool-value with (member-of with native, "visible")).unwrap-or with no
+    evaluate capture-position with service, native, stamp, (force or not visible)
+    evaluate consume-avatar-command with service
+    value outgoing is "{" plus (avatar-state-fields with service.settings, native, chat)
+        plus "," plus (json-field with "revision", (service.revision becomes text))
+        plus "," plus (json-field with "command", (json-text with service.last-command)) plus "}"
+    when outgoing does not equal service.last-published then
+        value written is store-state with service.exchange, avatar-settings-message, outgoing
+        when written.is-ok with nothing then set service.last-published to outgoing end when
+    end when
+end paragraph

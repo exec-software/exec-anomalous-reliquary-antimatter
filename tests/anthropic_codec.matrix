@@ -1,0 +1,148 @@
+book tests.anthropic_codec
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read encode-chat-request, decode-anthropic-packet, string-member from antimatter.chat_protocol
+read member-of, shape-of from antimatter.preferences
+
+check receives good as boolean, label as text returns nothing begin paragraph
+    when not good then evaluate panic with label end when
+end paragraph
+
+request-tests returns nothing begin paragraph
+    value request-json is begin text
+        {"messages":[{"role":"system","content":"First context"},{"role":"system","content":" "},{"role":"system","content":"Second context"},{"role":"user","content":"héllo"},{"role":"user","content":"another"},{"role":"assistant","content":"previous"},{"role":"assistant","content":""},{"role":"user","content":"now"}],"maxTokens":256,"temperature":0.25}
+    end text
+    value request is (from-json with request-json).unwrap with nothing
+    value encoded is (encode-chat-request with request, "configured-model", "anthropic-messages").unwrap with nothing
+    value document is (from-json with encoded).unwrap with nothing
+    evaluate check with (string-member with document, "model") equals "configured-model", "selected model on the wire"
+    evaluate check with (string-member with document, "system") equals ("First context" plus newline plus newline plus "Second context"), "top-level system content"
+    evaluate check with (((as-i64 with (member-of with document, "max_tokens")).unwrap with nothing) equals 256), "output token cap"
+    evaluate check with (((numeric-text with (member-of with document, "temperature")).unwrap with nothing) equals "0.25"), "optional temperature"
+    evaluate check with ((bool-value with (member-of with document, "stream")).unwrap with nothing), "stream request"
+    evaluate check with ((shape-of with (member-of with document, "tools")) equals "null"), "text-only request"
+    value messages is member-of with document, "messages"
+    evaluate check with (((size with messages).unwrap with nothing) equals 3), "empty assistant skipped and adjacent users grouped"
+    value first-message is ((array-get with messages, 0).unwrap with nothing).unwrap with nothing
+    value first-content is member-of with first-message, "content"
+    evaluate check with (string-member with first-message, "role") equals "user", "system removed from message turns"
+    evaluate check with (((size with first-content).unwrap with nothing) equals 2), "adjacent text keeps block boundaries"
+    value first-block is ((array-get with first-content, 0).unwrap with nothing).unwrap with nothing
+    value second-block is ((array-get with first-content, 1).unwrap with nothing).unwrap with nothing
+    evaluate check with ((string-member with first-block, "type") equals "text" and (string-member with first-block, "text") equals "héllo"
+        and (string-member with second-block, "text") equals "another"), "UTF-8 and block order"
+
+    value generic is (encode-chat-request with request, "configured-model", "openai-responses").unwrap with nothing
+    value generic-document is (from-json with generic).unwrap with nothing
+    value generic-messages is member-of with generic-document, "input"
+    value generic-first is ((array-get with generic-messages, 0).unwrap with nothing).unwrap with nothing
+    evaluate check with (string-member with generic-first, "role") equals "system", "Responses retains system message shape"
+    value generic-second is ((array-get with generic-messages, 1).unwrap with nothing).unwrap with nothing
+    evaluate check with (string-member with generic-second, "content") equals ("héllo" plus newline plus newline plus "another"), "Responses keeps original string grouping"
+
+    value minimal-json is begin text
+        {"messages":[{"role":"user","content":"short"}]}
+    end text
+    value minimal is (from-json with minimal-json).unwrap with nothing
+    value default-request is (encode-chat-request with minimal, "model", "anthropic-messages").unwrap with nothing
+    value defaults is (from-json with default-request).unwrap with nothing
+    evaluate check with (((as-i64 with (member-of with defaults, "max_tokens")).unwrap with nothing) equals 4096), "default output token cap"
+    evaluate check with ((shape-of with (member-of with defaults, "temperature")) equals "null"), "temperature omitted when unset"
+    value bad-temperature-json is begin text
+        {"messages":[{"role":"user","content":"short"}],"temperature":1.5}
+    end text
+    value bad-temperature is (from-json with bad-temperature-json).unwrap with nothing
+    evaluate check with (encode-chat-request with bad-temperature, "model", "anthropic-messages").is-error with nothing,
+        "Anthropic rejects out-of-range temperature"
+    evaluate check with (encode-chat-request with bad-temperature, "model", "openai-chat").is-ok with nothing,
+        "Chat retains original temperature range"
+    value bad-tools-json is begin text
+        {"messages":[{"role":"user","content":"short"}],"tools":[{"name":"irrelevant"}]}
+    end text
+    evaluate check with (encode-chat-request with ((from-json with bad-tools-json).unwrap with nothing), "model", "anthropic-messages").is-error with nothing,
+        "Anthropic request tool rejection"
+end paragraph
+
+response-tests returns nothing begin paragraph
+    value start-json is begin text
+        {"type":"message_start","message":{"content":[{"type":"text","text":"ignored snapshot"}]}}
+    end text
+    value start is (decode-anthropic-packet with start-json, no, no).unwrap with nothing
+    evaluate check with (start.content equals "" and start.reasoning equals "" and not start.finished), "message_start never duplicates snapshots"
+    value thinking-json is begin text
+        {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"separate reasoning"}}
+    end text
+    value thought is (decode-anthropic-packet with thinking-json, no, no).unwrap with nothing
+    evaluate check with (thought.content equals "" and thought.reasoning equals "separate reasoning" and not thought.finished), "reasoning has its own channel"
+    value start-block-json is begin text
+        {"type":"content_block_start","index":1,"content_block":{"type":"text","text":"Hello"}}
+    end text
+    value start-block is (decode-anthropic-packet with start-block-json, no, yes).unwrap with nothing
+    value delta-json is begin text
+        {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":" world"}}
+    end text
+    value delta is (decode-anthropic-packet with delta-json, yes, yes).unwrap with nothing
+    evaluate check with ((start-block.content plus delta.content) equals "Hello world" and not delta.finished), "block start and later text delta"
+    value signature-json is begin text
+        {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"private-literal"}}
+    end text
+    value signature is (decode-anthropic-packet with signature-json, yes, yes).unwrap with nothing
+    evaluate check with (signature.content equals "" and signature.reasoning equals ""), "signatures are never rendered"
+    value reason-json is begin text
+        {"type":"message_delta","delta":{"stop_reason":"max_tokens"}}
+    end text
+    value reason is (decode-anthropic-packet with reason-json, yes, yes).unwrap with nothing
+    evaluate check with (not reason.finished), "stop reason is not the terminal event"
+    value stop-json is begin text
+        {"type":"message_stop"}
+    end text
+    value ended is (decode-anthropic-packet with stop-json, yes, yes).unwrap with nothing
+    evaluate check with (ended.finished and ended.content equals "" and ended.reasoning equals ""), "message_stop ends stream without added text"
+
+    value full-json is begin text
+        {"type":"message","content":[{"type":"thinking","thinking":"analysis"},{"type":"redacted_thinking","data":"encrypted"},{"type":"text","text":"first "},{"type":"text","text":"second"}],"stop_reason":"end_turn"}
+    end text
+    value fallback is (decode-anthropic-packet with full-json, no, no).unwrap with nothing
+    evaluate check with (fallback.finished and fallback.content equals "first second" and fallback.reasoning equals "analysis"), "complete JSON fallback"
+    value fallback-reasoning is (decode-anthropic-packet with full-json, yes, no).unwrap with nothing
+    value fallback-content is (decode-anthropic-packet with full-json, no, yes).unwrap with nothing
+    evaluate check with (fallback-reasoning.finished and fallback-reasoning.content equals "" and fallback-reasoning.reasoning equals "analysis"
+        and fallback-content.finished and fallback-content.reasoning equals "" and fallback-content.content equals "first second"),
+        "full JSON cannot duplicate streamed channels"
+    value refusal-json is begin text
+        {"type":"content_block_delta","index":0,"delta":{"type":"refusal_delta","refusal":"declined"}}
+    end text
+    value refusal is (decode-anthropic-packet with refusal-json, no, no).unwrap with nothing
+    evaluate check with (refusal.content equals "declined" and refusal.reasoning equals ""), "legacy refusal text remains visible"
+
+    value error-json is begin text
+        {"type":"error","error":{"type":"overloaded_error","message":"credential-literal"}}
+    end text
+    value failure is decode-anthropic-packet with error-json, no, no
+    evaluate check with (failure.is-error with nothing) and (failure.unwrap-error with nothing equals "The Messages provider reported an inference error."),
+        "provider error details remain private"
+    value tool-start is begin text
+        {"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"unexpected"}}
+    end text
+    value tool-delta is begin text
+        {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}
+    end text
+    value tool-stop is begin text
+        {"type":"message_delta","delta":{"stop_reason":"tool_use"}}
+    end text
+    value tool-full is begin text
+        {"type":"message","content":[{"type":"web_search_tool_result","content":[]}],"stop_reason":"end_turn"}
+    end text
+    repeat for each packet in [tool-start, tool-delta, tool-stop, tool-full]
+        evaluate check with (decode-anthropic-packet with packet, yes, yes).is-error with nothing, "tool output fails even with earlier text"
+    end repeat
+    evaluate check with (decode-anthropic-packet with "bad json", no, no).is-error with nothing, "malformed JSON fails"
+end paragraph
+
+main returns number begin paragraph
+    evaluate request-tests with nothing
+    evaluate response-tests with nothing
+    say "Anthropic request and response codec passed"
+    give 0
+end paragraph

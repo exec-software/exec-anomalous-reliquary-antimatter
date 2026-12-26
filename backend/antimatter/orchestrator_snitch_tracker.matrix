@@ -1,0 +1,463 @@
+book antimatter.orchestrator_snitch_tracker
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read nil.std.text
+read member-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read Confirmed-root from antimatter.workspace
+read snitch-record-root, snitch-workflow-documents, snitch-workflow-claim-field from antimatter.snitch_records
+read snitch-local-record-root, local-pipeline-hold-field from antimatter.snitch_local
+read File-tracker-issue, File-tracker-plan, file-tracker-byte-limit, finish-tracker-plan, normalize-state,
+    state-listed, project-tracker-issue from antimatter.orchestrator_file_tracker
+
+constant maximum-plan-bytes as number is 4194304
+constant maximum-projects as number is 64
+constant maximum-items as number is 1024
+constant maximum-header as number is 65536
+constant missing-date as number is 8640000000000001
+constant too-many-projects as text is "The Snitch preview supports up to 64 projects."
+constant too-many-items as text is "The Snitch preview supports up to 1,024 records within 4 MiB."
+constant step-marker-pattern as text is begin text
+    ^\s*([0-9]+[.)]|[-*])\s+
+end text
+constant step-marker is (nil.std.text::compile_pattern with (nil.std.text::trim with step-marker-pattern)).unwrap with nothing
+
+!!! A read-only target from one exact Snitch project and item snapshot. The
+!!! repository is configured text. Execution must confirm the workspace independently.
+public Snitch-workflow-target begin record
+    field issue as File-tracker-issue
+    field records-root as Confirmed-root
+    field project as text
+    field repository as Option of text
+    field project-file as text
+    field project-revision as text
+    field project-file-revision as text
+    field item-path as text
+    field item-revision as text
+    field item-file-revision as text
+    field kind as text
+    field stage as text
+    field generation as number
+    field attempt-count as number
+    field failures as number
+    field local as boolean
+    field claimed as boolean
+end record
+
+public Snitch-workflow-plan begin record
+    field plan as File-tracker-plan
+    !!! Match targets to sorted candidates by issue ID.
+    field targets as array of Snitch-workflow-target
+end record
+
+Snitch-project-source begin record
+    field root as Confirmed-root
+    field name as text
+    field repository as Option of text
+    field filename as text
+    field revision as text
+    field file-revision as text
+    field local as boolean
+end record
+
+Snitch-plan begin record
+    field active as array of text
+    field terminal as array of text
+    field items as array of Snitch-workflow-target
+    field bytes as number
+    field count as number
+    field skipped as number
+end record
+
+Snitch-header begin record
+    field id as text
+    field title as text
+    field stage as text
+    field generation as text
+    field attempt-count as number
+    field failures as number
+    field note-text as text
+    field held as boolean
+    field claimed as boolean
+    field created as text
+    field updated as text
+    field severity as text
+    field priority as Option of text
+    field markdown as text
+end record
+
+Snitch-report begin record
+    field description as text
+    field steps as text
+    field expected as text
+    field actual as text
+end record
+
+document-text receives node as `Value`, key as text returns text begin paragraph
+    give (text-value with (member-of with node, key)).unwrap-or with ""
+end paragraph
+
+public snitch-frontmatter-text receives input as text returns text begin paragraph
+    variable visible is nil.std.text::trim with input
+    when (the length of visible) is at least 2 and (nil.std.text::starts-with with visible, quote)
+        and (nil.std.text::ends-with with visible, quote) then
+        set visible to nil.std.text::substring with visible, 1, ((the length of visible) minus 2)
+    end when
+    value slash is nil.std.text::from-byte with 92
+    give nil.std.text::replace with (nil.std.text::replace with visible, (slash plus quote), quote), (slash plus slash), slash
+end paragraph
+
+project-filename receives document as `Value` returns text begin paragraph
+    value name is document-text with document, "name"
+    value size is when (nil.std.text::ends-with with name, ".yaml") give 5 otherwise give 4 end when
+    give nil.std.text::substring with name, 0, ((the length of name) minus size)
+end paragraph
+
+read-header receives document as `Value` returns Option of Snitch-header begin paragraph
+    value raw is nil.std.text::remove-prefix with (document-text with document, "source"), "﻿"
+    value source is nil.std.text::replace with raw, ((nil.std.text::from-byte with 13) plus newline), newline
+    value start is "---" plus newline
+    when not (nil.std.text::starts-with with source, start) then give Option.None end when
+    value body is nil.std.text::index-of-from with source, (newline plus "---"), 3
+    when body is less than 3 or body is greater than maximum-header then give Option.None end when
+    value closing-end is body plus 4
+    when closing-end is less than (the length of source) and (nil.std.text::char-at with source, closing-end) does not equal newline then give Option.None end when
+    value markdown is when closing-end is less than (the length of source) then
+        give (nil.std.text::substring with source, (closing-end plus 1), ((the length of source) minus closing-end minus 1))
+        otherwise give "" end when
+    value header is build Snitch-header with id being "", title being "", stage being "", generation being "", held being no,
+        attempt-count being 0, failures being 0, note-text being "", created being "", updated being "", claimed being no,
+        severity being "", priority being Option.None, markdown being markdown
+    value lines is nil.std.text::split with (nil.std.text::substring with source, 4, (when body equals 3 give 0 otherwise give body minus 4 end when)), newline
+    repeat for index from 0 to (lines.length with nothing)
+        value line is (lines.get with index).unwrap with nothing
+        value separator is nil.std.text::index-of with line, ":"
+        when separator is less than 1 then continue repeating end when
+        value key is nil.std.text::trim with (nil.std.text::substring with line, 0, separator)
+        value first is separator plus 1
+        value contents is snitch-frontmatter-text with (nil.std.text::substring with line, first, ((the length of line) minus first))
+        consider key
+            when "id" then set header.id to nil.std.text::trim with contents
+            when "title" then set header.title to contents
+            when "created" then set header.created to contents
+            when "updated" then set header.updated to contents
+            when "severity" then set header.severity to contents
+            when "priority" then set header.priority to (when contents equals "" give Option.None otherwise give (Option.Some holding contents) end when)
+            when "pipeline" then set header.stage to contents
+            when "pipeline_generation" then set header.generation to nil.std.text::trim with contents
+            when "pipeline_attempt" then set header.attempt-count to (Convert.try_to_i64 with (nil.std.text::trim with contents)).unwrap-or with 0
+            when "pipeline_failures" then set header.failures to (Convert.try_to_i64 with (nil.std.text::trim with contents)).unwrap-or with 0
+            when "pipeline_note" then set header.note-text to contents
+            otherwise begin block
+                when key equals local-pipeline-hold-field then set header.held to (nil.std.text::trim with contents) equals "true" end when
+                when key equals snitch-workflow-claim-field and contents does not equal "" then set header.claimed to yes end when
+            end block
+        end consider
+    end repeat
+    give Option.Some holding header
+end paragraph
+
+join-lines receives lines as array of text returns text begin paragraph
+    give nil.std.text::join with (nil.std.collections::vec-from with lines), newline
+end paragraph
+
+read-report receives markdown as text returns Snitch-report begin paragraph
+    variable group as text is ""
+    variable description as array of text is []
+    variable steps as array of text is []
+    variable expected as array of text is []
+    variable actual as array of text is []
+    value lines is nil.std.text::split with markdown, newline
+    repeat for index from 0 to (lines.length with nothing)
+        value line is (lines.get with index).unwrap with nothing
+        value trimmed is nil.std.text::trim with line
+        when trimmed equals "## Steps to Reproduce" or trimmed equals "## Expected Behavior" or trimmed equals "## Actual Behavior" then
+            set group to trimmed
+            continue repeating
+        end when
+        consider group
+            when "## Steps to Reproduce" then begin block
+                value step-text is (nil.std.text::replace_matches with step-marker, line, "").unwrap-or with line
+                value cleaned is nil.std.text::trim with step-text
+                when cleaned does not equal "" then append ((((the length of steps) plus 1) becomes text) plus ". " plus cleaned) to steps end when
+            end block
+            when "## Expected Behavior" then append line to expected
+            when "## Actual Behavior" then append line to actual
+            otherwise append line to description
+        end consider
+    end repeat
+    give build Snitch-report with description being (join-lines with description), steps being (join-lines with steps),
+        expected being (join-lines with expected), actual being (join-lines with actual)
+end paragraph
+
+report-section receives heading as text, body as text returns text begin paragraph
+    value content is nil.std.text::trim with body
+    give when content equals "" give "" otherwise give (newline plus newline plus "## " plus heading plus newline plus newline plus content) end when
+end paragraph
+
+describe-issue receives source as Snitch-project-source, identifier as text, kind as text, weight as text,
+    stage as text, item as Snitch-header returns text begin paragraph
+    value body is read-report with item.markdown
+    value label is when kind equals "issue" give "severity" otherwise give "priority" end when
+    value folder is source.repository.unwrap-or with "a scratch workspace — this project has no repository set"
+    value report is "Project: " plus source.name plus newline plus "Item: " plus identifier plus " (" plus kind plus ", " plus label plus " " plus weight
+        plus ")" plus newline plus "Working directory: " plus folder plus
+        (report-section with "Report", body.description) plus (report-section with "Steps to reproduce", body.steps) plus
+        (report-section with "Expected behavior", body.expected) plus (report-section with "Actual behavior", body.actual)
+    when stage equals "qa" then
+        value handoff is when item.note-text equals "" give "(the fix run said nothing)" otherwise give item.note-text end when
+        value instructions is begin text
+            Read the code that the fix touched and judge whether the reported behaviour is actually fixed. Check the expected behaviour above against what the code now does, and look for anything the change obviously broke on its way past. Do not rewrite the fix — if it is wrong, say what is wrong.
+
+            End your final message with exactly one line, on its own:
+
+            `QA: PASS` — the reported behaviour is fixed.
+            `QA: FAIL — <one sentence>` — it is not, and this is what is still wrong.
+
+            A run with no verdict line counts as a fail.
+        end text
+        give "You are the QA pass for " plus identifier plus ". The fix has already been attempted; your job is to check it, not to redo it." plus
+            (report-section with "What the fix attempt reported", handoff) plus newline plus newline plus "---" plus newline plus newline plus
+            report plus (report-section with "What this run must do", instructions)
+    end when
+    value feedback is when item.attempt-count is greater than 0 and item.note-text does not equal "" then
+        give (report-section with ("Why attempt " plus (item.attempt-count becomes text) plus " came back"),
+            ("QA rejected the previous fix:" plus newline plus newline plus item.note-text plus newline plus newline plus "Do not repeat it."))
+        otherwise give "" end when
+    value instructions is begin text
+        Fix this, in the working directory above. Read the code that produces the behaviour before changing it, and make the smallest change that actually fixes it.
+
+        Finish with a short summary of what you changed, file by file, and what a reviewer should look at to confirm it. A QA pass reads only that summary and the code, so leave nothing important out of it.
+    end text
+    give report plus feedback plus (report-section with "What this run must do", instructions)
+end paragraph
+
+prompt-moment receives milliseconds as number returns text begin paragraph
+    when milliseconds equals missing-date or milliseconds equals 0 then give "null" end when
+    value iso is nil.std.datetime::format_utc_iso8601 with milliseconds
+    give when iso.is-ok with nothing give (json-text with (iso.unwrap with nothing)) otherwise give "null" end when
+end paragraph
+
+snitch-prompt-issue receives description as text, kind as text, weight as text, stage as text, created as number, updated as number,
+    identity as text, identifier as text, title as text, state as text, priority as override double returns Result of `Value`, text begin paragraph
+    value labels is "[" plus (json-text with kind) plus "," plus (json-text with weight) plus "," plus (json-text with ("stage:" plus stage)) plus "]"
+    value raw is "{" plus (json-field with "description", (json-text with description)) plus "," plus
+        (json-field with "labels", labels) plus "," plus (json-field with "createdAt", (prompt-moment with created)) plus "," plus
+        (json-field with "updatedAt", (prompt-moment with updated)) plus "}"
+    value normalized is from-json-bounded with raw, file-tracker-byte-limit
+    when normalized.is-error with nothing then give normalized end when
+    give project-tracker-issue with (normalized.unwrap with nothing), identity, identifier, title, state, priority
+end paragraph
+
+safe-name receives label as text returns boolean begin paragraph
+    when label equals "" or label equals "." or label equals ".." or (the length of label) is greater than 160
+        or (nil.std.text::contains with label, "/") or (nil.std.text::contains with label, (nil.std.text::from-byte with 92)) then give no end when
+    repeat for index from 0 to (the length of label)
+        value code is nil.std.text::byte-at with label, index
+        when code is less than 32 or code equals 127 then give no end when
+    end repeat
+    give yes
+end paragraph
+
+add-record receives plan as Snitch-plan, source as Snitch-project-source, directory as text, request as boolean,
+    document as `Value` returns nothing begin paragraph
+    value parsed is read-header with document
+    when parsed.is-none with nothing then
+        set plan.skipped to plan.skipped plus 1
+        give nothing
+    end when
+    value item is parsed.unwrap with nothing
+    when source.local and item.held then give nothing end when
+    value stage is normalize-state with item.stage
+    when stage does not equal "queued" and stage does not equal "fixing" and stage does not equal "qa" then give nothing end when
+    value canonical is when stage equals "queued" give "fixing" otherwise give stage end when
+    when not (state-listed with canonical, plan.active) or (state-listed with canonical, plan.terminal) then give nothing end when
+
+    value name is document-text with document, "name"
+    value identifier is when item.id equals "" give (nil.std.text::substring with name, 0, ((the length of name) minus 3)) otherwise give item.id end when
+    value number-part is (Convert.try_to_i64 with item.generation).unwrap-or with 0
+    value generation is when number-part is less than 0 give 0 otherwise give number-part end when
+    value identity is "snitch:" plus source.name plus "/" plus identifier plus "#" plus canonical plus "@" plus (generation becomes text)
+    value fallback is when request give "Untitled request" otherwise give "Untitled issue" end when
+    value title is when item.title equals "" give fallback otherwise give item.title end when
+    when not (safe-name with identifier) or generation is greater than 9007199254740991
+        or (the length of identity) is greater than 160 or (the length of title) is greater than 512 then
+        set plan.skipped to plan.skipped plus 1
+        give nothing
+    end when
+    value raw-weight is normalize-state with (when request give (item.priority.unwrap-or with item.severity) otherwise give item.severity end when)
+    value weight is when raw-weight equals "critical" or raw-weight equals "high" or raw-weight equals "low" give raw-weight
+        otherwise give "medium" end when
+    value priority as override double is when weight equals "critical" give 1.0 otherwise when weight equals "high" give 2.0
+        otherwise when weight equals "low" give 4.0 otherwise give 3.0 end when
+    value modified is (as-i64 with (member-of with document, "modified")).unwrap-or with missing-date
+    value created is (nil.std.datetime::parse-iso8601-timestamp with item.created).unwrap-or with modified
+    value updated is (nil.std.datetime::parse-iso8601-timestamp with item.updated).unwrap-or with created
+    value state is when canonical equals "qa" give "QA" otherwise give "Fixing" end when
+    value kind is when request give "request" otherwise give "issue" end when
+    value description is describe-issue with source, identifier, kind, weight, stage, item
+    value projected is snitch-prompt-issue with description, kind, weight, stage, created, updated, identity, identifier, title, state, priority
+    when projected.is-error with nothing then
+        set plan.skipped to plan.skipped plus 1
+        give nothing
+    end when
+    value issue is build File-tracker-issue with id being identity, identifier being identifier, title being title, state being state,
+        priority being priority, created being created, prompt-issue being (projected.unwrap with nothing)
+    append (build Snitch-workflow-target with issue being issue, records-root being source.root, project being source.name,
+        repository being source.repository, project-file being source.filename, project-revision being source.revision,
+        project-file-revision being source.file-revision, item-file-revision being (document-text with document, "fileRevision"),
+        item-path being (directory plus "/" plus name), item-revision being (document-text with document, "revision"),
+        kind being kind, stage being stage, generation being generation, attempt-count being item.attempt-count,
+        failures being item.failures, local being source.local, claimed being item.claimed) to plan.items
+end paragraph
+
+add-documents receives plan as Snitch-plan, source as Snitch-project-source, directory as text, request as boolean,
+    documents as text returns Result of boolean, text begin paragraph
+    set plan.bytes to plan.bytes plus (the length of documents)
+    when plan.bytes is greater than maximum-plan-bytes then give Result.Error holding too-many-items end when
+    value parsed is from-json-bounded with documents, maximum-plan-bytes
+    when parsed.is-error with nothing then give Result.Error holding "Could not read the Snitch records for this preview." end when
+    value opened is array-items-bounded with (parsed.unwrap with nothing), maximum-items, maximum-plan-bytes
+    when opened.is-error with nothing then give Result.Error holding too-many-items end when
+    value rows is opened.unwrap with nothing
+    set plan.count to plan.count plus rows.total-length
+    when plan.count is greater than maximum-items then give Result.Error holding too-many-items end when
+    repeat for index from 0 to (rows.length with nothing)
+        evaluate add-record with plan, source, directory, request, ((rows.get with index).unwrap with nothing)
+    end repeat
+    give Result.Ok holding yes
+end paragraph
+
+read-project receives plan as Snitch-plan, root as Confirmed-root, document as `Value` returns Result of boolean, text begin paragraph
+    value definition is from-yaml with (document-text with document, "source")
+    when definition.is-error with nothing or ((kind with (definition.unwrap with nothing)).unwrap-or with "") does not equal "object" then
+        set plan.skipped to plan.skipped plus 1
+        give Result.Ok holding no
+    end when
+    value config is definition.unwrap with nothing
+    value configured-name is nil.std.text::trim with (document-text with config, "name")
+    value project is when configured-name equals "" give (project-filename with document) otherwise give configured-name end when
+    when not (safe-name with project) then
+        set plan.skipped to plan.skipped plus 1
+        give Result.Ok holding no
+    end when
+    value issues is nil.std.text::trim with (document-text with config, "issues_dir")
+    value requests is nil.std.text::trim with (document-text with config, "requests_dir")
+    value issue-directory is when issues equals "" give (project plus "-issues") otherwise give issues end when
+    value request-directory is when requests equals "" give (project plus "-requests") otherwise give requests end when
+    value repo is document-text with config, "repo"
+    value source is build Snitch-project-source with root being root, name being project,
+        repository being (when repo equals "" give Option.None otherwise give (Option.Some holding repo) end when),
+        filename being (document-text with document, "name"), revision being (document-text with document, "revision"),
+        file-revision being (document-text with document, "fileRevision"), local being no
+    value issue-documents is snitch-workflow-documents with root, issue-directory, no
+    value request-documents is snitch-workflow-documents with root, request-directory, no
+    when issue-documents.is-error with nothing or request-documents.is-error with nothing then
+        set plan.skipped to plan.skipped plus 1
+        give Result.Ok holding no
+    end when
+    value first is add-documents with plan, source, issue-directory, no, (issue-documents.unwrap with nothing)
+    when first.is-error with nothing then give first end when
+    give add-documents with plan, source, request-directory, yes, (request-documents.unwrap with nothing)
+end paragraph
+
+read-projects receives plan as Snitch-plan, root as Confirmed-root returns Result of boolean, text begin paragraph
+    value documents is snitch-workflow-documents with root, "", yes
+    when documents.is-error with nothing then give Result.Error holding "Could not list the configured Snitch projects." end when
+    value source is documents.unwrap with nothing
+    set plan.bytes to the length of source
+    value parsed is from-json-bounded with source, maximum-plan-bytes
+    when parsed.is-error with nothing then give Result.Error holding "Could not read the configured Snitch projects." end when
+    value opened is array-items-bounded with (parsed.unwrap with nothing), maximum-projects, maximum-plan-bytes
+    when opened.is-error with nothing then give Result.Error holding too-many-projects end when
+    value rows is opened.unwrap with nothing
+    when rows.total-length is greater than maximum-projects then give Result.Error holding too-many-projects end when
+    repeat for index from 0 to (rows.length with nothing)
+        value readback is read-project with plan, root, ((rows.get with index).unwrap with nothing)
+        when readback.is-error with nothing then give readback end when
+    end repeat
+    give Result.Ok holding yes
+end paragraph
+
+preferred-candidate receives candidate as File-tracker-issue, incumbent as File-tracker-issue returns boolean begin paragraph
+    give candidate.priority is less than incumbent.priority or (candidate.priority equals incumbent.priority and candidate.created is less than incumbent.created)
+end paragraph
+
+unique-candidates receives plan as Snitch-plan returns Snitch-workflow-plan begin paragraph
+    variable identities as array of text is []
+    repeat for each target in plan.items
+        append target.issue.id to identities
+    end repeat
+    value order is stable-sort-indices-text with identities, no
+    variable keep as array of boolean is []
+    repeat for each identity in identities
+        append yes to keep
+    end repeat
+    variable winner as number is minus 1
+    repeat for each position in order
+        value identity is identities at position
+        when winner is less than 0 or identity does not equal (identities at winner) then
+            set winner to position
+            continue repeating
+        end when
+        when preferred-candidate with (plan.items at position).issue, (plan.items at winner).issue then
+            set keep at winner to no
+            set winner to position
+        otherwise set keep at position to no end when
+    end repeat
+    variable unique as array of File-tracker-issue is []
+    variable targets as array of Snitch-workflow-target is []
+    repeat for index from 0 to (the length of identities)
+        when keep at index then
+            value target is plan.items at index
+            append target.issue to unique
+            append target to targets
+        end when
+    end repeat
+    give build Snitch-workflow-plan with plan being (finish-tracker-plan with unique, [], plan.skipped), targets being targets
+end paragraph
+
+public read-snitch-workflow-plan receives state-root as text, active as array of text, terminal as array of text returns Result of Snitch-workflow-plan, text begin paragraph
+    value plan is build Snitch-plan with active being active, terminal being terminal, items being [], bytes being 0, count being 0, skipped being 0
+    value opened is snitch-record-root with state-root
+    when opened.is-error with nothing then give Result.Error holding "Could not open the configured Snitch projects." end when
+    value root is opened.unwrap with nothing
+    when root.root does not equal "" then
+        value projects is read-projects with plan, root
+        when projects.is-error with nothing then give Result.Error holding (projects.unwrap-error with nothing) end when
+    end when
+    value opened-local is snitch-local-record-root with state-root
+    when opened-local.is-error with nothing then give Result.Error holding "Could not read the private Local Snitch records." end when
+    value local-root is opened-local.unwrap with nothing
+    when local-root.root does not equal "" then
+        value source is build Snitch-project-source with root being local-root, name being "Local Snitch",
+            repository being Option.None, filename being "", revision being "", file-revision being "", local being yes
+        repeat for each directory in ["issues", "requests"]
+            value documents is snitch-workflow-documents with local-root, directory, no
+            when documents.is-error with nothing then give Result.Error holding "Could not read the private Local Snitch records." end when
+            value loaded is add-documents with plan, source, directory, (directory equals "requests"), (documents.unwrap with nothing)
+            when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+        end repeat
+    end when
+    value observed is snitch-record-root with state-root
+    when observed.is-error with nothing then give Result.Error holding "The Snitch projects root changed during the preview." end when
+    value current is observed.unwrap with nothing
+    when current.root does not equal root.root or current.identity does not equal root.identity then
+        give Result.Error holding "The Snitch projects root changed during the preview."
+    end when
+    value current-local is snitch-local-record-root with state-root
+    when current-local.is-error with nothing then give Result.Error holding "The private Local Snitch root changed during the preview." end when
+    value observed-local is current-local.unwrap with nothing
+    when observed-local.root does not equal local-root.root or observed-local.identity does not equal local-root.identity then
+        give Result.Error holding "The private Local Snitch root changed during the preview."
+    end when
+    give Result.Ok holding (unique-candidates with plan)
+end paragraph
+
+public plan-snitch-tracker receives state-root as text, active as array of text, terminal as array of text returns Result of File-tracker-plan, text begin paragraph
+    value readback is read-snitch-workflow-plan with state-root, active, terminal
+    when readback.is-error with nothing then give Result.Error holding (readback.unwrap-error with nothing) end when
+    give Result.Ok holding (readback.unwrap with nothing).plan
+end paragraph

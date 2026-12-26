@@ -1,0 +1,398 @@
+book antimatter.beholdd_runtime_profiles
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read RootedDirectory from nil.std.io
+read nil.std.io
+read nil.std.text
+read random-hex from nil.std.security
+read add-field, no-headers from nilweb.http.headers
+read encode-component from nilweb.http.uri
+read Provider-session, Provider-target, provider-target-current from antimatter.local_provider
+read Local-exchange, open-exchange-path, close-exchange, poll-exchange from antimatter.local_exchange
+read Model-workload-activation, model-workload-activation-current, finish-model-workload-activation from antimatter.model_workloads
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read read-bounded-state, store-state from antimatter.state
+read Runtime-allocation, Runtime-profile-capture, Runtime-profile-catalog, Runtime-saved-profile, runtime-fingerprint, runtime-allocation-valid,
+    read-runtime-capture, persist-beholdd-runtime-capture, runtime-profile-option, allocation-json,
+    runtime-profile-state, runtime-profile-state-with-catalog, baseline-runtime-profile from antimatter.runtime_profile_store
+read Runtime-profile-edit, unavailable-runtime-profiles, read-runtime-profiles,
+    change-runtime-profiles, same-runtime-profile from antimatter.runtime_profile_settings
+
+constant unavailable as text is "This Beholdd server does not report runtime profiles for the selected model."
+constant changed as text is "The Beholdd model or its allocation changed. Refresh the Engine profile preview."
+constant busy-message as text is "Finish active model work before changing Beholdd runtime profiles."
+constant separate-weights as text is "Beholdd chooses this model’s weights in its own configuration."
+constant new-preview as text is "Refresh the Beholdd profile preview before confirming the switch."
+
+Beholdd-allocation begin record
+    field actual as Runtime-allocation
+    field baseline as Runtime-allocation
+    field overridden as boolean
+end record
+
+Beholdd-profile-plan begin record
+    field token as text
+    field owner as text
+    field expires as number
+    field target as Provider-target
+    field capture as Runtime-profile-capture
+    field record-sha as text
+    field profile as Runtime-saved-profile
+    field previous as Beholdd-allocation
+    field workload as Option of Model-workload-activation
+end record
+
+Beholdd-profile-job begin record
+    field owner as text
+    field handle as number
+    field keep-alive as boolean
+    field target as Provider-target
+    field model as text
+    field capture as boolean
+    field selected as text
+    field edit as Option of Runtime-profile-edit
+    field workload as Option of Model-workload-activation
+    field plan as Option of Beholdd-profile-plan
+    field exchange as Local-exchange
+    field applying as boolean
+    field status as number
+    field body as text
+end record
+
+public Beholdd-profile-service begin record
+    field job as Option of Beholdd-profile-job
+    field confirmation as Option of Beholdd-profile-plan
+    field trust-file as text
+end record
+
+public Beholdd-profile-answer begin record
+    field handle as number
+    field keep-alive as boolean
+    field result as Result of text, text
+end record
+
+public make-beholdd-profile-service receives trust-file as text returns Beholdd-profile-service begin paragraph
+    give build Beholdd-profile-service with job being Option.None, confirmation being Option.None, trust-file being trust-file
+end paragraph
+
+public beholdd-profile-target receives target as Provider-target returns boolean begin paragraph
+    when target.protocol does not equal "openai-chat" or target.provider-id equals "" then give no end when
+    when target.secure and target.credential equals "" then give no end when
+    when not target.secure and (target.host does not equal "127.0.0.1" or target.base-path does not equal "/v1") then give no end when
+    value source is from-json with target.source-snapshot
+    when source.is-error with nothing then give no end when
+    give ((text-value with (member-of with (source.unwrap with nothing), "kind")).unwrap-or with "") equals "beholdd"
+end paragraph
+
+public beholdd-profile-origin receives target as Provider-target returns text begin paragraph
+    when nil.std.text::ends-with with target.base-path, "/v1" then
+        give nil.std.text::substring with target.base-url, 0, ((the length of target.base-url) minus 3)
+    end when
+    give target.base-url
+end paragraph
+
+source-fingerprint receives target as Provider-target returns text begin paragraph
+    give runtime-fingerprint with (target.provider-id plus newline plus target.base-url plus newline plus target.protocol plus newline plus "beholdd")
+end paragraph
+
+public beholdd-profile-binding-current receives saved as Runtime-profile-capture, target as Provider-target returns boolean begin paragraph
+    give saved.binding-kind equals "beholdd" and saved.endpoint equals (beholdd-profile-origin with target)
+        and saved.source-fingerprint equals (source-fingerprint with target)
+end paragraph
+
+public beholdd-profile-service-origin receives service as Beholdd-profile-service returns text begin paragraph
+    when service.job.is-none with nothing then give "" end when
+    give beholdd-profile-origin with (service.job.unwrap with nothing).target
+end paragraph
+
+public beholdd-profile-service-port receives service as Beholdd-profile-service returns number begin paragraph
+    when service.job.is-none with nothing then give 0 end when
+    value job is service.job.unwrap with nothing
+    give when job.plan.is-some with nothing and not job.target.secure give job.target.port otherwise give 0 end when
+end paragraph
+
+public beholdd-profile-switching-origin receives service as Beholdd-profile-service returns text begin paragraph
+    when service.job.is-none with nothing then give "" end when
+    value job is service.job.unwrap with nothing
+    give when job.plan.is-some with nothing give (beholdd-profile-origin with job.target) otherwise give "" end when
+end paragraph
+
+public close-beholdd-profile-service receives service as Beholdd-profile-service returns nothing begin paragraph
+    when service.job.is-some with nothing then evaluate close-exchange with (service.job.unwrap with nothing).exchange end when
+    set service.job to Option.None
+    set service.confirmation to Option.None
+end paragraph
+
+open-runtime-request receives target as Provider-target, model as text, body as text, trust-file as text returns Result of Local-exchange, text begin paragraph
+    variable headers is add-field with (no-headers with nothing), "Accept", "application/json"
+    when body does not equal "" then set headers to add-field with headers, "Content-Type", "application/json" end when
+    value verb is when body equals "" give "GET" otherwise give "PUT" end when
+    value timeout is when body equals "" give 15000 otherwise give 1800000 end when
+    value base is when nil.std.text::ends-with with target.base-path, "/v1" give target.base-path otherwise give (target.base-path plus "/v1") end when
+    value resource is base plus "/models/" plus (encode-component with model) plus "/runtime"
+    give open-exchange-path with target, verb, resource, headers, body, trust-file, timeout, 65536
+end paragraph
+
+read-allocation receives row as `Value` returns Result of Runtime-allocation, text begin paragraph
+    value context-tokens is (as-i64 with (member-of with row, "context")).unwrap-or with 0
+    value slots is (as-i64 with (member-of with row, "slots")).unwrap-or with 0
+    when not (runtime-allocation-valid with context-tokens, slots) then give Result.Error holding unavailable end when
+    give Result.Ok holding (build Runtime-allocation with context-tokens being context-tokens, parallel being slots)
+end paragraph
+
+same-allocation receives first as Runtime-allocation, second as Runtime-allocation returns boolean begin paragraph
+    give first.context-tokens equals second.context-tokens and first.parallel equals second.parallel
+end paragraph
+
+read-model-allocation receives row as `Value` returns Result of Beholdd-allocation, text begin paragraph
+    value actual is read-allocation with row
+    value baseline is read-allocation with (member-of with row, "baseline")
+    value overridden is bool-value with (member-of with row, "overridden")
+    when actual.is-error with nothing or baseline.is-error with nothing or overridden.is-error with nothing then
+        give Result.Error holding unavailable
+    end when
+    give Result.Ok holding (build Beholdd-allocation with actual being (actual.unwrap with nothing), baseline being (baseline.unwrap with nothing), overridden being (overridden.unwrap with nothing))
+end paragraph
+
+selection-path receives capture as Runtime-profile-capture returns text begin paragraph
+    give "beholdd-profile-" plus (runtime-fingerprint with ((json-text with capture.source-id) plus newline plus (json-text with capture.model-id))) plus ".json"
+end paragraph
+
+active-profile receives root as RootedDirectory, capture as Runtime-profile-capture, checksum as text,
+    catalog as Runtime-profile-catalog, allocation as Beholdd-allocation returns text begin paragraph
+    when not allocation.overridden then give capture.baseline-id end when
+    value stored is read-bounded-state with root.path, (selection-path with capture), "", 512
+    when stored.is-error with nothing then give "none" end when
+    value parsed is from-json with (stored.unwrap with nothing)
+    when parsed.is-error with nothing then give "none" end when
+    value document is parsed.unwrap with nothing
+    when ((text-value with (member-of with document, "capture")).unwrap-or with "") does not equal checksum then give "none" end when
+    value selected is (text-value with (member-of with document, "selected")).unwrap-or with ""
+    value profile is runtime-profile-option with catalog, selected
+    when profile.is-none with nothing or not (same-allocation with allocation.actual, (profile.unwrap with nothing).allocation) then give "none" end when
+    give selected
+end paragraph
+
+public begin-beholdd-profile receives service as Beholdd-profile-service, target as Provider-target, model as text,
+    capture as boolean, selected as text, owner as text, handle as number, keep-alive as boolean, busy as boolean,
+    edit as Option of Runtime-profile-edit, workload as Option of Model-workload-activation returns Result of text, text begin paragraph
+    when service.job.is-some with nothing then give Result.Error holding "Wait for the current engine profile check to finish." end when
+    when busy and (capture or selected does not equal "") then give Result.Error holding busy-message end when
+    when edit.is-some with nothing and ((edit.unwrap with nothing).weight-key.unwrap-or with "") does not equal "" then
+        give Result.Error holding separate-weights
+    end when
+    value opened is open-runtime-request with target, model, "", service.trust-file
+    when opened.is-error with nothing then give Result.Error holding unavailable end when
+    set service.job to Option.Some holding (build Beholdd-profile-job with owner being owner, handle being handle, keep-alive being keep-alive,
+        target being target, model being model, capture being capture, selected being selected, edit being edit, workload being workload,
+        plan being Option.None, exchange being (opened.unwrap with nothing), applying being no, status being 0, body being "")
+    give Result.Ok holding ""
+end paragraph
+
+public confirm-beholdd-profile receives service as Beholdd-profile-service, target as Provider-target, model as text, selected as text,
+    token as text, owner as text, handle as number, keep-alive as boolean, busy as boolean, workload-id as text returns Result of text, text begin paragraph
+    when service.job.is-some with nothing then give Result.Error holding "Wait for the current engine profile check to finish." end when
+    when busy then give Result.Error holding busy-message end when
+    when service.confirmation.is-none with nothing then give Result.Error holding new-preview end when
+    value plan is service.confirmation.unwrap with nothing
+    value linked is when plan.workload.is-some with nothing give (plan.workload.unwrap with nothing).workload-id otherwise give "" end when
+    when token equals "" or token does not equal plan.token or owner does not equal plan.owner or plan.profile.id does not equal selected
+        or model does not equal plan.capture.model-id or target.provider-id does not equal plan.capture.source-id
+        or target.source-snapshot does not equal plan.target.source-snapshot or target.credential-revision does not equal plan.target.credential-revision
+        or not (beholdd-profile-binding-current with plan.capture, target) or linked does not equal workload-id
+        or (nil.std.datetime::monotonic-milliseconds with nothing) is at least plan.expires then give Result.Error holding new-preview end when
+    set service.confirmation to Option.None
+    value opened is open-runtime-request with target, model, "", service.trust-file
+    when opened.is-error with nothing then give Result.Error holding unavailable end when
+    set service.job to Option.Some holding (build Beholdd-profile-job with owner being owner, handle being handle,
+        keep-alive being keep-alive, target being target, model being model, capture being no, selected being selected, edit being Option.None,
+        workload being plan.workload, plan being (Option.Some holding plan), exchange being (opened.unwrap with nothing),
+        applying being no, status being 0, body being "")
+    give Result.Ok holding ""
+end paragraph
+
+preview-beholdd-profile receives service as Beholdd-profile-service, root as RootedDirectory, job as Beholdd-profile-job, capture as Runtime-profile-capture,
+    checksum as text, active as text, allocation as Beholdd-allocation, selected as Runtime-saved-profile returns Result of text, text begin paragraph
+    when selected.weight-key does not equal "" then give Result.Error holding separate-weights end when
+    value restoring is selected.id equals capture.baseline-id
+    value expected is when restoring give allocation.baseline otherwise give selected.allocation end when
+    value changing is selected.id does not equal active
+    value mode is when not changing give "none" otherwise when restoring give "restore" otherwise give "apply" end when
+    value token is when changing give ((random-hex with 24).unwrap-or with "") otherwise give "" end when
+    when changing and token equals "" then give Result.Error holding new-preview end when
+    value plan is build Beholdd-profile-plan with token being token, owner being job.owner,
+        expires being ((nil.std.datetime::monotonic-milliseconds with nothing) plus 90000), target being job.target,
+        capture being capture, record-sha being checksum, profile being selected, previous being allocation, workload being job.workload
+    set service.confirmation to when changing give (Option.Some holding plan) otherwise give Option.None end when
+    value preview is "{" plus (json-field with "bindingKind", (json-text with "beholdd"))
+        plus "," plus (json-field with "sourceId", (json-text with capture.source-id)) plus "," plus (json-field with "modelId", (json-text with capture.model-id))
+        plus "," plus (json-field with "profileId", (json-text with selected.id)) plus "," plus (json-field with "profileName", (json-text with selected.label))
+        plus "," plus (json-field with "endpoint", (json-text with capture.endpoint))
+        plus "," plus (json-field with "current", (allocation-json with allocation.actual)) plus "," plus (json-field with "expected", (allocation-json with expected))
+        plus "," plus (json-field with "mode", (json-text with mode)) plus "," plus (json-field with "confirmation", (json-text with token))
+        plus "," plus (json-field with "changeRequired", (when changing give "true" otherwise give "false" end when))
+    when job.workload.is-none with nothing then give Result.Ok holding (preview plus "}") end when
+    value link is job.workload.unwrap with nothing
+    value verified is model-workload-activation-current with root.path, link
+    when verified.is-error with nothing then
+        set service.confirmation to Option.None
+        give Result.Error holding (verified.unwrap-error with nothing)
+    end when
+    value linked is preview plus "," plus (json-field with "workloadId", (json-text with link.workload-id))
+    when changing then give Result.Ok holding (linked plus "}") end when
+    value finished is finish-model-workload-activation with root.path, link
+    when finished.is-error with nothing then give finished end when
+    give Result.Ok holding (linked plus "," plus (json-field with "choice", (finished.unwrap with nothing)) plus "}")
+end paragraph
+
+select-profile receives capture as Runtime-profile-capture, catalog as Runtime-profile-catalog, selected as text returns Option of Runtime-saved-profile begin paragraph
+    when selected equals capture.baseline-id then give Option.Some holding (baseline-runtime-profile with capture, catalog.revision) end when
+    give runtime-profile-option with catalog, selected
+end paragraph
+
+profile-state receives capture as Runtime-profile-capture, catalog as Runtime-profile-catalog, active as text,
+    allocation as Runtime-allocation, busy as boolean returns Result of text, text begin paragraph
+    give Result.Ok holding (runtime-profile-state-with-catalog with capture.source-id, capture.model-id, (Option.Some holding capture),
+        (Option.Some holding allocation), busy, "", active, (Option.Some holding catalog), not busy)
+end paragraph
+
+complete-beholdd-apply receives root as RootedDirectory, job as Beholdd-profile-job, row as `Value` returns Result of text, text begin paragraph
+    value plan is job.plan.unwrap with nothing
+    value capture is plan.capture
+    value restoring is plan.profile.id equals capture.baseline-id
+    value expected is when restoring give plan.previous.baseline otherwise give plan.profile.allocation end when
+    value actual is read-allocation with row
+    value overridden is bool-value with (member-of with row, "overridden")
+    when actual.is-error with nothing or overridden.is-error with nothing or (overridden.unwrap with nothing) equals restoring
+        or not (same-allocation with (actual.unwrap with nothing), expected) then
+        give Result.Error holding "Beholdd did not verify the reviewed allocation. Refresh the engine to inspect its current allocation."
+    end when
+    value catalog is read-runtime-profiles with root, capture, plan.record-sha
+    when catalog.is-error with nothing then give Result.Error holding changed end when
+    value saved is select-profile with capture, (catalog.unwrap with nothing), plan.profile.id
+    when saved.is-none with nothing or not (same-runtime-profile with (saved.unwrap with nothing), plan.profile) then give Result.Error holding changed end when
+    value receipt is "{" plus (json-field with "capture", (json-text with plan.record-sha))
+        plus "," plus (json-field with "selected", (json-text with plan.profile.id)) plus "}"
+    value persisted is store-state with root.path, (selection-path with capture), receipt
+    when persisted.is-error with nothing then
+        give Result.Error holding "Beholdd verified the allocation, but Antimatter could not save the active profile."
+    end when
+    when job.workload.is-some with nothing then
+        give finish-model-workload-activation with root.path, (job.workload.unwrap with nothing)
+    end when
+    give profile-state with capture, (catalog.unwrap with nothing), plan.profile.id, (actual.unwrap with nothing), no
+end paragraph
+
+advance-reviewed-profile receives service as Beholdd-profile-service, root as RootedDirectory, job as Beholdd-profile-job, capture as Runtime-profile-capture, checksum as text,
+    catalog as Runtime-profile-catalog, allocation as Beholdd-allocation, busy as boolean returns Option of Result of text, text begin paragraph
+    value plan is job.plan.unwrap with nothing
+    value selected is select-profile with capture, catalog, plan.profile.id
+    value before is plan.previous
+    when busy then give Option.Some holding (Result.Error holding busy-message) end when
+    when checksum does not equal plan.record-sha or selected.is-none with nothing
+        or not (same-runtime-profile with (selected.unwrap with nothing), plan.profile)
+        or allocation.overridden does not equal before.overridden or not (same-allocation with allocation.actual, before.actual)
+        or not (same-allocation with allocation.baseline, before.baseline) then give Option.Some holding (Result.Error holding changed) end when
+    when job.workload.is-some with nothing then
+        value checked is model-workload-activation-current with root.path, (job.workload.unwrap with nothing)
+        when checked.is-error with nothing then give Option.Some holding (Result.Error holding (checked.unwrap-error with nothing)) end when
+    end when
+    value settings is plan.profile.allocation
+    value intent is when plan.profile.id equals capture.baseline-id give ("{" plus (json-field with "restore", "true") plus "}")
+        otherwise give ("{" plus (json-field with "context", (settings.context-tokens becomes text))
+            plus "," plus (json-field with "slots", (settings.parallel becomes text)) plus "}") end when
+    value started is open-runtime-request with job.target, job.model, intent, service.trust-file
+    when started.is-error with nothing then give Option.Some holding (Result.Error holding "Could not send the reviewed profile to Beholdd.") end when
+    set job.exchange to started.unwrap with nothing
+    set job.applying to yes
+    set job.status to 0
+    set job.body to ""
+    give Option.None
+end paragraph
+
+finish-beholdd-read receives service as Beholdd-profile-service, root as RootedDirectory, job as Beholdd-profile-job,
+    allocation as Beholdd-allocation, busy as boolean returns Option of Result of text, text begin paragraph
+    variable stored is read-runtime-capture with root, job.target.provider-id, job.model
+    when stored.is-error with nothing then give Option.Some holding (Result.Error holding (stored.unwrap-error with nothing)) end when
+    variable captured-record is stored.unwrap with nothing
+    when captured-record.saved.is-none with nothing and job.capture then
+        when busy then give Option.Some holding (Result.Error holding busy-message) end when
+        value captured is persist-beholdd-runtime-capture with root, job.target.provider-id, job.model, (beholdd-profile-origin with job.target),
+            (source-fingerprint with job.target), allocation.baseline
+        when captured.is-error with nothing then give Option.Some holding (Result.Error holding (captured.unwrap-error with nothing)) end when
+        set stored to read-runtime-capture with root, job.target.provider-id, job.model
+        when stored.is-error with nothing then give Option.Some holding (Result.Error holding changed) end when
+        set captured-record to stored.unwrap with nothing
+    end when
+    when captured-record.saved.is-none with nothing then
+        when job.selected does not equal "" then give Option.Some holding (Result.Error holding "Capture this model’s Engine profiles first.") end when
+        give Option.Some holding (Result.Ok holding (runtime-profile-state with job.target.provider-id, job.model, Option.None, (Option.Some holding allocation.actual), busy, ""))
+    end when
+    value captured is captured-record.saved.unwrap with nothing
+    when not (beholdd-profile-binding-current with captured, job.target) then give Option.Some holding (Result.Error holding changed) end when
+    value loaded is read-runtime-profiles with root, captured, captured-record.sha256
+    when loaded.is-error with nothing then give Option.Some holding (Result.Error holding (loaded.unwrap-error with nothing)) end when
+    value catalog is loaded.unwrap with nothing
+    when job.plan.is-some with nothing then give advance-reviewed-profile with service, root, job, captured, captured-record.sha256, catalog, allocation, busy end when
+    value active is active-profile with root, captured, captured-record.sha256, catalog, allocation
+    when job.selected equals "" then give Option.Some holding (profile-state with captured, catalog, active, allocation.actual, busy) end when
+    when busy then give Option.Some holding (Result.Error holding busy-message) end when
+    when job.edit.is-some with nothing then
+        value edited is change-runtime-profiles with root, captured, captured-record.sha256, job.selected, active, (job.edit.unwrap with nothing)
+        when edited.is-error with nothing then give Option.Some holding (Result.Error holding (edited.unwrap-error with nothing)) end when
+        give Option.Some holding (profile-state with captured, (edited.unwrap with nothing), active, allocation.actual, no)
+    end when
+    value chosen is select-profile with captured, catalog, job.selected
+    when chosen.is-none with nothing then give Option.Some holding (Result.Error holding "That Engine profile no longer exists.") end when
+    give Option.Some holding (preview-beholdd-profile with service, root, job, captured, captured-record.sha256, active, allocation, (chosen.unwrap with nothing))
+end paragraph
+
+read-failure receives root as RootedDirectory, job as Beholdd-profile-job, busy as boolean returns Result of text, text begin paragraph
+    when job.applying then
+        give Result.Error holding "Beholdd could not verify the profile change. Refresh the model allocation for its current state."
+    end when
+    when job.selected does not equal "" or job.capture then give Result.Error holding unavailable end when
+    value loaded is read-runtime-capture with root, job.target.provider-id, job.model
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    value previous is loaded.unwrap with nothing
+    give Result.Ok holding (unavailable-runtime-profiles with root, job.target.provider-id, job.model, previous.saved, previous.sha256, busy, unavailable)
+end paragraph
+
+poll-beholdd-profile receives service as Beholdd-profile-service, root as RootedDirectory, job as Beholdd-profile-job, busy as boolean
+    returns Option of Result of text, text begin paragraph
+    value polled is poll-exchange with job.exchange
+    when polled.is-error with nothing then give Option.Some holding (read-failure with root, job, busy) end when
+    value packet is polled.unwrap with nothing
+    when packet.head-ready then set job.status to packet.status end when
+    set job.body to job.body plus packet.body
+    when not packet.complete then give Option.None end when
+    value parsed is from-json-bounded with job.body, 65536
+    when job.status does not equal 200 or parsed.is-error with nothing then give Option.Some holding (read-failure with root, job, busy) end when
+    value row is parsed.unwrap with nothing
+    when not ((bool-value with (member-of with row, "ok")).unwrap-or with no)
+        or ((text-value with (member-of with row, "id")).unwrap-or with "") does not equal job.model then
+        give Option.Some holding (read-failure with root, job, busy)
+    end when
+    when job.applying then give Option.Some holding (complete-beholdd-apply with root, job, row) end when
+    value allocation is read-model-allocation with row
+    when allocation.is-error with nothing then give Option.Some holding (read-failure with root, job, busy) end when
+    give finish-beholdd-read with service, root, job, (allocation.unwrap with nothing), busy
+end paragraph
+
+public advance-beholdd-profile receives service as Beholdd-profile-service, root as RootedDirectory, providers as Provider-session,
+    owner as text, busy as boolean returns Option of Beholdd-profile-answer begin paragraph
+    when service.job.is-none with nothing then give Option.None end when
+    value job is service.job.unwrap with nothing
+    value live is nil.std.io::inspect_rooted_directory with root.path
+    value current is owner equals job.owner and (provider-target-current with providers, root.path, job.target)
+        and live.is-ok with nothing and (live.unwrap with nothing).identity equals root.identity
+    value result is when current give (poll-beholdd-profile with service, root, job, busy)
+        otherwise give (Option.Some holding (Result.Error holding changed)) end when
+    when result.is-none with nothing then give Option.None end when
+    evaluate close-exchange with job.exchange
+    set service.job to Option.None
+    give Option.Some holding (build Beholdd-profile-answer with handle being job.handle, keep-alive being job.keep-alive, result being (result.unwrap with nothing))
+end paragraph

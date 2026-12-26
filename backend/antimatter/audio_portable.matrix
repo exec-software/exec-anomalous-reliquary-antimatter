@@ -1,0 +1,173 @@
+book antimatter.audio_portable
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.audio.wav
+read nil.std.io
+read nil.std.io.path
+read nil.std.security
+read nil.std.text
+read audio-text, audio-integer, validate-audio-document, valid-audio-file, audio-asset-bytes, audio-asset-limit,
+    audio-sample-limit from antimatter.audio_document_schema
+read audio-project-document, read-audio-project-wav, create-imported-audio, Imported-audio-source from antimatter.audio_documents
+read join-export-fragments from antimatter.binary_export
+read audio-member, audio-document-bytes from antimatter.audio_json
+read json-field, json-text from antimatter.projects
+
+!!! This matches the byte ceiling of NIL's bounded shallow JSON extraction.
+constant project-byte-limit as number is 201326592
+constant project-limit-message as text is "Portable Audio projects in this build are limited to 192 MiB."
+constant project-format as text is "antimatter-audio"
+constant wav-prefix as text is "data:audio/wav;base64,"
+constant wave-prefix as text is "data:audio/wave;base64,"
+constant x-wav-prefix as text is "data:audio/x-wav;base64,"
+constant invalid-project as text is "This file is not a supported Antimatter Audio project."
+
+portable-field receives fields as `JsonObjectFields`, name as text, field-kind as text returns text begin paragraph
+    repeat for index from 0 to (fields.length with nothing)
+        value row is (fields.get with index).unwrap with nothing
+        when row.name equals name and row.kind equals field-kind then give row.contents end when
+    end repeat
+    give ""
+end paragraph
+
+fits-portable-limit receives document as `Value` returns boolean begin paragraph
+    value sources is (array-items with (audio-member with document, "assets"), audio-asset-limit).unwrap with nothing
+    variable total as number is (the length of document.encoded) plus 4096
+    repeat for index from 0 to sources.total-length
+        value asset is (sources.get with index).unwrap with nothing
+        value amount is audio-integer with asset, "bytes"
+        !!! Asset identifiers and the WAV data URL use only printable ASCII.
+        set total to total plus ((((amount plus 2) over 3) times 4) plus 120)
+    end repeat
+    give total is at most project-byte-limit
+end paragraph
+
+public portable-audio-title receives state-root as text, id as text, revision as number returns Result of text, text begin paragraph
+    value loaded is audio-project-document with state-root, id, revision
+    when loaded.is-error with nothing then give nil.std.core::Result.Error holding (loaded.unwrap-error with nothing) end when
+    value document is loaded.unwrap with nothing
+    when not (fits-portable-limit with document) then give nil.std.core::Result.Error holding project-limit-message end when
+    give nil.std.core::Result.Ok holding (audio-text with document, "title")
+end paragraph
+
+wav-matches receives asset as `Value`, source as array of override byte returns boolean begin paragraph
+    when (the length of source) does not equal (audio-integer with asset, "bytes") then give no end when
+    value inspected is nil.std.audio::inspect_pcm_wav with source, audio-sample-limit
+    when inspected.is-error with nothing then give no end when
+    value wave is inspected.unwrap with nothing
+    give wave.sample-rate equals (audio-integer with asset, "sampleRate")
+        and wave.channels equals (audio-integer with asset, "channels")
+        and wave.frames equals (audio-integer with asset, "frames")
+        and wave.bits-per-sample equals (audio-integer with asset, "bitsPerSample")
+        and wave.encoding equals (audio-text with asset, "format")
+    !!! The manifest validator already derives duration from the verified sample rate and frame count.
+end paragraph
+
+public portable-audio-project receives state-root as text, id as text, revision as number returns Result of text, text begin paragraph
+    value loaded is audio-project-document with state-root, id, revision
+    when loaded.is-error with nothing then give nil.std.core::Result.Error holding (loaded.unwrap-error with nothing) end when
+    value document is loaded.unwrap with nothing
+    when not (fits-portable-limit with document) then give nil.std.core::Result.Error holding project-limit-message end when
+    value sources is (array-items with (audio-member with document, "assets"), audio-asset-limit).unwrap with nothing
+    variable fragments as array of text is []
+    append ("{" plus (json-field with "format", (json-text with project-format)) plus ","
+        plus (json-field with "version", "1") plus "," plus (json-field with "document", document.encoded)
+        plus "," plus quote plus "assets" plus quote plus ":{") to fragments
+    repeat for index from 0 to sources.total-length
+        value asset is (sources.get with index).unwrap with nothing
+        value checked is read-audio-project-wav with state-root, id, asset
+        when checked.is-error with nothing then give nil.std.core::Result.Error holding (checked.unwrap-error with nothing) end when
+        value bytes is checked.unwrap with nothing
+        when not (wav-matches with asset, bytes) then
+            give nil.std.core::Result.Error holding "An owned WAV source does not match its Audio session metadata."
+        end when
+        value encoded is nil.std.security::encode_base64_bytes with bytes
+        when encoded.is-error with nothing then give encoded end when
+        when index is greater than 0 then append "," to fragments end when
+        append (json-field with (audio-text with asset, "id"), (quote plus wav-prefix plus (encoded.unwrap with nothing) plus quote)) to fragments
+    end repeat
+    append "}}" to fragments
+    give nil.std.core::Result.Ok holding (join-export-fragments with fragments)
+end paragraph
+
+embedded-wav receives asset as `Value`, data-url as text returns Result of Imported-audio-source, text begin paragraph
+    variable prefix as text is ""
+    repeat for each supported in [wav-prefix, wave-prefix, x-wav-prefix]
+        when nil.std.text::starts_with with data-url, supported then set prefix to supported end when
+    end repeat
+    when prefix equals "" then give nil.std.core::Result.Error holding "Every portable source must contain embedded WAV data." end when
+    value id is audio-text with asset, "id"
+    value declared is audio-integer with asset, "bytes"
+    value expected is (((declared plus 2) over 3) times 4) plus (the length of prefix)
+    when (the length of data-url) does not equal expected then
+        give nil.std.core::Result.Error holding "An embedded WAV does not match its stated size."
+    end when
+    value decoded is nil.std.security::decode_base64_bytes with (nil.std.text::remove_prefix with data-url, prefix)
+    when decoded.is-error with nothing then give nil.std.core::Result.Error holding "An embedded WAV has invalid base64 data." end when
+    value bytes is decoded.unwrap with nothing
+    when not (wav-matches with asset, bytes) then
+        give nil.std.core::Result.Error holding "An embedded WAV does not match its Audio session metadata."
+    end when
+    value hash is nil.std.io::sha256_hex with bytes
+    when hash.is-error with nothing or (hash.unwrap with nothing) does not equal (nil.std.text::substring with id, 6, 64) then
+        give nil.std.core::Result.Error holding "An embedded WAV failed its integrity check."
+    end when
+    give nil.std.core::Result.Ok holding (build Imported-audio-source with id being id, bytes being bytes)
+end paragraph
+
+decode-project-assets receives source as text, document as `Value` returns Result of array of Imported-audio-source, text begin paragraph
+    value parsed is json-object-fields with source, project-byte-limit, audio-asset-limit
+    when parsed.is-error with nothing then give nil.std.core::Result.Error holding "This project's embedded source list is invalid." end when
+    value fields is parsed.unwrap with nothing
+    value assets is (array-items with (audio-member with document, "assets"), audio-asset-limit).unwrap with nothing
+    when (fields.length with nothing) does not equal assets.total-length then
+        give nil.std.core::Result.Error holding "The project must contain exactly its declared WAV sources."
+    end when
+    variable expected is (new-object with nothing).unwrap with nothing
+    repeat for index from 0 to assets.total-length
+        value asset is (assets.get with index).unwrap with nothing
+        set expected to (object-set with expected, (audio-text with asset, "id"), asset).unwrap with nothing
+    end repeat
+    variable restored as array of Imported-audio-source is []
+    repeat for index from 0 to assets.total-length
+        value entry is (fields.get with index).unwrap with nothing
+        when entry.kind does not equal "string" or not (valid-audio-file with entry.name)
+            or not ((object-has with expected, entry.name).unwrap-or with no) then
+            give nil.std.core::Result.Error holding "The project must contain exactly its declared WAV sources."
+        end when
+        value decoded is embedded-wav with (audio-member with expected, entry.name), entry.contents
+        when decoded.is-error with nothing then give nil.std.core::Result.Error holding (decoded.unwrap-error with nothing) end when
+        set expected to (object-remove with expected, entry.name).unwrap with nothing
+        append (decoded.unwrap with nothing) to restored
+    end repeat
+    give nil.std.core::Result.Ok holding restored
+end paragraph
+
+public import-portable-audio receives state-root as text, chosen as text returns Result of text, text begin paragraph
+    value parent is nil.std.io::dirname with chosen
+    value opened is nil.std.io::inspect_rooted_directory with parent
+    when opened.is-error with nothing or (opened.unwrap with nothing).path does not equal parent then
+        give nil.std.core::Result.Error holding "Choose an Audio project in its physical local folder."
+    end when
+    value base is opened.unwrap with nothing
+    value selected is nil.std.io::read_verified_rooted_snapshot with base.path, base.identity, (nil.std.io::basename with chosen), project-byte-limit
+    when selected.is-error with nothing then
+        give nil.std.core::Result.Error holding "Choose a regular Antimatter Audio project of up to 192 MiB."
+    end when
+    value parsed is json-object-fields with (nil.std.text::from_bytes with (selected.unwrap with nothing).content), project-byte-limit, 8
+    when parsed.is-error with nothing then give nil.std.core::Result.Error holding invalid-project end when
+    value fields is parsed.unwrap with nothing
+    when (portable-field with fields, "format", "string") does not equal project-format
+        or (portable-field with fields, "version", "number") does not equal "1" then
+        give nil.std.core::Result.Error holding invalid-project
+    end when
+    value editable is from-json-bounded with (portable-field with fields, "document", "object"), audio-document-bytes
+    when editable.is-error with nothing then give nil.std.core::Result.Error holding "This project's editable timeline is invalid or too large." end when
+    value document is editable.unwrap with nothing
+    value checked is validate-audio-document with document, (audio-text with document, "id"), (audio-integer with document, "revision")
+    when checked.is-error with nothing then give nil.std.core::Result.Error holding (checked.unwrap-error with nothing) end when
+    value sources is decode-project-assets with (portable-field with fields, "assets", "object"), document
+    when sources.is-error with nothing then give nil.std.core::Result.Error holding (sources.unwrap-error with nothing) end when
+    give create-imported-audio with state-root, document, (sources.unwrap with nothing)
+end paragraph

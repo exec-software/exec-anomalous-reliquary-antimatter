@@ -1,0 +1,79 @@
+book antimatter.audio_picker
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.datetime
+read nil.std.math
+read Editor-session, start-native-open-pick, poll-native-open-pick from antimatter.editor_bridge
+read audio-project-document, attach-audio from antimatter.audio_documents
+read valid-audio-id from antimatter.audio_document_schema
+read Local-chat from antimatter.local_chat
+read member-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+
+constant wav-filters as text is begin text
+    [{"name":"WAV audio","extensions":["wav","wave"]}]
+end text
+constant lifetime-ms as number is 300000
+constant invalid-receipt as text is "This WAV selection has expired or belongs to another window."
+
+Pending-audio begin record
+    field receipt as text
+    field owner as text
+    field document-id as text
+    field revision as number
+    field track-id as text
+    field start as floating
+    field expires as number
+end record
+
+public Audio-picker begin record
+    field pending as Option of Pending-audio
+end record
+
+public make-audio-picker returns Audio-picker begin paragraph
+    give build Audio-picker with pending being Option.None
+end paragraph
+
+public begin-audio-pick receives picker as Audio-picker, editor as Editor-session, state-root as text, owner as text,
+    document-id as text, revision as number, track-id as text, start as floating returns Result of text, text begin paragraph
+    when not (nil.std.math::is-finite with start) or start is less than 0.0 or start is at least 7200.0
+        or (track-id does not equal "" and not (valid-audio-id with track-id)) then
+        give nil.std.core::Result.Error holding "Choose a valid track and timeline position."
+    end when
+    value checked is audio-project-document with state-root, document-id, revision
+    when checked.is-error with nothing then give nil.std.core::Result.Error holding (checked.unwrap-error with nothing) end when
+    value started is start-native-open-pick with editor, "Import audio onto a track", wav-filters, "audio-source"
+    when started.is-error with nothing then give started end when
+    value receipt is started.unwrap with nothing
+    value current is nil.std.datetime::monotonic_milliseconds with nothing
+    set picker.pending to Option.Some holding (build Pending-audio with receipt being receipt, owner being owner,
+        document-id being document-id, revision being revision, track-id being track-id, start being start, expires being (current plus lifetime-ms))
+    give nil.std.core::Result.Ok holding (json-text with receipt)
+end paragraph
+
+public poll-audio-pick receives picker as Audio-picker, editor as Editor-session, state-root as text, chat as Local-chat,
+    owner as text, receipt as text returns Result of text, text begin paragraph
+    when picker.pending.is-none with nothing then give nil.std.core::Result.Error holding invalid-receipt end when
+    value pending is picker.pending.unwrap with nothing
+    when pending.receipt does not equal receipt or pending.owner does not equal owner or
+        (nil.std.datetime::monotonic_milliseconds with nothing) is at least pending.expires then
+        give nil.std.core::Result.Error holding invalid-receipt
+    end when
+    value polled is poll-native-open-pick with editor, state-root, chat, receipt, "audio-source"
+    when polled.is-error with nothing then
+        set picker.pending to Option.None
+        give polled
+    end when
+    value reply is (from-json with (polled.unwrap with nothing)).unwrap with nothing
+    when not ((bool-value with (member-of with reply, "done")).unwrap-or with no) then give polled end when
+    set picker.pending to Option.None
+    value path is (text-value with (member-of with reply, "path")).unwrap-or with ""
+    variable result as text is "null"
+    when path does not equal "" then
+        value imported is attach-audio with state-root, pending.document-id, pending.revision, path, pending.track-id, pending.start
+        when imported.is-error with nothing then give imported end when
+        set result to imported.unwrap with nothing
+    end when
+    give nil.std.core::Result.Ok holding ("{" plus (json-field with "done", "true") plus "," plus (json-field with "view", result) plus "}")
+end paragraph

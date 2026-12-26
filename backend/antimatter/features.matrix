@@ -1,0 +1,469 @@
+book antimatter.features
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.text
+read valid-id, ui-length, ui-trim from antimatter.desktop_preferences
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read read-bounded-state, store-state from antimatter.state
+
+constant filename as text is "features.json"
+constant byte-limit as number is 1048576
+constant revision-limit as number is 9007199254740991
+constant application-limit as number is 100
+constant feature-limit as number is 1000
+constant audit-limit as number is 200
+constant invalid-store as text is "The saved feature configuration is invalid."
+constant identifier-error as text is "Use an identifier beginning with a letter, followed by letters, digits, dots, dashes or underscores."
+constant empty-store as text is begin text
+    {"version":1,"revision":0,"apiEnabled":false,"applications":[],"audit":[]}
+end text
+
+Feature-override means nil.std.core.Option of boolean
+
+Managed-feature begin record
+    field key as text
+    field description as text
+    field default-enabled as boolean
+    field override-value as Option of boolean
+end record
+
+Feature-application begin record
+    field id as text
+    field name as text
+    field flags as array of Managed-feature
+end record
+
+Feature-audit begin record
+    field timestamp as number
+    field application as text
+    field key as text
+    field action as text
+    field actor as text
+end record
+
+Feature-settings begin record
+    field revision as number
+    field api-enabled as boolean
+    field applications as array of Feature-application
+    field audit as array of Feature-audit
+end record
+
+public Feature-api begin record
+    field endpoint as text
+    field available as boolean
+    field problem as text
+end record
+
+feature-id receives node as `Value`, field-name as text returns Result of text, text begin paragraph
+    value decoded is (text-value with (member-of with node, field-name)).unwrap-or with ""
+    when not (valid-id with decoded, 80, yes) then give nil.std.core::Result.Error holding identifier-error end when
+    give nil.std.core::Result.Ok holding decoded
+end paragraph
+
+feature-text receives node as `Value`, field-name as text, limit as number returns Result of text, text begin paragraph
+    value decoded is text-value with (member-of with node, field-name)
+    when decoded.is-error with nothing then give nil.std.core::Result.Error holding "Invalid feature text." end when
+    value raw is decoded.unwrap with nothing
+    value width is nil.std.text::length with raw
+    when width is greater than (limit times 3) or (ui-length with raw) is greater than limit then
+        give nil.std.core::Result.Error holding "Invalid feature text."
+    end when
+    repeat for offset from 0 to width
+        when (nil.std.text::byte_at with raw, offset) is less than 32 then
+            give nil.std.core::Result.Error holding "Invalid feature text."
+        end when
+    end repeat
+    give nil.std.core::Result.Ok holding (ui-trim with raw)
+end paragraph
+
+override-choice receives node as `Value` returns Result of Feature-override, text begin paragraph
+    when (shape-of with node) equals "null" then give nil.std.core::Result.Ok holding Option.None end when
+    value decoded is bool-value with node
+    when decoded.is-error with nothing then give nil.std.core::Result.Error holding "Choose default, on, or off." end when
+    give nil.std.core::Result.Ok holding (Option.Some holding (decoded.unwrap with nothing))
+end paragraph
+
+override-member receives node as `Value`, field-name as text returns Result of Feature-override, text begin paragraph
+    value found is object-get with node, field-name
+    when found.is-ok with nothing then
+        value present is found.unwrap with nothing
+        when present.is-some with nothing then give override-choice with (present.unwrap with nothing) end when
+    end when
+    give nil.std.core::Result.Error holding "Choose default, on, or off."
+end paragraph
+
+entry-count receives node as `Value` returns number begin paragraph
+    when (shape-of with node) does not equal "array" then give minus 1 end when
+    give (size with node).unwrap-or with -1
+end paragraph
+
+array-entry receives node as `Value`, offset as number returns `Value` begin paragraph
+    give ((array-get with node, offset).unwrap with nothing).unwrap with nothing
+end paragraph
+
+application-index receives applications as array of Feature-application, id as text returns number begin paragraph
+    repeat for offset from 0 to (the length of applications)
+        when (applications at offset).id equals id then give offset end when
+    end repeat
+    give minus 1
+end paragraph
+
+flag-index receives flags as array of Managed-feature, key as text returns number begin paragraph
+    repeat for offset from 0 to (the length of flags)
+        when (flags at offset).key equals key then give offset end when
+    end repeat
+    give minus 1
+end paragraph
+
+decode-flag receives node as `Value` returns Result of Managed-feature, text begin paragraph
+    value key is feature-id with node, "key"
+    value description is feature-text with node, "description", 500
+    value original is bool-value with (member-of with node, "defaultEnabled")
+    value selected-override is override-member with node, "override"
+    when key.is-error with nothing or description.is-error with nothing or original.is-error with nothing or selected-override.is-error with nothing then
+        give nil.std.core::Result.Error holding invalid-store
+    end when
+    give nil.std.core::Result.Ok holding (build Managed-feature with key being (key.unwrap with nothing),
+        description being (description.unwrap with nothing), default-enabled being (original.unwrap with nothing),
+        override-value being (selected-override.unwrap with nothing))
+end paragraph
+
+decode-application receives node as `Value` returns Result of Feature-application, text begin paragraph
+    value id is feature-id with node, "id"
+    value name is feature-text with node, "name", 120
+    value entries is member-of with node, "features"
+    value count is entry-count with entries
+    when id.is-error with nothing or name.is-error with nothing or count is less than 0 or count is greater than feature-limit then
+        give nil.std.core::Result.Error holding invalid-store
+    end when
+    variable flags as array of Managed-feature is []
+    repeat for offset from 0 to count
+        value decoded is decode-flag with (array-entry with entries, offset)
+        when decoded.is-error with nothing then give nil.std.core::Result.Error holding invalid-store end when
+        value flag is decoded.unwrap with nothing
+        when (flag-index with flags, flag.key) is at least 0 then give nil.std.core::Result.Error holding invalid-store end when
+        append flag to flags
+    end repeat
+    give nil.std.core::Result.Ok holding (build Feature-application with id being (id.unwrap with nothing),
+        name being (name.unwrap with nothing), flags being flags)
+end paragraph
+
+decode-audit receives node as `Value` returns Result of Feature-audit, text begin paragraph
+    value application is feature-id with node, "application"
+    value action is feature-text with node, "action", 120
+    value actor is (text-value with (member-of with node, "actor")).unwrap-or with ""
+    value timestamp is (as-i64 with (member-of with node, "at")).unwrap-or with -1
+    value key-member is object-get with node, "key"
+    when application.is-error with nothing or action.is-error with nothing or (actor does not equal "desktop" and actor does not equal "sdk")
+        or timestamp is less than 0 or timestamp is greater than revision-limit or key-member.is-error with nothing then
+        give nil.std.core::Result.Error holding invalid-store
+    end when
+    value member is key-member.unwrap with nothing
+    when member.is-none with nothing then give nil.std.core::Result.Error holding invalid-store end when
+    variable key as text is ""
+    when (shape-of with (member.unwrap with nothing)) does not equal "null" then
+        value decoded is feature-id with node, "key"
+        when decoded.is-error with nothing then give nil.std.core::Result.Error holding invalid-store end when
+        set key to decoded.unwrap with nothing
+    end when
+    give nil.std.core::Result.Ok holding (build Feature-audit with timestamp being timestamp, application being (application.unwrap with nothing),
+        key being key, action being (action.unwrap with nothing), actor being actor)
+end paragraph
+
+read-feature-settings receives state-root as text returns Result of Feature-settings, text begin paragraph
+    value loaded is read-bounded-state with state-root, filename, empty-store, byte-limit
+    when loaded.is-error with nothing then give nil.std.core::Result.Error holding (loaded.unwrap-error with nothing) end when
+    value parsed is from-json with (loaded.unwrap with nothing)
+    when parsed.is-error with nothing then give nil.std.core::Result.Error holding invalid-store end when
+    value saved-document is parsed.unwrap with nothing
+    value version is (as-i64 with (member-of with saved-document, "version")).unwrap-or with 0
+    value revision is (as-i64 with (member-of with saved-document, "revision")).unwrap-or with -1
+    value sdk is bool-value with (member-of with saved-document, "apiEnabled")
+    value applications is member-of with saved-document, "applications"
+    value app-count is entry-count with applications
+    value audit is member-of with saved-document, "audit"
+    value audit-count is entry-count with audit
+    when version does not equal 1 or revision is less than 0 or revision is greater than revision-limit or sdk.is-error with nothing
+        or app-count is less than 0 or app-count is greater than application-limit or audit-count is less than 0 or audit-count is greater than audit-limit then
+        give nil.std.core::Result.Error holding invalid-store
+    end when
+    variable apps as array of Feature-application is []
+    repeat for offset from 0 to app-count
+        value decoded is decode-application with (array-entry with applications, offset)
+        when decoded.is-error with nothing then give nil.std.core::Result.Error holding invalid-store end when
+        value app is decoded.unwrap with nothing
+        when (application-index with apps, app.id) is at least 0 then give nil.std.core::Result.Error holding invalid-store end when
+        append app to apps
+    end repeat
+    variable entries as array of Feature-audit is []
+    repeat for offset from 0 to audit-count
+        value decoded is decode-audit with (array-entry with audit, offset)
+        when decoded.is-error with nothing then give nil.std.core::Result.Error holding invalid-store end when
+        append (decoded.unwrap with nothing) to entries
+    end repeat
+    give nil.std.core::Result.Ok holding (build Feature-settings with revision being revision,
+        api-enabled being (sdk.unwrap with nothing), applications being apps, audit being entries)
+end paragraph
+
+json-boolean receives enabled as boolean returns text begin paragraph
+    give when enabled give "true" otherwise give "false" end when
+end paragraph
+
+nullable-text receives token as text returns text begin paragraph
+    give when token equals "" give "null" otherwise give (json-text with token) end when
+end paragraph
+
+json-array receives entries as array of text returns text begin paragraph
+    variable encoded as text is "["
+    repeat for each entry in entries
+        when encoded does not equal "[" then set encoded to encoded plus "," end when
+        set encoded to encoded plus entry
+    end repeat
+    give encoded plus "]"
+end paragraph
+
+encoded-flag receives flag as Managed-feature returns text begin paragraph
+    value effective is flag.override-value.unwrap-or with flag.default-enabled
+    value selected-override is when flag.override-value.is-none with nothing give "null" otherwise give (json-boolean with effective) end when
+    give "{" plus (json-field with "key", (json-text with flag.key)) plus "," plus (json-field with "description", (json-text with flag.description))
+        plus "," plus (json-field with "defaultEnabled", (json-boolean with flag.default-enabled))
+        plus "," plus (json-field with "override", selected-override) plus "," plus (json-field with "enabled", (json-boolean with effective)) plus "}"
+end paragraph
+
+encoded-application receives app as Feature-application returns text begin paragraph
+    variable flags as array of text is []
+    repeat for each flag in app.flags
+        append (encoded-flag with flag) to flags
+    end repeat
+    give "{" plus (json-field with "id", (json-text with app.id)) plus "," plus (json-field with "name", (json-text with app.name))
+        plus "," plus (json-field with "features", (json-array with flags)) plus "}"
+end paragraph
+
+encoded-audit receives entry as Feature-audit returns text begin paragraph
+    give "{" plus (json-field with "at", (entry.timestamp becomes text)) plus "," plus (json-field with "application", (json-text with entry.application))
+        plus "," plus (json-field with "key", (nullable-text with entry.key)) plus "," plus (json-field with "action", (json-text with entry.action))
+        plus "," plus (json-field with "actor", (json-text with entry.actor)) plus "}"
+end paragraph
+
+feature-json receives current as Feature-settings, stored as boolean, api as Feature-api returns text begin paragraph
+    variable applications as array of text is []
+    repeat for each app in current.applications
+        append (encoded-application with app) to applications
+    end repeat
+    variable audit as array of text is []
+    repeat for each entry in current.audit
+        append (encoded-audit with entry) to audit
+    end repeat
+    value enabled is json-boolean with current.api-enabled
+    value sdk is when stored give ((json-field with "version", "1") plus "," plus (json-field with "apiEnabled", enabled))
+        otherwise give (json-field with "api", ("{" plus (json-field with "enabled", enabled)
+            plus "," plus (json-field with "endpoint", (nullable-text with api.endpoint))
+            plus "," plus (json-field with "available", (json-boolean with api.available))
+            plus "," plus (json-field with "error", (nullable-text with api.problem)) plus "}"))
+    end when
+    give "{" plus sdk plus "," plus (json-field with "revision", (current.revision becomes text))
+        plus "," plus (json-field with "applications", (json-array with applications))
+        plus "," plus (json-field with "audit", (json-array with audit)) plus "}"
+end paragraph
+
+save-feature-settings receives state-root as text, current as Feature-settings, api as Feature-api returns Result of text, text begin paragraph
+    when current.revision is at least revision-limit then give nil.std.core::Result.Error holding "The feature revision limit is reached." end when
+    set current.revision to current.revision plus 1
+    value serialized is feature-json with current, yes, api
+    !!! Validate the same decode limits before committing a record that the next launch must read.
+    when (the length of serialized) is greater than byte-limit or (from-json with serialized).is-error with nothing then
+        give nil.std.core::Result.Error holding "The feature store is full."
+    end when
+    value saved is store-state with state-root, filename, serialized
+    when saved.is-error with nothing then give nil.std.core::Result.Error holding (saved.unwrap-error with nothing) end when
+    give nil.std.core::Result.Ok holding (feature-json with current, no, api)
+end paragraph
+
+public features-read receives state-root as text, api as Feature-api returns Result of text, text begin paragraph
+    value loaded is read-feature-settings with state-root
+    when loaded.is-error with nothing then give nil.std.core::Result.Error holding (loaded.unwrap-error with nothing) end when
+    give nil.std.core::Result.Ok holding (feature-json with (loaded.unwrap with nothing), no, api)
+end paragraph
+
+public features-enabled receives state-root as text returns Result of boolean, text begin paragraph
+    value loaded is read-feature-settings with state-root
+    when loaded.is-error with nothing then give nil.std.core::Result.Error holding (loaded.unwrap-error with nothing) end when
+    give nil.std.core::Result.Ok holding (loaded.unwrap with nothing).api-enabled
+end paragraph
+
+public features-configure receives state-root as text, enabled as boolean, api as Feature-api returns Result of text, text begin paragraph
+    value loaded is read-feature-settings with state-root
+    when loaded.is-error with nothing then give nil.std.core::Result.Error holding (loaded.unwrap-error with nothing) end when
+    value current is loaded.unwrap with nothing
+    when enabled equals current.api-enabled then give nil.std.core::Result.Ok holding (feature-json with current, no, api) end when
+    set current.api-enabled to enabled
+    give save-feature-settings with state-root, current, api
+end paragraph
+
+mutate-application receives current as Feature-settings, action as text, id as text, input as `Value` returns Result of boolean, text begin paragraph
+    value index is application-index with current.applications, id
+    when action equals "remove-application" then
+        when index is less than 0 then give nil.std.core::Result.Error holding "Application not found." end when
+        variable kept as array of Feature-application is []
+        repeat for each app in current.applications
+            when app.id does not equal id then append app to kept end when
+        end repeat
+        set current.applications to kept
+        give nil.std.core::Result.Ok holding yes
+    end when
+    value decoded is feature-text with input, "name", 120
+    when decoded.is-error with nothing then give nil.std.core::Result.Error holding (decoded.unwrap-error with nothing) end when
+    value name is decoded.unwrap with nothing
+    when name equals "" then give nil.std.core::Result.Error holding "Enter an application name." end when
+    when index is at least 0 then
+        value app is current.applications at index
+        set app.name to name
+        give nil.std.core::Result.Ok holding yes
+    end when
+    when (the length of current.applications) is at least application-limit then
+        give nil.std.core::Result.Error holding "The application limit is reached."
+    end when
+    append (build Feature-application with id being id, name being name, flags being []) to current.applications
+    give nil.std.core::Result.Ok holding yes
+end paragraph
+
+mutate-flag receives current as Feature-settings, action as text, id as text, key as text, input as `Value` returns Result of boolean, text begin paragraph
+    value index is application-index with current.applications, id
+    when index is less than 0 then give nil.std.core::Result.Error holding "Register this application in Antimatter first." end when
+    value app is current.applications at index
+    value flag-position is flag-index with app.flags, key
+    consider action
+        when "declare" then begin block
+            value original is bool-value with (member-of with input, "defaultEnabled")
+            when original.is-error with nothing then give nil.std.core::Result.Error holding "Expected on or off." end when
+            value description is feature-text with input, "description", 500
+            when description.is-error with nothing then give nil.std.core::Result.Error holding (description.unwrap-error with nothing) end when
+            when flag-position is at least 0 then
+                value flag is app.flags at flag-position
+                set flag.description to description.unwrap with nothing
+                set flag.default-enabled to original.unwrap with nothing
+                give nil.std.core::Result.Ok holding yes
+            end when
+            when (the length of app.flags) is at least feature-limit then give nil.std.core::Result.Error holding "The feature limit is reached." end when
+            append (build Managed-feature with key being key, description being (description.unwrap with nothing),
+                default-enabled being (original.unwrap with nothing), override-value being Option.None) to app.flags
+        end block
+        when "override" then begin block
+            when flag-position is less than 0 then give nil.std.core::Result.Error holding "Feature not found." end when
+            value selected-override is override-member with input, "value"
+            when selected-override.is-error with nothing then give nil.std.core::Result.Error holding (selected-override.unwrap-error with nothing) end when
+            value flag is app.flags at flag-position
+            set flag.override-value to selected-override.unwrap with nothing
+        end block
+        when "remove-feature" then begin block
+            when flag-position is less than 0 then give nil.std.core::Result.Error holding "Feature not found or removal not allowed." end when
+            variable kept as array of Managed-feature is []
+            repeat for each flag in app.flags
+                when flag.key does not equal key then append flag to kept end when
+            end repeat
+            set app.flags to kept
+        end block
+        otherwise give nil.std.core::Result.Error holding "Unknown feature action."
+    end consider
+    give nil.std.core::Result.Ok holding yes
+end paragraph
+
+change-features receives state-root as text, current as Feature-settings, revision as number, input as `Value`, api as Feature-api,
+    actor as text returns Result of text, text begin paragraph
+    when revision does not equal current.revision then give nil.std.core::Result.Error holding "Features changed. Refresh before saving." end when
+    when (shape-of with input) does not equal "object" then give nil.std.core::Result.Error holding "Invalid feature action." end when
+    value action is (text-value with (member-of with input, "kind")).unwrap-or with ""
+    value app-action is action equals "application" or action equals "remove-application"
+    value checked is feature-id with input, (when app-action give "id" otherwise give "application" end when)
+    when checked.is-error with nothing then give nil.std.core::Result.Error holding (checked.unwrap-error with nothing) end when
+    value id is checked.unwrap with nothing
+    variable key as text is ""
+    when not app-action then
+        value decoded is feature-id with input, "key"
+        when decoded.is-error with nothing then give nil.std.core::Result.Error holding (decoded.unwrap-error with nothing) end when
+        set key to decoded.unwrap with nothing
+    end when
+    value changed is when app-action give (mutate-application with current, action, id, input)
+        otherwise give (mutate-flag with current, action, id, key, input)
+    end when
+    when changed.is-error with nothing then give nil.std.core::Result.Error holding (changed.unwrap-error with nothing) end when
+    value first is build Feature-audit with timestamp being (now in milliseconds), application being id, key being key,
+        action being action, actor being actor
+    variable audit as array of Feature-audit is [first]
+    repeat for each entry in current.audit
+        when (the length of audit) equals audit-limit then stop repeating end when
+        append entry to audit
+    end repeat
+    set current.audit to audit
+    give save-feature-settings with state-root, current, api
+end paragraph
+
+public features-update receives state-root as text, revision as number, input as `Value`, api as Feature-api returns Result of text, text begin paragraph
+    value loaded is read-feature-settings with state-root
+    when loaded.is-error with nothing then give nil.std.core::Result.Error holding (loaded.unwrap-error with nothing) end when
+    give change-features with state-root, (loaded.unwrap with nothing), revision, input, api, "desktop"
+end paragraph
+
+public Feature-reply begin record
+    field response as text
+    field changed as boolean
+end record
+
+sdk-ok receives encoded as text, changed as boolean returns Result of Feature-reply, text begin paragraph
+    give nil.std.core::Result.Ok holding (build Feature-reply with response being ("OK" plus (nil.std.text::from_byte with 9) plus encoded plus newline),
+        changed being changed)
+end paragraph
+
+public features-protocol receives state-root as text, request as text, api as Feature-api returns Result of Feature-reply, text begin paragraph
+    value columns is nil.std.text::split with request, (nil.std.text::from_byte with 9)
+    value width is columns.length with nothing
+    when width is less than 3 or width is greater than 5 or ((columns.get with 0).unwrap-or with "") does not equal "1" then
+        give nil.std.core::Result.Error holding "Unsupported feature protocol."
+    end when
+    value operation is (columns.get with 1).unwrap-or with ""
+    value application is (columns.get with 2).unwrap-or with ""
+    when not (valid-id with application, 80, yes) then give nil.std.core::Result.Error holding identifier-error end when
+    value loaded is read-feature-settings with state-root
+    when loaded.is-error with nothing then give nil.std.core::Result.Error holding (loaded.unwrap-error with nothing) end when
+    value current is loaded.unwrap with nothing
+    when not current.api-enabled then give nil.std.core::Result.Error holding "The local API is disabled." end when
+    value app-position is application-index with current.applications, application
+    when app-position is less than 0 then give nil.std.core::Result.Error holding "Register this application in Antimatter first." end when
+    value app is current.applications at app-position
+    when operation equals "LIST" and width equals 3 then
+        variable serialized as array of text is []
+        repeat for each entry in app.flags
+            append (encoded-flag with entry) to serialized
+        end repeat
+        give sdk-ok with (json-array with serialized), no
+    end when
+    value key is (columns.get with 3).unwrap-or with ""
+    when not (valid-id with key, 80, yes) then give nil.std.core::Result.Error holding identifier-error end when
+    value chosen is (columns.get with 4).unwrap-or with ""
+    variable mutated as boolean is no
+    variable change as text is ""
+    when operation equals "DECLARE" and width equals 5 and (chosen equals "0" or chosen equals "1") then
+        set change to (json-field with "kind", (json-text with "declare")) plus "," plus (json-field with "description", (json-text with ""))
+            plus "," plus (json-field with "defaultEnabled", (json-boolean with (chosen equals "1")))
+    otherwise when operation equals "SET" and width equals 5 and (chosen equals "0" or chosen equals "1" or chosen equals "-1") then
+        value override-json is when chosen equals "-1" give "null" otherwise give (json-boolean with (chosen equals "1")) end when
+        set change to (json-field with "kind", (json-text with "override")) plus "," plus (json-field with "value", override-json)
+    otherwise when operation does not equal "GET" or width does not equal 4 then
+        give nil.std.core::Result.Error holding "Invalid feature operation."
+    end when
+    when change does not equal "" then
+        value input is (from-json with ("{" plus change plus "," plus (json-field with "application", (json-text with application))
+            plus "," plus (json-field with "key", (json-text with key)) plus "}")).unwrap with nothing
+        value saved is change-features with state-root, current, current.revision, input, api, "sdk"
+        when saved.is-error with nothing then give nil.std.core::Result.Error holding (saved.unwrap-error with nothing) end when
+        set mutated to yes
+    end when
+    value updated-app is current.applications at app-position
+    value flag-position is flag-index with updated-app.flags, key
+    when flag-position is less than 0 then give nil.std.core::Result.Error holding "Feature not found." end when
+    value flag is updated-app.flags at flag-position
+    value enabled is flag.override-value.unwrap-or with flag.default-enabled
+    give sdk-ok with (when enabled give "1" otherwise give "0" end when), mutated
+end paragraph

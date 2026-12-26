@@ -1,0 +1,174 @@
+book antimatter.agent_cron
+
+read everything from nil.std.core
+read nil.std.datetime
+read nil.std.text
+
+constant largest-expression as number is 512
+constant minute-ms as number is 60000
+constant day-ms as number is 86400000
+constant look-ahead as number is 31626000000
+constant cron-digits is (nil.std.text::compile-pattern with "[0-9]+").unwrap with nothing
+constant weekday-names as array of text is ["sun", "mon", "tue", "wed", "thu", "fri", "sat"]
+constant month-names as array of text is ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+constant no-names as array of text is []
+
+Cron-field begin record
+    field members as array of boolean
+    field ordered as array of number
+    field restricted as boolean
+end record
+
+public Agent-cron begin record
+    field minutes as array of number
+    field hours as array of number
+    field dates as array of boolean
+    field months as array of boolean
+    field weekdays as array of boolean
+    field dates-restricted as boolean
+    field weekdays-restricted as boolean
+end record
+
+cron-alias receives name as text returns text begin paragraph
+    give consider name
+        when "@hourly" give "0 * * * *"
+        when "@daily" give "0 0 * * *"
+        when "@midnight" give "0 0 * * *"
+        when "@weekly" give "0 0 * * 0"
+        when "@monthly" give "0 0 1 * *"
+        when "@yearly" give "0 0 1 1 *"
+        when "@annually" give "0 0 1 1 *"
+        otherwise give name
+    end consider
+end paragraph
+
+decimal-part receives spelling as text returns number begin paragraph
+    when ((nil.std.text::full-match with cron-digits, spelling).unwrap-or with Option.None).is-none with nothing then give -1 end when
+    give (Convert.try-to-i64 with spelling).unwrap-or with -1
+end paragraph
+
+field-number receives spelling as text, names as array of text, minimum as number, weekday as boolean returns number begin paragraph
+    repeat for index from 0 to (the length of names)
+        when (names at index) equals spelling then give index plus minimum end when
+    end repeat
+    value numeric is decimal-part with spelling
+    give when weekday and numeric equals 7 give 0 otherwise give numeric end when
+end paragraph
+
+parse-cron-field receives raw as text, label as text, minimum as number, maximum as number, names as array of text returns Result of Cron-field, text begin paragraph
+    variable selected as array of boolean is []
+    repeat for item from 0 to (maximum plus 1)
+        append no to selected
+    end repeat
+    variable restricted as boolean is no
+    value pieces is nil.std.text::split with raw, ","
+    value weekday is label equals "weekday"
+    repeat for index from 0 to (pieces.length with nothing)
+        value piece is (pieces.get with index).unwrap with nothing
+        value stepped is nil.std.text::split with piece, "/"
+        value stride-count is stepped.length with nothing
+        when piece equals "" or stride-count is greater than 2 then
+            give Result.Error holding ("Invalid list or step in the cron " plus label plus " field.")
+        end when
+        value expression is (stepped.get with 0).unwrap with nothing
+        value step is when stride-count equals 2 give (decimal-part with ((stepped.get with 1).unwrap with nothing)) otherwise give 1 end when
+        when step is less than 1 then give Result.Error holding ("A cron step in the " plus label plus " field must be a positive whole number.") end when
+        variable lower is minimum
+        variable upper is maximum
+        when expression does not equal "*" then
+            set restricted to yes
+            value bounds is nil.std.text::split with expression, "-"
+            value width is bounds.length with nothing
+            when width is greater than 2 then give Result.Error holding ("Invalid range in the cron " plus label plus " field.") end when
+            set lower to field-number with ((bounds.get with 0).unwrap with nothing), names, minimum, weekday
+            set upper to when width equals 2 give (field-number with ((bounds.get with 1).unwrap with nothing), names, minimum, weekday)
+                otherwise when stride-count equals 2 give maximum otherwise give lower end when
+        end when
+        when lower is less than minimum or upper is greater than maximum or lower is greater than upper then
+            give Result.Error holding ("The cron " plus label plus " field must use values from " plus (minimum becomes text) plus " to " plus (maximum becomes text) plus " in range order.")
+        end when
+        variable current is lower
+        repeat while current is at most upper
+            set selected at current to yes
+            when step is greater than (upper minus current) then stop repeating end when
+            set current to current plus step
+        end repeat
+    end repeat
+    variable order as array of number is []
+    repeat for current from minimum to (maximum plus 1)
+        when selected at current then append current to order end when
+    end repeat
+    when (the length of order) equals 0 then give Result.Error holding ("The cron " plus label plus " field matches nothing.") end when
+    give Result.Ok holding (build Cron-field with members being selected, ordered being order, restricted being restricted)
+end paragraph
+
+public parse-agent-cron receives requested as text returns Result of Agent-cron, text begin paragraph
+    when (the length of requested) is greater than largest-expression then give Result.Error holding "Use a cron expression of at most 512 bytes." end when
+    value cleaned is nil.std.text::to-lower with (nil.std.text::trim with requested)
+    value fields is nil.std.text::split_whitespace with (cron-alias with cleaned)
+    when (fields.length with nothing) does not equal 5 then
+        give Result.Error holding "A cron expression has five fields: minute hour day-of-month month day-of-week."
+    end when
+    value minute-field is parse-cron-field with ((fields.get with 0).unwrap with nothing), "minute", 0, 59, no-names
+    when minute-field.is-error with nothing then give Result.Error holding (minute-field.unwrap-error with nothing) end when
+    value hour-field is parse-cron-field with ((fields.get with 1).unwrap with nothing), "hour", 0, 23, no-names
+    when hour-field.is-error with nothing then give Result.Error holding (hour-field.unwrap-error with nothing) end when
+    value date-field is parse-cron-field with ((fields.get with 2).unwrap with nothing), "day-of-month", 1, 31, no-names
+    when date-field.is-error with nothing then give Result.Error holding (date-field.unwrap-error with nothing) end when
+    value month-field is parse-cron-field with ((fields.get with 3).unwrap with nothing), "month", 1, 12, month-names
+    when month-field.is-error with nothing then give Result.Error holding (month-field.unwrap-error with nothing) end when
+    value weekday-field is parse-cron-field with ((fields.get with 4).unwrap with nothing), "weekday", 0, 6, weekday-names
+    when weekday-field.is-error with nothing then give Result.Error holding (weekday-field.unwrap-error with nothing) end when
+    value dates is date-field.unwrap with nothing
+    value weekdays is weekday-field.unwrap with nothing
+    give Result.Ok holding (build Agent-cron with minutes being (minute-field.unwrap with nothing).ordered, hours being (hour-field.unwrap with nothing).ordered,
+        dates being dates.members, months being (month-field.unwrap with nothing).members, weekdays being weekdays.members,
+        dates-restricted being dates.restricted, weekdays-restricted being weekdays.restricted)
+end paragraph
+
+matches-cron-day receives cron as Agent-cron, date as nil.std.datetime::CalendarFields returns boolean begin paragraph
+    when not (cron.months at date.month) then give no end when
+    value day-of-month is cron.dates at date.day
+    value day-of-week is cron.weekdays at date.weekday
+    when cron.dates-restricted and cron.weekdays-restricted then give day-of-month or day-of-week end when
+    when cron.dates-restricted then give day-of-month end when
+    when cron.weekdays-restricted then give day-of-week end when
+    give yes
+end paragraph
+
+floor-to-unit receives stamp as number, unit as number returns number begin paragraph
+    value fraction is stamp remainder unit
+    give stamp minus fraction minus (when fraction is less than 0 give unit otherwise give 0 end when)
+end paragraph
+
+public next-agent-cron receives cron as Agent-cron, after as number returns Result of Option of number, text begin paragraph
+    value current is nil.std.datetime::calendar_fields with after, yes
+    when current.is-error with nothing then give Result.Error holding (current.unwrap-error with nothing) end when
+    value local-clock is after plus ((current.unwrap with nothing).utc-offset-seconds times 1000)
+    value first-wall is (floor-to-unit with local-clock, minute-ms) plus minute-ms
+    value first-day is floor-to-unit with first-wall, day-ms
+    value limit is after plus look-ahead
+    !!! Visit dates, then only hours and minutes admitted by the expression.
+    !!! The two extra edge dates cover local offset changes at the horizon.
+    repeat for offset from 0 to 369
+        value day-start is first-day plus offset times day-ms
+        value candidate-date is nil.std.datetime::calendar_fields with day-start, no
+        when candidate-date.is-error with nothing then stop repeating end when
+        when not (matches-cron-day with cron, (candidate-date.unwrap with nothing)) then continue repeating end when
+        repeat for each hour-count in cron.hours
+            repeat for each minute-count in cron.minutes
+                value wall is day-start plus (hour-count times 60 plus minute-count) times minute-ms
+                when wall is less than first-wall then continue repeating end when
+                value checked is nil.std.datetime::first_utc_for_local_time with wall
+                when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+                value occurrence is checked.unwrap with nothing
+                when occurrence.is-none with nothing then continue repeating end when
+                value instant is occurrence.unwrap with nothing
+                when instant is at most after then continue repeating end when
+                when instant is greater than limit then give Result.Ok holding Option.None end when
+                give Result.Ok holding (Option.Some holding instant)
+            end repeat
+        end repeat
+    end repeat
+    give Result.Ok holding Option.None
+end paragraph

@@ -1,0 +1,127 @@
+book antimatter.catalog_availability
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read RootedDirectory from nil.std.io
+read nil.std.io
+read nil.std.text
+read nil.std.collections
+read Catalog-download from antimatter.catalog_download_records
+read Catalog-downloads from antimatter.catalog_downloads
+read open-hugging-face-cache-file from antimatter.catalog_hf_cache
+read valid-catalog-digest, valid-catalog-file, valid-catalog-repo, valid-catalog-revision from antimatter.catalog_metadata
+read Catalog-transfer-file from antimatter.catalog_transfer_plan
+read catalog-root-available from antimatter.catalog_transfer_storage
+read maximum-catalog-file from antimatter.catalog_transfer_wire
+read member-of from antimatter.preferences
+
+constant maximum-detail as number is 4194304
+constant maximum-files as number is 1024
+constant maximum-display-bytes as number is 9007199254740991
+
+Catalog-byte-count begin record
+    field local as number
+    field destination as number
+end record
+
+field-text receives item as `Value`, key as text returns text begin paragraph
+    give (text-value with (member-of with item, key)).unwrap-or with ""
+end paragraph
+
+bounded-sum receives initial as number, addition as number returns number begin paragraph
+    give when initial is greater than (maximum-display-bytes minus addition) give maximum-display-bytes otherwise give initial plus addition end when
+end paragraph
+
+download-for-variant receives queue as Catalog-downloads, repo as text, revision as text, key as text returns Option of Catalog-download begin paragraph
+    value normalized is nil.std.text::to-lower with repo
+    repeat for each job in queue.jobs
+        when job.removal equals "" and (nil.std.text::to-lower with job.plan.repo) equals normalized
+            and job.plan.revision equals revision and job.plan.variant equals key and (catalog-root-available with job.root) then
+            give Option.Some holding job
+        end when
+    end repeat
+    give Option.None
+end paragraph
+
+measure-stage receives handle as number returns number begin paragraph
+    when handle equals 0 then give 0 end when
+    value amount is nil.std.io::rooted-file-stage-size with handle
+    evaluate nil.std.io::close-rooted-file-stage with handle, no
+    give amount.unwrap-or with 0
+end paragraph
+
+!!! Only count files admitted by the same read-only root policy as transfers.
+!!! Availability is a size hint. The transfer still checks the complete hash.
+downloaded-bytes receives job as Catalog-download, file as Catalog-transfer-file, index as number returns number begin paragraph
+    when index is at least (the length of job.plan.files) then give 0 end when
+    value installed is job.plan.files at index
+    when installed.path does not equal file.path or installed.size does not equal file.size or installed.sha256 does not equal file.sha256 then give 0 end when
+    when index equals job.done-files and job.worker.is-some with nothing then
+        value worker is job.worker.unwrap with nothing
+        when worker.stage does not equal 0 then
+            give (nil.std.io::rooted-file-stage-size with worker.stage).unwrap-or with 0
+        end when
+    end when
+    value relative is job.id plus "/" plus file.path
+    value root is job.root
+    value final is (nil.std.io::open-rooted-file-check with root.path, root.identity, relative, file.size, file.sha256).unwrap-or with 0
+    when final does not equal 0 then give measure-stage with final end when
+    value partial is (nil.std.io::open-rooted-file-reader with root.path, root.identity, (relative plus ".incomplete"), file.size).unwrap-or with 0
+    give measure-stage with partial
+end paragraph
+
+available-variant-bytes receives queue as Catalog-downloads, variant as `Value`, repo as text, revision as text returns Catalog-byte-count begin paragraph
+    variable present as number is 0
+    variable in-destination as number is 0
+    value files is array-items with (member-of with variant, "files"), maximum-files
+    when files.is-error with nothing then give build Catalog-byte-count with local being 0, destination being 0 end when
+    value job is download-for-variant with queue, repo, revision, (field-text with variant, "key")
+    value sections is files.unwrap with nothing
+    repeat for index from 0 to (sections.length with nothing)
+        value item is (sections.get with index).unwrap with nothing
+        value path is field-text with item, "path"
+        value digest is field-text with item, "sha256"
+        value expected is (as-i64 with (member-of with item, "size")).unwrap-or with 0
+        when expected is less than 1 or expected is greater than maximum-catalog-file
+            or not (valid-catalog-file with path) or not (valid-catalog-digest with digest) then continue repeating end when
+        value file is build Catalog-transfer-file with path being path, size being expected, sha256 being digest
+        value amount is when job.is-some with nothing give (downloaded-bytes with (job.unwrap with nothing), file, index)
+            otherwise give 0 end when
+        value bytes is when amount is greater than 0 give amount
+            otherwise give (measure-stage with (open-hugging-face-cache-file with queue.cli-cache, repo, revision, file)) end when
+        set present to bounded-sum with present, bytes
+        set in-destination to bounded-sum with in-destination, amount
+    end repeat
+    give build Catalog-byte-count with local being present, destination being in-destination
+end paragraph
+
+public add-catalog-local-availability receives queue as Catalog-downloads, detail as Result of text, text returns Result of text, text begin paragraph
+    when detail.is-error with nothing then give detail end when
+    value parsed is from-json-bounded with (detail.unwrap with nothing), maximum-detail
+    when parsed.is-error with nothing then give detail end when
+    value document is parsed.unwrap with nothing
+    value repo is field-text with document, "id"
+    value revision is field-text with document, "revision"
+    when not (valid-catalog-repo with repo) or not (valid-catalog-revision with revision) then give detail end when
+    value found is array-items with (member-of with document, "variants"), maximum-files
+    when found.is-error with nothing then give detail end when
+    value variants is found.unwrap with nothing
+    variable rows as array of text is []
+    repeat for index from 0 to (variants.length with nothing)
+        value variant is (variants.get with index).unwrap with nothing
+        value bytes is available-variant-bytes with queue, variant, repo, revision
+        value present is (from-json with (bytes.local becomes text)).unwrap with nothing
+        value destination is (from-json with (bytes.destination becomes text)).unwrap with nothing
+        value cached is object-set with variant, "localBytes", present
+        when cached.is-error with nothing then give detail end when
+        value updated is object-set with (cached.unwrap with nothing), "destinationBytes", destination
+        when updated.is-error with nothing then give detail end when
+        append (updated.unwrap with nothing).encoded to rows
+    end repeat
+    value encoded is "[" plus (nil.std.text::join with (nil.std.collections::vec-from with rows), ",") plus "]"
+    value variant-list is from-json-bounded with encoded, maximum-detail
+    when variant-list.is-error with nothing then give detail end when
+    value patched is object-set with document, "variants", (variant-list.unwrap with nothing)
+    when patched.is-error with nothing then give detail end when
+    give Result.Ok holding (patched.unwrap with nothing).encoded
+end paragraph

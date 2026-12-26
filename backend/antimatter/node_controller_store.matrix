@@ -1,0 +1,199 @@
+book antimatter.node_controller_store
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read RootedDirectory from nil.std.io
+read nil.std.io
+read nil.std.text
+read load-remote-file from antimatter.remote_settings
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read Node-endpoint, parse-node-endpoint, valid-node-id, valid-node-pin, read-node-scopes, node-scopes-json from antimatter.node_pair_protocol
+
+constant store-name as text is "paired-inference-nodes.json"
+constant store-max as number is 65536
+constant retired-max as number is 128
+public constant node-peer-limit as number is 32
+constant store-error as text is "The private inference node roster could not be read."
+public constant node-store-changed as text is "The private inference node roster changed or could not be saved. Try again."
+public constant node-keyring-application as text is "exec-antimatter-next"
+constant ref-pattern is (nil.std.text::compile-pattern with "[a-f0-9]{32}").unwrap with nothing
+constant initial as text is begin text
+    {"version":1,"peers":[],"retired":[]}
+end text
+
+public Node-peer begin record
+    field endpoint as Node-endpoint
+    field node-id as text
+    field name as text
+    field pin as text
+    field key-ref as text
+    field scopes as array of text
+    field paired-at as number
+    field last-seen-at as number
+    field revoked-at as number
+end record
+
+public Node-catalog begin record
+    field root as RootedDirectory
+    field checksum as text
+    field peers as array of Node-peer
+    field retired as array of text
+end record
+
+node-field receives input as `Value`, name as text returns text begin paragraph
+    give (text-value with (member-of with input, name)).unwrap-or with ""
+end paragraph
+
+valid-ref receives key-ref as text returns boolean begin paragraph
+    give ((nil.std.text::full-match with ref-pattern, key-ref).unwrap-or with Option.None).is-some with nothing
+end paragraph
+
+public node-profile receives state-root as text returns Result of RootedDirectory, text begin paragraph
+    when not ((nil.std.io::is_private_directory with state-root).unwrap-or with no) then give Result.Error holding store-error end when
+    value checked is nil.std.io::inspect_rooted_directory with state-root
+    when checked.is-error with nothing then give Result.Error holding store-error end when
+    give checked
+end paragraph
+
+public lock-node-catalog receives root as RootedDirectory returns Result of number, text begin paragraph
+    value name is ".paired-inference-nodes.lock"
+    value entry is (nil.std.io::probe_verified_rooted_path with root.path, root.identity, name).unwrap-or with ""
+    when entry does not equal "missing" and entry does not equal "file" then give Result.Error holding store-error end when
+    value lock is nil.std.io::acquire_file_lock with (root.path plus "/" plus name), (entry equals "missing")
+    when lock.is-error with nothing then give Result.Error holding "Wait for the other inference node update to finish." end when
+    give lock
+end paragraph
+
+public node-keyring-account receives root as RootedDirectory, key-ref as text returns text begin paragraph
+    when not (valid-ref with key-ref) then give "" end when
+    value scope is (nil.std.io::sha256_hex with (nil.std.text::to-bytes with (root.path plus ":" plus root.identity))).unwrap-or with ""
+    when scope equals "" then give "" end when
+    give "inference-node:" plus scope plus ":" plus key-ref
+end paragraph
+
+read-node-peer receives row as `Value` returns Result of Node-peer, text begin paragraph
+    value endpoint is parse-node-endpoint with (node-field with row, "endpoint")
+    value key is node-field with row, "key"
+    value node-id is node-field with row, "nodeId"
+    value name is node-field with row, "name"
+    value pin is node-field with row, "certificatePin"
+    value key-ref is node-field with row, "keyRef"
+    value scopes is read-node-scopes with (member-of with row, "scopes")
+    value paired is (as-i64 with (member-of with row, "pairedAt")).unwrap-or with 0
+    value count is (nil.std.nildata::size with row).unwrap-or with 0
+    value has-seen is (object-has with row, "lastSeenAt").unwrap-or with no
+    value seen is when has-seen give ((as-i64 with (member-of with row, "lastSeenAt")).unwrap-or with minus 1) otherwise give 0 end when
+    value has-revoked is (object-has with row, "revokedAt").unwrap-or with no
+    value revoked is when has-revoked give ((as-i64 with (member-of with row, "revokedAt")).unwrap-or with minus 1) otherwise give 0 end when
+    value expected is 8 plus (when has-seen give 1 otherwise give 0 end when) plus (when has-revoked give 1 otherwise give 0 end when)
+    when (shape-of with row) does not equal "object" or count does not equal expected
+        or endpoint.is-error with nothing or not (valid-node-id with node-id) or not (valid-node-pin with pin)
+        or not (valid-ref with key-ref) or scopes.is-error with nothing or (the length of name) is greater than 80 or name equals ""
+        or paired is less than 1 or paired is greater than 8640000000000000
+        or seen is less than 0 or seen is greater than 8640000000000000
+        or revoked is less than 0 or revoked is greater than 8640000000000000 then give Result.Error holding store-error end when
+    value address is endpoint.unwrap with nothing
+    when address.key does not equal key then give Result.Error holding store-error end when
+    give Result.Ok holding (build Node-peer with endpoint being address, node-id being node-id, name being name, pin being pin,
+        key-ref being key-ref, scopes being (scopes.unwrap with nothing), paired-at being paired,
+        last-seen-at being seen, revoked-at being revoked)
+end paragraph
+
+public read-node-catalog receives root as RootedDirectory returns Result of Node-catalog, text begin paragraph
+    value loaded is load-remote-file with root, store-name, initial, store-max, store-error
+    when loaded.is-error with nothing then give Result.Error holding store-error end when
+    value stored is loaded.unwrap with nothing
+    value document is stored.document
+    value peer-list is array-items with (member-of with document, "peers"), node-peer-limit
+    value retired-list is array-items with (member-of with document, "retired"), retired-max
+    when ((nil.std.nildata::size with document).unwrap-or with 0) does not equal 3 or peer-list.is-error with nothing or retired-list.is-error with nothing then
+        give Result.Error holding store-error
+    end when
+    value peers is peer-list.unwrap with nothing
+    value retired is retired-list.unwrap with nothing
+    when peers.total-length is greater than node-peer-limit or retired.total-length is greater than retired-max then give Result.Error holding store-error end when
+    variable entries as array of Node-peer is []
+    variable references as array of text is []
+    repeat for index from 0 to (peers.length with nothing)
+        value parsed is read-node-peer with ((peers.get with index).unwrap with nothing)
+        when parsed.is-error with nothing then give Result.Error holding store-error end when
+        value peer is parsed.unwrap with nothing
+        repeat for each existing in entries
+            when existing.endpoint.key equals peer.endpoint.key or existing.key-ref equals peer.key-ref then give Result.Error holding store-error end when
+        end repeat
+        append peer to entries
+    end repeat
+    repeat for index from 0 to (retired.length with nothing)
+        value key-ref is (text-value with ((retired.get with index).unwrap with nothing)).unwrap-or with ""
+        when not (valid-ref with key-ref) then give Result.Error holding store-error end when
+        repeat for each peer in entries
+            when peer.key-ref equals key-ref then give Result.Error holding store-error end when
+        end repeat
+        repeat for each earlier in references
+            when earlier equals key-ref then give Result.Error holding store-error end when
+        end repeat
+        append key-ref to references
+    end repeat
+    give Result.Ok holding (build Node-catalog with root being root, checksum being stored.checksum, peers being entries, retired being references)
+end paragraph
+
+peer-fields receives peer as Node-peer returns text begin paragraph
+    give (json-field with "key", (json-text with peer.endpoint.key)) plus ","
+        plus (json-field with "name", (json-text with peer.name)) plus ","
+        plus (json-field with "endpoint", (json-text with peer.endpoint.url)) plus ","
+        plus (json-field with "nodeId", (json-text with peer.node-id)) plus ","
+        plus (json-field with "pairedAt", (peer.paired-at becomes text)) plus ","
+        plus (json-field with "scopes", (node-scopes-json with peer.scopes))
+end paragraph
+
+public node-peer-view receives peer as Node-peer, seen as number, problem as text returns text begin paragraph
+    value time is when seen is greater than 0 give (seen becomes text) otherwise give "null" end when
+    value error is when problem equals "" give "null" otherwise give (json-text with problem) end when
+    give "{" plus (peer-fields with peer) plus "," plus (json-field with "lastSeenAt", time) plus ","
+        plus (json-field with "lastError", error) plus "}"
+end paragraph
+
+public node-peer-json receives peer as Node-peer, for-disk as boolean returns text begin paragraph
+    when not for-disk then give node-peer-view with peer, peer.last-seen-at, "" end when
+    value seen is when peer.last-seen-at is greater than 0 give ("," plus (json-field with "lastSeenAt", (peer.last-seen-at becomes text)))
+        otherwise give "" end when
+    value revoked is when peer.revoked-at is greater than 0 give ("," plus (json-field with "revokedAt", (peer.revoked-at becomes text)))
+        otherwise give "" end when
+    give "{" plus (peer-fields with peer) plus "," plus (json-field with "certificatePin", (json-text with peer.pin)) plus ","
+        plus (json-field with "keyRef", (json-text with peer.key-ref)) plus seen plus revoked plus "}"
+end paragraph
+
+public node-peer-list receives peers as array of Node-peer, for-disk as boolean returns text begin paragraph
+    variable entries as array of text is []
+    repeat for each peer in peers
+        append (node-peer-json with peer, for-disk) to entries
+    end repeat
+    give "[" plus (nil.std.text::join with (nil.std.collections::vec-from with entries), ",") plus "]"
+end paragraph
+
+public save-node-catalog receives catalog as Node-catalog returns boolean begin paragraph
+    when (the length of catalog.peers) is greater than node-peer-limit or (the length of catalog.retired) is greater than retired-max then give no end when
+    variable retired as array of text is []
+    repeat for each key-ref in catalog.retired
+        append (json-text with key-ref) to retired
+    end repeat
+    value root is catalog.root
+    value encoded is "{" plus (json-field with "version", "1") plus ","
+        plus (json-field with "peers", (node-peer-list with catalog.peers, yes)) plus ","
+        plus (json-field with "retired", ("[" plus (nil.std.text::join with (nil.std.collections::vec-from with retired), ",") plus "]")) plus "}"
+    value content is nil.std.text::to-bytes with encoded
+    when (the length of content) is greater than store-max then give no end when
+    value checksum is (nil.std.io::sha256_hex with content).unwrap-or with ""
+    when checksum equals "" then give no end when
+    value written is when catalog.checksum equals "" then
+        give ((nil.std.io::create_verified_rooted_file with root.path, root.identity, store-name, content, no).is-ok with nothing)
+        otherwise give ((nil.std.io::replace_verified_rooted_snapshot with root.path, root.identity, store-name, catalog.checksum, content, store-max).is-ok with nothing) end when
+    when not written then
+        value observed is read-node-catalog with root
+        when observed.is-error with nothing or (observed.unwrap with nothing).checksum does not equal checksum
+            or not ((nil.std.io::sync_directory with root.path).unwrap-or with no) then give no end when
+    end when
+    set catalog.checksum to checksum
+    give yes
+end paragraph

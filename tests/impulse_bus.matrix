@@ -1,0 +1,144 @@
+book antimatter.tests.impulse_bus
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read everything from antimatter.impulse_bus
+
+constant gpu as text is "vitals.gpu.hot"
+
+sample receives source as text, key as text, summary as text, weight as floating, stamp as number, detail as text
+    returns Impulse-input begin paragraph
+    give build Impulse-input with kind being source, key being key, summary being summary,
+        weight being (Option.Some holding weight), timestamp being (Option.Some holding stamp), detail being detail
+end paragraph
+
+vitals receives key as text, weight as floating returns Impulse-input begin paragraph
+    give sample with "vitals", key, key, weight, 0, ""
+end paragraph
+
+require receives actual as boolean, check as text returns nothing begin paragraph
+    when not actual then evaluate panic with check end when
+end paragraph
+
+landed receives bus as Impulse-bus, input as Impulse-input, stamp as number, id as text returns boolean begin paragraph
+    give (publish-impulse with bus, input, stamp, id).unwrap with nothing
+end paragraph
+
+check-normalization receives bus as Impulse-bus returns nothing begin paragraph
+    value raw as text is begin text
+        {"ok":true,"count":3,"name":"build","nested":{"no":1},"missing":null}
+    end text
+    value normalized is (normalize-impulse with (sample with "external", " external.build.finished ", "  build finished  ", 4.0, 0, raw),
+        7000, "fixture-id").unwrap with nothing
+    value expected-json as text is begin text
+        {"ok":true,"count":3,"name":"build","missing":null}
+    end text
+    value expected is (from-json with expected-json).unwrap with nothing
+    evaluate require with (normalized.key equals "external.build.finished" and normalized.weight equals 1.0
+        and normalized.timestamp equals 7000 and normalized.summary equals "build finished" and normalized.id equals "fixture-id"),
+        "Normalize key, summary, timestamp, weight and identity."
+    evaluate require with ((normalized.detail.unwrap with nothing).encoded equals expected.encoded), "Retain scalar details only."
+    value defaulted is (normalize-impulse with (build Impulse-input with kind being "clock", key being "clock.quiet",
+        summary being "quiet", weight being Option.None, timestamp being Option.None, detail being "{}"), 0, "defaults").unwrap with nothing
+    evaluate require with (defaulted.weight equals 0.5 and defaulted.timestamp equals 0 and defaulted.detail.is-none with nothing), "Use producer defaults."
+    evaluate require with ((publish-impulse with bus, (vitals with "no-dots", 0.8), 1, "bad-key").is-error with nothing), "Reject a malformed key."
+    evaluate require with ((publish-impulse with bus, (sample with "unknown", "clock.valid", "quiet", 0.4, 1, ""), 1, "bad-kind").is-error with nothing),
+        "Reject an unknown kind."
+    evaluate require with ((publish-impulse with bus, (sample with "clock", "clock.valid", "  ", 0.4, 1, ""), 1, "bad-summary").is-error with nothing),
+        "Reject an empty summary."
+end paragraph
+
+check-identity receives bus as Impulse-bus returns nothing begin paragraph
+    value first-detail is "{" plus quote plus "gpu" plus quote plus ":94}"
+    value next-detail is "{" plus quote plus "gpu" plus quote plus ":82}"
+    evaluate require with (landed with bus, (sample with "vitals", gpu, "first", 0.9, 4000, first-detail), 1000, "first"),
+        "Queue the first reading."
+    evaluate require with (landed with bus, (sample with "external", gpu, "latest summary", 0.2, 3000, ""), 2000, "second"),
+        "Merge an older, quieter restatement."
+    value holds is pending-impulses with bus
+    value merged is holds at 0
+    evaluate require with ((the length of holds) equals 1 and merged.id equals "first" and merged.kind equals "vitals"
+        and merged.summary equals "latest summary" and merged.weight equals 0.9 and merged.timestamp equals 4000),
+        "Merge one key without losing its identity, loudest reading or newest timestamp."
+    evaluate require with ((merged.detail.unwrap with nothing).encoded equals first-detail), "Keep existing details when absent."
+    evaluate require with (landed with bus, (sample with "vitals", gpu, "updated details", 0.2, 0, next-detail), 5000, "third"),
+        "Merge updated scalar details."
+    value updated is (pending-impulses with bus) at 0
+    evaluate require with ((updated.detail.unwrap with nothing).encoded equals next-detail and updated.timestamp equals 5000),
+        "Use new details and a newer timestamp."
+    evaluate require with (merged.timestamp equals 4000), "Retain an independent pending result."
+end paragraph
+
+check-ordering returns nothing begin paragraph
+    value bus is make-impulse-bus with impulse-queue-limit
+    repeat for index from 0 to impulse-queue-limit
+        evaluate require with (landed with bus, (vitals with ("vitals.tie.n" plus (index becomes text)), 0.5), 1000, "filler"),
+            "Fill the bus."
+    end repeat
+    evaluate require with (landed with bus, (vitals with "vitals.urgent.one", 0.99), 2000, "loud"), "Admit a loud newcomer."
+    evaluate require with (not (landed with bus, (vitals with "vitals.trivial.one", 0.01), 3000, "quiet")), "Drop a quiet newcomer."
+    value pending is pending-impulses with bus
+    evaluate require with ((the length of pending) equals impulse-queue-limit and bus.dropped equals 2
+        and (pending at 0).key equals "vitals.urgent.one" and (pending at 1).key equals "vitals.tie.n1"
+        and (pending at 63).key equals "vitals.tie.n63"), "Evict the oldest quietest and preserve stable ties."
+    value ages is make-impulse-bus with 3
+    evaluate landed with ages, (vitals with "vitals.normal.new", 0.3), 2000, "new"
+    evaluate landed with ages, (vitals with "vitals.normal.old", 0.3), 1000, "old"
+    evaluate landed with ages, (vitals with "vitals.loud.old", 0.9), 1000, "loud"
+    value sorted is pending-impulses with ages
+    evaluate require with ((sorted at 0).key equals "vitals.loud.old" and (sorted at 1).key equals "vitals.normal.old"
+        and (sorted at 2).key equals "vitals.normal.new"), "Order by descending weight and ascending age."
+    evaluate clear-impulse-bus with bus
+    evaluate require with ((the length of (pending-impulses with bus)) equals 0 and bus.dropped equals 2),
+        "Clearing keeps the lifetime overflow count."
+end paragraph
+
+check-silences receives bus as Impulse-bus returns nothing begin paragraph
+    evaluate consume-impulses with bus, [gpu], 0
+    evaluate consider-impulses with bus, ["task.missing"], 1000
+    evaluate require with ((impulse-considerations with bus, "task.missing") equals 0), "Considering an unknown key has no effect."
+    evaluate consume-impulses with bus, ["task.missing"], 5000
+    evaluate require with (((impulse-silenced-until with bus, "task.missing", 5000).unwrap with nothing) equals 65000),
+        "A consumed unknown key uses the external period."
+    evaluate require with (not (landed with bus, (vitals with gpu, 0.7), 599999, "early")), "Reject a reading before its period elapses."
+    evaluate require with ((impulse-silenced-until with bus, gpu, 600000).is-none with nothing), "The refractory boundary is audible."
+    evaluate require with (landed with bus, (vitals with gpu, 0.7), 600000, "back"), "Accept immediately at the boundary."
+    evaluate consider-impulses with bus, [gpu], 600100
+    evaluate require with ((impulse-considerations with bus, gpu) equals 1 and (the length of (pending-impulses with bus)) equals 1),
+        "First consideration leaves the reading pending."
+    evaluate consider-impulses with bus, [gpu], 600200
+    evaluate require with ((impulse-considerations with bus, gpu) equals 0 and (the length of (pending-impulses with bus)) equals 0
+        and ((impulse-silenced-until with bus, gpu, 600200).unwrap with nothing) equals 1800200),
+        "Second consideration applies the doubled silence."
+    variable resume-on as number is 1800200
+    repeat for offset from 0 to 4
+        evaluate require with (landed with bus, (vitals with gpu, 0.7), resume-on, "repeat"), "Accept a persisting reading after its current silence."
+        evaluate consume-impulses with bus, [gpu], resume-on
+        value expected is when offset equals 0 give 2400000 otherwise give 4800000 end when
+        value next-stamp is (impulse-silenced-until with bus, gpu, resume-on).unwrap with nothing
+        evaluate require with ((next-stamp minus resume-on) equals expected), "Repeat silences double up to the v55 cap."
+        set resume-on to next-stamp
+    end repeat
+    evaluate require with ((impulse-escalation with bus, gpu) equals impulse-escalation-limit), "Enforce the escalation cap."
+    evaluate sweep-impulse-bus with bus, (resume-on plus 599999)
+    evaluate require with ((impulse-escalation with bus, gpu) equals impulse-escalation-limit), "Preserve history for one additional base period."
+    evaluate sweep-impulse-bus with bus, (resume-on plus 600000)
+    evaluate require with ((impulse-escalation with bus, gpu) equals 0), "Expire history once the concern stays quiet."
+    evaluate require with (landed with bus, (vitals with gpu, 0.7), (resume-on plus 600000), "new"), "Accept a returning condition as new."
+    evaluate consume-impulses with bus, [gpu], (resume-on plus 600000)
+    evaluate require with ((impulse-escalation with bus, gpu) equals 1), "Reset the escalation after a quiet interval."
+    evaluate clear-impulse-bus with bus
+    evaluate require with ((impulse-silenced-until with bus, gpu, resume-on).is-none with nothing
+        and (impulse-escalation with bus, gpu) equals 0 and (impulse-considerations with bus, gpu) equals 0),
+        "Clear the pending signals and their history."
+end paragraph
+
+main returns number begin paragraph
+    value bus is make-impulse-bus with impulse-queue-limit
+    evaluate check-normalization with bus
+    evaluate check-identity with bus
+    evaluate check-ordering with nothing
+    evaluate check-silences with bus
+    say "Impulse bus parity passed."
+    give 0
+end paragraph

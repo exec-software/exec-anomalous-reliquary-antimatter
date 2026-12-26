@@ -1,0 +1,379 @@
+book antimatter.security_scan
+
+read everything from nil.std.core
+read nil.std.datetime
+read nil.std.io
+read nil.std.text
+read random-hex from nil.std.security
+read json-field, json-text from antimatter.projects
+read require-editor-root from antimatter.thread_workspace
+read Confirmed-root from antimatter.workspace
+read Secret-rule, credential-rules, public-location, exclude-directory from antimatter.security_rules
+read read-security-history, read-security-report, save-security-report from antimatter.security_history
+
+constant maximum-entries as number is 4096
+constant maximum-directory-entries as number is 512
+constant maximum-depth as number is 16
+constant maximum-files as number is 400
+constant maximum-file-bytes as number is 524288
+constant maximum-bytes as number is 8388608
+constant maximum-fragment-bytes as number is 2000
+constant maximum-findings as number is 160
+constant scan-milliseconds as number is 12000
+constant recent-result-lifetime as number is 120000
+constant pump-time as number is 4
+constant pump-operations as number is 48
+constant secret-modes-json as text is begin text
+    ["secrets"]
+end text
+
+Scan-directory begin record
+    field path as text
+    field depth as number
+end record
+
+Scan-finding begin record
+    field rule as Secret-rule
+    field file as text
+    field line as number
+end record
+
+Security-job begin record
+    field workspace as Confirmed-root
+    field thread as text
+    field receipt as text
+    field began as number
+    field deadline as number
+    field check-after as number
+    field cancelled as boolean
+    field truncated as boolean
+    field entries-seen as number
+    field scanned-files as number
+    field scanned-bytes as number
+    field read-bytes as number
+    field skipped-files as number
+    field skipped-lines as number
+    field excluded-directories as number
+    field findings as array of Scan-finding
+    field directories as array of Scan-directory
+    field directory-offset as number
+    field directory as Scan-directory
+    field available as array of nil.std.io.RootedDirectoryEntry
+    field entry-offset as number
+    field file as text
+    field source as text
+    field cursor as number
+    field line as number
+    field rules as array of Secret-rule
+end record
+
+Completed-scan begin record
+    field workspace as Confirmed-root
+    field thread as text
+    field receipt as text
+    field expires as number
+    field result as Result of boolean, text
+end record
+
+public Security-scans begin record
+    field job as Option of Security-job
+    field completed as array of Completed-scan
+end record
+
+public make-security-scans returns Security-scans begin paragraph
+    give build Security-scans with job being nil.std.core::Option.None, completed being []
+end paragraph
+
+public security-scanning receives service as Security-scans returns boolean begin paragraph
+    give service.job.is-some with nothing
+end paragraph
+
+same-workspace receives first as Confirmed-root, second as Confirmed-root returns boolean begin paragraph
+    give first.root equals second.root and first.identity equals second.identity
+end paragraph
+
+public workspace-security-scanning receives service as Security-scans, workspace as Confirmed-root returns boolean begin paragraph
+    consider service.job
+        when nil.std.core::Option.Some holding job then give same-workspace with job.workspace, workspace
+        otherwise give no
+    end consider
+end paragraph
+
+public start-security-scan receives service as Security-scans, workspace as Confirmed-root, thread as text returns Result of text, text begin paragraph
+    when security-scanning with service then give nil.std.core::Result.Error holding "A Security scan is already running." end when
+    value token is random-hex with 24
+    when token.is-error with nothing then give nil.std.core::Result.Error holding "Could not create a Security scan receipt." end when
+    value receipt is token.unwrap with nothing
+    value stamp is nil.std.datetime::monotonic_milliseconds with nothing
+    value root-directory is build Scan-directory with path being "", depth being 0
+    value job is build Security-job with workspace being workspace, thread being thread, receipt being receipt,
+        began being (now in milliseconds), deadline being (stamp plus scan-milliseconds), check-after being (stamp plus 250),
+        cancelled being no, truncated being no, entries-seen being 0, scanned-files being 0, scanned-bytes being 0, read-bytes being 0,
+        skipped-files being 0, skipped-lines being 0, excluded-directories being 0,
+        findings being [], directories being [root-directory], directory-offset being 0, directory being root-directory,
+        available being [], entry-offset being 0, file being "", source being "", cursor being 0, line being 0, rules being (credential-rules with nothing)
+    set service.job to nil.std.core::Option.Some holding job
+    give nil.std.core::Result.Ok holding (json-text with receipt)
+end paragraph
+
+public cancel-security-scan receives service as Security-scans, workspace as Confirmed-root, thread as text returns Result of text, text begin paragraph
+    consider service.job
+        when nil.std.core::Option.Some holding job then begin block
+            when job.thread equals thread and (same-workspace with job.workspace, workspace) then
+                set job.cancelled to yes
+                give nil.std.core::Result.Ok holding "true"
+            end when
+        end block
+        otherwise begin block end block
+    end consider
+    give nil.std.core::Result.Ok holding "false"
+end paragraph
+
+public list-security-scans receives state-root as text, service as Security-scans, workspace as Confirmed-root, thread as text returns Result of text, text begin paragraph
+    value history is read-security-history with state-root, workspace
+    when history.is-error with nothing then give history end when
+    variable running is "null"
+    consider service.job
+        when nil.std.core::Option.Some holding job then begin block
+            when job.thread equals thread and (same-workspace with job.workspace, workspace) then
+                set running to "{" plus (json-field with "startedAt", (job.began becomes text))
+                    plus "," plus (json-field with "modes", secret-modes-json) plus "}"
+            end when
+        end block
+        otherwise begin block end block
+    end consider
+    give nil.std.core::Result.Ok holding ("{" plus (json-field with "reports", (history.unwrap with nothing)) plus "," plus (json-field with "running", running) plus "}")
+end paragraph
+
+public poll-security-scan receives state-root as text, service as Security-scans, workspace as Confirmed-root, thread as text, receipt as text returns Result of text, text begin paragraph
+    consider service.job
+        when nil.std.core::Option.Some holding job then begin block
+            when job.receipt equals receipt and job.thread equals thread and (same-workspace with job.workspace, workspace) then
+                give nil.std.core::Result.Ok holding "null"
+            end when
+        end block
+        otherwise begin block end block
+    end consider
+    value stamp is nil.std.datetime::monotonic_milliseconds with nothing
+    repeat for each finished in service.completed
+        when stamp is less than finished.expires and finished.receipt equals receipt and finished.thread equals thread and
+            (same-workspace with finished.workspace, workspace) then
+            when finished.result.is-error with nothing then give nil.std.core::Result.Error holding (finished.result.unwrap-error with nothing) end when
+            give read-security-report with state-root, workspace, receipt
+        end when
+    end repeat
+    give nil.std.core::Result.Error holding "This Security scan is no longer available in this workspace."
+end paragraph
+
+classify-line receives job as Security-job, line as text returns nothing begin paragraph
+    value assignment is (nil.std.text::contains with line, "=") or (nil.std.text::contains with line, ":")
+    value lower is when assignment give (nil.std.text::to_lower with line) otherwise give "" end when
+    variable skipped as boolean is no
+    repeat for each rule in job.rules
+        value source is when rule.lowercase give lower otherwise give line end when
+        when source equals "" or (rule.marker does not equal "" and not (nil.std.text::contains with source, rule.marker)) then
+            continue repeating
+        end when
+        value matched is nil.std.text::first_match with rule.expression, source
+        when matched.is-error with nothing then
+            set skipped to yes
+        otherwise when (matched.unwrap with nothing).is-some with nothing then
+            append (build Scan-finding with rule being rule, file being job.file, line being job.line) to job.findings
+            when (the length of job.findings) is at least maximum-findings then stop repeating end when
+        end when
+    end repeat
+    when skipped then set job.skipped-lines to job.skipped-lines plus 1 end when
+end paragraph
+
+scan-line receives job as Security-job returns nothing begin paragraph
+    value total is nil.std.text::length with job.source
+    value break-at is nil.std.text::index_of_from with job.source, newline, job.cursor
+    value stop-at is when break-at is less than 0 give total otherwise give break-at end when
+    value size is stop-at minus job.cursor
+    value line-bytes is when break-at is less than 0 give size otherwise give (size plus 1) end when
+    set job.scanned-bytes to job.scanned-bytes plus line-bytes
+    when size is greater than maximum-fragment-bytes then
+        set job.skipped-lines to job.skipped-lines plus 1
+    otherwise when size is greater than 0 then
+        evaluate classify-line with job, (nil.std.text::substring with job.source, job.cursor, size)
+    end when
+    set job.line to job.line plus 1
+    set job.cursor to stop-at plus 1
+    when job.cursor is at least total then set job.source to "" end when
+end paragraph
+
+prepare-file receives job as Security-job, entry as nil.std.io.RootedDirectoryEntry, relative as text returns nothing begin paragraph
+    when entry.kind does not equal "file" or entry.size is greater than maximum-file-bytes or not (public-location with relative) then
+        set job.skipped-files to job.skipped-files plus 1
+        give nothing
+    end when
+    value remaining is maximum-bytes minus job.read-bytes
+    when entry.size is greater than remaining then
+        set job.truncated to yes
+        set job.read-bytes to maximum-bytes
+        give nothing
+    end when
+    value limit is when remaining is less than maximum-file-bytes give remaining otherwise give maximum-file-bytes end when
+    value captured is nil.std.io::read_verified_rooted_snapshot with job.workspace.root, job.workspace.identity, relative, limit
+    when captured.is-error with nothing then
+        set job.skipped-files to job.skipped-files plus 1
+        give nothing
+    end when
+    value bytes is (captured.unwrap with nothing).content
+    value size is the length of bytes
+    set job.read-bytes to job.read-bytes plus size
+    when not (nil.std.text::is_valid_utf8 with bytes, no) then
+        set job.skipped-files to job.skipped-files plus 1
+        give nothing
+    end when
+    set job.source to nil.std.text::from_bytes with bytes
+    set job.file to relative
+    set job.cursor to 0
+    set job.line to 1
+    set job.scanned-files to job.scanned-files plus 1
+end paragraph
+
+scan-step receives job as Security-job returns boolean begin paragraph
+    when job.source does not equal "" then
+        evaluate scan-line with job
+        give no
+    end when
+    when job.entry-offset is less than (the length of job.available) then
+        value entry is job.available at job.entry-offset
+        set job.entry-offset to job.entry-offset plus 1
+        set job.entries-seen to job.entries-seen plus 1
+        value parent is job.directory
+        value relative is when parent.path equals "" give entry.name otherwise give (parent.path plus "/" plus entry.name) end when
+        when entry.kind equals "directory" then
+            when parent.depth is at least maximum-depth or (exclude-directory with entry.name) or not (public-location with relative) then
+                set job.excluded-directories to job.excluded-directories plus 1
+            otherwise
+                append (build Scan-directory with path being relative, depth being (parent.depth plus 1)) to job.directories
+            end when
+        otherwise
+            evaluate prepare-file with job, entry, relative
+        end when
+        give no
+    end when
+    when job.directory-offset is at least (the length of job.directories) then give yes end when
+    value directory is job.directories at job.directory-offset
+    set job.directory-offset to job.directory-offset plus 1
+    set job.directory to directory
+    set job.entry-offset to 0
+    value listed is nil.std.io::list_verified_rooted_directory with job.workspace.root, job.workspace.identity,
+        directory.path, maximum-directory-entries
+    when listed.is-error with nothing then
+        set job.excluded-directories to job.excluded-directories plus 1
+        set job.truncated to yes
+        set job.available to []
+    otherwise
+        set job.available to listed.unwrap with nothing
+    end when
+    give no
+end paragraph
+
+serialize-findings receives job as Security-job returns text begin paragraph
+    variable rows as text is "["
+    variable number-seen as number is 0
+    repeat for each finding in job.findings
+        when number-seen is greater than 0 then set rows to rows plus "," end when
+        set number-seen to number-seen plus 1
+        set rows to rows plus "{" plus (json-field with "id", (json-text with (job.receipt plus "-" plus (number-seen becomes text))))
+            plus "," plus (json-field with "mode", (json-text with "secrets"))
+            plus "," plus (json-field with "rule", (json-text with finding.rule.id))
+            plus "," plus (json-field with "severity", (json-text with finding.rule.severity))
+            plus "," plus (json-field with "description", (json-text with finding.rule.description))
+            plus "," plus (json-field with "file", (json-text with finding.file))
+            plus "," plus (json-field with "line", (finding.line becomes text))
+            plus "," plus (json-field with "status", (json-text with "open"))
+            plus "," plus (json-field with "note", (json-text with "")) plus "}"
+    end repeat
+    give rows plus "]"
+end paragraph
+
+public security-coverage receives cancelled as boolean, truncated as boolean, skipped-files as number, skipped-lines as number,
+    excluded-directories as number returns text begin paragraph
+    variable lines as text is "[" plus (json-text with "Pattern matches identify candidates for manual review.")
+    when cancelled then set lines to lines plus "," plus (json-text with "Scan cancelled. Results are partial.") end when
+    when truncated then set lines to lines plus "," plus (json-text with "Some content exceeded a scan limit or could not be read. Results are partial.") end when
+    when skipped-files is greater than 0 then
+        set lines to lines plus "," plus (json-text with ((skipped-files becomes text) plus " binary, unreadable, oversized or disallowed files skipped."))
+    end when
+    when skipped-lines is greater than 0 then
+        set lines to lines plus "," plus (json-text with ((skipped-lines becomes text) plus " long or unsupported lines skipped."))
+    end when
+    when excluded-directories is greater than 0 then
+        set lines to lines plus "," plus (json-text with ((excluded-directories becomes text) plus " generated, unreadable or bounded directories excluded."))
+    end when
+    give lines plus "]"
+end paragraph
+
+finish-scan receives job as Security-job, state-root as text returns Result of boolean, text begin paragraph
+    value live is require-editor-root with state-root, "", job.thread, job.workspace.identity
+    when live.is-error with nothing or not (same-workspace with (live.unwrap with nothing), job.workspace) then
+        give nil.std.core::Result.Error holding "The confirmed workspace changed. Start a new Security scan."
+    end when
+    value report is "{" plus (json-field with "id", (json-text with job.receipt))
+        plus "," plus (json-field with "revision", "1")
+        plus "," plus (json-field with "project", (json-text with "Confirmed workspace"))
+        plus "," plus (json-field with "modes", secret-modes-json)
+        plus "," plus (json-field with "startedAt", (job.began becomes text)) plus ","
+        plus (json-field with "completedAt", ((now in milliseconds) becomes text)) plus ","
+        plus (json-field with "scannedFiles", (job.scanned-files becomes text)) plus ","
+        plus (json-field with "scannedBytes", (job.scanned-bytes becomes text)) plus ","
+        plus (json-field with "skippedFiles", (job.skipped-files becomes text)) plus ","
+        plus (json-field with "skippedLines", (job.skipped-lines becomes text)) plus ","
+        plus (json-field with "excludedDirectories", (job.excluded-directories becomes text)) plus ","
+        plus (json-field with "cancelled", (when job.cancelled give "true" otherwise give "false" end when)) plus ","
+        plus (json-field with "truncated", (when job.truncated give "true" otherwise give "false" end when)) plus ","
+        plus (json-field with "limitations", (security-coverage with job.cancelled, job.truncated, job.skipped-files,
+            job.skipped-lines, job.excluded-directories)) plus ","
+        plus (json-field with "findings", (serialize-findings with job)) plus "}"
+    give save-security-report with state-root, job.workspace, report
+end paragraph
+
+remember-completion receives service as Security-scans, job as Security-job, stamp as number, result as Result of boolean, text returns nothing begin paragraph
+    set service.job to nil.std.core::Option.None
+    variable retained as array of Completed-scan is [(build Completed-scan with workspace being job.workspace,
+        thread being job.thread, receipt being job.receipt, expires being (stamp plus recent-result-lifetime), result being result)]
+    repeat for each prior in service.completed
+        when (the length of retained) is at least 4 then stop repeating end when
+        when stamp is less than prior.expires then append prior to retained end when
+    end repeat
+    set service.completed to retained
+end paragraph
+
+public advance-security-scan receives service as Security-scans, state-root as text returns nothing begin paragraph
+    value stamp is nil.std.datetime::monotonic_milliseconds with nothing
+    when service.job.is-none with nothing then
+        when (the length of service.completed) is greater than 0 and stamp is at least (service.completed at 0).expires then
+            set service.completed to []
+        end when
+        give nothing
+    end when
+    value job is service.job.unwrap with nothing
+    when stamp is at least job.check-after then
+        set job.check-after to stamp plus 250
+        value current is require-editor-root with state-root, "", job.thread, job.workspace.identity
+        when current.is-error with nothing or not (same-workspace with (current.unwrap with nothing), job.workspace) then
+            evaluate remember-completion with service, job, stamp, (nil.std.core::Result.Error holding "The confirmed workspace changed. Start a new Security scan.")
+            give nothing
+        end when
+    end when
+    repeat for step from 0 to pump-operations
+        value clock is nil.std.datetime::monotonic_milliseconds with nothing
+        value done is job.source equals "" and job.entry-offset is at least (the length of job.available)
+            and job.directory-offset is at least (the length of job.directories)
+        value intake-capped is job.source equals "" and (job.entries-seen is at least maximum-entries
+            or job.scanned-files is at least maximum-files or job.read-bytes is at least maximum-bytes)
+        value capped is clock is at least job.deadline or intake-capped
+            or (the length of job.findings) is at least maximum-findings
+        when job.cancelled or done or capped or (scan-step with job) then
+            when capped and not done and not job.cancelled then set job.truncated to yes end when
+            set job.source to ""
+            evaluate remember-completion with service, job, clock, (finish-scan with job, state-root)
+            give nothing
+        end when
+        when clock minus stamp is at least pump-time then stop repeating end when
+    end repeat
+end paragraph

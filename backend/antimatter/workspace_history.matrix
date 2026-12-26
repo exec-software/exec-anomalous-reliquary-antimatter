@@ -1,0 +1,419 @@
+book antimatter.workspace_history
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read RootedDirectory from nil.std.io
+read nil.std.io
+read nil.std.datetime
+read nil.std.text
+read nil.std.collections
+read nil.std.security
+read member-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+read read-bounded-state, store-state from antimatter.state
+read require-editor-root from antimatter.thread_workspace
+read Confirmed-root from antimatter.workspace
+
+constant preference-name as text is "file-history.json"
+constant store-name as text is "workspace-history"
+constant scratch-directory as text is ".antimatter/scratch"
+constant scratch-ignore as text is ".antimatter/.gitignore"
+constant scratch-ignore-limit as number is 16384
+constant scratch-ignore-rules as text is begin text
+    # Antimatter workspace scratch
+    /scratch/
+    /.gitignore
+end text
+constant timeline-name as text is "timeline.jsonl"
+constant timeline-cap as number is 8388608
+constant capture-cap as number is 8388608
+constant compressed-cap as number is 8392704
+constant pending-cap as number is 16384
+constant history-budget as number is 2147483648
+constant default-settings as text is begin text
+    {"enabled":false}
+end text
+constant enabled-settings as text is begin text
+    {"enabled":true}
+end text
+constant unusable-store as text is "Could not safely save Workspace History. The workspace file was left unchanged."
+constant stale-destination as text is "The reviewed file or its path changed. Read it before retrying."
+constant digest-pattern is (nil.std.text::compile-pattern with "[0-9a-f]{64}").unwrap with nothing
+
+public Workspace-history-session begin record
+    field captures as number
+end record
+
+History-timeline begin record
+    field content as text
+    field sha as text
+    field revision as text
+end record
+
+public Workspace-history-capture begin record
+    field bucket as RootedDirectory
+    field pending as RootedDirectory
+    field pending-file as text
+    field blob as text
+    field new-blob as boolean
+    field entry as text
+    field ledger as History-timeline
+end record
+
+public new-workspace-history-session returns Workspace-history-session begin paragraph
+    give build Workspace-history-session with captures being 0
+end paragraph
+
+history-enabled receives state-root as text returns Result of boolean, text begin paragraph
+    value stored is read-bounded-state with state-root, preference-name, default-settings, 256
+    when stored.is-error with nothing then give Result.Error holding "Could not read the Workspace History preference." end when
+    value decoded is from-json with (stored.unwrap with nothing)
+    when decoded.is-error with nothing then give Result.Error holding "The Workspace History preference is invalid." end when
+    value flag is bool-value with (member-of with (decoded.unwrap with nothing), "enabled")
+    when flag.is-error with nothing then give Result.Error holding "The Workspace History preference is invalid." end when
+    give flag
+end paragraph
+
+public workspace-history-settings receives state-root as text returns Result of text, text begin paragraph
+    value enabled is history-enabled with state-root
+    when enabled.is-error with nothing then give Result.Error holding (enabled.unwrap-error with nothing) end when
+    give Result.Ok holding (when enabled.unwrap with nothing give enabled-settings otherwise give default-settings end when)
+end paragraph
+
+public workspace-history-enable receives state-root as text, setting as `Value` returns Result of text, text begin paragraph
+    value enabled is bool-value with setting
+    when enabled.is-error with nothing then give Result.Error holding "Choose a boolean Workspace History setting." end when
+    value storing-enabled is enabled.unwrap with nothing
+    when storing-enabled and not (nil.std.io::zlib_available with nothing) then
+        give Result.Error holding "Workspace History requires zlib support in the NIL interpreter."
+    end when
+    value stored is when storing-enabled give enabled-settings otherwise give default-settings end when
+    value saved is store-state with state-root, preference-name, stored
+    when saved.is-error with nothing then give Result.Error holding "Could not save the Workspace History preference." end when
+    give Result.Ok holding stored
+end paragraph
+
+scratch-is-ignored receives metadata as RootedDirectory returns boolean begin paragraph
+    value loaded is nil.std.io::read_owned_rooted_snapshot with metadata.path, metadata.identity, ".gitignore", scratch-ignore-limit
+    when loaded.is-error with nothing then give no end when
+    value rules is nil.std.text::decode-utf8 with (loaded.unwrap with nothing).content, no
+    when rules.is-error with nothing then give no end when
+    value lines is nil.std.text::split-lines with (rules.unwrap with nothing)
+    variable ignored as boolean is no
+    repeat for index from 0 to (lines.length with nothing)
+        value line is (lines.get with index).unwrap with nothing
+        when line equals "*" or line equals "scratch/" or line equals "/scratch/" then set ignored to yes end when
+        when nil.std.text::starts-with with line, "!" then set ignored to no end when
+    end repeat
+    give ignored
+end paragraph
+
+!!! An interactive Chat calls this only when its usual tool permissions allow writes.
+public workspace-scratch-guidance receives state-root as text, thread as text, remembered as Confirmed-root,
+    prepare as boolean returns text begin paragraph
+    when not ((history-enabled with state-root).unwrap-or with no) then give "" end when
+    value current is require-editor-root with state-root, remembered.root, thread, remembered.identity
+    when current.is-error with nothing then give "" end when
+    value workspace is current.unwrap with nothing
+    value profile is nil.std.io::inspect_rooted_directory with state-root
+    when profile.is-error with nothing then give "" end when
+    value private-path is (profile.unwrap with nothing).path
+    value metadata-path is (when workspace.root equals "/" give "/" otherwise give (workspace.root plus "/") end when) plus ".antimatter"
+    when metadata-path equals private-path or (nil.std.text::starts-with with metadata-path, (private-path plus "/"))
+        or (nil.std.text::starts-with with private-path, (metadata-path plus "/")) then give "" end when
+    value kind is (nil.std.io::probe_verified_rooted_path with workspace.root, workspace.identity, scratch-directory).unwrap-or with ""
+    when kind does not equal "directory" and not (kind equals "missing" and prepare) then give "" end when
+    when prepare and ((nil.std.io::probe_verified_rooted_path with workspace.root, workspace.identity, scratch-ignore).unwrap-or with "") equals "missing" then
+        value missing is nil.std.io::capture_owned_rooted_missing_revision with workspace.root, workspace.identity, scratch-ignore
+        when missing.is-error with nothing then give "" end when
+        value bytes is nil.std.text::to-bytes with (scratch-ignore-rules plus newline)
+        evaluate nil.std.io::create_versioned_owned_rooted_file with workspace.root, workspace.identity, scratch-ignore,
+            (missing.unwrap with nothing), bytes, scratch-ignore-limit
+    end when
+    value metadata is nil.std.io::inspect_verified_rooted_directory with workspace.root, workspace.identity, ".antimatter"
+    when metadata.is-error with nothing then give "" end when
+    value parent is metadata.unwrap with nothing
+    when not (scratch-is-ignored with parent) then give "" end when
+    when kind equals "missing" then
+        evaluate nil.std.io::create_verified_rooted_private_directory with parent.path, parent.identity, "scratch"
+    end when
+    value observed is nil.std.io::inspect_verified_rooted_directory with parent.path, parent.identity, "scratch"
+    value current-metadata is nil.std.io::inspect_verified_rooted_directory with workspace.root, workspace.identity, ".antimatter"
+    when observed.is-error with nothing or current-metadata.is-error with nothing
+        or (current-metadata.unwrap with nothing).identity does not equal parent.identity then give "" end when
+    give "Use .antimatter/scratch for working files, intermediate results and temporary notes. Other chats in this workspace can reuse them."
+end paragraph
+
+private-child receives parent as RootedDirectory, child as text returns Result of RootedDirectory, text begin paragraph
+    value found is nil.std.io::probe_verified_rooted_path with parent.path, parent.identity, child
+    when found.is-error with nothing then give Result.Error holding unusable-store end when
+    value kind is found.unwrap with nothing
+    when kind equals "missing" then give nil.std.io::create_verified_rooted_private_directory with parent.path, parent.identity, child end when
+    when kind does not equal "directory" then give Result.Error holding unusable-store end when
+    value expected is parent.path plus "/" plus child
+    when not ((nil.std.io::is-private-directory with expected).unwrap-or with no) then give Result.Error holding unusable-store end when
+    value opened is nil.std.io::inspect_rooted_directory with expected
+    when opened.is-error with nothing or (opened.unwrap with nothing).path does not equal expected then give Result.Error holding unusable-store end when
+    give opened
+end paragraph
+
+load-ledger receives bucket as RootedDirectory returns Result of History-timeline, text begin paragraph
+    value exists-now is nil.std.io::probe_verified_rooted_path with bucket.path, bucket.identity, timeline-name
+    when exists-now.is-error with nothing then give Result.Error holding unusable-store end when
+    value kind is exists-now.unwrap with nothing
+    when kind equals "missing" then
+        value missing is nil.std.io::capture_rooted_missing_revision with bucket.path, bucket.identity, timeline-name
+        when missing.is-error with nothing then give Result.Error holding unusable-store end when
+        give Result.Ok holding (build History-timeline with content being "", sha being "", revision being (missing.unwrap with nothing))
+    end when
+    when kind does not equal "file" or not ((nil.std.io::is-private-regular-file with (bucket.path plus "/" plus timeline-name)).unwrap-or with no) then
+        give Result.Error holding unusable-store
+    end when
+    value saved is nil.std.io::read_versioned_rooted_snapshot with bucket.path, bucket.identity, timeline-name, timeline-cap
+    when saved.is-error with nothing then give Result.Error holding unusable-store end when
+    value snapshot is saved.unwrap with nothing
+    value contents is nil.std.text::decode-utf8 with snapshot.content, no
+    when contents.is-error with nothing then give Result.Error holding unusable-store end when
+    give Result.Ok holding (build History-timeline with content being (contents.unwrap with nothing), sha being snapshot.sha256, revision being snapshot.revision)
+end paragraph
+
+save-ledger receives bucket as RootedDirectory, ledger as History-timeline, contents as text returns boolean begin paragraph
+    value bytes is nil.std.text::to-bytes with contents
+    when ledger.sha equals "" then
+        give (nil.std.io::create_versioned_rooted_file with bucket.path, bucket.identity, timeline-name, ledger.revision, bytes, timeline-cap).is-ok with nothing
+    end when
+    give (nil.std.io::replace_versioned_rooted_snapshot with bucket.path, bucket.identity, timeline-name, ledger.sha, ledger.revision, bytes, timeline-cap).is-ok with nothing
+end paragraph
+
+remove-history-file receives root as RootedDirectory, relative as text, limit as number returns boolean begin paragraph
+    value opened is nil.std.io::open_rooted_file_removal with root.path, root.identity, relative, limit
+    when opened.is-error with nothing then give no end when
+    value token is opened.unwrap with nothing
+    when (nil.std.io::unlink_rooted_file with token).is-error with nothing then
+        evaluate nil.std.io::close_rooted_file_stage with token, no
+        give no
+    end when
+    give yes
+end paragraph
+
+blob-path receives digest as text returns text begin paragraph
+    give "blobs/" plus (nil.std.text::substring with digest, 0, 2) plus "/" plus (nil.std.text::substring with digest, 2, 62)
+end paragraph
+
+valid-digest receives digest as text returns boolean begin paragraph
+    give ((nil.std.text::full-match with digest-pattern, digest).unwrap-or with Option.None).is-some with nothing
+end paragraph
+
+History-blob begin record
+    field size as number
+    field newly-created as boolean
+end record
+
+store-blob receives bucket as RootedDirectory, digest as text, original as array of override byte returns Result of History-blob, text begin paragraph
+    value blobs is private-child with bucket, "blobs"
+    when blobs.is-error with nothing then give Result.Error holding unusable-store end when
+    value shard is private-child with (blobs.unwrap with nothing), (nil.std.text::substring with digest, 0, 2)
+    when shard.is-error with nothing then give Result.Error holding unusable-store end when
+    value directory is shard.unwrap with nothing
+    value basename is nil.std.text::substring with digest, 2, 62
+    value checked is nil.std.io::probe_verified_rooted_path with directory.path, directory.identity, basename
+    when checked.is-error with nothing then give Result.Error holding unusable-store end when
+    when (checked.unwrap with nothing) equals "missing" then
+        value encoded is nil.std.io::zlib_compress with original, compressed-cap
+        when encoded.is-error with nothing then give Result.Error holding unusable-store end when
+        value payload is encoded.unwrap with nothing
+        value saved is nil.std.io::create_verified_rooted_file with directory.path, directory.identity, basename, payload, no
+        when saved.is-error with nothing then give Result.Error holding unusable-store end when
+        give Result.Ok holding (build History-blob with size being (the length of payload), newly-created being yes)
+    end when
+    when (checked.unwrap with nothing) does not equal "file" or
+        not ((nil.std.io::is_private_regular_file with (directory.path plus "/" plus basename)).unwrap-or with no) then
+        give Result.Error holding unusable-store
+    end when
+    value saved is nil.std.io::read_verified_rooted_snapshot_with_permissions with directory.path, directory.identity, basename, compressed-cap
+    when saved.is-error with nothing then give Result.Error holding unusable-store end when
+    value file is saved.unwrap with nothing
+    when file.permissions does not equal 384 then give Result.Error holding unusable-store end when
+    value restored is nil.std.io::zlib_decompress with file.content, (the length of original)
+    when restored.is-error with nothing then give Result.Error holding unusable-store end when
+    value rehashed is nil.std.io::sha256_hex with (restored.unwrap with nothing)
+    when rehashed.is-error with nothing or (rehashed.unwrap with nothing) does not equal digest then give Result.Error holding unusable-store end when
+    give Result.Ok holding (build History-blob with size being (the length of file.content), newly-created being no)
+end paragraph
+
+public prepare-workspace-history receives state-root as text, workspace as Confirmed-root, relative as text,
+    expected-sha as text, expected-revision as text, thread as text, turn-id as text, tool as text
+    returns Result of Option of Workspace-history-capture, text begin paragraph
+    when relative equals ".antimatter" or (nil.std.text::starts-with with relative, ".antimatter/") then give Result.Ok holding Option.None end when
+    value enabled is history-enabled with state-root
+    when enabled.is-error with nothing then give Result.Error holding (enabled.unwrap-error with nothing) end when
+    when not (enabled.unwrap with nothing) then give Result.Ok holding Option.None end when
+    variable before as array of override byte is []
+    when expected-sha equals "" then
+        value missing is nil.std.io::capture_rooted_missing_revision with workspace.root, workspace.identity, relative
+        when missing.is-error with nothing or (missing.unwrap with nothing) does not equal expected-revision then give Result.Error holding stale-destination end when
+    otherwise
+        value snapshot is nil.std.io::read_versioned_rooted_snapshot with workspace.root, workspace.identity, relative, capture-cap
+        when snapshot.is-error with nothing then give Result.Error holding stale-destination end when
+        value file is snapshot.unwrap with nothing
+        when file.sha256 does not equal expected-sha or file.revision does not equal expected-revision then give Result.Error holding stale-destination end when
+        set before to file.content
+    end when
+    value profile is nil.std.io::inspect_rooted_directory with state-root
+    when profile.is-error with nothing then give Result.Error holding unusable-store end when
+    value history is private-child with (profile.unwrap with nothing), store-name
+    when history.is-error with nothing then give Result.Error holding unusable-store end when
+    value key is nil.std.io::sha256_hex with (nil.std.text::to-bytes with (workspace.identity plus newline plus workspace.root))
+    when key.is-error with nothing then give Result.Error holding unusable-store end when
+    value opened is private-child with (history.unwrap with nothing), (key.unwrap with nothing)
+    when opened.is-error with nothing then give Result.Error holding unusable-store end when
+    value bucket is opened.unwrap with nothing
+    value current is load-ledger with bucket
+    value pending-root is private-child with bucket, "pending"
+    value nonce is nil.std.security::random_hex with 16
+    value timestamp is nil.std.datetime::format_utc_iso8601 with (now in milliseconds)
+    when current.is-error with nothing or pending-root.is-error with nothing or nonce.is-error with nothing or timestamp.is-error with nothing then
+        give Result.Error holding unusable-store
+    end when
+    value ledger is current.unwrap with nothing
+    value pending is pending-root.unwrap with nothing
+    variable stored-bytes as number is 0
+    variable new-blob as boolean is no
+    variable extra is "," plus (json-field with "skipped", (json-text with "created"))
+    when expected-sha does not equal "" then
+        value blob is store-blob with bucket, expected-sha, before
+        when blob.is-error with nothing then give Result.Error holding unusable-store end when
+        value stored is blob.unwrap with nothing
+        set stored-bytes to stored.size
+        set new-blob to stored.newly-created
+        set extra to "," plus (json-field with "blob", (json-text with expected-sha))
+            plus "," plus (json-field with "bytes", ((the length of before) becomes text))
+            plus "," plus (json-field with "storedBytes", (stored-bytes becomes text))
+    end when
+    value entry is "{" plus (json-field with "at", (json-text with (timestamp.unwrap with nothing)))
+        plus "," plus (json-field with "path", (json-text with relative)) plus "," plus (json-field with "tool", (json-text with tool))
+        plus "," plus (json-field with "thread", (json-text with thread)) plus "," plus (json-field with "turn", (json-text with turn-id)) plus extra plus "}"
+    value filename is (when expected-sha equals "" give "created" otherwise give expected-sha end when) plus "-" plus (nonce.unwrap with nothing) plus ".json"
+    value ready is build Workspace-history-capture with bucket being bucket, pending being pending, pending-file being filename,
+        blob being expected-sha, new-blob being new-blob, entry being entry, ledger being ledger
+    when (the length of entry) is greater than pending-cap then
+        when new-blob then evaluate remove-history-file with bucket, (blob-path with expected-sha), compressed-cap end when
+        give Result.Error holding unusable-store
+    end when
+    value journal is nil.std.io::create_verified_rooted_file with pending.path, pending.identity, filename, (nil.std.text::to-bytes with entry), no
+    when journal.is-error with nothing then
+        when new-blob and not (nil.std.text::ends-with with (journal.unwrap-error with nothing), ": publication durability uncertain") then
+            evaluate remove-history-file with bucket, (blob-path with expected-sha), compressed-cap
+        end when
+        give Result.Error holding unusable-store
+    end when
+    give Result.Ok holding (Option.Some holding ready)
+end paragraph
+
+public discard-workspace-history receives staged as Workspace-history-capture returns nothing begin paragraph
+    value removed is remove-history-file with staged.pending, staged.pending-file, pending-cap
+    when removed and staged.new-blob then evaluate remove-history-file with staged.bucket, (blob-path with staged.blob), compressed-cap end when
+end paragraph
+
+History-eviction begin record
+    field remaining as text
+    field remove-blobs as array of text
+end record
+
+public plan-history-eviction receives contents as text, reserved as array of text, limit as number, metadata-limit as number
+    returns Result of History-eviction, text begin paragraph
+    variable sizes as map of text, number is map.new with nothing
+    variable refs as map of text, number is map.new with nothing
+    variable rows as array of text is []
+    variable digests as array of text is []
+    variable used as number is 0
+    repeat for each line in (nil.std.text::split with contents, newline)
+        when line equals "" then continue repeating end when
+        value parsed is from-json-bounded with line, pending-cap
+        when parsed.is-error with nothing then give Result.Error holding "Workspace History timeline is invalid." end when
+        value row is parsed.unwrap with nothing
+        value digest is (text-value with (member-of with row, "blob")).unwrap-or with ""
+        append line to rows
+        append digest to digests
+        when digest equals "" then continue repeating end when
+        value size is (as-i64 with (member-of with row, "storedBytes")).unwrap-or with 0
+        when not (valid-digest with digest) or size is less than 1 or size is greater than compressed-cap then
+            give Result.Error holding "Workspace History timeline is invalid."
+        end when
+        value previous is (refs.get with digest).unwrap-or with 0
+        when previous equals 0 then
+            set used to used plus size
+            evaluate sizes.insert with digest, size
+        otherwise when ((sizes.get with digest).unwrap-or with 0) does not equal size then
+            give Result.Error holding "Workspace History timeline is inconsistent."
+        end when
+        evaluate refs.insert with digest, (previous plus 1)
+    end repeat
+    repeat for each digest in reserved
+        value previous is (refs.get with digest).unwrap-or with 0
+        evaluate refs.insert with digest, (previous plus 1)
+    end repeat
+    variable first as number is 0
+    variable remaining-size is the length of contents
+    variable removed as array of text is []
+    repeat while (used is greater than limit or remaining-size is greater than metadata-limit) and first is less than (the length of rows)
+        value digest is digests at first
+        set remaining-size to remaining-size minus (the length of (rows at first)) minus 1
+        set first to first plus 1
+        when digest equals "" then continue repeating end when
+        value remaining is ((refs.get with digest).unwrap-or with 0) minus 1
+        evaluate refs.insert with digest, remaining
+        when remaining equals 0 then
+            set used to used minus (sizes.get with digest).unwrap-or with 0
+            append digest to removed
+        end when
+    end repeat
+    when first equals 0 then give Result.Ok holding (build History-eviction with remaining being contents, remove-blobs being []) end when
+    variable kept as array of text is []
+    repeat for index from first to (the length of rows)
+        append (rows at index) to kept
+    end repeat
+    when (the length of kept) is greater than 0 then append "" to kept end when
+    give Result.Ok holding (build History-eviction with remaining being (nil.std.text::join with (nil.std.collections::vec_from with kept), newline), remove-blobs being removed)
+end paragraph
+
+plan-history-update receives pending as RootedDirectory, closing as text, contents as text, metadata-limit as number
+    returns Result of History-eviction, text begin paragraph
+    value journals is nil.std.io::list_verified_rooted_directory with pending.path, pending.identity, "", 2048
+    when journals.is-error with nothing then give Result.Error holding unusable-store end when
+    variable reserved as array of text is []
+    repeat for each journal in (journals.unwrap with nothing)
+        when journal.name equals closing or (the length of journal.name) is less than 64 then continue repeating end when
+        value digest is nil.std.text::substring with journal.name, 0, 64
+        when valid-digest with digest then append digest to reserved end when
+    end repeat
+    give plan-history-eviction with contents, reserved, history-budget, metadata-limit
+end paragraph
+
+public commit-workspace-history receives history as Workspace-history-session, staged as Workspace-history-capture returns boolean begin paragraph
+    value old-text is staged.ledger.content
+    value separator is when old-text equals "" or (nil.std.text::ends-with with old-text, newline) give "" otherwise give newline end when
+    variable next-text is old-text plus separator plus staged.entry plus newline
+    variable expired as array of text is []
+    value due is staged.blob does not equal "" and history.captures equals 31
+    value space-needed is (the length of next-text) is greater than timeline-cap
+    when due or space-needed then
+        value metadata-limit is when space-needed give (timeline-cap minus 262144) otherwise give timeline-cap end when
+        value plan is plan-history-update with staged.pending, staged.pending-file, next-text, metadata-limit
+        when plan.is-ok with nothing then
+            value eviction is plan.unwrap with nothing
+            set next-text to eviction.remaining
+            set expired to eviction.remove-blobs
+        otherwise when space-needed then give no
+        end when
+    end when
+    when not (save-ledger with staged.bucket, staged.ledger, next-text) then give no end when
+    evaluate remove-history-file with staged.pending, staged.pending-file, pending-cap
+    repeat for each digest in expired
+        evaluate remove-history-file with staged.bucket, (blob-path with digest), compressed-cap
+    end repeat
+    when staged.blob does not equal "" then
+        set history.captures to when due give 0 otherwise give (history.captures plus 1) end when
+    end when
+    give yes
+end paragraph

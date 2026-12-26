@@ -1,0 +1,337 @@
+book antimatter.bot_chat
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.io
+read nil.std.text
+read nil.std.datetime
+read nil.std.security
+read RootedDirectory from nil.std.io
+read new-uuid from antimatter.identifiers
+read ui-trim from antimatter.desktop_preferences
+read clear-bot-mention-leases, dismiss-bot-channel-mentions from antimatter.bot_chat_mention_records
+read member-of, shape-of, tool-fields-allowed from antimatter.preferences
+read json-field, json-text from antimatter.projects
+
+constant store-file as text is "bot-chat.json"
+public constant store-limit as number is 100663296
+constant initial-store-limit as number is 16777216
+constant channel-limit as number is 100
+constant maximum-safe-integer as number is 9007199254740991
+public constant message-limit as number is 5000
+constant default-state as text is begin text
+{"version":1,"enabled":false,"generation":0,"nextSequence":1,"channels":[],"participants":[],"messages":[]}
+end text
+constant unreadable as text is "Public Bot chat could not be read. The saved file was left unchanged."
+constant unavailable-channel as text is "That public channel is no longer available."
+constant channel-name-pattern is (nil.std.text::compile-pattern with "[a-z0-9][a-z0-9_-]{0,63}").unwrap with nothing
+
+public Bot-active-run begin record
+    field thread-id as text
+    field run-id as text
+end record
+
+public Bot-store begin record
+    field root as RootedDirectory
+    field revision as text
+    field sha as text
+    field enabled as boolean
+    field generation as number
+    field sequence as number
+    field channels as `Value`
+    field participants as `Value`
+    field messages as `Value`
+    !!! The desktop host supplies this at the write boundary. It is never serialized.
+    field active-runs as array of Bot-active-run
+end record
+
+large-field receives object as `Value`, key as text returns `Value` begin paragraph
+    value item is (object-get-bounded with object, key, store-limit).unwrap-or with Option.None
+    give item.unwrap-or with ((null-value with nothing).unwrap with nothing)
+end paragraph
+
+public string-field receives item as `Value`, label as text returns text begin paragraph
+    give (text-value with (member-of with item, label)).unwrap-or with ""
+end paragraph
+
+public number-field receives item as `Value`, label as text returns number begin paragraph
+    give (as-i64 with (member-of with item, label)).unwrap-or with 0
+end paragraph
+
+large-number receives item as `Value`, label as text returns number begin paragraph
+    give (as-i64 with (large-field with item, label)).unwrap-or with -1
+end paragraph
+
+public bool-field receives item as `Value`, label as text returns boolean begin paragraph
+    give (bool-value with (member-of with item, label)).unwrap-or with no
+end paragraph
+
+truth receives enabled as boolean returns text begin paragraph
+    give when enabled give "true" otherwise give "false" end when
+end paragraph
+
+public id-valid receives identifier as text returns boolean begin paragraph
+    give (ui-trim with identifier) does not equal "" and (nil.std.text::utf16-length with identifier) is at most 256
+        and (clean-bot-text with identifier) equals identifier
+end paragraph
+
+public clean-bot-text receives input as text returns text begin paragraph
+    variable cleaned as text is input
+    repeat for code from 0 to 32
+        when code equals 9 or code equals 10 or code equals 13 then continue repeating end when
+        set cleaned to nil.std.text::replace with cleaned, (nil.std.text::from-byte with code), ""
+    end repeat
+    set cleaned to nil.std.text::replace with cleaned, (nil.std.text::from-byte with 127), ""
+    value unicode is nil.std.text::from-byte with 226
+    value overrides is unicode plus (nil.std.text::from-byte with 128)
+    repeat for code from 170 to 175
+        set cleaned to nil.std.text::replace with cleaned, (overrides plus (nil.std.text::from-byte with code)), ""
+    end repeat
+    value isolates is unicode plus (nil.std.text::from-byte with 129)
+    repeat for code from 166 to 170
+        set cleaned to nil.std.text::replace with cleaned, (isolates plus (nil.std.text::from-byte with code)), ""
+    end repeat
+    give cleaned
+end paragraph
+
+channel-name-valid receives name as text returns boolean begin paragraph
+    give ((nil.std.text::full-match with channel-name-pattern, name).unwrap-or with Option.None).is-some with nothing
+end paragraph
+
+public load-bot-store receives state-root as text returns Result of Bot-store, text begin paragraph
+    value opened is nil.std.io::inspect-rooted-directory with state-root
+    when opened.is-error with nothing then give Result.Error holding unreadable end when
+    value root is opened.unwrap with nothing
+    when root.path does not equal state-root or not ((nil.std.io::is-private-directory with state-root).unwrap-or with no) then
+        give Result.Error holding unreadable
+    end when
+    value path is nil.std.io::probe-verified-rooted-path with root.path, root.identity, store-file
+    when path.is-error with nothing then give Result.Error holding unreadable end when
+    value kind-name is path.unwrap with nothing
+    variable raw as text is default-state
+    variable revision as text is ""
+    variable sha as text is ""
+    when kind-name does not equal "missing" then
+        when kind-name does not equal "file" or not ((nil.std.io::is-private-regular-file with (root.path plus "/" plus store-file)).unwrap-or with no) then
+            give Result.Error holding unreadable
+        end when
+        value loaded is nil.std.io::read-versioned-rooted-snapshot with root.path, root.identity, store-file, store-limit
+        when loaded.is-error with nothing then give Result.Error holding unreadable end when
+        value snapshot is loaded.unwrap with nothing
+        set raw to nil.std.text::from-bytes with snapshot.content
+        set revision to snapshot.revision
+        set sha to snapshot.sha256
+    end when
+    value parsed is from-json-bounded with raw, store-limit
+    when parsed.is-error with nothing then give Result.Error holding unreadable end when
+    value document is parsed.unwrap with nothing
+    value enabled is bool-value with (large-field with document, "enabled")
+    value generation is large-number with document, "generation"
+    value sequence is large-number with document, "nextSequence"
+    value channels is large-field with document, "channels"
+    value users is large-field with document, "participants"
+    value messages is large-field with document, "messages"
+    when (large-number with document, "version") does not equal 1 or enabled.is-error with nothing
+        or generation is less than 0 or generation is at least maximum-safe-integer
+        or sequence is less than 1 or sequence is greater than maximum-safe-integer
+        or (shape-of with channels) does not equal "array"
+        or ((size-bounded with channels, store-limit).unwrap-or with (channel-limit plus 1)) is greater than channel-limit
+        or ((kind-bounded with users, store-limit).unwrap-or with "") does not equal "array"
+        or ((size-bounded with users, store-limit).unwrap-or with 1001) is greater than 1000
+        or ((kind-bounded with messages, store-limit).unwrap-or with "") does not equal "array"
+        or ((size-bounded with messages, store-limit).unwrap-or with (message-limit plus 1)) is greater than message-limit then
+        give Result.Error holding unreadable
+    end when
+    value safe-channels is admitted-channels with channels
+    when safe-channels.is-error with nothing then give Result.Error holding unreadable end when
+    give Result.Ok holding (build Bot-store with root being root, revision being revision, sha being sha,
+        enabled being (enabled.unwrap with nothing), generation being generation, sequence being sequence,
+        channels being (safe-channels.unwrap with nothing), participants being users, messages being messages, active-runs being [])
+end paragraph
+
+bot-state-json receives store as Bot-store returns text begin paragraph
+    give "{" plus (json-field with "enabled", (truth with store.enabled)) plus ","
+        plus (json-field with "generation", (store.generation becomes text)) plus ","
+        plus (json-field with "channels", store.channels.encoded) plus "," plus (json-field with "targets", "[]") plus "}"
+end paragraph
+
+public save-bot-store receives store as Bot-store returns boolean begin paragraph
+    value document is "{" plus (json-field with "version", "1") plus "," plus (json-field with "enabled", (truth with store.enabled)) plus ","
+        plus (json-field with "generation", (store.generation becomes text)) plus "," plus (json-field with "nextSequence", (store.sequence becomes text))
+        plus "," plus (json-field with "channels", store.channels.encoded) plus "," plus (json-field with "participants", store.participants.encoded)
+        plus "," plus (json-field with "messages", store.messages.encoded) plus "}"
+    value bytes is nil.std.text::to-bytes with document
+    when (the length of bytes) is greater than store-limit then give no end when
+    value root is store.root
+    when store.revision equals "" then
+        value missing is nil.std.io::capture-owned-rooted-missing-revision with root.path, root.identity, store-file
+        when missing.is-error with nothing then give no end when
+        give (nil.std.io::create-versioned-owned-rooted-file with root.path, root.identity, store-file,
+            (missing.unwrap with nothing), bytes, initial-store-limit).is-ok with nothing
+    end when
+    give (nil.std.io::replace-versioned-owned-rooted-file with root.path, root.identity, store-file, store.sha, store.revision, bytes, store-limit).is-ok with nothing
+end paragraph
+
+persist-bot-state receives store as Bot-store returns Result of text, text begin paragraph
+    when not (save-bot-store with store) then give Result.Error holding "Public Bot chat could not be saved. Reload and try again." end when
+    give Result.Ok holding (bot-state-json with store)
+end paragraph
+
+channel-json receives identifier as text, name as text, description as text, archived as boolean, paused as boolean,
+    created as number, revision as number returns `Value` begin paragraph
+    value encoded is "{" plus (json-field with "id", (json-text with identifier)) plus "," plus (json-field with "name", (json-text with name))
+        plus "," plus (json-field with "description", (json-text with description)) plus "," plus (json-field with "archived", (truth with archived))
+        plus "," plus (json-field with "postingPaused", (truth with paused)) plus "," plus (json-field with "createdAt", (created becomes text))
+        plus "," plus (json-field with "revision", (revision becomes text)) plus "}"
+    give (from-json with encoded).unwrap with nothing
+end paragraph
+
+admitted-channels receives source as `Value` returns Result of `Value`, text begin paragraph
+    value listed is array-items with source, channel-limit
+    when listed.is-error with nothing then give Result.Error holding unreadable end when
+    value items is listed.unwrap with nothing
+    variable identifiers as array of text is []
+    variable names as array of text is []
+    variable accepted as `Value` is (new-array with nothing).unwrap with nothing
+    repeat for index from 0 to (items.length with nothing)
+        value item is (items.get with index).unwrap with nothing
+        value identifier is string-field with item, "id"
+        value name is string-field with item, "name"
+        value description is text-value with (member-of with item, "description")
+        value archived is bool-value with (member-of with item, "archived")
+        value paused is bool-value with (member-of with item, "postingPaused")
+        value created is number-field with item, "createdAt"
+        value revision is number-field with item, "revision"
+        when not (id-valid with identifier) or not (channel-name-valid with name) or description.is-error with nothing
+            or (nil.std.text::utf16-length with (description.unwrap with nothing)) is greater than 500
+            or archived.is-error with nothing or paused.is-error with nothing or created is less than 1 or revision is less than 1
+            or revision is at least maximum-safe-integer then give Result.Error holding unreadable end when
+        repeat for each earlier in identifiers
+            when earlier equals identifier then give Result.Error holding unreadable end when
+        end repeat
+        repeat for each earlier in names
+            when earlier equals name then give Result.Error holding unreadable end when
+        end repeat
+        append identifier to identifiers
+        append name to names
+        value cleaned is clean-bot-text with (description.unwrap with nothing)
+        value visible is channel-json with identifier, name, cleaned, (archived.unwrap with nothing), (paused.unwrap with nothing), created, revision
+        set accepted to (array-append with accepted, visible).unwrap with nothing
+    end repeat
+    give Result.Ok holding accepted
+end paragraph
+
+new-channel receives name as text, description as text returns Result of `Value`, text begin paragraph
+    value identifier is new-uuid with nothing
+    when identifier.is-error with nothing then give Result.Error holding (identifier.unwrap-error with nothing) end when
+    give Result.Ok holding (channel-json with (identifier.unwrap with nothing), name, description, no, no, (now in milliseconds), 1)
+end paragraph
+
+public find-channel-slot receives store as Bot-store, identifier as text returns number begin paragraph
+    when not (id-valid with identifier) then give -1 end when
+    value items is (array-items with store.channels, channel-limit).unwrap with nothing
+    repeat for index from 0 to (items.length with nothing)
+        when (string-field with ((items.get with index).unwrap with nothing), "id") equals identifier then give index end when
+    end repeat
+    give -1
+end paragraph
+
+channel-name-taken receives store as Bot-store, name as text, except-id as text returns boolean begin paragraph
+    value items is (array-items with store.channels, channel-limit).unwrap with nothing
+    repeat for index from 0 to (items.length with nothing)
+        value item is (items.get with index).unwrap with nothing
+        when (string-field with item, "name") equals name and (string-field with item, "id") does not equal except-id then give yes end when
+    end repeat
+    give no
+end paragraph
+
+patch-text receives patch as `Value`, key as text, fallback as text returns Result of text, text begin paragraph
+    when not ((object-has with patch, key).unwrap-or with no) then give Result.Ok holding fallback end when
+    give text-value with (member-of with patch, key)
+end paragraph
+
+patch-flag receives patch as `Value`, key as text, fallback as boolean returns Result of boolean, text begin paragraph
+    when not ((object-has with patch, key).unwrap-or with no) then give Result.Ok holding fallback end when
+    give bool-value with (member-of with patch, key)
+end paragraph
+
+configure-bot-chat receives store as Bot-store, settings as `Value` returns Result of text, text begin paragraph
+    value next is bool-value with (member-of with settings, "enabled")
+    when not (tool-fields-allowed with settings, ["enabled"]) or next.is-error with nothing then
+        give Result.Error holding "Choose whether Public Bot chat is enabled."
+    end when
+    value wanted is next.unwrap with nothing
+    when wanted equals store.enabled then give Result.Ok holding (bot-state-json with store) end when
+    when not wanted then
+        value released is clear-bot-mention-leases with store.messages
+        when released.is-error with nothing then give Result.Error holding (released.unwrap-error with nothing) end when
+        set store.messages to released.unwrap with nothing
+    end when
+    set store.enabled to wanted
+    set store.generation to store.generation plus 1
+    when wanted and ((nil.std.nildata::size with store.channels).unwrap-or with 0) equals 0 then
+        value added is new-channel with "general", ""
+        when added.is-error with nothing then give Result.Error holding (added.unwrap-error with nothing) end when
+        set store.channels to (array-append with store.channels, (added.unwrap with nothing)).unwrap with nothing
+    end when
+    give persist-bot-state with store
+end paragraph
+
+create-bot-channel receives store as Bot-store, input as `Value` returns Result of text, text begin paragraph
+    when not (tool-fields-allowed with input, ["name", "description"]) then give Result.Error holding "Channel settings are invalid." end when
+    value name is string-field with input, "name"
+    value description is patch-text with input, "description", ""
+    when not (channel-name-valid with name) then give Result.Error holding "Channel names need 1–64 lowercase letters, numbers, underscores or hyphens." end when
+    when description.is-error with nothing or (nil.std.text::utf16-length with (description.unwrap with nothing)) is greater than 500 then
+        give Result.Error holding "Channel descriptions can contain at most 500 characters."
+    end when
+    when (channel-name-taken with store, name, "") then give Result.Error holding "A channel already has that name." end when
+    when ((nil.std.nildata::size with store.channels).unwrap-or with channel-limit) is at least channel-limit then
+        give Result.Error holding "Public Bot chat supports at most 100 channels."
+    end when
+    value added is new-channel with name, (clean-bot-text with (description.unwrap with nothing))
+    when added.is-error with nothing then give Result.Error holding (added.unwrap-error with nothing) end when
+    set store.channels to (array-append with store.channels, (added.unwrap with nothing)).unwrap with nothing
+    give persist-bot-state with store
+end paragraph
+
+update-bot-channel receives store as Bot-store, identifier as text, patch as `Value` returns Result of text, text begin paragraph
+    when not (tool-fields-allowed with patch, ["name", "description", "archived", "postingPaused"]) then
+        give Result.Error holding "Channel settings are invalid."
+    end when
+    value slot is find-channel-slot with store, identifier
+    when slot is less than 0 then give Result.Error holding unavailable-channel end when
+    value previous is (array-get with store.channels, slot).unwrap with nothing
+    value old is previous.unwrap with nothing
+    value name is patch-text with patch, "name", (string-field with old, "name")
+    value description is patch-text with patch, "description", (string-field with old, "description")
+    value archived is patch-flag with patch, "archived", (bool-field with old, "archived")
+    value paused is patch-flag with patch, "postingPaused", (bool-field with old, "postingPaused")
+    when name.is-error with nothing or description.is-error with nothing or archived.is-error with nothing or paused.is-error with nothing then
+        give Result.Error holding "Channel settings are invalid."
+    end when
+    value next-name is name.unwrap with nothing
+    value details is description.unwrap with nothing
+    when not (channel-name-valid with next-name) then give Result.Error holding "Channel names need 1–64 lowercase letters, numbers, underscores or hyphens." end when
+    when (nil.std.text::utf16-length with details) is greater than 500 then give Result.Error holding "Channel descriptions can contain at most 500 characters." end when
+    when (channel-name-taken with store, next-name, identifier) then give Result.Error holding "A channel already has that name." end when
+    value updated is channel-json with identifier, next-name, (clean-bot-text with details), (archived.unwrap with nothing), (paused.unwrap with nothing),
+        (number-field with old, "createdAt"), ((number-field with old, "revision") plus 1)
+    when (archived.unwrap with nothing) and not (bool-field with old, "archived") then
+        value dismissed is dismiss-bot-channel-mentions with store.messages, identifier
+        when dismissed.is-error with nothing then give Result.Error holding (dismissed.unwrap-error with nothing) end when
+        set store.messages to dismissed.unwrap with nothing
+    end when
+    set store.channels to (array-set-bounded with store.channels, slot, updated, store-limit).unwrap with nothing
+    give persist-bot-state with store
+end paragraph
+
+public bot-chat-channel-route receives store as Bot-store, operation as text, identifier as text, input as `Value` returns Result of text, text begin paragraph
+    give consider operation
+        when "bot-chat:state" give (Result.Ok holding (bot-state-json with store))
+        when "bot-chat:configure" give (configure-bot-chat with store, input)
+        when "bot-chat:create-channel" give (create-bot-channel with store, input)
+        when "bot-chat:update-channel" give (update-bot-channel with store, identifier, input)
+        otherwise give Result.Error holding "Unknown Public Bot chat operation."
+    end consider
+end paragraph

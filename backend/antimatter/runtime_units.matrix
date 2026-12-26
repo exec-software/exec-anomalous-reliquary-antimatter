@@ -1,0 +1,446 @@
+book antimatter.runtime_units
+
+read everything from nil.std.core
+read RootedDirectory from nil.std.io
+read OwnedLoopbackProcess from nil.std.process
+read nil.std.io
+read nil.std.process
+read nil.std.text
+read nil.std.collections
+
+constant unit-pattern is (nil.std.text::compile-pattern with "[A-Za-z0-9_][A-Za-z0-9_.@:-]{0,120}[.]service").unwrap with nothing
+constant drop-in-pattern is (nil.std.text::compile-pattern with "[A-Za-z0-9_.@-]{1,120}[.]conf").unwrap with nothing
+constant changed-unit as text is "The systemd unit files or running command changed. Refresh Engine profiles and try again."
+constant invalid-unit as text is "The unit is not a supported direct, user-owned llama-server service."
+constant runtime-override-name as text is "zz-antimatter-runtime-profile.conf"
+public constant runtime-unit-properties as text is "--property=Id,LoadState,ActiveState,SubState,MainPID,FragmentPath,DropInPaths,NeedDaemonReload,ExecStart"
+public constant running-runtime-unit-command as array of text is ["--user", "list-units", "--type=service", "--state=running", "--no-legend", "--no-pager", "--plain"]
+
+public Runtime-unit begin record
+    field id as text
+    field pid as number
+    field fragment as text
+    field drop-ins as text
+    field command as text
+end record
+
+public Runtime-evidence begin record
+    field model-path as text
+    field unit as Runtime-unit
+    field process as OwnedLoopbackProcess
+    field unit-fingerprint as text
+    field context-total as number
+    field parallel as number
+end record
+
+public Observed-runtime-unit begin record
+    field binding as Runtime-evidence
+    field override-sha as text
+    field override-revision as text
+end record
+
+public valid-runtime-unit receives name as text returns boolean begin paragraph
+    give ((nil.std.text::full-match with unit-pattern, name).unwrap-or with Option.None).is-some with nothing
+end paragraph
+
+public runtime-override-path receives unit-name as text returns text begin paragraph
+    give unit-name plus ".d/" plus runtime-override-name
+end paragraph
+
+property receives document as text, key as text returns text begin paragraph
+    value prefix is key plus "="
+    value lines is nil.std.text::split with document, newline
+    variable found as text is ""
+    variable matched as boolean is no
+    repeat for index from 0 to (lines.length with nothing)
+        value line is (lines.get with index).unwrap with nothing
+        when nil.std.text::starts-with with line, prefix then
+            when matched then give "" end when
+            set matched to yes
+            set found to nil.std.text::remove-prefix with line, prefix
+        end when
+    end repeat
+    give found
+end paragraph
+
+public running-runtime-unit-names receives output as text returns Result of array of text, text begin paragraph
+    value lines is nil.std.text::split with output, newline
+    variable names as array of text is []
+    repeat for index from 0 to (lines.length with nothing)
+        value line is nil.std.text::trim with ((lines.get with index).unwrap with nothing)
+        value fields is nil.std.text::split with line, " "
+        value name is (fields.get with 0).unwrap-or with ""
+        when (valid-runtime-unit with name) and not (nil.std.text::ends-with with name, "@.service") then
+            when (the length of names) is at least 128 then give Result.Error holding "Too many running user services to verify an engine." end when
+            append name to names
+        end when
+    end repeat
+    give Result.Ok holding names
+end paragraph
+
+public runtime-unit-records receives output as text returns array of Runtime-unit begin paragraph
+    value blocks is nil.std.text::split with output, (newline plus newline)
+    variable units as array of Runtime-unit is []
+    repeat for offset from 0 to (blocks.length with nothing)
+        value block is (blocks.get with offset).unwrap with nothing
+        value name is property with block, "Id"
+        value pid is (Convert.try_to_i64 with (property with block, "MainPID")).unwrap-or with 0
+        when not (valid-runtime-unit with name) or pid is at most 1 or (property with block, "LoadState") does not equal "loaded"
+            or (property with block, "ActiveState") does not equal "active" or (property with block, "SubState") does not equal "running"
+            or (property with block, "NeedDaemonReload") does not equal "no" then continue repeating end when
+        append (build Runtime-unit with id being name, pid being pid, fragment being (property with block, "FragmentPath"),
+            drop-ins being (property with block, "DropInPaths"), command being (property with block, "ExecStart")) to units
+    end repeat
+    give units
+end paragraph
+
+public ordinary-command-word receives word as text returns boolean begin paragraph
+    when word equals "" then give no end when
+    repeat for index from 0 to (the length of word)
+        value octet is nil.std.text::byte-at with word, index
+        when octet is at most 32 or octet equals 59 or octet equals 127 then give no end when
+    end repeat
+    give yes
+end paragraph
+
+option-value receives argv as array of text, names as array of text returns Result of text, text begin paragraph
+    variable found as text is ""
+    repeat for index from 1 to (the length of argv)
+        value token is argv at index
+        repeat for each name in names
+            value prefix is name plus "="
+            when token equals name or (nil.std.text::starts-with with token, prefix) then
+                when found does not equal "" then give Result.Error holding invalid-unit end when
+                when token equals name then
+                    when index plus 1 is at least (the length of argv) then give Result.Error holding invalid-unit end when
+                    set found to argv at (index plus 1)
+                otherwise
+                    set found to nil.std.text::remove-prefix with token, prefix
+                end when
+                when found equals "" then give Result.Error holding invalid-unit end when
+            end when
+        end repeat
+    end repeat
+    give Result.Ok holding found
+end paragraph
+
+!!! This displayed argument is a shortlist hint. The running process and unit
+!!! files still have to prove the actual port through capture-runtime-unit-switch.
+public runtime-unit-port-hint receives unit as Runtime-unit returns number begin paragraph
+    value command is nil.std.text::split with unit.command, " ; "
+    value reported is (command.get with 1).unwrap-or with ""
+    when not (nil.std.text::starts-with with reported, "argv[]=") then give 0 end when
+    value words is nil.std.text::split with (nil.std.text::remove-prefix with reported, "argv[]="), " "
+    variable argv as array of text is []
+    repeat for index from 0 to (words.length with nothing)
+        append ((words.get with index).unwrap with nothing) to argv
+    end repeat
+    value port is option-value with argv, ["--port"]
+    give (Convert.try-to-i64 with (port.unwrap-or with "")).unwrap-or with 0
+end paragraph
+
+unit-fingerprint receives root as RootedDirectory, unit as Runtime-unit, override-sha as text, override-revision as text
+    returns Result of text, text begin paragraph
+    when unit.fragment does not equal root.path plus "/" plus unit.id then give Result.Error holding invalid-unit end when
+    value directory is unit.id plus ".d"
+    value checked is nil.std.io::probe_verified_rooted_path with root.path, root.identity, directory
+    when checked.is-error with nothing then give Result.Error holding changed-unit end when
+    variable relatives as array of text is [unit.id]
+    variable actual-drops as array of text is []
+    variable checked-override as boolean is no
+    when (checked.unwrap with nothing) does not equal "missing" then
+        value listed is nil.std.io::list_verified_rooted_directory with root.path, root.identity, directory, 64
+        when listed.is-error with nothing then give Result.Error holding changed-unit end when
+        repeat for each item in (listed.unwrap with nothing)
+            when not (nil.std.text::ends-with with item.name, ".conf") then continue repeating end when
+            when item.kind does not equal "file" or not (((nil.std.text::full-match with drop-in-pattern, item.name).unwrap-or with Option.None).is-some with nothing) then
+                give Result.Error holding invalid-unit
+            end when
+            value relative is directory plus "/" plus item.name
+            when item.name equals runtime-override-name then
+                when override-sha equals "" then give Result.Error holding invalid-unit end when
+                value tracked is nil.std.io::read-versioned-rooted-snapshot with root.path, root.identity, relative, 65536
+                when tracked.is-error with nothing then give Result.Error holding changed-unit end when
+                value artifact is tracked.unwrap with nothing
+                when artifact.sha256 does not equal override-sha or artifact.revision does not equal override-revision then give Result.Error holding changed-unit end when
+                set checked-override to yes
+            otherwise
+                value count is the length of relatives
+                when count is at least 17 then give Result.Error holding invalid-unit end when
+                append relative to relatives
+            end when
+            append (root.path plus "/" plus relative) to actual-drops
+        end repeat
+    end when
+    when override-sha does not equal "" and not checked-override then give Result.Error holding changed-unit end when
+    value advertised is nil.std.text::split with unit.drop-ins, " "
+    variable declared as array of text is []
+    repeat for index from 0 to (advertised.length with nothing)
+        value found is (advertised.get with index).unwrap with nothing
+        when found does not equal "" then append found to declared end when
+    end repeat
+    value actual is nil.std.text::join with (nil.std.collections::vec-from with (nil.std.core::sort_text with actual-drops)), newline
+    value expected is nil.std.text::join with (nil.std.collections::vec-from with (nil.std.core::sort_text with declared)), newline
+    when actual does not equal expected then give Result.Error holding changed-unit end when
+    variable fingerprint as text is root.path plus newline plus root.identity
+    repeat for each relative in (nil.std.core::sort_text with relatives)
+        value file is nil.std.io::read-owned-rooted-snapshot with root.path, root.identity, relative, 65536
+        when file.is-error with nothing then give Result.Error holding invalid-unit end when
+        set fingerprint to fingerprint plus newline plus relative plus newline plus (file.unwrap with nothing).sha256
+    end repeat
+    give nil.std.io::sha256_hex with (nil.std.text::to-bytes with fingerprint)
+end paragraph
+
+!!! A reload can change the configured argv while the old process still serves.
+!!! In that case the caller supplies the exact intended configured argv digest
+!!! separately and compares the returned live process with its previous proof.
+public capture-runtime-unit-switch receives root as RootedDirectory, unit as Runtime-unit, port as number,
+    override-sha as text, override-revision as text, configured-sha as text returns Result of Runtime-evidence, text begin paragraph
+    value prefix is "{ path="
+    when not (nil.std.text::starts-with with unit.command, prefix) then give Result.Error holding invalid-unit end when
+    value words is nil.std.text::split with (nil.std.text::remove-prefix with unit.command, prefix), " ; "
+    when (words.length with nothing) is less than 4 or not (nil.std.text::ends-with with unit.command, " }")
+        or (nil.std.text::contains with unit.command, "} {") then give Result.Error holding invalid-unit end when
+    value executable is (words.get with 0).unwrap with nothing
+    when not (nil.std.text::starts-with with executable, "/") or (nil.std.io::basename with executable) does not equal "llama-server"
+        or not (ordinary-command-word with executable) then give Result.Error holding invalid-unit end when
+    value verified is nil.std.process::inspect-owned-ipv4-loopback-listener with unit.pid, port
+    when verified.is-error with nothing then give Result.Error holding invalid-unit end when
+    value process is verified.unwrap with nothing
+    when (nil.std.io::basename with process.executable) does not equal "llama-server"
+        or not (nil.std.io::same-regular-file with executable, process.executable) then give Result.Error holding invalid-unit end when
+    value fragments is nil.std.text::split with process.arguments, (nil.std.text::from-byte with 0)
+    variable argv as array of text is []
+    repeat for index from 0 to ((fragments.length with nothing) minus 1)
+        value word is (fragments.get with index).unwrap with nothing
+        when not (ordinary-command-word with word) then give Result.Error holding invalid-unit end when
+        append word to argv
+    end repeat
+    value configured is (words.get with 1).unwrap with nothing
+    when configured-sha equals "" then
+        value effective is "argv[]=" plus (nil.std.text::join with (nil.std.collections::vec-from with argv), " ")
+        when configured does not equal effective then give Result.Error holding changed-unit end when
+    otherwise
+        value reported is nil.std.text::starts-with with configured, "argv[]="
+        when not reported then give Result.Error holding changed-unit end when
+        value nul is nil.std.text::from-byte with 0
+        value command is nil.std.text::remove-prefix with configured, "argv[]="
+        value plain is nil.std.text::replace with command, " ", nul
+        value digest is (nil.std.io::sha256_hex with (nil.std.text::to-bytes with (plain plus nul))).unwrap-or with ""
+        when digest does not equal configured-sha then give Result.Error holding changed-unit end when
+    end when
+    value selected-port is option-value with argv, ["--port"]
+    value model-path is option-value with argv, ["--model", "-m"]
+    value width is option-value with argv, ["--ctx-size", "-c"]
+    value slots is option-value with argv, ["--parallel", "-np"]
+    when selected-port.is-error with nothing or model-path.is-error with nothing or width.is-error with nothing or slots.is-error with nothing then
+        give Result.Error holding invalid-unit
+    end when
+    value path is model-path.unwrap with nothing
+    when (selected-port.unwrap with nothing) does not equal (port becomes text) or not (nil.std.text::starts-with with path, "/")
+        or not (nil.std.text::ends-with with (nil.std.text::to-lower with path), ".gguf")
+        or not (nil.std.io::same-regular-file with path, path) then give Result.Error holding invalid-unit end when
+    value context-total is (Convert.try_to_i64 with (width.unwrap with nothing)).unwrap-or with (when (width.unwrap with nothing) equals "" give 0 otherwise give minus 1 end when)
+    value parallel is (Convert.try_to_i64 with (slots.unwrap with nothing)).unwrap-or with (when (slots.unwrap with nothing) equals "" give 0 otherwise give minus 1 end when)
+    when context-total is less than 0 or parallel is less than 0 then give Result.Error holding invalid-unit end when
+    value fingerprint is unit-fingerprint with root, unit, override-sha, override-revision
+    when fingerprint.is-error with nothing then give Result.Error holding (fingerprint.unwrap-error with nothing) end when
+    give Result.Ok holding (build Runtime-evidence with unit being unit, process being process, model-path being path,
+        unit-fingerprint being (fingerprint.unwrap with nothing), context-total being context-total, parallel being parallel)
+end paragraph
+
+public capture-runtime-unit receives root as RootedDirectory, unit as Runtime-unit, port as number returns Result of Runtime-evidence, text begin paragraph
+    give capture-runtime-unit-switch with root, unit, port, "", "", ""
+end paragraph
+
+Runtime-override-evidence begin record
+    field sha as text
+    field revision as text
+end record
+
+runtime-override-evidence-for receives root as RootedDirectory, unit-name as text returns Result of Runtime-override-evidence, text begin paragraph
+    value relative is runtime-override-path with unit-name
+    value probed is nil.std.io::probe-verified-rooted-path with root.path, root.identity, relative
+    when probed.is-error with nothing then give Result.Error holding invalid-unit end when
+    when (probed.unwrap with nothing) equals "missing" then
+        give Result.Ok holding (build Runtime-override-evidence with sha being "", revision being "")
+    end when
+    value opened is nil.std.io::read-versioned-rooted-snapshot with root.path, root.identity, relative, 65536
+    when opened.is-error with nothing then give Result.Error holding invalid-unit end when
+    value current is opened.unwrap with nothing
+    give Result.Ok holding (build Runtime-override-evidence with sha being current.sha256, revision being current.revision)
+end paragraph
+
+!!! A dashboard observation may recognize a running unit with an existing
+!!! runtime profile override. That file supplies evidence, never action authority.
+public observe-runtime-unit receives root as RootedDirectory, unit as Runtime-unit, port as number returns Result of Observed-runtime-unit, text begin paragraph
+    value opened is runtime-override-evidence-for with root, unit.id
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    value observed-override is opened.unwrap with nothing
+    value checked is capture-runtime-unit-switch with root, unit, port, observed-override.sha, observed-override.revision, ""
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    give Result.Ok holding (build Observed-runtime-unit with binding being (checked.unwrap with nothing),
+        override-sha being observed-override.sha, override-revision being observed-override.revision)
+end paragraph
+
+public runtime-switch-files-current receives root as RootedDirectory, approved as Runtime-evidence,
+    override-sha as text, override-revision as text returns boolean begin paragraph
+    value original is approved.unit
+    value owned-path is root.path plus "/" plus (runtime-override-path with original.id)
+    value with-boundaries is " " plus original.drop-ins plus " "
+    value drops is when (nil.std.text::contains with with-boundaries, (" " plus owned-path plus " "))
+        give original.drop-ins otherwise give (original.drop-ins plus " " plus owned-path) end when
+    value expected is build Runtime-unit with id being original.id, pid being original.pid, fragment being original.fragment,
+        drop-ins being drops, command being original.command
+    value fingerprint is unit-fingerprint with root, expected, override-sha, override-revision
+    give fingerprint.is-ok with nothing and (fingerprint.unwrap with nothing) equals approved.unit-fingerprint
+end paragraph
+
+public same-runtime-evidence receives left as Runtime-evidence, right as Runtime-evidence returns boolean begin paragraph
+    give left.unit.id equals right.unit.id and left.unit-fingerprint equals right.unit-fingerprint
+        and left.process.generation equals right.process.generation and left.process.executable equals right.process.executable
+        and left.process.executable-identity equals right.process.executable-identity and left.process.listener equals right.process.listener
+        and left.process.arguments equals right.process.arguments
+end paragraph
+
+public Stopped-runtime-unit begin record
+    field unit as Runtime-unit
+    field state as text
+end record
+
+public constant stopped-runtime-unit-command as array of text is ["--user", "list-unit-files", "--type=service", "--no-legend", "--no-pager", "--plain"]
+
+public stopped-runtime-unit-records receives output as text returns array of Stopped-runtime-unit begin paragraph
+    value blocks is nil.std.text::split with output, (newline plus newline)
+    variable units as array of Stopped-runtime-unit is []
+    repeat for index from 0 to (blocks.length with nothing)
+        value block is (blocks.get with index).unwrap with nothing
+        value name is property with block, "Id"
+        value state is property with block, "ActiveState"
+        value sub-state is property with block, "SubState"
+        when not (valid-runtime-unit with name) or (nil.std.text::ends-with with name, "@.service")
+            or (property with block, "MainPID") does not equal "0" or (property with block, "LoadState") does not equal "loaded"
+            or (property with block, "NeedDaemonReload") does not equal "no" then continue repeating end when
+        when (state does not equal "inactive" or sub-state does not equal "dead")
+            and (state does not equal "failed" or sub-state does not equal "failed") then continue repeating end when
+        value unit is build Runtime-unit with id being name, pid being 0, fragment being (property with block, "FragmentPath"),
+            drop-ins being (property with block, "DropInPaths"), command being (property with block, "ExecStart")
+        append (build Stopped-runtime-unit with unit being unit, state being state) to units
+    end repeat
+    give units
+end paragraph
+
+public Stopped-runtime-evidence begin record
+    field unit as Runtime-unit
+    field unit-id as text
+    field state as text
+    field unit-fingerprint as text
+    field override-revision as text
+    field command as text
+    field executable as text
+    field model as text
+    field projector as text
+    field revisions as array of text
+end record
+
+startup-file-revision receives path as text, executable as boolean returns Result of text, text begin paragraph
+    when not (nil.std.text::starts-with with path, "/") or not (ordinary-command-word with path) then give Result.Error holding invalid-unit end when
+    value parent is nil.std.io::dirname with path
+    value root is nil.std.io::inspect-rooted-directory with parent
+    when root.is-error with nothing or (root.unwrap with nothing).path does not equal parent then give Result.Error holding invalid-unit end when
+    value directory is root.unwrap with nothing
+    value filename is nil.std.io::basename with path
+    when executable then
+        !!! Existing rooted digest handles deliberately refuse executable files.
+        value owned-file is nil.std.io::read-owned-rooted-snapshot with directory.path, directory.identity, filename, 33554432
+        when owned-file.is-error with nothing then give Result.Error holding invalid-unit end when
+        value versioned is nil.std.io::read-versioned-rooted-snapshot with directory.path, directory.identity, filename, 33554432
+        when versioned.is-error with nothing or (versioned.unwrap with nothing).sha256 does not equal (owned-file.unwrap with nothing).sha256 then
+            give Result.Error holding invalid-unit
+        end when
+        give Result.Ok holding (versioned.unwrap with nothing).revision
+    end when
+    value opened is nil.std.io::open-rooted-owned-file-digest with directory.path, directory.identity, filename, 1099511627776
+    when opened.is-error with nothing then give Result.Error holding invalid-unit end when
+    value token is opened.unwrap with nothing
+    value witness is nil.std.io::rooted-owned-file-witness with token
+    evaluate nil.std.io::close-rooted-file-stage with token, no
+    when witness.is-error with nothing or (witness.unwrap with nothing).size-bytes is less than 1 then give Result.Error holding invalid-unit end when
+    give Result.Ok holding (witness.unwrap with nothing).revision
+end paragraph
+
+!!! A stopped process has no executable or listener to corroborate. Record
+!!! immutable on-disk inputs and the exact reported command for a later proof.
+public capture-stopped-runtime-unit receives root as RootedDirectory, stopped as Stopped-runtime-unit, port as number
+    returns Result of Stopped-runtime-evidence, text begin paragraph
+    value unit is stopped.unit
+    value prefix is "{ path="
+    when not (nil.std.text::starts-with with unit.command, prefix) or not (nil.std.text::ends-with with unit.command, " }")
+        or (nil.std.text::contains with unit.command, "} {") then give Result.Error holding invalid-unit end when
+    value parts is nil.std.text::split with (nil.std.text::remove-prefix with unit.command, prefix), " ; "
+    when (parts.length with nothing) is less than 4 then give Result.Error holding invalid-unit end when
+    value executable is (parts.get with 0).unwrap with nothing
+    value command is (parts.get with 1).unwrap with nothing
+    when (nil.std.io::basename with executable) does not equal "llama-server"
+        or not (nil.std.text::starts-with with command, "argv[]=") or not (nil.std.io::is-executable with executable) then
+        give Result.Error holding invalid-unit
+    end when
+    value words is nil.std.text::split with (nil.std.text::remove-prefix with command, "argv[]="), " "
+    when (words.length with nothing) is greater than 128 or ((words.get with 0).unwrap-or with "") does not equal executable then
+        give Result.Error holding invalid-unit
+    end when
+    variable argv as array of text is []
+    repeat for index from 0 to (words.length with nothing)
+        value word is (words.get with index).unwrap with nothing
+        when not (ordinary-command-word with word) then give Result.Error holding invalid-unit end when
+        append word to argv
+    end repeat
+    value listen-port is option-value with argv, ["--port"]
+    value host is option-value with argv, ["--host"]
+    value model is option-value with argv, ["--model", "-m"]
+    value projector is option-value with argv, ["--mmproj", "-mm"]
+    value preset is option-value with argv, ["--models-preset", "--models-dir", "--hf-repo", "-hf", "--model-url", "-mu", "--mmproj-url"]
+    when listen-port.is-error with nothing or (listen-port.unwrap with nothing) does not equal (port becomes text)
+        or host.is-error with nothing or (host.unwrap with nothing) does not equal "127.0.0.1"
+        or model.is-error with nothing or projector.is-error with nothing
+        or preset.is-error with nothing or (preset.unwrap with nothing) does not equal "" then give Result.Error holding invalid-unit end when
+    value model-path is model.unwrap with nothing
+    value projector-path is projector.unwrap with nothing
+    when not (nil.std.text::ends-with with (nil.std.text::to-lower with model-path), ".gguf")
+        or (projector-path does not equal "" and not (nil.std.text::ends-with with (nil.std.text::to-lower with projector-path), ".gguf")) then
+        give Result.Error holding "The stopped service needs a direct local GGUF checkpoint."
+    end when
+    value opened is runtime-override-evidence-for with root, unit.id
+    when opened.is-error with nothing then give Result.Error holding changed-unit end when
+    value observed-override is opened.unwrap with nothing
+    value fingerprint is unit-fingerprint with root, unit, observed-override.sha, observed-override.revision
+    when fingerprint.is-error with nothing then give Result.Error holding changed-unit end when
+    variable revisions as array of text is []
+    repeat for each path in [executable, model-path, projector-path]
+        when path equals "" then continue repeating end when
+        value revision is startup-file-revision with path, (path equals executable)
+        when revision.is-error with nothing then give Result.Error holding "The stopped service's executable or GGUF file is missing or unsafe." end when
+        append (revision.unwrap with nothing) to revisions
+    end repeat
+    give Result.Ok holding (build Stopped-runtime-evidence with unit being unit, unit-id being unit.id, state being stopped.state,
+        unit-fingerprint being (fingerprint.unwrap with nothing), override-revision being observed-override.revision,
+        command being command, executable being executable,
+        model being model-path, projector being projector-path, revisions being revisions)
+end paragraph
+
+public same-stopped-runtime-evidence receives first as Stopped-runtime-evidence, latest as Stopped-runtime-evidence returns boolean begin paragraph
+    when first.unit-id does not equal latest.unit-id or first.state does not equal latest.state
+        or first.unit-fingerprint does not equal latest.unit-fingerprint or first.override-revision does not equal latest.override-revision
+        or first.command does not equal latest.command
+        or (the length of first.revisions) does not equal (the length of latest.revisions) then give no end when
+    repeat for index from 0 to (the length of first.revisions)
+        when (first.revisions at index) does not equal (latest.revisions at index) then give no end when
+    end repeat
+    give yes
+end paragraph
+
+public stopped-runtime-files-current receives root as RootedDirectory, approved as Stopped-runtime-evidence, port as number
+    returns boolean begin paragraph
+    value recheck is capture-stopped-runtime-unit with root, (build Stopped-runtime-unit with unit being approved.unit, state being approved.state), port
+    give recheck.is-ok with nothing and (same-stopped-runtime-evidence with approved, (recheck.unwrap with nothing))
+end paragraph

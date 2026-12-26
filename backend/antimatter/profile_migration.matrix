@@ -1,0 +1,188 @@
+book antimatter.profile_migration
+
+read everything from nil.std.core
+read Editor-session, start-native-directory-pick, poll-native-directory-pick from antimatter.editor_bridge
+read Confirmed-root from antimatter.workspace
+read json-field, json-text from antimatter.projects
+read preview-agent-import from antimatter.agent_registry
+
+constant picker-purpose as text is "antimatter-profile-migration"
+constant choice-time as number is 300000
+constant review-time as number is 900000
+constant unavailable as text is "The profile selection expired. Choose your Antimatter folder again."
+
+Migration-selection begin record
+    field owner as text
+    field page as text
+    field receipt as text
+    field expires as number
+    field folder as Option of Confirmed-root
+    field chat-batch as text
+end record
+
+public Profile-migration begin record
+    field active as Option of Migration-selection
+end record
+
+public make-profile-migration returns Profile-migration begin paragraph
+    give build Profile-migration with active being Option.None
+end paragraph
+
+public reap-profile-migration receives service as Profile-migration returns nothing begin paragraph
+    when service.active.is-some with nothing and (service.active.unwrap with nothing).expires is at most
+        (nil.std.datetime::monotonic-milliseconds with nothing) then set service.active to Option.None end when
+end paragraph
+
+selection-for receives service as Profile-migration, owner as text, page as text, receipt as text returns Option of Migration-selection begin paragraph
+    evaluate reap-profile-migration with service
+    when service.active.is-none with nothing then give Option.None end when
+    value selection is service.active.unwrap with nothing
+    when selection.owner does not equal owner or selection.page does not equal page or selection.receipt does not equal receipt then
+        give Option.None
+    end when
+    give service.active
+end paragraph
+
+public begin-profile-migration receives service as Profile-migration, editor as Editor-session, owner as text, page as text returns Result of text, text begin paragraph
+    value chosen is start-native-directory-pick with editor, "Choose your previous Antimatter profile folder", picker-purpose
+    when chosen.is-error with nothing then give chosen end when
+    value receipt is chosen.unwrap with nothing
+    set service.active to Option.Some holding (build Migration-selection with owner being owner, page being page, receipt being receipt,
+        expires being ((nil.std.datetime::monotonic-milliseconds with nothing) plus choice-time), folder being Option.None, chat-batch being "")
+    give Result.Ok holding (json-text with receipt)
+end paragraph
+
+public discard-profile-migration receives service as Profile-migration, owner as text, page as text, receipt as text returns boolean begin paragraph
+    when (selection-for with service, owner, page, receipt).is-none with nothing then give no end when
+    set service.active to Option.None
+    give yes
+end paragraph
+
+artifact-file receives section as text returns text begin paragraph
+    value filename is consider section
+        when "chats" give "conversations.json"
+        when "sidebar" give "sidebar.json"
+        when "sources" give "sources.json"
+        when "models" give "model-profiles.json"
+        when "libraryOrder" give "library-order.json"
+        when "desktop" give "desktop.json"
+        when "appearance" give "appearance.json"
+        when "person" give "user.json"
+        when "assistant" give "setup.json"
+        when "notifications" give "notifications.json"
+        when "prompts" give "prompt-library.json"
+        when "agents" give "agents"
+        otherwise give ""
+    end consider
+    give filename
+end paragraph
+
+migration-overview receives selection as Migration-selection returns Result of text, text begin paragraph
+    value folder is selection.folder.unwrap with nothing
+    variable available as array of text is []
+    repeat for each section in ["chats", "sidebar", "sources", "models", "libraryOrder", "desktop", "appearance", "person",
+        "assistant", "notifications", "prompts", "agents"]
+        value filename is artifact-file with section
+        value kind is nil.std.io::probe-verified-rooted-path with folder.root, folder.identity, filename
+        when (kind.unwrap-or with "") equals (when section equals "agents" give "directory" otherwise give "file" end when) then
+            append (json-text with section) to available
+        end when
+    end repeat
+    when (the length of available) equals 0 then
+        give Result.Error holding "This folder has no supported Antimatter profile files."
+    end when
+    value label is nil.std.io::basename with folder.root
+    value sections is "[" plus (nil.std.text::join with (nil.std.collections::vec-from with available), ",") plus "]"
+    value overview is "{" plus (json-field with "receipt", (json-text with selection.receipt))
+        plus "," plus (json-field with "folderName", (json-text with label)) plus "," plus (json-field with "available", sections) plus "}"
+    give Result.Ok holding ("{" plus (json-field with "done", "true") plus "," plus (json-field with "selection", overview) plus "}")
+end paragraph
+
+public poll-profile-migration receives service as Profile-migration, editor as Editor-session, state-root as text,
+    owner as text, page as text, receipt as text returns Result of text, text begin paragraph
+    value found is selection-for with service, owner, page, receipt
+    when found.is-none with nothing then give Result.Error holding unavailable end when
+    value selection is found.unwrap with nothing
+    when selection.folder.is-some with nothing then give migration-overview with selection end when
+    value reply is poll-native-directory-pick with editor, receipt, picker-purpose
+    when reply.problem does not equal "" then
+        set service.active to Option.None
+        give Result.Error holding reply.problem
+    end when
+    when reply.folder.is-none with nothing then give Result.Ok holding ("{" plus (json-field with "done", "false") plus "}") end when
+    value selected is reply.folder.unwrap with nothing
+    when selected.root equals "" then
+        set service.active to Option.None
+        give Result.Ok holding ("{" plus (json-field with "done", "true") plus "," plus (json-field with "selection", "null") plus "}")
+    end when
+    value target is nil.std.io::inspect-rooted-directory with state-root
+    when target.is-error with nothing or (target.unwrap with nothing).identity equals selected.identity then
+        set service.active to Option.None
+        give Result.Error holding "Choose a previous Antimatter profile folder, separate from this Antimatter Next profile."
+    end when
+    set selection.folder to Option.Some holding selected
+    set selection.expires to (nil.std.datetime::monotonic-milliseconds with nothing) plus review-time
+    value overview is migration-overview with selection
+    when overview.is-error with nothing then set service.active to Option.None end when
+    give overview
+end paragraph
+
+public migration-folder receives service as Profile-migration, owner as text, page as text, receipt as text returns Result of Confirmed-root, text begin paragraph
+    value found is selection-for with service, owner, page, receipt
+    when found.is-none with nothing or (found.unwrap with nothing).folder.is-none with nothing then
+        give Result.Error holding unavailable
+    end when
+    give Result.Ok holding ((found.unwrap with nothing).folder.unwrap with nothing)
+end paragraph
+
+public migration-chat-batch receives service as Profile-migration, owner as text, page as text, receipt as text, batch-id as text,
+    record-new as boolean returns boolean begin paragraph
+    value found is selection-for with service, owner, page, receipt
+    when found.is-none with nothing or batch-id equals "" then give no end when
+    value selected is found.unwrap with nothing
+    when record-new then set selected.chat-batch to batch-id end when
+    give selected.chat-batch equals batch-id
+end paragraph
+
+public read-migration-settings receives folder as Confirmed-root, section as text returns Result of text, text begin paragraph
+    value maximum is consider section
+        when "libraryOrder" give 262144
+        when "appearance" give 32768
+        when "desktop" give 1048576
+        when "person" give 32768
+        when "assistant" give 32768
+        when "notifications" give 8192
+        otherwise give 0
+    end consider
+    when maximum equals 0 then give Result.Error holding "This profile file has no settings import." end when
+    value file is nil.std.io::read-verified-rooted-snapshot with folder.root, folder.identity, (artifact-file with section), maximum
+    when file.is-error with nothing then give Result.Error holding "The selected settings file changed, is absent, or exceeds the import limit." end when
+    value contents is nil.std.text::decode-utf8 with (file.unwrap with nothing).content, no
+    when contents.is-error with nothing then give Result.Error holding "Choose a profile with valid UTF-8 settings." end when
+    give Result.Ok holding (json-text with (contents.unwrap with nothing))
+end paragraph
+
+safe-agent-file receives name as text returns boolean begin paragraph
+    give (the length of name) is greater than 4 and (the length of name) is at most 255
+        and ((nil.std.text::ends-with with name, ".yaml") or (nil.std.text::ends-with with name, ".yml"))
+        and (nil.std.io::basename with name) equals name and not (nil.std.text::starts-with with name, ".")
+end paragraph
+
+public migration-agent-files receives folder as Confirmed-root returns Result of text, text begin paragraph
+    value entries is nil.std.io::list-verified-rooted-directory with folder.root, folder.identity, "agents", 256
+    when entries.is-error with nothing then give Result.Error holding "The selected profile has no readable agents folder." end when
+    variable names as array of text is []
+    repeat for each entry in (entries.unwrap with nothing)
+        when entry.kind equals "file" and (safe-agent-file with entry.name) then append (json-text with entry.name) to names end when
+    end repeat
+    give Result.Ok holding ("[" plus (nil.std.text::join with (nil.std.collections::vec-from with names), ",") plus "]")
+end paragraph
+
+public review-migration-agent receives state-root as text, folder as Confirmed-root, name as text returns Result of text, text begin paragraph
+    when not (safe-agent-file with name) then give Result.Error holding "Choose a named Agent profile in the selected folder." end when
+    value file is nil.std.io::read-verified-rooted-snapshot with folder.root, folder.identity, ("agents/" plus name), 65536
+    when file.is-error with nothing then give Result.Error holding "The selected Agent file changed, is absent, or exceeds 64 KiB." end when
+    value contents is nil.std.text::decode-utf8 with (file.unwrap with nothing).content, no
+    when contents.is-error with nothing then give Result.Error holding "The selected Agent file is not UTF-8 YAML." end when
+    give preview-agent-import with state-root, name, (contents.unwrap with nothing)
+end paragraph

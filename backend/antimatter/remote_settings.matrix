@@ -1,0 +1,350 @@
+book antimatter.remote_settings
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.collections
+read RootedDirectory from nil.std.io
+read nil.std.io
+read nil.std.net.interfaces
+read nil.std.text
+read member-of, shape-of from antimatter.preferences
+read json-field, json-text from antimatter.projects
+
+constant default-settings as text is begin text
+    {"version":1,"enabled":false,"address":null,"port":43128,"keepAwake":false}
+end text
+constant no-devices as text is begin text
+    {"version":1,"devices":[]}
+end text
+constant offline-fields as text is begin text
+    {"hostAvailable":false,"enabled":false,"running":false,"address":null,"endpoint":null,"certificatePin":null,
+end text
+constant settings-name as text is "settings.json"
+constant pairing-name as text is "pairing.json"
+constant settings-limit as number is 16384
+constant device-file-limit as number is 524288
+constant device-limit as number is 2048
+constant date-limit as number is 8640000000000000
+constant settings-error as text is "The saved Remote settings could not be read."
+constant devices-error as text is "The saved Remote device records could not be read."
+constant write-error as text is "The Remote settings changed or could not be saved. Reload and try again."
+public constant remote-host-unavailable as text is "Remote hosting is unavailable in standalone Antimatter."
+constant device-id-pattern is (nil.std.text::compile-pattern with "[A-Za-z0-9_-]{22}").unwrap with nothing
+
+public Remote-file begin record
+    field document as `Value`
+    field checksum as text
+end record
+
+Remote-interface-view begin record
+    field choices as text
+    field saved as text
+    field available as boolean
+end record
+
+public Remote-host-preferences begin record
+    field enabled as boolean
+    field address as text
+    field port as number
+    field keep-awake as boolean
+end record
+
+remote-directory receives state-root as text, create as boolean returns Result of RootedDirectory, text begin paragraph
+    value opened is nil.std.io::inspect_rooted_directory with state-root
+    when opened.is-error with nothing then give Result.Error holding settings-error end when
+    give remote-directory-under with (opened.unwrap with nothing), create
+end paragraph
+
+public remote-directory-under receives root as RootedDirectory, create as boolean returns Result of RootedDirectory, text begin paragraph
+    give private-profile-directory with root, "remote", create, settings-error
+end paragraph
+
+public private-profile-directory receives root as RootedDirectory, child as text, create as boolean, failure as text
+    returns Result of RootedDirectory, text begin paragraph
+    value path is root.path plus "/" plus child
+    variable entry is nil.std.io::probe_verified_rooted_path with root.path, root.identity, child
+    when (entry.unwrap-or with "") equals "missing" then
+        when not create then
+            give Result.Ok holding (build RootedDirectory with path being path, identity being "")
+        end when
+        value made is nil.std.io::create_verified_rooted_private_directory with root.path, root.identity, child
+        when made.is-ok with nothing then give made end when
+        set entry to nil.std.io::probe_verified_rooted_path with root.path, root.identity, child
+    end when
+    when (entry.unwrap-or with "") does not equal "directory" or not ((nil.std.io::is_private_directory with path).unwrap-or with no) then
+        give Result.Error holding failure
+    end when
+    value verified is nil.std.io::inspect_rooted_directory with path
+    when verified.is-error with nothing then give Result.Error holding failure end when
+    give verified
+end paragraph
+
+empty-file receives fallback as text returns Result of Remote-file, text begin paragraph
+    give Result.Ok holding (build Remote-file with document being ((from-json with fallback).unwrap with nothing), checksum being "")
+end paragraph
+
+public load-remote-file receives root as RootedDirectory, name as text, fallback as text, limit as number, failure as text
+    returns Result of Remote-file, text begin paragraph
+    when root.identity equals "" then give empty-file with fallback end when
+    value entry is nil.std.io::probe_verified_rooted_path with root.path, root.identity, name
+    when (entry.unwrap-or with "") equals "missing" then give empty-file with fallback end when
+    when (entry.unwrap-or with "") does not equal "file" then give Result.Error holding failure end when
+    value loaded is nil.std.io::read_verified_rooted_snapshot_with_permissions with root.path, root.identity, name, limit
+    when loaded.is-error with nothing then give Result.Error holding failure end when
+    value snapshot is loaded.unwrap with nothing
+    when (snapshot.permissions does not equal 384 and snapshot.permissions does not equal 256) or
+        not (nil.std.text::is_valid_utf8 with snapshot.content, no) then give Result.Error holding failure end when
+    value parsed is from-json-bounded with (nil.std.text::from_bytes with snapshot.content), limit
+    when parsed.is-error with nothing then give Result.Error holding failure end when
+    value document is parsed.unwrap with nothing
+    when (shape-of with document) does not equal "object" or ((as-i64 with (member-of with document, "version")).unwrap-or with 0) does not equal 1 then
+        give Result.Error holding failure
+    end when
+    give Result.Ok holding (build Remote-file with document being document, checksum being snapshot.sha256)
+end paragraph
+
+valid-port receives port as number returns boolean begin paragraph
+    give port is at least 1024 and port is at most 65535
+end paragraph
+
+load-settings receives root as RootedDirectory returns Result of Remote-file, text begin paragraph
+    value readout is load-remote-file with root, settings-name, default-settings, settings-limit, settings-error
+    when readout.is-error with nothing then give readout end when
+    value stored is (readout.unwrap with nothing).document
+    when not (valid-port with ((as-i64 with (member-of with stored, "port")).unwrap-or with 0)) or
+        (bool-value with (member-of with stored, "keepAwake")).is-error with nothing then
+        give Result.Error holding settings-error
+    end when
+    give readout
+end paragraph
+
+device-text receives row as `Value`, key as text, limit as number returns text begin paragraph
+    value text-field is (text-value with (member-of with row, key)).unwrap-or with ""
+    when (the length of text-field) is greater than limit then give "" end when
+    give text-field
+end paragraph
+
+device-date receives node as `Value` returns boolean begin paragraph
+    value stamp is (as-i64 with node).unwrap-or with -1
+    give stamp is at least 0 and stamp is at most date-limit
+end paragraph
+
+device-capabilities receives device as `Value` returns Result of text, text begin paragraph
+    value source is member-of with device, "capabilities"
+    value opened is array-items with source, 6
+    when opened.is-error with nothing then give Result.Error holding devices-error end when
+    value values is opened.unwrap with nothing
+    when values.total-length is greater than 6 then give Result.Error holding devices-error end when
+    variable encoded as text is "["
+    repeat for index from 0 to (values.length with nothing)
+        value cap is (text-value with ((values.get with index).unwrap with nothing)).unwrap-or with ""
+        when cap does not equal "chat" and cap does not equal "files" and cap does not equal "previews" and
+            cap does not equal "terminal" and cap does not equal "orchestrator" and cap does not equal "approvals" then
+            give Result.Error holding devices-error
+        end when
+        set encoded to encoded plus (when index equals 0 give "" otherwise give "," end when) plus (json-text with cap)
+    end repeat
+    give Result.Ok holding (encoded plus "]")
+end paragraph
+
+public remote-public-device receives row as `Value` returns Result of text, text begin paragraph
+    value id is device-text with row, "id", 22
+    value name is device-text with row, "name", 320
+    value version is device-text with row, "clientVersion", 160
+    value access is device-text with row, "maxAccess", 4
+    value created is member-of with row, "createdAt"
+    value seen is member-of with row, "lastSeenAt"
+    value revoked is member-of with row, "revokedAt"
+    value caps is device-capabilities with row
+    when not (((nil.std.text::full-match with device-id-pattern, id).unwrap-or with Option.None).is-some with nothing)
+        or name equals "" or (access does not equal "read" and access does not equal "ask" and access does not equal "full")
+        or not (device-date with created) or ((shape-of with seen) does not equal "null" and not (device-date with seen))
+        or ((shape-of with revoked) does not equal "null" and not (device-date with revoked)) or caps.is-error with nothing then
+        give Result.Error holding devices-error
+    end when
+    give Result.Ok holding ("{" plus (json-field with "id", (json-text with id)) plus "," plus (json-field with "name", (json-text with name))
+        plus "," plus (json-field with "clientVersion", (json-text with version)) plus "," plus (json-field with "maxAccess", (json-text with access))
+        plus "," plus (json-field with "capabilities", (caps.unwrap with nothing)) plus "," plus (json-field with "createdAt", created.encoded)
+        plus "," plus (json-field with "lastSeenAt", seen.encoded) plus "," plus (json-field with "revokedAt", revoked.encoded) plus "}")
+end paragraph
+
+read-device-records receives root as RootedDirectory returns Result of text, text begin paragraph
+    value loaded is load-remote-file with root, pairing-name, no-devices, device-file-limit, devices-error
+    when loaded.is-error with nothing then give Result.Error holding devices-error end when
+    value document is (loaded.unwrap with nothing).document
+    value devices is array-items-bounded with (member-of with document, "devices"), device-limit, device-file-limit
+    when devices.is-error with nothing then give Result.Error holding devices-error end when
+    value rows is devices.unwrap with nothing
+    when rows.total-length is greater than device-limit then give Result.Error holding devices-error end when
+    variable encoded as array of text is []
+    repeat for index from 0 to rows.total-length
+        value device is remote-public-device with ((rows.get with index).unwrap with nothing)
+        when device.is-error with nothing then give device end when
+        append (device.unwrap with nothing) to encoded
+    end repeat
+    give Result.Ok holding ("[" plus (nil.std.text::join with (nil.std.collections::vec-from with encoded), ",") plus "]")
+end paragraph
+
+local-remote-interfaces receives saved as text returns Remote-interface-view begin paragraph
+    value listed is nil.std.net::local_interface_addresses with nothing
+    when listed.is-error with nothing then
+        give build Remote-interface-view with choices being "[]", saved being "null", available being no
+    end when
+    variable choices as array of text is []
+    variable matched as text is "null"
+    repeat for each row in (listed.unwrap with nothing)
+        when not row.up or row.loopback or row.scope-id does not equal 0 or row.address equals "0.0.0.0" or row.address equals "::"
+            or (row.family equals "IPv6" and (nil.std.text::starts-with with row.address, "fe80:")) then continue repeating end when
+        when not (nil.std.text::is_valid_utf8 with (nil.std.text::to_bytes with row.name), no) then continue repeating end when
+        when row.address equals saved then set matched to json-text with row.address end when
+        append ("{" plus (json-field with "name", (json-text with row.name)) plus "," plus
+            (json-field with "address", (json-text with row.address)) plus "," plus
+            (json-field with "family", (json-text with row.family)) plus "," plus (json-field with "internal", "false") plus "}") to choices
+    end repeat
+    give build Remote-interface-view with choices being ("[" plus (nil.std.text::join with (nil.std.collections::vec-from with choices), ",") plus "]"),
+        saved being matched, available being yes
+end paragraph
+
+present-remote receives root as RootedDirectory, settings as `Value` returns text begin paragraph
+    value devices is read-device-records with root
+    value interfaces is local-remote-interfaces with ((text-value with (member-of with settings, "address")).unwrap-or with "")
+    value warning is when devices.is-ok with nothing give "null" otherwise give (json-text with devices-error) end when
+    give offline-fields
+        plus (json-field with "interfaces", interfaces.choices) plus ","
+        plus (json-field with "interfacesAvailable", (when interfaces.available give "true" otherwise give "false" end when)) plus ","
+        plus (json-field with "savedAddress", interfaces.saved) plus ","
+        plus (json-field with "port", (member-of with settings, "port").encoded) plus ","
+        plus (json-field with "keepAwake", (member-of with settings, "keepAwake").encoded) plus ","
+        plus (json-field with "keepAwakeStatus", (json-text with "idle")) plus ","
+        plus (json-field with "devices", (devices.unwrap-or with "[]")) plus "," plus (json-field with "error", warning) plus "}"
+end paragraph
+
+public remote-offline-state receives state-root as text returns Result of text, text begin paragraph
+    value opened is remote-directory with state-root, no
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    value root is opened.unwrap with nothing
+    value stored is load-settings with root
+    when stored.is-error with nothing then give Result.Error holding (stored.unwrap-error with nothing) end when
+    give Result.Ok holding (present-remote with root, (stored.unwrap with nothing).document)
+end paragraph
+
+public remote-bind-address-available receives address as text returns boolean begin paragraph
+    when address equals "" or address equals "0.0.0.0" or address equals "::" then give no end when
+    value listed is nil.std.net::local_interface_addresses with nothing
+    when listed.is-error with nothing then give no end when
+    repeat for each row in (listed.unwrap with nothing)
+        when row.address equals address and row.up and row.scope-id equals 0 and not (nil.std.text::starts-with with address, "fe80:") then give yes end when
+    end repeat
+    give no
+end paragraph
+
+host-preferences receives settings as `Value` returns Remote-host-preferences begin paragraph
+    give build Remote-host-preferences with enabled being ((bool-value with (member-of with settings, "enabled")).unwrap-or with no),
+        address being ((text-value with (member-of with settings, "address")).unwrap-or with ""),
+        port being ((as-i64 with (member-of with settings, "port")).unwrap-or with 43128),
+        keep-awake being ((bool-value with (member-of with settings, "keepAwake")).unwrap-or with no)
+end paragraph
+
+validate-patch receives patch as `Value`, hosting as boolean returns Result of boolean, text begin paragraph
+    value fields is (nil.std.nildata::size with patch).unwrap-or with 0
+    when (shape-of with patch) does not equal "object" or fields equals 0 then give Result.Error holding "Expected Remote settings." end when
+    variable recognized as number is 0
+    repeat for each key in ["port", "keepAwake", "enabled", "address"]
+        when key equals "address" and not hosting then continue repeating end when
+        value found is (object-get with patch, key).unwrap-or with Option.None
+        when found.is-none with nothing then continue repeating end when
+        set recognized to recognized plus 1
+        value node is found.unwrap with nothing
+        consider key
+            when "port" then begin block
+                when not (valid-port with ((as-i64 with node).unwrap-or with 0)) then give Result.Error holding "Remote port must be between 1024 and 65535." end when
+            end block
+            when "keepAwake" then begin block
+                when (bool-value with node).is-error with nothing then give Result.Error holding "Expected a Remote keep-awake preference." end when
+            end block
+            when "enabled" then begin block
+                value enabled is bool-value with node
+                when enabled.is-error with nothing then give Result.Error holding "Expected a Remote enabled setting." end when
+                when (enabled.unwrap with nothing) and not hosting then give Result.Error holding remote-host-unavailable end when
+            end block
+            when "address" then begin block
+                when (shape-of with node) equals "null" then continue repeating end when
+                value address is (text-value with node).unwrap-or with ""
+                when not (remote-bind-address-available with address) then give Result.Error holding "That network address is not assigned to this computer." end when
+            end block
+            otherwise begin block end block
+        end consider
+    end repeat
+    when recognized does not equal fields then give Result.Error holding "Unexpected Remote settings." end when
+    give Result.Ok holding yes
+end paragraph
+
+save-settings receives root as RootedDirectory, stored as Remote-file, document as `Value` returns boolean begin paragraph
+    value bytes is nil.std.text::to_bytes with document.encoded
+    when (the length of bytes) is greater than settings-limit then give no end when
+    when stored.checksum equals "" then
+        value created is nil.std.io::create_verified_rooted_file with root.path, root.identity, settings-name, bytes, no
+        when created.is-ok with nothing then give yes end when
+    otherwise
+        value updated is nil.std.io::replace_verified_rooted_snapshot with root.path, root.identity, settings-name, stored.checksum, bytes, settings-limit
+        when updated.is-ok with nothing then give yes end when
+    end when
+    value observed is load-settings with root
+    give observed.is-ok with nothing and (observed.unwrap with nothing).checksum does not equal ""
+        and (observed.unwrap with nothing).document.encoded equals document.encoded
+end paragraph
+
+update-remote-settings receives root as RootedDirectory, patch as `Value`, hosting as boolean returns Result of `Value`, text begin paragraph
+    value loaded is load-settings with root
+    when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+    value stored is loaded.unwrap with nothing
+    variable next is stored.document
+    repeat for each key in ["port", "keepAwake", "enabled", "address"]
+        value node is (object-get with patch, key).unwrap-or with Option.None
+        when node.is-some with nothing then
+            value updated is object-set-bounded with next, key, (node.unwrap with nothing), settings-limit
+            when updated.is-error with nothing then give Result.Error holding write-error end when
+            set next to updated.unwrap with nothing
+        end when
+    end repeat
+    value proposed is host-preferences with next
+    when hosting and proposed.enabled and not (remote-bind-address-available with proposed.address) then
+        give Result.Error holding "Choose one network interface before enabling Remote."
+    end when
+    when next.encoded does not equal stored.document.encoded and not (save-settings with root, stored, next) then
+        give Result.Error holding write-error
+    end when
+    give Result.Ok holding next
+end paragraph
+
+public configure-remote-offline receives state-root as text, patch as `Value` returns Result of text, text begin paragraph
+    value checked is validate-patch with patch, no
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    value opened is remote-directory with state-root, yes
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    value root is opened.unwrap with nothing
+    value saved is update-remote-settings with root, patch, no
+    when saved.is-error with nothing then give Result.Error holding (saved.unwrap-error with nothing) end when
+    give Result.Ok holding (present-remote with root, (saved.unwrap with nothing))
+end paragraph
+
+public configure-remote-host-settings receives state-root as text, patch as `Value`, enabled as boolean returns Result of Remote-host-preferences, text begin paragraph
+    value checked is validate-patch with patch, yes
+    when checked.is-error with nothing then give Result.Error holding (checked.unwrap-error with nothing) end when
+    value desired is (bool-value with (member-of with patch, "enabled")).unwrap-or with enabled
+    value normalized is object-set-bounded with patch, "enabled", ((boolean-value with desired).unwrap with nothing), settings-limit
+    when normalized.is-error with nothing then give Result.Error holding write-error end when
+    value opened is remote-directory with state-root, yes
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    value saved is update-remote-settings with (opened.unwrap with nothing), (normalized.unwrap with nothing), yes
+    when saved.is-error with nothing then give Result.Error holding (saved.unwrap-error with nothing) end when
+    give Result.Ok holding (host-preferences with (saved.unwrap with nothing))
+end paragraph
+
+public read-remote-host-settings receives state-root as text returns Result of Remote-host-preferences, text begin paragraph
+    value opened is remote-directory with state-root, no
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    value saved is load-settings with (opened.unwrap with nothing)
+    when saved.is-error with nothing then give Result.Error holding (saved.unwrap-error with nothing) end when
+    give Result.Ok holding (host-preferences with (saved.unwrap with nothing).document)
+end paragraph
