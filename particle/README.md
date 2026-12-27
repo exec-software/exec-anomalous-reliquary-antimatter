@@ -144,9 +144,9 @@ commands, and a saved conversation is something a person reads.
 
 | | |
 | --- | --- |
-| [exec-nil-framework](https://github.com/exec-software/exec-nil-framework) | the Matrix language, and `nil.std.io.terminal` |
-| [exec-nil-framework-shell](https://github.com/exec-software/exec-nil-framework-shell) | nil-shell: frames, keys, drawing, motion |
-| [exec-nil-framework-web](https://github.com/exec-software/exec-nil-framework-web) | nil-web's template engine, for the manual only |
+| [exec-nilf](https://github.com/exec-software/exec-nilf) | the Matrix language, and `nil.std.io.terminal` |
+| [exec-nilf-shell](https://github.com/exec-software/exec-nilf-shell) | nil-shell: frames, keys, drawing, motion |
+| [exec-nilf-web](https://github.com/exec-software/exec-nilf-web) | nil-web's template engine, for the manual only |
 
 The HTTP client Particle talks over is `nil.std.net.http_client`, in the
 standard library. It was written for Particle and put there rather than here,

@@ -212,13 +212,13 @@ required API. Use compatible development builds for desktop qualification.
 
 | Input | Required capabilities |
 | --- | --- |
-| [NIL Framework](https://github.com/exec-software/exec-nil-framework) | Djinn needs a built compiler, the process runner with `run_wait`, bounded I/O and pattern support. The desktop needs a matching compiler, interpreter and standard library with verified rooted file operations including `read_versioned_rooted_snapshot`. |
+| [NIL Framework](https://github.com/exec-software/exec-nilf) | Djinn needs a built compiler, the process runner with `run_wait`, bounded I/O and pattern support. The desktop needs a matching compiler, interpreter and standard library with verified rooted file operations including `read_versioned_rooted_snapshot`. |
 | [NIL Web](https://github.com/exec-software/exec-nil-framework-web) | The HTTP client needs verified HTTPS. The server needs `allow-large-post` for exact paths and `allow-large-post-segment` for a single identifier between fixed path components. |
 | [NIL WebView](https://github.com/exec-software/exec-nil-framework-webview) | Build the GTK provider and `nilwebview-open-text` together. Include the WebKit extension for preview inspection. |
 
 Export `DJINN_SDK` before setup. It selects a built framework tree or a
 flat SDK for the build tool. The public
-[process branch](https://github.com/exec-software/exec-nil-framework/tree/68c2b8e64e30364f0b854eb218a0953d0ed1592b)
+[process branch](https://github.com/exec-software/exec-nilf/tree/68c2b8e64e30364f0b854eb218a0953d0ed1592b)
 has the declarations Djinn checks, but it lacks the application's versioned
 file operations. Point `NIL_SDK` and `NIL_STD` at the matching runtime and
 standard library from a compatible application build.
