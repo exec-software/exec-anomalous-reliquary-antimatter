@@ -1,0 +1,123 @@
+book antimatter.chat_search
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read everything from antimatter.chat_json
+read nil.std.collections
+read nil.std.text
+read Coordination-store, Coordination-thread, connected-search-scope from antimatter.chat_coordination
+read clean-bot-text, id-valid, number-field from antimatter.bot_chat
+read json-field, json-text from antimatter.projects
+
+constant maximum-chats as number is 32
+constant per-chat as number is 64
+constant total-messages as number is 256
+constant maximum-units as number is 8192
+constant excerpt-width as number is 238
+
+!!! Preserve UTF-16 offsets. The dotted capital I expands under default
+!!! lowercasing, but is a distinct character in literal searches.
+search-key receives source as text returns text begin paragraph
+    variable folded as text is ""
+    when nil.std.text::contains-literal with source, "İ" then
+        variable pieces as array of text is []
+        repeat for each piece in (nil.std.text::split with source, "İ")
+            append (nil.std.text::lowercase-unicode with piece) to pieces
+        end repeat
+        set folded to nil.std.text::join with (nil.std.collections::vec-from with pieces), "İ"
+    otherwise
+        set folded to nil.std.text::lowercase-unicode with source
+    end when
+    when nil.std.text::contains-literal with folded, "ς" then set folded to nil.std.text::replace with folded, "ς", "σ" end when
+    when nil.std.text::contains-literal with folded, "ſ" then set folded to nil.std.text::replace with folded, "ſ", "s" end when
+    when nil.std.text::contains-literal with folded, "µ" then set folded to nil.std.text::replace with folded, "µ", "μ" end when
+    give folded
+end paragraph
+
+search-excerpt receives visible as text, key as text, found as number, width as number, clipped as boolean returns text begin paragraph
+    value units is nil.std.text::utf16-length with (nil.std.text::substring with key, 0, found)
+    value margin is (excerpt-width minus width) over 2
+    value start is when units is greater than margin give (units minus margin) otherwise give 0 end when
+    value before is nil.std.text::prefix-utf16 with visible, start
+    value offset is nil.std.text::length with before
+    value available is (nil.std.text::length with visible) minus offset
+    value body is nil.std.text::prefix-utf16 with (nil.std.text::substring with visible, offset, available), excerpt-width
+    value left is when offset is greater than 0 give "…" otherwise give "" end when
+    value right is when clipped or (nil.std.text::length with body) is less than available give "…" otherwise give "" end when
+    give left plus body plus right
+end paragraph
+
+search-result receives matches as array of text, truncated as boolean returns Result of text, text begin paragraph
+    value rows is "[" plus (nil.std.text::join with (nil.std.collections::vec-from with matches), ",") plus "]"
+    give Result.Ok holding ("{" plus (json-field with "matches", rows) plus "," plus
+        (json-field with "truncated", (when truncated give "true" otherwise give "false" end when)) plus "}")
+end paragraph
+
+public search-connected-chats receives store as Coordination-store, origin as Coordination-thread, active as array of text,
+    query as text, target as text, limit as number returns Result of text, text begin paragraph
+    value scoped is connected-search-scope with store, origin, target, maximum-chats
+    when scoped.is-error with nothing then give Result.Error holding (scoped.unwrap-error with nothing) end when
+    value candidates is scoped.unwrap with nothing
+    variable truncated as boolean is (the length of candidates) is greater than maximum-chats
+    value count is when truncated give maximum-chats otherwise give (the length of candidates) end when
+    value running is nil.std.collections::vec-from with active
+    value needle is search-key with query
+    value width is nil.std.text::utf16-length with query
+    variable matches as array of text is []
+    variable headers as array of text is []
+    repeat for index from 0 to count
+        value thread is candidates at index
+        value busy is when running.contains with thread.id give "true" otherwise give "false" end when
+        value header is "{" plus (json-field with "threadId", (json-text with thread.id)) plus "," plus
+            (json-field with "title", (json-text with thread.title)) plus "," plus (json-field with "running", busy)
+        append header to headers
+        when nil.std.text::contains-literal with (search-key with thread.title), needle then
+            when (the length of matches) is at least limit then give search-result with matches, yes end when
+            append (header plus "}") to matches
+        end when
+    end repeat
+
+    !!! Walk backwards through the visible dialogue only. Neither attachments
+    !!! nor tool records, steering notes or other message metadata are searched.
+    variable remaining is total-messages
+    repeat for index from 0 to count
+        when remaining equals 0 or (the length of matches) is at least limit then give search-result with matches, yes end when
+        value thread is candidates at index
+        value raw is chat-member with thread.node, "messages"
+        value rows is (chat-json-size with raw).unwrap-or with 0
+        when rows equals 0 then continue repeating end when
+        value opened is chat-json-items with raw, rows
+        when opened.is-error with nothing then give Result.Error holding "The connected chat's visible history is unavailable." end when
+        value messages is opened.unwrap with nothing
+        variable budget is per-chat
+        variable cursor is rows
+        repeat while cursor is greater than 0
+            set cursor to cursor minus 1
+            value message is (messages.get with cursor).unwrap with nothing
+            value role is (chat-json-text with (chat-member with message, "role")).unwrap-or with ""
+            when role does not equal "user" and role does not equal "assistant" then continue repeating end when
+            when budget equals 0 or remaining equals 0 then
+                set truncated to yes
+                stop repeating
+            end when
+            set budget to budget minus 1
+            set remaining to remaining minus 1
+            value identifier is (chat-json-text with (chat-member with message, "id")).unwrap-or with ""
+            when not (id-valid with identifier) then continue repeating end when
+            value body is (chat-json-text with (chat-member with message, "content")).unwrap-or with ""
+            value clipped is (nil.std.text::utf16-length with body) is greater than maximum-units
+            set truncated to truncated or clipped
+            value visible is clean-bot-text with (when clipped give (nil.std.text::prefix-utf16 with body, maximum-units) otherwise give body end when)
+            value key is search-key with visible
+            value found is nil.std.text::index-of-literal-from with key, needle, 0
+            when found is less than 0 then continue repeating end when
+            when (the length of matches) is at least limit then give search-result with matches, yes end when
+            value excerpt is search-excerpt with visible, key, found, width, clipped
+            value stamp is number-field with (chat-member with message, "meta"), "createdAt"
+            append ((headers at index) plus "," plus (json-field with "messageId", (json-text with identifier)) plus "," plus
+                (json-field with "role", (json-text with role)) plus "," plus (json-field with "createdAt", (stamp becomes text)) plus "," plus
+                (json-field with "excerpt", (json-text with excerpt)) plus "}") to matches
+        end repeat
+    end repeat
+    give search-result with matches, truncated
+end paragraph

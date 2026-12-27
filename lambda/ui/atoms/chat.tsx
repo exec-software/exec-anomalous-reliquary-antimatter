@@ -20,8 +20,8 @@
  * surface that should need a reload to restyle.
  */
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { PanelRight, X } from 'lucide-react';
-import { useChatSurface, type ChatEntry } from '../../../renderer/src/chatSurface';
+import { Link2, PanelRight, X } from 'lucide-react';
+import { coordinationLabel, useChatSurface, type ChatEntry } from '../../../renderer/src/chatSurface';
 import { clearNotice, raiseNotice } from '../attention';
 import { findAtom } from '../../core/lattice';
 import { publish, useInput, useSignal, type Signal } from '../flow';
@@ -95,6 +95,7 @@ export function Transcript({ instance }: { instance: { id: string } }) {
   if (!chat) return <Unhosted what="The transcript" />;
   const view = chat.view;
   const activity = chat.activityPanel;
+  const coordination = chat.coordination;
   const activityLabel = `${activity?.open ? 'Hide' : 'Show'} outputs, subagents and sources`;
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -107,7 +108,7 @@ export function Transcript({ instance }: { instance: { id: string } }) {
         A strip rather than the menu the old header uses. There are five, they are one word
         each, and a card wide enough to read a conversation in is wide enough to show them.
       */}
-      {(activity || (view && view.modes.length > 1)) && (
+      {(coordination || activity || (view && view.modes.length > 1)) && (
         <div className="flex shrink-0 flex-wrap items-baseline gap-2 px-2 py-1">
           {view && view.modes.length > 1 && view.modes.map((mode) => (
             <button
@@ -123,11 +124,25 @@ export function Transcript({ instance }: { instance: { id: string } }) {
               {mode.label}
             </button>
           ))}
-          {activity && <button type="button" title={activityLabel} aria-label={activityLabel}
-            aria-pressed={activity.open} onClick={activity.toggle}
-            className={`ml-auto self-center p-0.5 ${activity.open ? 'lam-accent' : 'lam-dim hover:text-[rgb(var(--lam-accent))]'}`}>
-            <PanelRight size={14} />
-          </button>}
+          {(coordination || activity) && <div className="ml-auto flex items-center gap-2 self-center">
+            {coordination && <button
+              type="button"
+              aria-label={coordinationLabel(coordination.pending)}
+              aria-expanded={coordination.open}
+              aria-haspopup="dialog"
+              onClick={coordination.onToggle}
+              className={`inline-flex items-center gap-1 rounded px-1 py-0.5 text-[11px] focus-visible:outline ${coordination.open ? 'lam-accent' : 'lam-dim hover:text-[rgb(var(--lam-accent))]'}`}
+            >
+              <Link2 size={14} aria-hidden="true" />
+              Connected chats
+              {coordination.pending > 0 && <span aria-hidden="true" className="rounded border px-1 text-[10px] lam-accent">{coordination.pending > 99 ? '99+' : coordination.pending}</span>}
+            </button>}
+            {activity && <button type="button" title={activityLabel} aria-label={activityLabel}
+              aria-pressed={activity.open} onClick={activity.toggle}
+              className={`p-0.5 ${activity.open ? 'lam-accent' : 'lam-dim hover:text-[rgb(var(--lam-accent))]'}`}>
+              <PanelRight size={14} />
+            </button>}
+          </div>}
         </div>
       )}
       {/*
