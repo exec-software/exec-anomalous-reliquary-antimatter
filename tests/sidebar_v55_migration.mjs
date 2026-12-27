@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 
-const [debuggerUrl, pageUrl, conversationFile, sidebarFile, cursor, gravity, gemini] = process.argv.slice(2);
+const [debuggerUrl, pageUrl, conversationFile, sidebarFile, cursor, gravity, gemini, opencode] = process.argv.slice(2);
 const socket = new WebSocket(debuggerUrl);
 await new Promise((resolve, reject) => {
   socket.addEventListener('open', resolve, { once: true });
@@ -74,6 +74,7 @@ try {
       ['Cursor', 'Cursor export', cursor],
       ['Antigravity', 'Antigravity transcript', gravity],
       ['Gemini CLI', 'Gemini CLI session', gemini],
+      ['OpenCode', 'OpenCode export', opencode],
     ]) {
       await click(control(`Import ${source} chats`));
       await waitFor(control('Choose files'));

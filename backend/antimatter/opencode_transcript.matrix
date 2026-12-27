@@ -1,0 +1,395 @@
+book antimatter.opencode_transcript
+
+read everything from nil.std.core
+read everything from nil.std.nildata
+read nil.std.text
+read nil.std.collections
+read everything from antimatter.chat_json
+read json-field, json-text from antimatter.projects
+
+public constant limit-reached as text is "The local database review reached its limit. Choose individual exports to review more."
+
+!!! One shared allowance covers SQL rows and nested v2 content, including
+!!! ignored items and the work already done for sessions that are skipped.
+public Open-budget begin record
+    field remaining as number
+end record
+
+public charge-records receives budget as Open-budget, count as number returns boolean begin paragraph
+    when count is less than 0 or count is greater than budget.remaining then give no end when
+    set budget.remaining to budget.remaining minus count
+    give yes
+end paragraph
+
+!!! Input order is the database projection order. Part ownership comes from
+!!! the selected columns, never from untrusted fields inside the JSON payload.
+public Open-row begin record
+    field id as text
+    field parent as text
+    field kind as text
+    field created as number
+    field data as text
+end record
+
+Open-message begin record
+    field id as text
+    field parent as text
+    field role as text
+    field created as number
+    field summary as boolean
+    field failed as boolean
+    field parts as array of text
+    field inline-items as `Value`
+end record
+
+Open-session begin record
+    field id as text
+    field budget as Open-budget
+    field count as number
+    field bytes as number
+    field problem as text
+end record
+
+constant record-limit as number is 4000
+constant invalid-record as text is "Invalid OpenCode transcript record."
+constant invalid-tool as text is "Invalid OpenCode historical tool state."
+constant too-large as text is "The OpenCode transcript exceeds the import limits."
+constant key-pattern is (nil.std.text::compile-pattern with "[a-zA-Z0-9_-]+").unwrap with nothing
+
+valid-key receives key as text, prefix as text returns boolean begin paragraph
+    give (the length of key) is at most 256 and (nil.std.text::starts-with with key, prefix)
+        and ((nil.std.text::full-match with key-pattern, key).unwrap-or with Option.None).is-some with nothing
+end paragraph
+
+property-text receives node as `Value`, key as text returns text begin paragraph
+    give (chat-json-text with (chat-member with node, key)).unwrap-or with ""
+end paragraph
+
+present receives node as `Value`, key as text returns boolean begin paragraph
+    give (chat-json-has with node, key).unwrap-or with no
+end paragraph
+
+flag receives node as `Value`, key as text returns boolean begin paragraph
+    give (bool-value with (chat-member with node, key)).unwrap-or with no
+end paragraph
+
+json-array receives entries as array of text returns text begin paragraph
+    give "[" plus (nil.std.text::join with (nil.std.collections::vec-from with entries), ",") plus "]"
+end paragraph
+
+row-object receives row as Open-row returns Result of `Value`, text begin paragraph
+    when (the length of row.data) is greater than 8388608 then give Result.Error holding too-large end when
+    value parsed is chat-json-parse with row.data
+    when parsed.is-error with nothing or (chat-shape with (parsed.unwrap with nothing)) does not equal "object" then
+        give Result.Error holding invalid-record
+    end when
+    give parsed
+end paragraph
+
+!!! Keep the media category for the historical placeholder. Never copy file
+!!! paths, data URLs, provider metadata, or any other attachment fields.
+file-fields receives item as `Value` returns text begin paragraph
+    variable mime is property-text with item, "mime"
+    when mime equals "" or (the length of mime) is greater than 256 then set mime to "application/octet-stream" end when
+    give (json-field with "type", (json-text with "file")) plus "," plus (json-field with "mime", (json-text with mime))
+        plus "," plus (json-field with "url", (json-text with ""))
+end paragraph
+
+tool-fields receives legacy as boolean, item as `Value` returns Result of text, text begin paragraph
+    value call-id is property-text with item, (when legacy give "callID" otherwise give "id" end when)
+    value name is property-text with item, (when legacy give "tool" otherwise give "name" end when)
+    value state is chat-member with item, "state"
+    variable status is property-text with state, "status"
+    when not legacy and status equals "streaming" then set status to "pending" end when
+    when (nil.std.text::trim-ascii with call-id) equals "" or (the length of call-id) is greater than 256
+        or (nil.std.text::trim-ascii with name) equals "" or (the length of name) is greater than 240
+        or (status does not equal "completed" and status does not equal "error" and status does not equal "running" and status does not equal "pending") then
+        give Result.Error holding invalid-tool
+    end when
+    value input is chat-member with state, "input"
+    value pending is not legacy and status equals "pending"
+    when not pending and (chat-shape with input) does not equal "object" then give Result.Error holding invalid-tool end when
+    variable fields is (json-field with "status", (json-text with status)) plus ","
+        plus (json-field with "input", (when pending give "{}" otherwise give input.encoded end when))
+    variable attachments as array of text is []
+    variable output as text is ""
+    variable partial as text is ""
+    when status equals "completed" or status equals "error" then
+        value completed is status equals "completed"
+        when legacy then
+            when completed then
+                value body is chat-member with state, "output"
+                when (chat-shape with body) does not equal "text" then give Result.Error holding invalid-tool end when
+                set output to body.encoded
+                value timing is chat-member with state, "time"
+                when present with timing, "compacted" then
+                    value stamp is (as-i64 with (chat-member with timing, "compacted")).unwrap-or with -1
+                    when stamp is less than 0 or stamp is greater than 8640000000000000 then give Result.Error holding invalid-tool end when
+                    set fields to fields plus "," plus (json-field with "time", ("{" plus (json-field with "compacted", (stamp becomes text)) plus "}"))
+                end when
+                when present with state, "attachments" then
+                    value opened is chat-json-items with (chat-member with state, "attachments"), record-limit
+                    when opened.is-error with nothing then give Result.Error holding invalid-tool end when
+                    value items is opened.unwrap with nothing
+                    repeat for offset from 0 to (items.length with nothing)
+                        append ("{" plus (file-fields with ((items.get with offset).unwrap with nothing)) plus "}") to attachments
+                    end repeat
+                end when
+            otherwise
+                value metadata is chat-member with state, "metadata"
+                value saved is chat-member with metadata, "output"
+                when (flag with metadata, "interrupted") and (chat-shape with saved) equals "text" then set partial to saved.encoded end when
+            end when
+        otherwise
+            value opened is chat-json-items with (chat-member with state, "content"), record-limit
+            variable pieces as array of text is []
+            when opened.is-ok with nothing then
+                value items is opened.unwrap with nothing
+                when completed and (items.length with nothing) equals 0 then give Result.Error holding invalid-tool end when
+                repeat for offset from 0 to (items.length with nothing)
+                    value child is (items.get with offset).unwrap with nothing
+                    value kind is property-text with child, "type"
+                    when kind equals "text" and (chat-shape with (chat-member with child, "text")) equals "text" then
+                        append (property-text with child, "text") to pieces
+                    otherwise when kind equals "file" and completed then
+                        append ("{" plus (file-fields with child) plus "}") to attachments
+                    end when
+                end repeat
+            otherwise when completed or (chat-shape with (chat-member with state, "content")) equals "array" then
+                give Result.Error holding invalid-tool
+            end when
+            value body is nil.std.text::join with (nil.std.collections::vec-from with pieces), newline
+            value encoded is chat-json-string with body
+            when encoded.is-error with nothing then give Result.Error holding too-large end when
+            when completed then set output to (encoded.unwrap with nothing).encoded
+            otherwise when body does not equal "" then set partial to (encoded.unwrap with nothing).encoded end when
+        end when
+        when completed then
+            set fields to fields plus "," plus (json-field with "output", output) plus "," plus (json-field with "attachments", (json-array with attachments))
+        otherwise
+            value failure is chat-member with state, "error"
+            value reason is when legacy give failure otherwise give (chat-member with failure, "message") end when
+            when (chat-shape with reason) does not equal "text" then give Result.Error holding invalid-tool end when
+            set fields to fields plus "," plus (json-field with "error", reason.encoded)
+            when partial does not equal "" then
+                value extra is "{" plus (json-field with "interrupted", "true") plus "," plus (json-field with "output", partial) plus "}"
+                set fields to fields plus "," plus (json-field with "metadata", extra)
+            end when
+        end when
+    end when
+    give Result.Ok holding ((json-field with "callID", (json-text with call-id)) plus "," plus (json-field with "tool", (json-text with name))
+        plus "," plus (json-field with "state", ("{" plus fields plus "}")))
+end paragraph
+
+append-part receives session as Open-session, message as Open-message, legacy as boolean, supplied-id as text,
+    kind as text, item as `Value` returns nothing begin paragraph
+    when session.problem does not equal "" then give nothing end when
+    set session.count to session.count plus 1
+    when session.count is greater than record-limit then set session.problem to too-large give nothing end when
+    when (chat-shape with item) does not equal "object" or kind equals "" or (the length of kind) is greater than 64 then
+        set session.problem to invalid-record
+        give nothing
+    end when
+    when message.summary then give nothing end when
+    variable fields is json-field with "type", (json-text with kind)
+    when kind equals "file" then
+        set fields to file-fields with item
+    otherwise when kind equals "text" then
+        value body is chat-member with item, "text"
+        when (chat-shape with body) does not equal "text" then set session.problem to invalid-record give nothing end when
+        repeat for each key in ["synthetic", "ignored"]
+            when (present with item, key) and (chat-shape with (chat-member with item, key)) does not equal "boolean" then
+                set session.problem to invalid-record
+                give nothing
+            end when
+            when flag with item, key then give nothing end when
+        end repeat
+        set fields to fields plus "," plus (json-field with "text", body.encoded)
+    otherwise when kind equals "tool" then
+        when message.role does not equal "assistant" then set session.problem to invalid-tool give nothing end when
+        value converted is tool-fields with legacy, item
+        when converted.is-error with nothing then set session.problem to converted.unwrap-error with nothing give nothing end when
+        set fields to fields plus "," plus (converted.unwrap with nothing)
+    end when
+    !!! Only the type tag is needed to omit reasoning, control and bookkeeping parts.
+    value id is when legacy give supplied-id otherwise give ("prt_db_" plus (session.count becomes text)) end when
+    value rendered is "{" plus (json-field with "id", (json-text with id))
+        plus "," plus (json-field with "messageID", (json-text with message.id))
+        plus "," plus (json-field with "sessionID", (json-text with session.id)) plus "," plus fields plus "}"
+    set session.bytes to session.bytes plus (the length of rendered)
+    when session.bytes is greater than chat-value-byte-limit then set session.problem to too-large give nothing end when
+    append rendered to message.parts
+end paragraph
+
+append-items receives session as Open-session, message as Open-message, content as `Value`, files as boolean returns nothing begin paragraph
+    value opened is chat-json-items with content, record-limit
+    when opened.is-error with nothing then set session.problem to invalid-record give nothing end when
+    value items is opened.unwrap with nothing
+    when not (charge-records with session.budget, (items.length with nothing)) then
+        set session.problem to limit-reached
+        give nothing
+    end when
+    repeat for offset from 0 to (items.length with nothing)
+        value child is (items.get with offset).unwrap with nothing
+        value kind is when files give "file" otherwise give (property-text with child, "type") end when
+        evaluate append-part with session, message, no, "", kind, child
+        when session.problem does not equal "" then give nothing end when
+    end repeat
+end paragraph
+
+read-messages receives session as Open-session, legacy as boolean, rows as array of Open-row returns Result of array of Open-message, text begin paragraph
+    variable messages as array of Open-message is []
+    variable user-id as text is ""
+    variable previous as Option of Open-message is Option.None
+    repeat for each row in rows
+        value parsed is row-object with row
+        when parsed.is-error with nothing then give Result.Error holding (parsed.unwrap-error with nothing) end when
+        value item is parsed.unwrap with nothing
+        value role is when legacy give (property-text with item, "role") otherwise give row.kind end when
+        when role does not equal "user" and role does not equal "assistant" then
+            when legacy or role equals "" then give Result.Error holding invalid-record end when
+            when role equals "idle" then
+                value outcome is property-text with item, "outcome"
+                when (previous.is-some with nothing) and (outcome equals "failed" or outcome equals "interrupted") then
+                    value last is previous.unwrap with nothing
+                    set last.failed to yes
+                end when
+                set previous to Option.None
+            end when
+            continue repeating
+        end when
+        when not (valid-key with row.id, "msg") or row.created is less than 0 or row.created is greater than 8640000000000000 then
+            give Result.Error holding invalid-record
+        end when
+        value message is build Open-message with id being row.id, role being role, parent being "", created being row.created,
+            summary being no, failed being no, parts being [], inline-items being ((null-value with nothing).unwrap with nothing)
+        when role equals "user" then
+            set user-id to row.id
+            when not legacy then
+                evaluate append-part with session, message, no, "", "text", item
+                value files is chat-member with item, "files"
+                when (chat-shape with files) equals "array" then evaluate append-items with session, message, files, yes end when
+            end when
+        otherwise
+            set message.failed to present with item, "error"
+            when legacy then
+                set message.parent to property-text with item, "parentID"
+                when (present with item, "summary") and (chat-shape with (chat-member with item, "summary")) does not equal "boolean" then
+                    give Result.Error holding invalid-record
+                end when
+                set message.summary to flag with item, "summary"
+            otherwise
+                set message.parent to user-id
+                when user-id equals "" then give Result.Error holding invalid-record end when
+                when present with item, "content" then
+                    set message.inline-items to chat-member with item, "content"
+                    when (chat-shape with message.inline-items) does not equal "array" then give Result.Error holding invalid-record end when
+                end when
+                set previous to Option.Some holding message
+            end when
+        end when
+        when session.problem does not equal "" then give Result.Error holding session.problem end when
+        append message to messages
+    end repeat
+    give Result.Ok holding messages
+end paragraph
+
+message-json receives session as Open-session, message as Open-message returns text begin paragraph
+    value timing is "{" plus (json-field with "created", (message.created becomes text)) plus "}"
+    variable info is "{" plus (json-field with "id", (json-text with message.id))
+        plus "," plus (json-field with "sessionID", (json-text with session.id))
+        plus "," plus (json-field with "role", (json-text with message.role)) plus "," plus (json-field with "time", timing)
+    when message.role equals "assistant" then
+        set info to info plus "," plus (json-field with "parentID", (json-text with message.parent))
+        when message.failed then set info to info plus "," plus (json-field with "error", "true") end when
+        when message.summary then set info to info plus "," plus (json-field with "summary", "true") end when
+    end when
+    give "{" plus (json-field with "info", (info plus "}")) plus "," plus (json-field with "parts", (json-array with message.parts)) plus "}"
+end paragraph
+
+!!! Sort an index, leaving the messages in transcript order. For each key the
+!!! owning message comes first, followed by child references and parts. The
+!!! stable order keeps SQL ordinals intact even when message IDs are unrelated.
+attach-rows receives session as Open-session, legacy as boolean, messages as array of Open-message, parts as array of Open-row
+    returns Result of boolean, text begin paragraph
+    variable keys as array of text is []
+    variable part-ids as array of text is []
+    repeat for each message in messages
+        append message.id to keys
+    end repeat
+    repeat for each message in messages
+        append message.parent to keys
+    end repeat
+    repeat for each part in parts
+        when legacy then
+            when not (valid-key with part.id, "prt") then give Result.Error holding invalid-record end when
+            append part.id to part-ids
+        end when
+        append part.parent to keys
+    end repeat
+    variable seen as text is ""
+    repeat for each offset in (stable-sort-indices-text with part-ids, no)
+        when (part-ids at offset) equals seen then give Result.Error holding "Duplicate OpenCode part identifier." end when
+        set seen to part-ids at offset
+    end repeat
+    value count is the length of messages
+    variable owner as number is minus 1
+    repeat for each offset in (stable-sort-indices-text with keys, no)
+        value key is keys at offset
+        when offset is less than count then
+            when owner is at least 0 and (keys at owner) equals key then give Result.Error holding "Duplicate OpenCode message identifier." end when
+            set owner to offset
+            continue repeating
+        end when
+        when offset is less than (count times 2) and (messages at (offset minus count)).role equals "user" then continue repeating end when
+        when owner is less than 0 or (keys at owner) does not equal key then
+            give Result.Error holding "OpenCode transcript has a missing parent."
+        end when
+        value message is messages at owner
+        when offset is less than (count times 2) then
+            when message.role does not equal "user" or owner is at least (offset minus count) then give Result.Error holding invalid-record end when
+            continue repeating
+        end when
+        value row is parts at (offset minus (count times 2))
+        value parsed is row-object with row
+        when parsed.is-error with nothing then give Result.Error holding (parsed.unwrap-error with nothing) end when
+        value item is parsed.unwrap with nothing
+        value kind is when legacy give (property-text with item, "type") otherwise give row.kind end when
+        evaluate append-part with session, message, legacy, row.id, kind, item
+        when session.problem does not equal "" then give Result.Error holding session.problem end when
+    end repeat
+    give Result.Ok holding yes
+end paragraph
+
+public opencode-document receives version as text, identifier as text, title as text, created as number, updated as number,
+    messages as array of Open-row, parts as array of Open-row, budget as Open-budget returns Result of text, text begin paragraph
+    when version does not equal "v1" and version does not equal "v2" then give Result.Error holding "Unsupported OpenCode database layout." end when
+    when not (valid-key with identifier, "ses") or created is less than 0 or updated is less than created or updated is greater than 8640000000000000 then
+        give Result.Error holding invalid-record
+    end when
+    when (the length of messages) is greater than record-limit or (the length of parts) is greater than record-limit
+        or (the length of title) is greater than 8192 then give Result.Error holding too-large end when
+    value session is build Open-session with id being identifier, budget being budget, count being 0, bytes being 0, problem being ""
+    value legacy is version equals "v1"
+    value decoded is read-messages with session, legacy, messages
+    when decoded.is-error with nothing then give Result.Error holding (decoded.unwrap-error with nothing) end when
+    value entries is decoded.unwrap with nothing
+    value attached is attach-rows with session, legacy, entries, parts
+    when attached.is-error with nothing then give Result.Error holding (attached.unwrap-error with nothing) end when
+    variable rendered as array of text is []
+    repeat for each message in entries
+        !!! Projected parts precede inline assistant content in mixed v2 databases.
+        when (chat-shape with message.inline-items) equals "array" then
+            evaluate append-items with session, message, message.inline-items, no
+            when session.problem does not equal "" then give Result.Error holding session.problem end when
+        end when
+        append (message-json with session, message) to rendered
+    end repeat
+    value name is when title equals "" give "OpenCode session" otherwise give title end when
+    value timing is "{" plus (json-field with "created", (created becomes text)) plus "," plus (json-field with "updated", (updated becomes text)) plus "}"
+    value info is "{" plus (json-field with "id", (json-text with identifier)) plus "," plus (json-field with "title", (json-text with name))
+        plus "," plus (json-field with "time", timing) plus "}"
+    value output is "{" plus (json-field with "info", info) plus "," plus (json-field with "messages", (json-array with rendered)) plus "}"
+    when (the length of output) is greater than chat-value-byte-limit then give Result.Error holding too-large end when
+    give Result.Ok holding output
+end paragraph

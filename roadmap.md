@@ -56,6 +56,7 @@ a release or change the daily installation.
 - Keep the [review and consent contract](docs/adr/0001-review-local-chat-imports.md)
   covered by the Linux picker and restart tests. The desktop can preview local
   Claude Code, Codex, Cursor, Antigravity and Gemini CLI transcripts.
-- OpenCode session exports work today. A direct database preview requires
-  a NIL SQLite connection that cannot create or modify the source. Qualify
-  that provider independently and retain manual exports on older SDKs.
+- [OpenCode database preview](docs/adr/0002-read-only-opencode.md) uses the
+  optional [NIL read-only SQLite driver](https://github.com/exec-software/exec-nil-framework/pull/95).
+  Recheck both frontends and the desktop fixtures when the packaged SDK
+  picks it up. Keep session JSON imports available on older runtimes.
