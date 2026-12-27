@@ -471,6 +471,15 @@ Active-pull-request-read begin record
     field receipt as text
 end record
 
+public Desktop-text-batch begin record
+    field thread-id as text
+    field request-id as text
+    field root as Confirmed-root
+    field chunks as array of text
+    field progress as array of Desktop-progress-event
+    field phase as text
+end record
+
 Chat-turn begin record
     field identifier as text
     field source-id as text
@@ -549,6 +558,7 @@ Chat-turn begin record
     field workflow-continuation as Option of Workflow-continuation
     field carbon as Option of Carbon-turn
     field recovery as Option of Desktop-chat-recovery
+    field desktop-finish as Option of Desktop-text-batch
     field wire as Option of Chat-wire-round
     field steering as Option of Desktop-steering
     field device-notes as array of Device-guidance
@@ -580,41 +590,44 @@ public Local-chat begin record
     field vision-router as Option of Llama-vulkan
 end record
 
-public Desktop-text-batch begin record
-    field thread-id as text
-    field request-id as text
-    field root as Confirmed-root
-    field chunks as array of text
-    field progress as array of Desktop-progress-event
-end record
-
 public set-desktop-text-publication receives chat as Local-chat, enabled as boolean returns nothing begin paragraph
     when chat.desktop-text-publication equals enabled then give nothing end when
     set chat.desktop-text-publication to enabled
     repeat for each turn in chat.turns
+        set turn.desktop-finish to Option.None
         when turn.recovery.is-none with nothing then continue repeating end when
         value desktop is turn.recovery.unwrap with nothing
-        set desktop.remote-text to enabled
+        set desktop.remote-text to enabled and turn.phase equals "running" and desktop.page does not equal ""
+            and desktop.avatar.is-none with nothing and turn.source-id does not equal hag-source-id
         set desktop.remote-chunks to []
         set desktop.remote-bytes to 0
         set desktop.remote-progress to []
     end repeat
 end paragraph
 
+desktop-batch receives turn as Chat-turn, desktop as Desktop-chat-recovery returns Desktop-text-batch begin paragraph
+    value batch is build Desktop-text-batch with thread-id being turn.thread-key, request-id being turn.identifier,
+        root being (desktop.turn-root.unwrap with nothing), chunks being desktop.remote-chunks, progress being desktop.remote-progress, phase being turn.phase
+    set desktop.remote-chunks to []
+    set desktop.remote-bytes to 0
+    set desktop.remote-progress to []
+    give batch
+end paragraph
+
 public take-desktop-text receives chat as Local-chat returns array of Desktop-text-batch begin paragraph
     variable batches as array of Desktop-text-batch is []
     when not chat.desktop-text-publication then give batches end when
     repeat for each turn in chat.turns
+        when turn.desktop-finish.is-some with nothing then
+            append (turn.desktop-finish.unwrap with nothing) to batches
+            set turn.desktop-finish to Option.None
+            continue repeating
+        end when
         when turn.recovery.is-none with nothing then continue repeating end when
         value desktop is turn.recovery.unwrap with nothing
-        when desktop.turn-root.is-none with nothing or
+        when not desktop.remote-text or desktop.turn-root.is-none with nothing or
             ((the length of desktop.remote-chunks) equals 0 and (the length of desktop.remote-progress) equals 0) then continue repeating end when
-        value batch is build Desktop-text-batch with thread-id being turn.thread-key, request-id being turn.identifier,
-            root being (desktop.turn-root.unwrap with nothing), chunks being desktop.remote-chunks, progress being desktop.remote-progress
-        append batch to batches
-        set desktop.remote-chunks to []
-        set desktop.remote-bytes to 0
-        set desktop.remote-progress to []
+        append (desktop-batch with turn, desktop) to batches
     end repeat
     give batches
 end paragraph
@@ -626,6 +639,7 @@ end record
 
 public Desktop-turn-view begin record
     field request-id as text
+    field approval-id as text
     field started-at as number
     field latest-inference as text
     field waiting as boolean
@@ -651,10 +665,11 @@ public desktop-turn-for receives chat as Local-chat, thread-id as text, root as 
             continue repeating
         end when
         value origin is turn.recovery.unwrap with nothing
-        when origin.avatar.is-some with nothing or origin.turn-root.is-none with nothing then continue repeating end when
+        when origin.page equals "" or origin.avatar.is-some with nothing or origin.turn-root.is-none with nothing then continue repeating end when
         value started-root is origin.turn-root.unwrap with nothing
         when started-root.root equals root.root and started-root.identity equals root.identity then
             give Option.Some holding (build Desktop-turn-view with request-id being turn.identifier, started-at being origin.started-at,
+                approval-id being (when origin.page equals chat.desktop-page give (remote-approval-id with turn) otherwise give "" end when),
                 latest-inference being origin.latest-inference, waiting being (turn-waiting-on-agents with turn))
         end when
     end repeat
@@ -716,14 +731,26 @@ public active-desktop-approvals receives chat as Local-chat returns array of Des
     give active
 end paragraph
 
-public paired-approval-activity receives chat as Local-chat, response as text, receipt as text, request-id as text returns text begin paragraph
+paired-approval-turn receives chat as Local-chat, response as text, receipt as text returns Option of Chat-turn begin paragraph
     value found is find-turn with chat, response
-    when found.is-none with nothing then give "" end when
+    when found.is-none with nothing then give Option.None end when
     value turn is found.unwrap with nothing
-    when turn.receipt does not equal receipt or turn.tools.is-none with nothing then give "" end when
+    when turn.receipt does not equal receipt or turn.tools.is-none with nothing then give Option.None end when
     value tools is turn.tools.unwrap with nothing
-    when not tools.paired-workspace-read or (tools.workspace-mutation.is-none with nothing and tools.paired-command.is-none with nothing) then give "" end when
-    give remote-approval-activity with turn, request-id
+    when not tools.paired-workspace-read or (tools.workspace-mutation.is-none with nothing and tools.paired-command.is-none with nothing) then give Option.None end when
+    give found
+end paragraph
+
+public paired-approval-id receives chat as Local-chat, response as text, receipt as text returns text begin paragraph
+    value found is paired-approval-turn with chat, response, receipt
+    when found.is-none with nothing then give "" end when
+    give remote-approval-id with (found.unwrap with nothing)
+end paragraph
+
+public paired-approval-activity receives chat as Local-chat, response as text, receipt as text, request-id as text returns text begin paragraph
+    value found is paired-approval-turn with chat, response, receipt
+    when found.is-none with nothing then give "" end when
+    give remote-approval-activity with (found.unwrap with nothing), request-id
 end paragraph
 
 public local-chat-activity receives chat as Local-chat returns Chat-activity-summary begin paragraph
@@ -1907,7 +1934,7 @@ open-local-turn receives chat as Local-chat, session as Provider-session, state-
         drop-older-context being (compact-older or can-summarize), git-query being Option.None, review-capture being Option.None, pull-request-read being Option.None,
         pensieve-recall being Option.None, vision-look being Option.None, configured-look being Option.None, pensieve-project-check being Option.None, pensieve-status being Option.None, pensieve-feedback being Option.None, pensieve-automatic-checks being 0, command-job being Option.None, paired-command-job being Option.None,
         program-job being Option.None, tools being tools, workflow-origin being worker, workflow-continuation being Option.None,
-        carbon being carbon, recovery being recovery,
+        carbon being carbon, recovery being recovery, desktop-finish being Option.None,
         wire being (Option.Some holding wire), steering being steering, device-notes being [], device-note-bytes being 0,
         final-paired-steering being ""
     when tools.is-some with nothing and recovery.is-some with nothing then
@@ -2099,6 +2126,15 @@ settle-turn receives turn as Chat-turn, phase as text, error-text as text return
         end when
     end when
     evaluate capture-turn-event with turn, "finished", "", 0, phase
+    !!! Detaching a renderer can release recovery immediately. Hand the final
+    !!! deltas and outcome to Remote once, before that state disappears.
+    when turn.recovery.is-some with nothing then
+        value desktop is turn.recovery.unwrap with nothing
+        when desktop.remote-text and desktop.turn-root.is-some with nothing then
+            set turn.desktop-finish to Option.Some holding (desktop-batch with turn, desktop)
+            set desktop.remote-text to no
+        end when
+    end when
     set turn.carbon to Option.None
     set turn.tools to Option.None
     set turn.wire to Option.None
@@ -2778,13 +2814,20 @@ desktop-only-tool receives tools as Chat-tools, name as text returns boolean beg
         or (admitted-mcp-tool with tools, name).is-some with nothing
 end paragraph
 
-remote-approval-activity receives turn as Chat-turn, request-id as text returns text begin paragraph
+remote-approval-id receives turn as Chat-turn returns text begin paragraph
     when turn.phase does not equal "running" or turn.tools.is-none with nothing then give "" end when
     value tools is turn.tools.unwrap with nothing
     when (tools.mode does not equal "ask" and tools.paired-command.is-none with nothing) or tools.approval-id equals "" or tools.decision does not equal ""
         or tools.next-call is at least (the length of tools.calls) then give "" end when
     value call is tools.calls at tools.next-call
     when desktop-only-tool with tools, call.name then give "" end when
+    give tools.approval-id
+end paragraph
+
+remote-approval-activity receives turn as Chat-turn, request-id as text returns text begin paragraph
+    when (remote-approval-id with turn) equals "" then give "" end when
+    value tools is turn.tools.unwrap with nothing
+    value call is tools.calls at tools.next-call
     value family is tool-family with call.name
     value occurrence is turn.identifier plus ":" plus family plus ":" plus (tools.round becomes text) plus "-" plus (tools.next-call becomes text)
     value path is when tools.paired-command.is-some with nothing give (paired-command-review-location with (tools.paired-command.unwrap with nothing))

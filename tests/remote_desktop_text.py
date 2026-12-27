@@ -39,14 +39,14 @@ def verify(bundle, root, endpoint, plans, requests):
                               "ANTIMATTER_FOLDER_EXCHANGE": str(exchange)}
     tls = unused_port()
     with packaged_server(bundle, root, env, use_fixture_exchange=True) as port:
-        threads = ("idle", "before", "after", "browser", "unbound", "stale")
+        threads = ("idle", "before", "after", "browser", "unbound", "stale", "stopped", "failed")
         create_threads(port, *threads)
-        for thread in ("idle", "before", "after", "browser", "stale"):
+        for thread in ("idle", "before", "after", "browser", "stale", "stopped", "failed"):
             choose(port, exchange, thread, workspace)
         source = add_source(port, endpoint, MODEL)
         assert bridge(port, "chat:renderer-ready", OWNER, "native-text-page") is True
         for thread in threads[1:]:
-            plans[f"PRIVATE-PROMPT-{thread}"] = (Event(), "complete")
+            plans[f"PRIVATE-PROMPT-{thread}"] = (Event(), "lose" if thread == "failed" else "complete")
 
         def desktop(thread, *, provider_prompt=None):
             prompt = f"PRIVATE-PROMPT-{thread}"
@@ -96,6 +96,21 @@ def verify(bundle, root, endpoint, plans, requests):
         def events(token, after, wait=0, status=200):
             return authenticate_events(tls, pin, token, epoch=after["epoch"], after=after["sequence"], wait=wait, status=status)
 
+        def terminal(rows, thread, outcome="finished"):
+            row, = [item for item in rows if item["event"]["kind"] in ("turn.finished", "turn.failed")]
+            run = f"native-{thread}"
+            payload = {"requestId": run, "responseMessageId": run}
+            if outcome == "failed":
+                payload.update(code="internal", retryable=True, userMessage="The host could not finish this turn.")
+            else:
+                payload["finishReason"] = outcome
+            assert row["event"] == {"protocolVersion": 1, "hostId": identity, "projectId": project, "threadId": thread,
+                                    "kind": "turn.failed" if outcome == "failed" else "turn.finished", "payload": payload}
+            return {"threadId": thread, "requestId": run, "sequence": row["cursor"]["sequence"]}
+
+        empty = {"pendingApprovals": [], "completedReplies": []}
+        assert first["chatAlerts"] == empty
+
         def events_through_delta(token, after, thread, wait):
             accumulated = []
             for _ in range(4):
@@ -134,9 +149,18 @@ def verify(bundle, root, endpoint, plans, requests):
             reply, second = one.result(timeout=4), two.result(timeout=4)
         for batch in (reply, second):
             delta(batch, "before", "finished")
-        assert events(chat, cursor) == reply
-        cursor, peer_cursor = reply["cursor"], second["cursor"]
         before.done("complete")
+        # The terminal event can arrive separately from the final text.
+        replay = events(chat, cursor)
+        assert replay["events"][:len(reply["events"])] == reply["events"]
+        before_alert = terminal(replay["events"], "before")
+        cursor, peer_cursor = replay["cursor"], events(peer, peer_cursor)["cursor"]
+        first_alerts = {"pendingApprovals": [], "completedReplies": [before_alert]}
+        assert bootstrap(chat)["chatAlerts"] == bootstrap(peer)["chatAlerts"] == first_alerts
+        late = pair(port, tls, pin, exchange, ["chat"])
+        late_session = bootstrap(late)
+        assert late_session["chatAlerts"] == empty and late_session["cursor"]["sequence"] == 0
+        baseline = cursor["sequence"]
 
         after = desktop("after")
         # The desktop renderer has not polled or acknowledged this turn.
@@ -152,6 +176,7 @@ def verify(bundle, root, endpoint, plans, requests):
         delta(peer_reply, "after", PREFIX)
         cursor, peer_cursor = reply["cursor"], peer_reply["cursor"]
         reconnect = bootstrap(chat, "after")
+        assert reconnect["chatAlerts"] == first_alerts
         assert reconnect["cursor"] == cursor and events(chat, cursor)["events"] == []
         live = answer(reconnect["selectedThread"], "after")
         assert live["content"] == PREFIX and live["failed"] is False
@@ -189,13 +214,19 @@ def verify(bundle, root, endpoint, plans, requests):
                     and event["payload"]["requestId"] == "native-after"
                     and event["payload"]["inference"]["phase"] == "complete")
 
-        # The final text and completion telemetry can land in separate polls.
-        already_complete = any(completed(row) for row in reply["events"])
-        following = events(chat, cursor, 0 if already_complete else 2600)
-        assert all(completed(row) and row["cursor"]["sequence"] > cursor["sequence"]
+        # A reconnect after the last delta still sees exactly one completion.
+        following = events(chat, cursor)
+        assert all((completed(row) or row["event"]["kind"] == "turn.finished") and row["cursor"]["sequence"] > cursor["sequence"]
                    for row in following["events"]), following["events"]
-        completion, = [row for row in reply["events"] + following["events"] if completed(row)]
+        rows = reply["events"] + following["events"]
+        completion, = [row for row in rows if completed(row)]
         assert set(completion["event"]["payload"]) == {"requestId", "inference"}
+        after_alert = terminal(rows, "after")
+        alerts = {"pendingApprovals": [], "completedReplies": [before_alert, after_alert]}
+        assert bootstrap(chat)["chatAlerts"] == bootstrap(chat, "after")["chatAlerts"] == alerts
+        late_alert = terminal(events(late, late_session["cursor"])["events"], "after")
+        assert late_alert == after_alert | {"sequence": after_alert["sequence"] - baseline}
+        assert bootstrap(late)["chatAlerts"] == {"pendingApprovals": [], "completedReplies": [late_alert]}
         cursor = following["cursor"]
         assert events(chat, cursor)["events"] == []
 
@@ -217,6 +248,19 @@ def verify(bundle, root, endpoint, plans, requests):
         unbound.done("complete")
         bridge(port, "chat:drain", browser["id"], browser["receipt"], 0)
         assert events(chat, cursor, 270)["events"] == []
+
+        for thread, outcome in (("stopped", "cancelled"), ("failed", "failed")):
+            turn = desktop(thread)
+            turn.partial()
+            if outcome == "cancelled":
+                assert turn.invoke("chat:cancel") is True
+                assert turn.invoke("chat:cancel") is False
+            plans[f"PRIVATE-PROMPT-{thread}"][0].set()
+            turn.done(outcome)
+            replay = events(chat, cursor)
+            terminal(replay["events"], thread, outcome)
+            assert bootstrap(chat)["chatAlerts"] == alerts
+            cursor = replay["cursor"]
 
         stale = desktop("stale")
         visible = events_through_delta(chat, cursor, "stale", 6000)
@@ -240,7 +284,8 @@ def verify(bundle, root, endpoint, plans, requests):
         hidden = events(chat, cursor)
         assert hidden["events"] == [] and hidden["cursor"] == visible["cursor"]
         assert transcript(chat, "stale", status=404)["error"]["code"] == "NOT_FOUND"
-        assert "selectedThread" not in bootstrap(chat, "stale")
+        hidden_session = bootstrap(chat, "stale")
+        assert "selectedThread" not in hidden_session and hidden_session["chatAlerts"] == empty
         plans["PRIVATE-PROMPT-stale"][0].set()
         stale.done("complete")
         assert events(chat, visible["cursor"], 270)["events"] == []
@@ -248,6 +293,7 @@ def verify(bundle, root, endpoint, plans, requests):
         original.rename(workspace)
         assert events(chat, cursor) == visible
         assert events(chat, visible["cursor"])["events"] == []
+        assert bootstrap(chat)["chatAlerts"] == alerts
 
 
 def main():
@@ -263,7 +309,7 @@ def main():
         root = Path(temporary)
         subprocess.run(["dbus-run-session", "--", sys.executable, str(Path(__file__).resolve()),
                         "--package", args.package, "--isolated", root], env=private_env(root / "env"), check=True, timeout=100)
-    print("Packaged Remote resumes ordinary desktop replies at the current cursor and replays only visible text for confirmed scopes.")
+    print("Remote replayed visible desktop text and terminal events. Only successful replies in confirmed scopes produced alerts.")
 
 
 if __name__ == "__main__":

@@ -685,6 +685,14 @@ the host keeps these notes for up to ten minutes, subject to a shared limit
 of 32 receipt groups and 4 MiB. Stopping the listener clears the notes. A phone paired again
 gets a new identity and cannot read the earlier pairing's notes.
 
+A paired client can recover missed Chat alerts when it reconnects.
+The `chatAlerts` section of `/v1/bootstrap` lists pending approvals the device
+can resolve. For a turn started on a phone, only that phone can receive its
+approval alert. The host also keeps the last 32 successful reply identities
+in memory, filtered to the device's pairing and currently visible projects.
+Stopped and failed replies do not produce completion alerts. These records
+contain IDs and sequence numbers without messages, steering notes or tool data.
+
 The host keeps applied Remote command receipts for up to seven days. A separate
 history retains up to 50,000 paired creation, rename, pin, model, delete, and Chat start
 command identities. An exact creation retry can recover its original

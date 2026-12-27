@@ -16,9 +16,11 @@ read read-providers from antimatter.provider_store
 read live-thread-root from antimatter.thread_workspace
 read Confirmed-root, confirmed-default-workspace from antimatter.workspace
 read Remote-pairing-offers from antimatter.remote_pairing_offers
+read allows-capability from antimatter.remote_devices
 read Local-chat, Desktop-live-reply, desktop-live-replies, desktop-turn-for from antimatter.local_chat
 read chat-steering-sha from antimatter.chat_steering_history
-read Remote-event-journal, append-remote-thread-event, remote-event-scope-key, append-remote-steering-change from antimatter.remote_event_journal
+read Remote-event-journal, append-remote-thread-event, remote-event-scope-key, append-remote-steering-change,
+    remote-event-cursor, remote-completed-replies from antimatter.remote_event_journal
 read Remote-steering-session, owned-remote-steering, refresh-remote-steering from antimatter.remote_steering
 read project-remote-inference from antimatter.remote_progress
 read read-remote-project-history, current-remote-project-root, remember-visible-remote-roots from antimatter.remote_project_history
@@ -53,6 +55,7 @@ public Remote-active-turn-view begin record
     field started-at as number
     field inference as text
     field waiting as boolean
+    field approval-id as text
 end record
 
 public remote-read-id receives identifier as text returns boolean begin paragraph
@@ -464,11 +467,12 @@ active-turn-in-conversation receives conversation as Remote-conversation, chat a
         otherwise give "" end when
     give Option.Some holding (build Remote-active-turn-view with thread-id being conversation.identifier,
         project-id being conversation.project.id, request-id being turn.request-id, response-id being turn.request-id, started-at being turn.started-at,
-        inference being inference, waiting being turn.waiting)
+        inference being inference, waiting being turn.waiting, approval-id being turn.approval-id)
 end paragraph
 
 public read-remote-bootstrap receives state-root as text, host-version as text, offers as Remote-pairing-offers,
-    project-key as text, device as `Value`, cursor as text, selected-id as text, desktop-chat as Option of Local-chat,
+    project-key as text, device as `Value`, epoch as text, baseline as number, journal as Remote-event-journal,
+    selected-id as text, desktop-chat as Option of Local-chat,
     paired as array of Remote-active-turn-view, notes as Remote-steering-session returns Result of text, text begin paragraph
     value available is load-projection with state-root, project-key
     when available.is-error with nothing then give Result.Error holding (available.unwrap-error with nothing) end when
@@ -517,9 +521,13 @@ public read-remote-bootstrap receives state-root as text, host-version as text, 
     end when
     variable summaries as array of text is []
     variable active-turns as array of text is []
+    value can-approve is allows-capability with device, "approvals"
+    variable approvals as array of text is []
+    variable scopes as array of text is []
     variable selected-thread as text is ""
     repeat for each conversation in projection.conversations
         value project is conversation.project
+        append (remote-event-scope-key with conversation.identifier, project.id) to scopes
         when project.id equals default-id then
             when default-project equals "" then
                 set default-project to project-json with project, capabilities, yes
@@ -541,6 +549,10 @@ public read-remote-bootstrap receives state-root as text, host-version as text, 
         when active.is-some with nothing then
             value turn is active.unwrap with nothing
             value request-id is json-text with turn.request-id
+            when can-approve and turn.approval-id does not equal "" then
+                append (encode-object with [(json-field with "threadId", (json-text with conversation.identifier)),
+                    (json-field with "requestId", request-id), (json-field with "approvalId", (json-text with turn.approval-id))]) to approvals
+            end when
             append (json-field with "activeRequestId", request-id) to summary
             variable turn-fields is [(json-field with "threadId", (json-text with conversation.identifier)),
                 (json-field with "requestId", request-id), (json-field with "responseMessageId", (json-text with turn.response-id)),
@@ -554,6 +566,9 @@ public read-remote-bootstrap receives state-root as text, host-version as text, 
             set selected-thread to transcript-json with conversation, state-root, desktop-chat, (member-text with device, "id"), notes
         end when
     end repeat
+    value cursor is remote-event-cursor with epoch, (journal.sequence minus baseline)
+    value alerts is encode-object with [(json-field with "pendingApprovals", (encode-list with approvals)),
+        (json-field with "completedReplies", (remote-completed-replies with journal, baseline, scopes))]
     value encoded-projects is when default-project equals "" give "[]"
         otherwise when (the length of projects) equals 0 give ("[" plus default-project plus "]")
         otherwise give ("[" plus default-project plus "," plus (nil.std.text::join with (nil.std.collections::vec-from with projects), ",") plus "]") end when
@@ -563,7 +578,7 @@ public read-remote-bootstrap receives state-root as text, host-version as text, 
         (json-field with "capabilities", capabilities), (json-field with "revision", (json-text with (projection.revision becomes text))),
         (json-field with "projects", encoded-projects), (json-field with "models", (catalog-json with state-root)),
         (json-field with "conversations", (encode-list with summaries)), (json-field with "activeTurns", (encode-list with active-turns)),
-        (json-field with "cursor", cursor),
+        (json-field with "chatAlerts", alerts), (json-field with "cursor", cursor),
         (json-field with "commandOutcomes", (outcomes.unwrap with nothing))]
     when selected-thread does not equal "" then append (json-field with "selectedThread", selected-thread) to fields end when
     value response is checked-response with (encode-object with fields)
