@@ -7,7 +7,8 @@ model provider or an additional SDK.
 
 ## In this guide
 
-- [Choose the desktop](#choose-the-desktop) · [Check desktop Chat](#check-desktop-chat)
+- [Choose your assistant](#choose-your-assistant) · [Choose the desktop](#choose-the-desktop) · [Check desktop Chat](#check-desktop-chat)
+- [Run Atoma Host on Linux](#run-atoma-host-on-linux)
 - [Standalone Linux package](#run-the-standalone-elf-build) · [Linux development build](#run-the-linux-development-build) · [Hosted A2E](a2e.md)
 - [NIL projects](#work-with-nil-projects-and-files) · [Rust and C++](#work-with-rust-and-c-in-code) · [Workspace review](#review-a-local-workspace) · [Terminal](#open-a-terminal)
 - [Source files on the Board](#arrange-source-files-on-the-board) · [Goetic boards](#work-on-a-goetic-board)
@@ -198,6 +199,33 @@ Set `ANTIMATTER_PORT` to choose another port. The launcher stores state in
 `${XDG_DATA_HOME:-$HOME/.local/share}/antimatter-next`, or in the directory set
 by `ANTIMATTER_STATE_DIR`. Desktop mode starts its own loopback server and stops
 it when Antimatter quits.
+
+## Run Atoma Host on Linux
+
+To keep paired conversations and scheduled tasks available without a window,
+open **Settings → General → Your assistant → Open Remote settings** on the
+desktop. Enable Remote, choose the intended network address, and pair your
+device. Confirm its workspace and model access. Quit the desktop completely.
+
+Run `./antimatter-next/antimatter --atoma-host` from an extracted bundle or
+`~/.local/bin/antimatter-next --atoma-host` after a standard installation.
+Use the same account and ordinary profile, with the keyring unlocked.
+Wait for **[atoma-host] Ready** before connecting the paired client.
+The host uses the saved TLS listener. It leaves the browser port closed.
+
+Only one process can own the profile. Stop the host with **Ctrl+C** before
+reopening it on the desktop to change access or pair another device.
+Paired devices receive the assistant name. The selected model receives
+the working style, and desktop steering notes stay private. Phone commands
+remain confined to confirmed workspaces.
+
+For an optional user service, review the [sample unit](atoma-host.service)
+and adjust its executable path for your installation. Copy it to
+`~/.config/systemd/user/atoma-host.service`, run `systemctl --user daemon-reload`,
+then `systemctl --user start atoma-host.service`. Use
+`journalctl --user -u atoma-host.service` to check readiness and
+`systemctl --user stop atoma-host.service` to release the profile.
+Keyring access may require a logged-in desktop session.
 
 ## Run the Linux development build
 

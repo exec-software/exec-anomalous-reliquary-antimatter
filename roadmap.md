@@ -31,6 +31,11 @@ a release or change the daily installation.
   interrupted setup, named-profile isolation and the main Chat request
   alongside the existing context and specialist tests.
 
+- Verify [Atoma Host](docs/adr/0005-atoma-host.md) on standalone Linux with
+  one ordinary profile owner, paired TLS resume and a scheduled task.
+  Keep desktop-only features and the browser bridge out of host mode.
+  Native Anomalous service startup remains open.
+
 ## Native Anomalous gates still open
 
 - Qualify the experimental signed A2E1 Reliquary profile or migrate it to
