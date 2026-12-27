@@ -73,7 +73,7 @@ def verify(bundle, root, chrome, node, voice=False, surface="lambda"):
                               "ANTIMATTER_FOLDER_EXCHANGE": str(exchange)}
     tls = unused_port()
     with held_provider(CONTINUED) as (endpoint, started, disconnected, requests), \
-            packaged_server(bundle, root, env, use_fixture_exchange=True, startup_timeout=60) as port, chromium(root, chrome) as debug:
+            packaged_server(bundle, root, env, use_fixture_exchange=True) as port, chromium(root, chrome) as debug:
         create_threads(port, "owned", "unrelated")
         choose(port, exchange, "owned", project)
         initial = bridge(port, "conversations:load")
