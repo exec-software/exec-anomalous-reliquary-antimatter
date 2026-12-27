@@ -101,6 +101,7 @@ try {
   });
   await command('Page.navigate', {url: pageUrl});
   await waitFor(`Boolean(${lambda})`);
+  assert.equal(await evaluate("document.querySelectorAll('.lam-window-grip, .lam-window-keys').length"), 0);
   assert.equal(await evaluate('window.electronAPI.lambdaBackground.get().then(b => b.source)'), 'none');
   assert.equal(await evaluate(`window.electronAPI.lambdaBackground.set({source:'web',url:'file:///unavailable'})
     .then(() => false, () => true)`), true);
@@ -142,9 +143,35 @@ try {
   await waitFor(`window.electronAPI.conversations.load().then(s => s.threads[0].messages.at(-1)?.content.endsWith('63 · finished'))`);
   await command('Page.navigate', {url: pageUrl + '?surface=legacy'});
   await waitFor(`!(${lambda}) && Boolean(${byText('Settings')})`);
+  // The native host requests client decoration before the first draggable
+  // rectangle exists. The toolbar may scroll, but the grip and keys must stay put.
+  await command('Page.addScriptToEvaluateOnNewDocument', {
+    source: "Object.defineProperty(window, '__antimatterClientChrome', {value: true})",
+  });
+  await command('Emulation.setDeviceMetricsOverride', {width: 470, height: 680, deviceScaleFactor: 1, mobile: false});
   await command('Page.navigate', {url: pageUrl});
   await waitFor(`Boolean(${lambda})`);
-  console.log('Lambda keyboard focus and history, Settings round trip, draft and streaming continuity, background checks and one-launch recovery passed.');
+  const grip = '.lam-window-grip[data-nil-webview-region="drag"]';
+  await waitFor(`Boolean(document.querySelector('.lam-window-corner ${grip}'))`);
+  assert.equal(await evaluate(`Boolean((${lambda}).closest('header').querySelector('[data-nil-webview-region="drag"]'))`), false);
+  await press('D', 'KeyD', 68, 10); // Clearing the surface replaces the bar card with a title bar.
+  await waitFor(`Boolean(document.querySelector('header ${grip}')) && !document.querySelector('.lam-window-corner')`);
+  const toolbar = await evaluate(`(() => {
+    const grip = document.querySelector('.lam-window-grip');
+    const keys = document.querySelector('[aria-label="Window controls"][data-nil-webview-region="no-drag"]');
+    const viewport = (${lambda}).parentElement;
+    const before = [grip, keys].map(e => e.getBoundingClientRect().x);
+    viewport.scrollLeft = viewport.scrollWidth;
+    return { scrolled: viewport.scrollLeft > 0, controls: keys.querySelectorAll('button').length,
+      fixed: [grip, keys].every((e, i) => {
+        const box = e.getBoundingClientRect();
+        return box.width > 0 && box.left >= 0 && box.right <= innerWidth && box.x === before[i];
+      }) };
+  })()`);
+  assert.deepEqual(toolbar, { scrolled: true, controls: 4, fixed: true });
+  await press('D', 'KeyD', 68, 10);
+  await waitFor(`Boolean(document.querySelector('.lam-window-corner ${grip}'))`);
+  console.log('Lambda keyboard focus and history, Settings round trip, draft and streaming continuity, background checks, one-launch recovery and narrow title bar passed.');
 } finally {
   socket.close();
 }

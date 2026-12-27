@@ -106,8 +106,9 @@ also checks active phone turns and project visibility.
 
 Run `python3 tests/lambda_desktop.py /path/to/antimatter-next --sdk /path/to/sdk --chrome /path/to/chrome`
 to check interface changes, draft and stream continuity, profile persistence,
-the local relay and Matrix card execution. The test uses disposable profiles
-and a loopback inference fixture.
+the local relay, Matrix card execution and the title bar at a narrow width.
+For a package without Node.js, add `--node /path/to/node` with a Node.js 22
+executable. The test uses disposable profiles and a loopback inference fixture.
 
 ### Check desktop Chat
 
@@ -443,6 +444,11 @@ frame on other displays. Antimatter can minimize, maximize, enter or leave
 fullscreen, and close the native main window. **Always on top** applies when
 the X11 window manager supports it. **About Antimatter** opens a fixed modal
 and focuses the existing dialog when reopened.
+
+With a custom window frame, drag Lambda's dotted grip to move the window.
+Double-click the grip to maximize or restore it. When the bar is a card on
+the desktop, the grip and window controls stay in the upper right corner.
+On narrow windows you can scroll the toolbar without moving the window controls.
 
 When a desktop tray host supports StatusNotifierItem, closing the main window
 keeps Antimatter running and clears its native Preview. Use **Show Antimatter**
