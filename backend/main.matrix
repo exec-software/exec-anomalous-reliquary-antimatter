@@ -80,7 +80,7 @@ read desktop-read, desktop-edit, v55-desktop-patch from antimatter.desktop_prefe
 read Doom-service, make-doom, expire-doom, doom-runtime-asset, doom-chosen-wad, doom-read-chunk, discard-doom-read,
     doom-open-game, doom-save-begin, doom-save-chunk, doom-save-cancel, doom-save-finish from antimatter.doom
 read ordinary-external-link from antimatter.external_links
-read configure-remote-offline, remote-host-unavailable from antimatter.remote_settings
+read configure-remote-offline, remote-host-unavailable, read-remote-host-settings from antimatter.remote_settings
 read Remote-identity-service, make-remote-identity-service, prepare-remote-identity, poll-remote-identity,
     advance-remote-identity, close-remote-identity, remote-identity-active from antimatter.remote_identity
 read Remote-host, make-remote-host, remote-host-state, configure-remote-host, restore-remote-host, stop-remote-host, advance-remote-host,
@@ -7257,6 +7257,14 @@ pump-desktop-open receives services as Site-services, server as engine returns n
     set services.desktop-open-waiting to Option.None
 end paragraph
 
+advance-scheduled-agents receives services as Site-services, state-root as text returns nothing begin paragraph
+    value next-agent-source is next-agent-provider with services.agent-tasks
+    value allow-agent-start is next-agent-source does not equal ""
+        and (local-inference-blocker with services, state-root, next-agent-source) equals ""
+        and not (provider-credentials-restoring with services.providers, state-root, next-agent-source)
+    evaluate advance-agent-tasks with services.agent-tasks, services.chat, services.providers, state-root, services.trust-file, allow-agent-start
+end paragraph
+
 main returns number begin paragraph
     when (arg-count with nothing) equals 4 and (arg with 0) equals "--read-update-feed" then
         say read-update-feed-worker with (arg with 1), (arg with 2), (arg with 3)
@@ -7266,6 +7274,20 @@ main returns number begin paragraph
         say run-update-install-worker with (arg with 1), (arg with 2), (arg with 3), (arg with 4),
             (arg with 5), (arg with 6), (arg with 7), (arg with 8)
         give 0
+    end when
+    !!! Only an explicit launcher argument may select the windowless host.
+    value headless is (arg-count with nothing) equals 1 and (arg with 0) equals "--atoma-host"
+    when headless then
+        when (environment with "ANTIMATTER_INSTANCE", "") does not equal ""
+            or (environment with "ANTIMATTER_FOLDER_EXCHANGE", "") does not equal ""
+            or (environment with "ANTIMATTER_SESSION_DIR", "") equals "" then
+            say "[atoma-host] Use the ordinary Linux launcher without a desktop exchange."
+            give 2
+        end when
+        when (environment with "ANTIMATTER_KEYRING", "auto") equals "off" then
+            say "[atoma-host] A secure operating-system keyring is required."
+            give 2
+        end when
     end when
     value port-text is environment with "ANTIMATTER_PORT", "47155"
     value parsed-port is Convert.try_to_i64 with port-text
@@ -7294,22 +7316,33 @@ main returns number begin paragraph
         say "Cannot open Antimatter state. " plus (locked.unwrap-error with nothing)
         give 3
     end when
+    when headless then
+        value preferences is read-remote-host-settings with state-root
+        when preferences.is-error with nothing or not (preferences.unwrap with nothing).enabled then
+            say "[atoma-host] Enable Remote Workspaces and pair a device on the desktop first."
+            give 2
+        end when
+    end when
     evaluate recover-interrupted-remote-turns with state-root, (nil.std.datetime::now with nothing)
 
     value authority is "127.0.0.1:" plus (port becomes text)
     value ready-token is environment with "ANTIMATTER_READY_TOKEN", "antimatter-next"
-    value server is start-engine with "127.0.0.1", port, 32
-    when not server.live then
-        say "Cannot listen on http://" plus authority
-        give 4
+    variable browser as Option of engine is Option.None
+    when not headless then
+        value server is start-engine with "127.0.0.1", port, 32
+        when not server.live then
+            say "Cannot listen on http://" plus authority
+            give 4
+        end when
+        when not (allow-large-post with server, "/api/chat-payload", chat-bridge-wire-limit)
+            or not (allow-large-post with server, "/api/chat-image", (chat-image-byte-limit plus 4096)) then
+            evaluate stop-engine with server
+            say "Could not configure the Antimatter Chat request limit."
+            give 4
+        end when
+        say "Antimatter listening at http://" plus authority plus "/"
+        set browser to Option.Some holding server
     end when
-    when not (allow-large-post with server, "/api/chat-payload", chat-bridge-wire-limit)
-        or not (allow-large-post with server, "/api/chat-image", (chat-image-byte-limit plus 4096)) then
-        evaluate stop-engine with server
-        say "Could not configure the Antimatter Chat request limit."
-        give 4
-    end when
-    say "Antimatter listening at http://" plus authority plus "/"
     value trust-file is environment with "ANTIMATTER_CA_FILE", ""
     value folder-exchange is environment with "ANTIMATTER_FOLDER_EXCHANGE", ""
     value session-directory is environment with "ANTIMATTER_SESSION_DIR", folder-exchange
@@ -7444,11 +7477,11 @@ main returns number begin paragraph
         application-port being port
     evaluate bind-chat-vision-router with chat, services.llama-vulkan
     evaluate antimatter.local_chat::bind-chat-pull-requests with chat, services.pull-requests
-    when not (initialize-setup with state-root) then
+    when not headless and not (initialize-setup with state-root) then
         say "Cannot save the initial Antimatter setup."
         give 5
     end when
-    evaluate restore-feature-sdk with services.feature-sdk, state-root
+    when not headless then evaluate restore-feature-sdk with services.feature-sdk, state-root end when
     when session-directory does not equal "" then
         value published is store-state with session-directory, "server-ready", "ready"
         when published.is-error with nothing then
@@ -7472,10 +7505,15 @@ main returns number begin paragraph
         and (environment with "ANTIMATTER_RESTORE_REMOTE", "") equals "1"
     variable start-history-on-window as boolean is folder-exchange does not equal "" and folder-exchange equals session-directory
         and (environment with "ANTIMATTER_INSTANCE", "") equals "" and (environment with "ANTIMATTER_RESTORE_REMOTE", "") equals "1"
+    variable host-ready as boolean is no
+    variable host-failed as boolean is no
+    when headless then
+        evaluate restore-remote-host with services.remote-host, state-root, (nil.std.datetime::monotonic_milliseconds with nothing)
+    end when
     repeat forever
         set services.chat.native-port to beholdd-port with services.beholdd
         set services.chat.default-native-port to services.beholdd.default-port
-        when session-directory does not equal "" and (nil.std.io::exists with (session-directory plus "/server-stop")) then
+        when host-failed or (session-directory does not equal "" and (nil.std.io::exists with (session-directory plus "/server-stop"))) then
             evaluate stop-particle-history with particle
             evaluate stop-desktop-chat with services.chat
             evaluate close-inference-playground with services.playground
@@ -7583,10 +7621,41 @@ main returns number begin paragraph
             evaluate stop-pull-request-jobs with services.pull-requests
             evaluate stop-mcp-stdio with services.mcp-stdio
             evaluate shutdown-terminal-sessions with services.terminals
-            evaluate stop-movie-playback with services.movie-playback, server
-            evaluate stop-engine with server
-            give 0
+            when browser.is-some with nothing then
+                value engine-to-stop is browser.unwrap with nothing
+                evaluate stop-movie-playback with services.movie-playback, engine-to-stop
+                evaluate stop-engine with engine-to-stop
+            end when
+            give when host-failed give 2 otherwise give 0 end when
         end when
+        !!! The desktop owns the browser bridge and pairing UI. A host has
+        !!! only its previously enabled TLS listener and the same task queue.
+        when headless then
+            value stamp is nil.std.datetime::monotonic_milliseconds with nothing
+            evaluate pump-provider-credentials with services.providers, state-root
+            evaluate advance-vault-settings with services.vault, state-root, stamp
+            evaluate advance-remote-host with services.remote-host, (nil.std.datetime::now with nothing), stamp
+            when not (remote-host-active with services.remote-host) then
+                say "[atoma-host] Remote listener unavailable. Check the saved address and the operating-system keyring."
+                set host-failed to yes
+                continue repeating
+            end when
+            when services.remote-host.phase equals "running" then
+                evaluate pump-local-turns with services.chat
+                evaluate advance-review-jobs with services.reviews, state-root
+                evaluate advance-pull-request-jobs with services.pull-requests, state-root
+                evaluate pump-chat-schedules with services, state-root
+                evaluate pump-chat-agents with services, state-root
+                evaluate advance-scheduled-agents with services, state-root
+                when not host-ready then
+                    set host-ready to yes
+                    say "[atoma-host] Ready for paired Remote Workspace clients."
+                end when
+            end when
+            evaluate sleep-ms with 15
+            continue repeating
+        end when
+        value server is browser.unwrap with nothing
         evaluate retire-renderer-state with services
         evaluate pump-local-turns with services.chat
         value compaction is services.idle-compaction
@@ -7643,11 +7712,7 @@ main returns number begin paragraph
         evaluate pump-llama-vulkan with services, server, state-root
         evaluate pump-inference-unit-dashboard with services, server
         evaluate pump-runtime-profiles with services, server
-        value next-agent-source is next-agent-provider with services.agent-tasks
-        value allow-agent-start is next-agent-source does not equal ""
-            and (local-inference-blocker with services, state-root, next-agent-source) equals ""
-            and not (provider-credentials-restoring with services.providers, state-root, next-agent-source)
-        evaluate advance-agent-tasks with services.agent-tasks, services.chat, services.providers, state-root, services.trust-file, allow-agent-start
+        evaluate advance-scheduled-agents with services, state-root
         evaluate pump-agent-notification with services, state-root
         evaluate pump-provider-requests with services, server, state-root
         evaluate advance-vault-settings with services.vault, state-root, (nil.std.datetime::monotonic_milliseconds with nothing)
