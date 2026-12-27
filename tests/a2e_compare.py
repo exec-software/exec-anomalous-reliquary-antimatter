@@ -2,6 +2,7 @@
 """Compare a Linux release with a hosted Anomalous build of the same Antimatter sources."""
 
 import argparse
+from collections import Counter
 from hashlib import sha256
 import json
 import os
@@ -22,6 +23,90 @@ import elf_package
 EXECUTION = "linux-hosted-nil"
 RUNTIME = ("bin/nilinterpreter", "bin/nilbuild", "lib/libnilwebview.so")
 ROLES = ("server", "desktop")
+STARTUP_SCHEMA = "a2e.linux.probe.v4"
+CATALOG_SCHEMA = "a2e.linux.probe.v5"
+DESKTOP_OPS = [
+    "webview.v1.configure", "webview.v1.window", "webview.v1.show", "webview.v1.close",
+    "std_time.monotonic_milliseconds", "webview.v1.poll", "webview.v1.event_number",
+    "webview.v1.event_text", "webview.v1.release_event", "webview.v1.set_minimum_window_size",
+    "webview.v1.navigate", "webview.v1.evaluate_function",
+]
+SERVER_OPS = [
+    "file.exists", "file.create_private_directory", "file.is_private_directory", "file.acquire_file_lock",
+    "std_time.now", "net.listen", "net.set_blocking", "net.watch", "std_time.monotonic_milliseconds",
+    "random.hex", "file.is_executable", "file.inspect_rooted_directory", "file.probe_verified_rooted_path",
+    "file.create_verified_rooted_private_directory",
+]
+CATALOG_OPS = [
+    "file.list_verified_rooted_directory", "file.inspect_verified_rooted_directory",
+    "file.read_owned_rooted_snapshot", "random.bytes", "checksum.sha256_hex",
+]
+
+
+def expected_probe_policy(schema, adapter):
+    if schema not in (STARTUP_SCHEMA, CATALOG_SCHEMA):
+        raise AssertionError("Expected a signed v4 startup or v5 catalog policy")
+    expected = {
+        "schema": schema,
+        "adapter_sha256": adapter,
+        "operations": {"desktop": DESKTOP_OPS, "server": SERVER_OPS},
+        "smoke": {"script_sha256": a2e_desktop.PAGE_CHECK,
+                  "setup_function": "antimatter__setup__default_setup", "sleep_ms": 25},
+        "paired_server": {"execution": EXECUTION, "role": "server",
+                          "network": "private-loopback", "profile": "disposable"},
+        "startup": {"random_bytes": 24, "draws": 1, "root": "/state",
+                    "git_candidates": ["/usr/bin/git", "/bin/git"], "child": "model-downloads"},
+    }
+    if schema == CATALOG_SCHEMA:
+        expected["operations"]["server"] = SERVER_OPS + CATALOG_OPS
+        expected["catalog"] = {
+            "path": "/state/model-downloads", "limit": 4096, "reply_bytes": 1024,
+            "fixtures": list(a2e_state.CATALOG),
+            "missing": ["pensieve", "ny-tools.json", "tasks.json", "idle-compaction.json",
+                        "impulse-schedule.json", "/share/antimatter/vendor/pensieve"],
+            "snapshot_bytes": 4096, "journal_bytes": 16, "draws": 1,
+            "settings": "/state/dimension-settings", "lock": "settings.lock", "checksum": "ADKS1-empty",
+        }
+    return expected
+
+
+def check_probe_policy(policy, adapter):
+    """Check the signed authority independently of the runtime verifier."""
+    expected = expected_probe_policy(policy["schema"], adapter)
+    # Compare the two descriptors byte-for-byte against their own editions below.
+    actual = policy.copy()
+    for key in ("desktop_anpg", "listener_anpg"):
+        if not isinstance(actual.pop(key, None), str):
+            raise AssertionError(f"Missing {key} probe descriptor")
+    # JSON distinguishes integer limits from floats and booleans.
+    if json.dumps(actual, sort_keys=True) != json.dumps(expected, sort_keys=True):
+        raise AssertionError("Unexpected signed Linux probe scope, operations or adapter")
+
+
+def check_targets(role, meta, operations):
+    """Count literal service sites, including calls that probes never activate."""
+    families = Counter()
+    targets = set()
+    for row in meta["interop_targets"]:
+        namespace, target, sites = row["namespace"], row["target"], row["sites"]
+        if (set(row) != {"namespace", "target", "sites"} or type(sites) is not int or sites <= 0
+                or not isinstance(namespace, str) or not namespace or not isinstance(target, str) or not target
+                or (namespace, target) in targets):
+            raise AssertionError(f"Invalid {role} interop target metadata")
+        targets.add((namespace, target))
+        family = "intrinsic." + target.partition(".")[0] if namespace == "intrinsic" else namespace
+        families[family] += sites
+    requested = {("std_time", op.removeprefix("std_time.")) if op.startswith("std_time.") else ("intrinsic", op)
+                 for op in operations}
+    if (not requested <= targets or dict(families) != meta["service_families"]
+            or type(meta["unique_direct_interop_targets"]) is not int or len(targets) != meta["unique_direct_interop_targets"]
+            or type(meta["direct_interop_sites"]) is not int or sum(families.values()) != meta["direct_interop_sites"]
+            or any(type(n) is not int for n in meta["service_families"].values())):
+        raise AssertionError(f"Probe operations and static {role} service inventory disagree")
+    if role == "desktop":
+        sleeps = meta["opcodes"].get("TIME_SLEEP")
+        if type(sleeps) is not int or sleeps <= 0:
+            raise AssertionError("Missing desktop smoke sleep instruction")
 
 
 def fingerprint(path):
@@ -94,19 +179,7 @@ def check_manifest(linux, hosted, verified, files, report):
             or receipt["roles"] != {role: manifest["roles"][role]["sha256"] for role in ROLES}):
         raise AssertionError("Inspection receipt disagrees with the signed runtime or application manifest")
     policy = manifest["linux_probe"]
-    if (policy["schema"] != "a2e.linux.probe.v4"
-            or policy["paired_server"] != {"execution": "linux-hosted-nil", "role": "server",
-                                           "network": "private-loopback", "profile": "disposable"}
-            or policy["startup"] != {"random_bytes": 24, "draws": 1, "root": "/state",
-                                     "git_candidates": ["/usr/bin/git", "/bin/git"], "child": "model-downloads"}
-            or not {"std_time.monotonic_milliseconds", "webview.v1.navigate",
-                    "webview.v1.evaluate_function"} <= set(policy["operations"]["desktop"])
-            or not {"std_time.now", "std_time.monotonic_milliseconds", "net.listen",
-                    "net.set_blocking", "net.watch", "random.hex", "file.is_executable",
-                    "file.inspect_rooted_directory", "file.probe_verified_rooted_path",
-                    "file.create_verified_rooted_private_directory"} <= set(policy["operations"]["server"])
-            or fingerprint(hosted / "libexec/probe-webview")["sha256"] != policy["adapter_sha256"]):
-        raise AssertionError("Expected the signed WebView probe adapter from the matching NIL SDK")
+    check_probe_policy(policy, fingerprint(hosted / "libexec/probe-webview")["sha256"])
     report["linux_probe_policy"] = policy
 
     image = verified / "antimatter-next.an"
@@ -152,14 +225,11 @@ def check_manifest(linux, hosted, verified, files, report):
         magic, version, flags, sections = struct.unpack("<4sIII", elf_package.prefix(original, 16))
         if magic != b"NIL\0" or (version, flags, sections) != (meta["version"], meta["flags"], meta["section_count"]):
             raise AssertionError(f"Linux {role}.nil has a different wire format than the A2E manifest")
-        families = meta["service_families"]
-        if not isinstance(families, dict) or any(type(n) is not int or n < 0 for n in families.values()) \
-                or sum(families.values()) != meta["direct_interop_sites"]:
-            raise AssertionError(f"Inconsistent static service counts for {role}")
+        check_targets(role, meta, policy["operations"][role])
         report["programs"][role] = {
             **raw, "format": f"NIL v{version}", "flags": flags, "sections": sections,
             "packed_bytes": packed["bytes"], "packed_sha256": packed["sha256"],
-            "direct_interop_sites": meta["direct_interop_sites"], "service_families": families,
+            "direct_interop_sites": meta["direct_interop_sites"], "service_families": meta["service_families"],
         }
     return report["programs"]
 
@@ -276,10 +346,12 @@ def compare(options, report):
         if report["native_functions"]["reliquary_sha256"] != report["reliquary"]["sha256"]:
             raise AssertionError("Native functions were executed from a different Reliquary")
         probes = report["linux_probes"] = {"server": {}, "desktop": {}}
-        a2e_state.check(linux, hosted, root, probes["server"])
+        catalog = report["linux_probe_policy"]["schema"] == CATALOG_SCHEMA
+        a2e_state.check(linux, hosted, root, probes["server"], catalog=catalog)
         a2e_desktop.check(linux, hosted, root, probes["desktop"], options.gui)
-        if "startup" not in probes["server"]["scenarios"]:
-            raise AssertionError("Missing signed server startup comparison")
+        required = {"startup", *a2e_state.CATALOG} if catalog else {"startup"}
+        if not required <= probes["server"]["scenarios"].keys():
+            raise AssertionError("Missing signed server startup or catalog comparison")
         if options.gui:
             paired = probes["desktop"]["scenarios"]["paired"]
             if (not paired["matches_linux"] or paired["paired_server"]["sha256"] != originals["server"]["sha256"]

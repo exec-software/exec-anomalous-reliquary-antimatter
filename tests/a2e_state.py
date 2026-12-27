@@ -20,7 +20,16 @@ LOCK = "file.acquire_file_lock"
 OPEN_ERROR = "file.acquire_file_lock: cannot open lock file"
 BUSY_ERROR = "file.acquire_file_lock: lock is busy"
 EXISTS_ERROR = "file.create_private_directory: entry already exists"
-LOOPBACK = ("listener", "startup")
+CATALOG = ("catalog", "catalog-seeded")
+LOOPBACK = ("listener", "startup", *CATALOG)
+CATALOG_TIME = 1_700_000_000_123
+CATALOG_ROWS = [
+    {"name": "archive", "kind": "directory", "size": 0, "modified_ms": CATALOG_TIME},
+    {"name": "marker.txt", "kind": "file", "size": 4, "modified_ms": CATALOG_TIME},
+]
+SETTINGS_STOP = {"function": "nil__std__io__write_bytes_durable", "line": 609,
+                 "interop": "file.write_bytes_durable"}
+EMPTY_SETTINGS = b"ADKS1\0"
 
 
 def inventory(root):
@@ -71,9 +80,39 @@ def listening(pid, port):
     return False
 
 
-def linux_listener(linux, root, port, *, startup=False):
+def seed_catalog(downloads):
+    downloads.parent.mkdir(mode=0o700)
+    downloads.mkdir(mode=0o700)
+    archive = downloads / "archive"
+    archive.mkdir(mode=0o700)
+    marker = downloads / "marker.txt"
+    marker.write_bytes(b"A2E\n")
+    marker.chmod(0o600)
+    for path in (archive, marker):
+        os.utime(path, ns=(CATALOG_TIME * 1_000_000,) * 2)
+
+
+def linux_catalog(downloads):
+    rows = []
+    for path in sorted(downloads.iterdir()):
+        info = path.lstat()
+        assert info.st_uid == os.geteuid()
+        if stat.S_ISREG(info.st_mode):
+            assert info.st_nlink == 1 and path.read_bytes() == b"A2E\n"
+            kind, size = "file", info.st_size
+        else:
+            assert stat.S_ISDIR(info.st_mode) and not any(path.iterdir())
+            kind, size = "directory", 0
+        rows.append(dict(name=path.name, kind=kind, size=size, modified_ms=info.st_mtime_ns // 1_000_000))
+    return rows
+
+
+def linux_listener(linux, root, port, *, startup=False, catalog=None):
     """Observe the real server's socket without connecting a client."""
     command, env = server_command(linux, root, port)
+    downloads = root / "state/model-downloads"
+    if catalog == "catalog-seeded":
+        seed_catalog(downloads)
     # The guest chose the port in its private namespace. Use another fresh
     # namespace for Linux so the same port cannot collide with a host service.
     command = ["unshare", "--map-current-user", "--net", "--keep-caps", "sh", "-c",
@@ -89,11 +128,18 @@ def linux_listener(linux, root, port, *, startup=False):
                     # This fresh directory is created after the worker entropy
                     # request and workspace checks, before optional services.
                     try:
-                        info = (root / "state/model-downloads").lstat()
+                        info = downloads.lstat()
+                        if catalog:
+                            # A preseeded directory alone says nothing about
+                            # startup. The settings lock follows catalog recovery.
+                            lock = (root / "state/dimension-settings/settings.lock").lstat()
                     except FileNotFoundError:
                         time.sleep(0.01)
                         continue
                     assert info.st_uid == os.geteuid() and info.st_mode == stat.S_IFDIR | 0o700, info
+                    if catalog:
+                        assert lock.st_uid == os.geteuid() and lock.st_mode == stat.S_IFREG | 0o600 and lock.st_nlink == 1
+                        return linux_catalog(downloads)
                 break
             time.sleep(0.01)
         else:
@@ -135,6 +181,24 @@ def linux_exit(linux, scenario, root, port=None):
         return result.returncode, result.stdout.decode("utf-8")
 
 
+def check_catalog_stop(receipt):
+    assert receipt["blocked"] == SETTINGS_STOP and type(receipt["blocked"]["line"]) is int, (
+        "Unreviewed guest catalog startup barrier")
+    before = receipt["before_journal"]
+    assert set(before) == {"calls", "steps"} and all(
+        type(before[k]) is int and 0 < before[k] < receipt[k] for k in ("steps", "calls")
+    ), "Invalid pre-journal counters"
+
+
+def check_catalog_pair(empty, seeded):
+    # The journal uses fresh entropy. Only compare the deterministic work
+    # done before that draw, including the guest's iteration over both rows.
+    for receipt in (empty, seeded):
+        check_catalog_stop(receipt)
+    assert all(seeded["before_journal"][k] > empty["before_journal"][k] for k in ("calls", "steps")), (
+        "The guest did not process the nonempty catalog before journal startup")
+
+
 def check_clock(scenario, receipt, start_ms, end_ms):
     # The listener has a separate signed clock descriptor. A wall-time service
     # on any other state path does not authorize an ANPG monotonic read.
@@ -146,13 +210,14 @@ def check_clock(scenario, receipt, start_ms, end_ms):
     # Updates schedule their first check before random.hex. Startup also
     # initializes the vault's cleanup deadline after the workspace check.
     samples = clock["monotonic_ms"]
-    assert len(samples) == (2 if scenario == "startup" else 1), clock
+    expected = 5 if scenario in CATALOG else 2 if scenario == "startup" else 1
+    assert len(samples) == expected and set(clock) == {"grants", "monotonic_ms"}, clock
     assert all(type(sample) is int and start_ms <= sample <= end_ms for sample in samples), clock
     assert samples == sorted(samples), clock
     receipt["observed_monotonic_ms"] = {"before": start_ms, "after": end_ms}
 
 
-def check_startup(rows):
+def check_startup(rows, scenario="startup", handles=()):
     # The random worker identifier stays inside the task. Only its byte
     # count belongs in the public receipt.
     assert rows and rows[0] == {"operation": "random.hex", "bytes": 24, "error": ""}, (
@@ -171,8 +236,7 @@ def check_startup(rows):
             break
     # Workspace protection and the download catalog must see the same
     # directory identity. Its device and inode are specific to this fixture.
-    assert len(rows) == index + 4
-    workspace, catalog, probe, created = rows[index:]
+    workspace, catalog, probe, created = rows[index:index + 4]
     identity = workspace["value"]
     assert isinstance(identity, str) and re.fullmatch(r"[0-9]+:[1-9][0-9]*", identity)
     assert workspace == catalog == {"operation": "file.inspect_rooted_directory",
@@ -185,6 +249,62 @@ def check_startup(rows):
     assert child != identity and child.partition(":")[0] == identity.partition(":")[0]
     assert created == {"operation": "file.create_verified_rooted_private_directory",
                        "path": downloads, "value": child, "error": ""}
+    tail = rows[index + 4:]
+    if scenario in CATALOG:
+        check_catalog(scenario, tail, identity, child, handles)
+    else:
+        assert not tail, "Ordinary startup used catalog-only services"
+
+
+def catalog_services(scenario, identity, settings_id, settings_lock):
+    """The v5 prefix through the exact empty settings checksum."""
+    def service(operation, path, value, error="", **params):
+        return dict(operation="file." + operation, path=path, value=value, error=error, **params)
+
+    root = service("inspect_rooted_directory", "/state", identity)
+    entries = CATALOG_ROWS if scenario == "catalog-seeded" else []
+    settings = "/state/dimension-settings"
+    lock = settings + "/settings.lock"
+    return [
+        service("list_verified_rooted_directory", "/state/model-downloads", entries, limit=4096),
+        root,
+        service("probe_verified_rooted_path", "/state/pensieve", "missing"),
+        service("inspect_verified_rooted_directory", "/state/pensieve", 0,
+                "file.inspect_verified_rooted_directory: cannot open the rooted directory without following links"),
+        service("inspect_rooted_directory", "/share/antimatter/vendor/pensieve", 0,
+                "file.inspect_rooted_directory: cannot open root directory"),
+        root,
+        service("probe_verified_rooted_path", "/state/ny-tools.json", "missing"),
+        root,
+        service("read_owned_rooted_snapshot", "/state/idle-compaction.json", 0,
+                "file.read_rooted_snapshot: cannot open singly linked regular file", limit=4096),
+        root,
+        service("probe_verified_rooted_path", "/state/tasks.json", "missing"),
+        service("exists", "/state/impulse-schedule.json", 0),
+        {"operation": "random.bytes", "bytes": 16, "error": ""},
+        root, root, {"operation": "file.is_private_directory", "value": 1, "error": ""}, root,
+        service("probe_verified_rooted_path", settings, "missing"),
+        service("create_verified_rooted_private_directory", settings, settings_id),
+        service("inspect_verified_rooted_directory", settings, settings_id),
+        service("is_private_directory", settings, 1),
+        service("acquire_file_lock", lock, 0, OPEN_ERROR),
+        service("acquire_file_lock", lock, settings_lock),
+        {"operation": "checksum.sha256_hex", "bytes": len(EMPTY_SETTINGS),
+         "value": sha256(EMPTY_SETTINGS).hexdigest(), "error": ""},
+    ]
+
+
+def check_catalog(scenario, rows, identity, child, handles):
+    """Match the ordered v5 requests, including the original root identity."""
+    assert len(rows) == 24, "Missing or additional catalog service requests"
+    settings_id = rows[-6].get("value")
+    assert isinstance(settings_id, str) and re.fullmatch(r"[0-9]+:[1-9][0-9]*", settings_id)
+    assert settings_id not in (identity, child) and settings_id.partition(":")[0] == identity.partition(":")[0]
+    settings_lock = rows[-2].get("value")
+    assert type(settings_lock) is int and settings_lock > 0 and settings_lock not in handles
+    expected = catalog_services(scenario, identity, settings_id, settings_lock)
+    # Match numeric types and reject any added fields, including entropy data.
+    assert json.dumps(rows, sort_keys=True) == json.dumps(expected, sort_keys=True), "Unexpected catalog service receipt"
 
 
 def check_services(scenario, receipt, started_ms, finished_ms):
@@ -209,12 +329,17 @@ def check_services(scenario, receipt, started_ms, finished_ms):
         expected.extend([("net.listen", None, ""), ("net.set_blocking", 0, ""), ("net.watch", 1, ""),
                          ("file.exists", 0, "")])  # No saved update settings.
     services = receipt["services"]
-    if scenario == "startup":
-        check_startup(services[len(expected):])
+    if scenario in ("startup", *CATALOG):
         services = services[:len(expected)]
     assert receipt["locked"] is locked and len(services) == len(expected), (scenario, receipt)
     lock = listener = port = None
     for row, (operation, value, error) in zip(services, expected):
+        fields = {"operation", "value", "error"}
+        if operation == "net.listen":
+            fields.add("port")
+        elif operation in ("net.set_blocking", "net.watch"):
+            fields.update(("handle", "argument"))
+        assert set(row) == fields, "Unexpected server service fields"
         assert row["operation"] == operation and row["error"] == error, (scenario, row)
         actual = row["value"]
         assert type(actual) is int and (actual > 0 if value is None else actual == value), (scenario, row)
@@ -232,16 +357,19 @@ def check_services(scenario, receipt, started_ms, finished_ms):
         elif operation in ("net.set_blocking", "net.watch"):
             assert type(row["handle"]) is int and row["handle"] == listener, row
             assert type(row["argument"]) is int and row["argument"] == value, row
+    if scenario in ("startup", *CATALOG):
+        check_startup(receipt["services"][len(expected):], scenario, (lock, listener))
     return port
 
 
-def check(linux, guest, root, report):
+def check(linux, guest, root, report, *, catalog=False):
     archive = guest / "antimatter-next.re"
     image = sha256(archive.read_bytes()).hexdigest()
     edition = sha256((linux / "share/antimatter/server.nil").read_bytes()).hexdigest()
     report.update(authority="Linux probe", role="server", sha256=edition,
                   reliquary_sha256=image, scenarios={})
-    for scenario in ("shared", "busy", "fresh", "private", "occupied", *LOOPBACK):
+    scenarios = ("shared", "busy", "fresh", "private", "occupied", "listener", "startup")
+    for scenario in scenarios + (CATALOG if catalog else ()):
         returned = scenario in ("shared", "busy", "occupied")
         with tempfile.TemporaryDirectory(prefix=f"state-{scenario}-", dir=root) as tmp:
             work = Path(tmp)
@@ -261,6 +389,11 @@ def check(linux, guest, root, report):
             assert result.returncode == (0 if returned else 1) and not result.stderr, (scenario, result)
             assert inventory(cwd) == before, f"Linux probe left profile files for {scenario}"
             receipt = json.loads(result.stdout)
+            if scenario in CATALOG:
+                assert set(receipt) == {
+                    "anpg", "blocked", "calls", "event", "execution", "locked", "network", "reliquary_sha256",
+                    "role", "scenario", "services", "sha256", "status", "steps", "before_journal",
+                }, "Unexpected catalog probe fields"
             assert receipt["event"] == "linux.probe" and receipt["scenario"] == scenario, receipt
             assert receipt["execution"] == "anpg-native-nil", receipt
             assert receipt["role"] == "server" and receipt["sha256"] == edition, receipt
@@ -286,9 +419,21 @@ def check(linux, guest, root, report):
                     linux_listener(linux, work / "linux", port, startup=True)
                     receipt["matches_linux_listener"] = True
                     receipt["linux_model_downloads_private"] = True
+                elif scenario in CATALOG:
+                    check_catalog_stop(receipt)
+                    receipt["catalog_stage"] = "settings-checksum"
+                    entries = linux_listener(linux, work / "linux", port, startup=True, catalog=scenario)
+                    listing = next(row for row in receipt["services"]
+                                   if row["operation"] == "file.list_verified_rooted_directory")
+                    assert entries == listing["value"], "Catalog metadata differs between the guest and Linux"
+                    receipt["matches_linux_listener"] = True
+                    receipt["linux_model_downloads_private"] = True
+                    receipt["matches_linux_catalog"] = True
                 else:
                     assert receipt["blocked"] == {"function": "nil__std__net__listen", "line": 53,
                                                   "interop": "net.listen"}, receipt
             report["scenarios"][scenario] = receipt
             if returned:
                 report["scenarios"][scenario]["matches_linux"] = True
+    if catalog:
+        check_catalog_pair(*(report["scenarios"][scenario] for scenario in CATALOG))

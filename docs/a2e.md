@@ -11,8 +11,8 @@ use the same WebView and the same optional vendor payloads.
 
 ## Build the pair
 
-The additional A2E development checkout must support `a2e.linux.probe.v4`
-and contain `a2e/package.py`, `a2e/probe_hosted.py`,
+Use an A2E development checkout that supports `a2e.linux.probe.v4` or
+`a2e.linux.probe.v5`. It must contain `a2e/package.py`, `a2e/probe_hosted.py`,
 `native/probe_webview.cpp`, `tests/verify_profile.sh` and
 `tests/check_native.py`. A checkout without these files cannot assemble
 the hosted edition. Use `.execute/djinn.an build linux` for the standalone
@@ -185,8 +185,21 @@ packaged Linux interpreter using a separate network namespace.
 `server startup` permits one 24-byte random draw. Its receipt records
 only the byte count. The server checks for a Git executable, verifies
 the disposable state directory and creates its private download folder.
-It stops at `file.list_verified_rooted_directory`. The guest server
-does not yet accept HTTP requests.
+It stops at `file.list_verified_rooted_directory`.
+
+The v5 runtime adds two catalog scenarios. Run them in the same bundle.
+
+```sh
+./a2e probe antimatter-next.re server catalog
+./a2e probe antimatter-next.re server catalog-seeded
+```
+
+The first directory is empty. The second contains a directory and a small file
+with fixed modification times. The comparison checks both listings against Linux,
+then verifies the journal's byte count, the private settings lock and the
+checksum operation for an empty settings store. No random bytes belong in
+the report. The guest stops at `file.write_bytes_durable` before it can
+accept HTTP requests. These two probes also return 1 with a blocked location.
 
 `desktop smoke` runs the signed desktop through navigation, renderer setup,
 window close and exit 0. A Linux HTTP controller serves verified renderer
@@ -223,15 +236,17 @@ status of both programs against the packaged Linux interpreter. The
 The separate `linux_probes` section records the disposable scenarios,
 including ordered replies and matches against the unchanged Linux build.
 Only the hosted path runs the full editor workflow. Ordinary launches
-and the original server probes keep only `edition_read`. The v4 listener,
-startup and desktop probes use separate signed descriptors with `clock_read`.
+and the original server probes keep only `edition_read`. The listener,
+startup, catalog and desktop probes use separate signed descriptors with `clock_read`.
 Their committed samples are in `anpg.monotonic_ms`. The Linux server fixture supplies
 wall time after locking and records it in the `std_time.now` reply.
 
 The verified projection’s `a2e.json` identifies the loader, SDK binaries,
 renderer, raw and packed programs and statically encoded service calls. Those
-calls identify areas to exercise. They do not prove runtime coverage. See
-[open qualification work](../roadmap.md) for the remaining native boundaries.
+calls identify areas to exercise. The comparison checks each probe's declared
+operations against the static list and rejects unexpected grants or limits.
+Run `python3 tests/a2e_catalog.py` for the isolated policy and receipt tests.
+See [open qualification work](../roadmap.md) for the remaining native boundaries.
 
 
 ## Check the two windows together
