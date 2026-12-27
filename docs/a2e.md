@@ -11,9 +11,12 @@ use the same WebView and the same optional vendor payloads.
 
 ## Build the pair
 
-For the full comparison, use [A2E with the v10 health probes](https://github.com/exec-software/exec-anomalous-linux-a2eruntime/pull/2)
-and the matching SDK pattern adapter. The comparator also accepts signed
-v4 and v5 pairs and checks only their declared scenarios. The runtime
+For the full comparison, use [A2E with v11 support](https://github.com/exec-software/exec-anomalous-linux-a2eruntime/pull/2)
+and the matching SDK pattern adapter. The paired driver requests
+`--wide-locals` for the Particle-enabled server. This allows 288 local
+slots per frame for the movie and health probes. See
+[ADR 0014](adr/0014-a2e-particle-locals.md). The comparator also accepts
+earlier signed v4, v5 and v10 pairs and checks their original limits. The runtime
 checkout must contain `a2e/package.py`, `a2e/probe_hosted.py`,
 `native/probe_webview.cpp`, `tests/verify_profile.sh` and
 `tests/check_native.py`. A checkout without these files cannot assemble
@@ -204,7 +207,7 @@ checksum operation for an empty settings store. No random bytes belong in
 the report. The guest stops at `file.write_bytes_durable` before it can
 accept HTTP requests. These two probes also return 1 with a blocked location.
 
-The v10 policy includes the following scenarios introduced across v6
+The v11 policy includes the following scenarios introduced across v6
 through v10. Each command runs in a disposable profile and exits 1 with
 a receipt at the expected service limit.
 
@@ -267,7 +270,8 @@ three missing movie bindings, the remaining default profile lookups and
 one idle turn on the private listener. Check `matches_linux_movie` and
 `matches_linux_profile` alongside `linux_movie` and `linux_profile`.
 With Git and gh in `/usr/bin` the guest completes 107 requests on first
-launch and 96 after restart. Both runs record 75 monotonic samples.
+launch and 96 after restart. Both runs record 77 monotonic samples
+with Particle, or 75 on the earlier v10 reference.
 The first `net.wait` times out after 100 ms and `net.next_ready` returns
 zero. A second wait reaches the signed limit at line 369 and exits 1.
 The Linux trace independently confirms two idle timeouts on the same
@@ -280,7 +284,8 @@ reads the request, generates the reply and closes the connection.
 Two waits report one ready socket each. The third wait reaches the
 signed limit at line 369 and exits 1. With Git and gh in `/usr/bin`,
 expect 132 service replies on first launch and 121 on restart, with
-110 monotonic samples each. The command's raw receipt includes
+113 monotonic samples each with Particle, or 110 on the v10 reference.
+The command's raw receipt includes
 `net.received` and the response digest in `net.send_some`.
 
 In `comparison.json`, check `matches_linux_health` and `linux_health`,

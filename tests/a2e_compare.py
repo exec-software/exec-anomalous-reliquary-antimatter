@@ -27,7 +27,9 @@ RUNTIME = ("bin/nilinterpreter", "bin/nilbuild", "lib/libnilwebview.so")
 ROLES = ("server", "desktop")
 STARTUP_SCHEMA = "a2e.linux.probe.v4"
 CATALOG_SCHEMA = "a2e.linux.probe.v5"
-HEALTH_SCHEMA = "a2e.linux.probe.v10"
+HEALTH_SCHEMA = a2e_state.HEALTH_SCHEMA
+PARTICLE_SCHEMA = a2e_state.PARTICLE_SCHEMA
+LOCAL_LIMITS = {HEALTH_SCHEMA: 256, PARTICLE_SCHEMA: 288}
 DESKTOP_OPS = [
     "webview.v1.configure", "webview.v1.window", "webview.v1.show", "webview.v1.close",
     "std_time.monotonic_milliseconds", "webview.v1.poll", "webview.v1.event_number",
@@ -47,8 +49,8 @@ CATALOG_OPS = [
 
 
 def expected_probe_policy(schema, adapter, pattern=None):
-    if schema not in (STARTUP_SCHEMA, CATALOG_SCHEMA, HEALTH_SCHEMA):
-        raise AssertionError("Expected a signed v4 startup, v5 catalog or v10 health policy")
+    if schema not in (STARTUP_SCHEMA, CATALOG_SCHEMA, *LOCAL_LIMITS):
+        raise AssertionError("Expected a signed v4 startup, v5 catalog, v10 or v11 health policy")
     expected = {
         "schema": schema,
         "adapter_sha256": adapter,
@@ -60,7 +62,7 @@ def expected_probe_policy(schema, adapter, pattern=None):
         "startup": {"random_bytes": 24, "draws": 1, "root": "/state",
                     "git_candidates": ["/usr/bin/git", "/bin/git"], "child": "model-downloads"},
     }
-    if schema in (CATALOG_SCHEMA, HEALTH_SCHEMA):
+    if schema in (CATALOG_SCHEMA, *LOCAL_LIMITS):
         expected["operations"]["server"] = SERVER_OPS + CATALOG_OPS
         expected["catalog"] = {
             "path": "/state/model-downloads", "limit": 4096, "reply_bytes": 1024,
@@ -70,7 +72,7 @@ def expected_probe_policy(schema, adapter, pattern=None):
             "snapshot_bytes": 4096, "journal_bytes": 16, "draws": 1,
             "settings": "/state/dimension-settings", "lock": "settings.lock", "checksum": "ADKS1-empty",
         }
-    if schema == HEALTH_SCHEMA:
+    if schema in LOCAL_LIMITS:
         if not pattern:
             raise AssertionError("Missing SDK pattern adapter")
         expected["operations"]["server"].extend([
@@ -100,13 +102,13 @@ def expected_probe_policy(schema, adapter, pattern=None):
             "tools": ["git", "gh"],
         }
         expected["movie"] = {
-            "fixtures": list(a2e_state.MOVIE), "call_limit": 8192, "clock_limit": 96, "local_limit": 256,
+            "fixtures": list(a2e_state.MOVIE), "call_limit": 8192, "clock_limit": 96, "local_limit": LOCAL_LIMITS[schema],
             "missing": list(a2e_state.MOVIE_FILES), "rooted_missing": ["/state/universes", "/state/node-agent"],
             "profile_missing": ["/state/desktop-avatar.json", "/state/features.json", "/state/local-providers.json"],
             "wait": {"timeout_ms": 100, "count": 1, "ready": 0},
         }
         expected["health"] = {
-            "fixtures": list(a2e_state.HEALTH), "call_limit": 8192, "clock_limit": 128, "local_limit": 256,
+            "fixtures": list(a2e_state.HEALTH), "call_limit": 8192, "clock_limit": 128, "local_limit": LOCAL_LIMITS[schema],
             "clients": 1, "wait": {"timeout_ms": 100, "count": 2, "ready": 1},
             "request": {"method": "GET", "path": "/healthz", "max_bytes": 128},
             "response": {"status": 200, "max_bytes": 1024},
@@ -224,7 +226,7 @@ def check_manifest(linux, hosted, verified, files, report):
         raise AssertionError("Inspection receipt disagrees with the signed runtime or application manifest")
     policy = manifest["linux_probe"]
     pattern = (fingerprint(hosted / "libexec/probe-pattern")["sha256"]
-               if policy["schema"] == HEALTH_SCHEMA else None)
+               if policy["schema"] in LOCAL_LIMITS else None)
     check_probe_policy(policy, fingerprint(hosted / "libexec/probe-webview")["sha256"], pattern)
     report["linux_probe_policy"] = policy
 
@@ -393,8 +395,8 @@ def compare(options, report):
             raise AssertionError("Native functions were executed from a different Reliquary")
         probes = report["linux_probes"] = {"server": {}, "desktop": {}}
         schema = report["linux_probe_policy"]["schema"]
-        listing = {STARTUP_SCHEMA: (), CATALOG_SCHEMA: a2e_state.CATALOG, HEALTH_SCHEMA: a2e_state.LISTING}[schema]
-        a2e_state.check(linux, hosted, root, probes["server"], listing=listing)
+        listing = {STARTUP_SCHEMA: (), CATALOG_SCHEMA: a2e_state.CATALOG}.get(schema, a2e_state.LISTING)
+        a2e_state.check(linux, hosted, root, probes["server"], listing=listing, schema=schema)
         a2e_desktop.check(linux, hosted, root, probes["desktop"], options.gui)
         for scenario in ("startup", *listing):
             row = probes["server"]["scenarios"][scenario]

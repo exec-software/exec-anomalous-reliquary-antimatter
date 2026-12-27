@@ -40,9 +40,10 @@ a release or change the daily installation.
   Keep the desktop smoke through setup and exit 0 working without the Linux
   NIL interpreter. The v5 probes list empty and populated download directories
   and reach the first durable write for the private settings store.
-  The v10 comparison checks that write and the read-only restart,
+  The v11 comparison checks that write and the read-only restart,
   relay and engine discovery, an idle turn and one private HTTP request
-  per launch. Exercise repeated requests and renderer traffic before
+  per launch. Keep the signed local limits and the additional Particle
+  clock samples covered. Exercise repeated requests and renderer traffic before
   connecting the guest server to WebKit. Keep comparing `setup:get`,
   `surface:get`, `surface:open-layout` and `user:get` against the Linux
   server in the paired desktop probe.

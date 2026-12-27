@@ -5,11 +5,13 @@
 
 from argparse import ArgumentParser
 from copy import deepcopy
+from functools import partial
 import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import a2e_compare as compare
 import a2e_state as state
 
 
@@ -29,9 +31,9 @@ close(6) = 0
 poll([{fd=4, events=POLLIN}], 1, 100) = 0 (Timeout)""".splitlines()
 
 
-def verify(row):
+def verify(row, *, schema):
     bounds = row["observed_monotonic_ms"]
-    state.check_clock(row["scenario"], row, bounds["before"], bounds["after"])
+    state.check_clock(row["scenario"], row, bounds["before"], bounds["after"], schema=schema)
     # Only the live comparison records both wall-clock bounds during launch.
     state.check_services(row["scenario"], row, 0, 10**18)
     control = {key: row["linux_" + key] for key in ("profile", "movie", "health")}
@@ -104,12 +106,16 @@ def main():
         parser.error("The comparison checks require Python assertions")
     for path in args.comparison:
         report = json.loads(path.read_bytes())
+        policy = report["linux_probe_policy"]
+        assert policy["schema"] in compare.LOCAL_LIMITS
+        compare.check_probe_policy(policy, policy["adapter_sha256"], policy["pattern_sha256"])
+        check = partial(verify, schema=policy["schema"])
         server = report["linux_probes"]["server"]["scenarios"]
         second = server["health-reopen"]
         count = 0
         for row in (server["health"], second["first_launch"], second):
-            verify(row)
-            count += check_rejections(verify, alterations(row))
+            check(row)
+            count += check_rejections(check, alterations(row))
         print(f"{path} passed all three launches and rejected {count} altered receipts")
 
     def observe(rows):
