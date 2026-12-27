@@ -51,11 +51,13 @@ def assert_saved(path, assistant):
     assert json.loads(path.read_bytes())["assistant"] == assistant
 
 
-def check_prompt(port, source, seen, case, identity):
+def check_prompt(port, source, seen, case, identity, *, threadless=False):
     from local_chat import start_payload, wait_for_update
 
     brief = "Keep the supplied brief."
     payload = start_payload(source, "identity-" + case, case)
+    if threadless:
+        del payload["threadId"]
     payload["useTools"] = False
     payload["messages"].insert(0, {"id": "brief", "role": "system", "content": brief})
     turn = bridge(port, "chat:stream", payload)
@@ -73,7 +75,8 @@ def fresh(bundle, root, profile, env):
     from local_chat import MODEL, add_source
 
     path = profile / "setup.json"
-    plans = {case: [Reply.ready("Answer.")] for case in ("default", "custom", "plain", "generic")}
+    cases = ("default", "custom", "restarted", "threadless", "plain", "generic")
+    plans = {case: [Reply.ready("Answer.")] for case in cases}
     with fixture(plans) as (url, seen):
         with packaged_server(bundle, root, env) as port:
             # The marker must exist before any renderer or setup request.
@@ -101,13 +104,22 @@ def fresh(bundle, root, profile, env):
             updated = bridge(port, "setup:assistant", {"personality": " Ask questions.\r\nBe direct. "})
             assert updated == state(custom, show=True)
             assert_saved(path, custom)
-            check_prompt(port, source, seen, "custom", (
+            custom_identity = (
                 'Your name is "Nova \\"B\\"". You are the user\'s main assistant in Antimatter.\n'
                 "The user has chosen this personality and working style for you:\nAsk questions.\nBe direct.\n" + BOUNDARY
-            ))
+            )
+            check_prompt(port, source, seen, "custom", custom_identity)
             done = bridge(port, "setup:complete")
             assert done["completedAt"] > 0 and done == state(custom, completed=done["completedAt"])
             assert bridge(port, "setup:complete") == done
+            completed_record = fingerprint(path)
+
+        with packaged_server(bundle, root, env) as port:
+            assert bridge(port, "setup:get") == done
+            check_prompt(port, source, seen, "restarted", custom_identity)
+            # Interactive workbench requests can arrive before a thread is saved.
+            check_prompt(port, source, seen, "threadless", custom_identity, threadless=True)
+            assert fingerprint(path) == completed_record
             plain = {"name": "Atoma", "personality": ""}
             assert bridge(port, "setup:assistant", plain) == state(plain, completed=done["completedAt"])
             check_prompt(port, source, seen, "plain", (

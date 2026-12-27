@@ -52,6 +52,9 @@ python3 -B tests/a2e_compare.py "$linux" artifacts/current/anomalous --gui
 ```
 
 Check that restarting an unfinished profile resumes setup and that editing
-one profile leaves a second profile unchanged. Compare the signed setup
+one profile leaves a second profile unchanged. Restart after completing
+setup and verify that interactive Chat uses the saved identity even without
+a thread ID. Reading the profile and sending those turns must leave the
+setup file unchanged. Compare the signed setup
 result with Linux. Verify the exact Chat, Responses and Messages inputs
 including the case where the identity exceeds a tiny context window.
