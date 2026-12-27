@@ -25,7 +25,7 @@ class ServerProfileTests(unittest.TestCase):
         self.order = ["shared", "busy", "fresh", "private", "occupied", *state.LOOPBACK]
         self.before = set(self.root.iterdir())
 
-    def batch(self, cpus, failure=None):
+    def batch(self, cpus, failure=None, *, policy=state.HEALTH_SCHEMA):
         workers = min(cpus, 4)
         barrier = threading.Barrier(workers, timeout=15)
         seen, workspaces, launches = set(), set(), {}
@@ -61,7 +61,8 @@ class ServerProfileTests(unittest.TestCase):
             return SimpleNamespace(returncode=0 if name in ("shared", "busy", "occupied") else 1,
                                    stderr=b"", stdout=json.dumps(receipt))
 
-        def observe(_, work, scenario, receipt, *args):
+        def observe(_, work, scenario, receipt, *args, schema):
+            self.assertEqual(schema, policy)
             self.assertEqual(receipt["scenario"], scenario)
             with guard:
                 launches.setdefault(work, []).append(scenario)
@@ -71,7 +72,7 @@ class ServerProfileTests(unittest.TestCase):
               patch.object(state.subprocess, "run", side_effect=simulate),
               patch.object(state, "compare_launch", side_effect=observe), patch.object(state, "check_relaunch")):
             try:
-                state.check(self.root, self.root, self.root, report)
+                state.check(self.root, self.root, self.root, report, schema=policy)
             finally:
                 self.assertEqual(set(self.root.iterdir()), self.before)
                 if failure:
@@ -83,9 +84,10 @@ class ServerProfileTests(unittest.TestCase):
                          {(name.removesuffix("-reopen"), name) for name in state.REOPEN})
 
     def test_limits_and_order(self):
-        for cpus in (1, 2, 4, 32):
-            with self.subTest(cpus=cpus):
-                self.batch(cpus)
+        for policy in (state.HEALTH_SCHEMA, state.PARTICLE_SCHEMA):
+            for cpus in (1, 2, 4, 32):
+                with self.subTest(cpus=cpus, policy=policy):
+                    self.batch(cpus, policy=policy)
 
     def test_joins_after_child_failure(self):
         with self.assertRaisesRegex(ValueError, "intentional child failure"):

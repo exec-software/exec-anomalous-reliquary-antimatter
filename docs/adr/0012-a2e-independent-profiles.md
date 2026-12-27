@@ -32,7 +32,7 @@ clean up. The report no longer exposes partially checked server rows.
 Run `python3 -B tests/check_a2e_profiles.py -v` to exercise overlap,
 ordering, cleanup and mismatched restart counters. Run
 `.execute/djinn.an build both` then `.execute/djinn.an build compare`.
-For the current v10 policy, verify all 19 server rows in declaration order and all four desktop
+For v10 and v11, verify all 19 server rows in declaration order and all four desktop
 rows. Each restart must retain its own first launch and match the
 standalone first launch before the journal draw. Compare the same pair
 with `scripts/build-targets.sh compare` to run the driver directly

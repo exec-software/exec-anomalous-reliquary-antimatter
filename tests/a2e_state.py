@@ -33,6 +33,8 @@ RELAY = ("relay", "relay-reopen")
 ENGINE = ("engine", "engine-reopen")
 MOVIE = ("movie", "movie-reopen")
 HEALTH = ("health", "health-reopen")
+HEALTH_SCHEMA = "a2e.linux.probe.v10"
+PARTICLE_SCHEMA = "a2e.linux.probe.v11"
 WITH_MOVIE = (*MOVIE, *HEALTH)
 WITH_ENGINE = (*ENGINE, *WITH_MOVIE)
 WITH_RELAY = (*RELAY, *WITH_ENGINE)
@@ -753,7 +755,7 @@ def check_catalog_pair(empty, seeded):
         "The guest did not process the nonempty catalog before journal startup")
 
 
-def check_clock(scenario, receipt, start_ms, end_ms):
+def check_clock(scenario, receipt, start_ms, end_ms, *, schema=HEALTH_SCHEMA):
     # The listener has a separate signed clock descriptor. A wall-time service
     # on any other state path does not authorize an ANPG monotonic read.
     clock = receipt["anpg"]
@@ -768,13 +770,19 @@ def check_clock(scenario, receipt, start_ms, end_ms):
     # The sixth sample is taken at Goetic lookup (relay) or catalog
     # credentials initialization after disabling keyring access (engine).
     expected = {"listener": 1, "startup": 2}.get(scenario, 6 if scenario in WITH_RELAY else 5)
-    assert len(samples) == (110 if scenario in HEALTH else 75 if scenario in MOVIE else expected), clock
+    if scenario in WITH_MOVIE:
+        # Particle reads the monotonic clock once more per event-loop turn.
+        # There are two turns in movie and three in health, including the
+        # turn that reaches the next ungranted wait.
+        assert schema in (HEALTH_SCHEMA, PARTICLE_SCHEMA), "Missing signed event-loop policy"
+        particle = schema == PARTICLE_SCHEMA
+        expected = (113 if particle else 110) if scenario in HEALTH else (77 if particle else 75)
+    assert len(samples) == expected, clock
     assert all(type(sample) is int and start_ms <= sample <= end_ms for sample in samples), clock
     assert samples == sorted(samples), clock
     if scenario in MOVIE:
-        # Forty samples lead up to the first poll. The remaining 35
-        # occur after its timeout, before the second wait is refused.
-        assert samples[40] - samples[39] >= 100, "Guest listener wait returned early"
+        after = 41 if schema == PARTICLE_SCHEMA else 40
+        assert samples[after] - samples[after - 1] >= 100, "Guest listener wait returned early"
     receipt["observed_monotonic_ms"] = {"before": start_ms, "after": end_ms}
 
 
@@ -1190,7 +1198,7 @@ def compare_movie(receipt, relay):
     receipt.update(linux_profile=profile, matches_linux_profile=True)
 
 
-def compare_launch(linux, work, scenario, receipt, edition, image, bounds):
+def compare_launch(linux, work, scenario, receipt, edition, image, bounds, *, schema):
     started_ms, finished_ms, start_tick, end_tick = bounds
     returned = scenario in ("shared", "busy", "occupied")
     assert ("first_launch" in receipt) == (scenario in REOPEN)
@@ -1217,7 +1225,7 @@ def compare_launch(linux, work, scenario, receipt, edition, image, bounds):
         counts = receipt["before_journal"]
         assert set(counts) == {"steps", "calls"}
         assert all(type(n) is int and 0 < n < receipt[k] for k, n in counts.items()), counts
-    check_clock(scenario, receipt, start_tick, end_tick)
+    check_clock(scenario, receipt, start_tick, end_tick, schema=schema)
     port = check_services(scenario, receipt, started_ms, finished_ms)
     if returned:
         assert receipt["status"] == "returned" and type(receipt["value"]) is int, receipt
@@ -1296,7 +1304,7 @@ def compare_launch(linux, work, scenario, receipt, edition, image, bounds):
                                           "interop": "net.listen"}, receipt
 
 
-def check(linux, guest, root, report, *, listing=LISTING):
+def check(linux, guest, root, report, *, listing=LISTING, schema=HEALTH_SCHEMA):
     archive = guest / "antimatter-next.re"
     image = sha256(archive.read_bytes()).hexdigest()
     edition = sha256((linux / "share/antimatter/server.nil").read_bytes()).hexdigest()
@@ -1329,8 +1337,8 @@ def check(linux, guest, root, report, *, listing=LISTING):
                 # listener is reaped before the original lock is reacquired.
                 first = receipt["first_launch"]
                 initial = scenario.removesuffix("-reopen")
-                compare_launch(linux, work, initial, first, edition, image, bounds)
-            compare_launch(linux, work, scenario, receipt, edition, image, bounds)
+                compare_launch(linux, work, initial, first, edition, image, bounds, schema=schema)
+            compare_launch(linux, work, scenario, receipt, edition, image, bounds, schema=schema)
             if scenario in REOPEN:
                 check_relaunch(first, receipt)
                 if scenario in WITH_RELAY:
