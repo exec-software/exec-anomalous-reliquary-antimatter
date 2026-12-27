@@ -21,6 +21,12 @@ CONTINUE_QUESTION = "Continue from where your previous response stopped. Avoid r
 CONTINUED_REPLY = "Particle resumed the interrupted answer."
 EMPTY_QUESTION = "Wait before the first token."
 RETRIED_REPLY = "Particle retried the original question."
+DROPPED_QUESTION = "The connection drops before this reply finishes."
+DROPPED_REPLY = "This partial answer arrived before disconnection."
+FINISHED_QUESTION = "The server sends a final reason before closing."
+FINISHED_REPLY = "This reply finished normally."
+DISPLAY_QUESTION = "Show how plain reply text is displayed."
+DISPLAY_REPLY = "Café 日\u0007 then text."
 DESKTOP_CHAT_ID = "desktop-fixture-chat"
 DESKTOP_TITLE = "Desktop fixture conversation"
 DESKTOP_QUESTION = "This question came from the desktop."
@@ -100,6 +106,12 @@ class Handler(BaseHTTPRequestHandler):
                 tokens = [CONTINUED_REPLY]
             if prompt == EMPTY_QUESTION:
                 tokens = [RETRIED_REPLY]
+            if prompt == DROPPED_QUESTION:
+                tokens = [DROPPED_REPLY]
+            if prompt == FINISHED_QUESTION:
+                tokens = [FINISHED_REPLY[:-1]]
+            if prompt == DISPLAY_QUESTION:
+                tokens = [DISPLAY_REPLY]
             frames = [{"choices": [{"delta": {"role": "assistant"}}]}]
             for token in tokens:
                 frames.append({"choices": [{"delta": {"content": token}}]})
@@ -112,14 +124,25 @@ class Handler(BaseHTTPRequestHandler):
                 # Leave the original connection waiting while the client sends a new request.
                 self.server.release.wait(timeout=30)
                 self.close_connection = True
+            elif prompt == DROPPED_QUESTION:
+                self._chunk(b'data: {"choices":[{"delta":{},"finish_reason":null}]}\n\n')
+                self.close_connection = True
+            elif prompt == FINISHED_QUESTION:
+                # Preserve the final delta and stop before any subsequent data in the same read.
+                last = {"delta": {"content": FINISHED_REPLY[-1:]}, "finish_reason": "stop"}
+                self._chunk(("data: " + json.dumps({"choices": [last]}) + "\n\n"
+                             'data: {"choices":[{"delta":{"content":"Unexpected trailing data"}}]}\n\n').encode())
+                self.close_connection = True
             else:
                 self._chunk(b"data: [DONE]\n\n")
                 self._chunk(b"")
             return
 
         # A whole answer, with its length declared.
+        prompt = asked["messages"][-1]["content"]
+        content = DISPLAY_REPLY if prompt == DISPLAY_QUESTION else "".join(TOKENS)
         body = json.dumps({
-            "choices": [{"message": {"role": "assistant", "content": "".join(TOKENS)}}]
+            "choices": [{"message": {"role": "assistant", "content": content}}]
         }).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
