@@ -52,6 +52,9 @@ def verify(bundle, root):
         def request(token, method, route, body=None, status=200):
             return network(tls, method, route, pin=pin, fields={"Authorization": f"Bearer {token}"}, body=body, status=status)
 
+        def alerts(token):
+            return request(token, "GET", "/v1/bootstrap")["chatAlerts"]
+
         def start(token, name, mode):
             bootstrap = request(token, "GET", "/v1/bootstrap")
             thread = next(row for row in bootstrap["conversations"] if row["id"] == name)
@@ -76,12 +79,17 @@ def verify(bundle, root):
                         return event["payload"]
             raise AssertionError(f"No {kind} for {name}")
 
+        completed = []
         for name in ("approved", "declined"):
             observer_cursor = request(observer, "GET", "/v1/bootstrap")["cursor"]
             scope, cursor = start(editor, name, "ask")
             activity = events(editor, cursor, name, "approval.requested")["activity"]
             assert activity["requestId"] == f"run-{name}" and activity["toolName"] == "write_file"
             assert activity["argumentsPreview"] == f"{name}.txt" and activity["awaitingApproval"]
+            pending = {"threadId": name, "requestId": f"run-{name}", "approvalId": activity["approvalId"]}
+            assert alerts(editor) == {"pendingApprovals": [pending], "completedReplies": completed}
+            for device in (observer, reader):
+                assert alerts(device) == {"pendingApprovals": [], "completedReplies": completed}
             assert not (workspace / f"{name}.txt").exists()
             observed = authenticate_events(tls, pin, observer, epoch=observer_cursor["epoch"], after=observer_cursor["sequence"])
             assert all(row["event"]["kind"] != "approval.requested" for row in observed["events"])
@@ -94,6 +102,11 @@ def verify(bundle, root):
             assert request(editor, "POST", "/v1/commands", decision, 202) == accepted | {"replayed": True}
             assert events(editor, cursor, name, "turn.finished")["finishReason"] == "finished"
             replay = authenticate_events(tls, pin, editor, epoch=cursor["epoch"], after=cursor["sequence"])
+            terminal, = [row for row in replay["events"] if row["event"]["kind"] == "turn.finished"]
+            completed.append({"threadId": name, "requestId": f"run-{name}", "sequence": terminal["cursor"]["sequence"]})
+            # Replaying the approval command does not duplicate the reply alert.
+            for device in (editor, observer, reader):
+                assert alerts(device) == {"pendingApprovals": [], "completedReplies": completed}
             changes = [row["event"]["payload"]["activity"] for row in replay["events"]
                        if row["event"]["kind"] == "tool.changed" and row["event"]["threadId"] == name]
             expected = "done" if name == "approved" else "denied"

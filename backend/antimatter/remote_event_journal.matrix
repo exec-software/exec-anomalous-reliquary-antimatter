@@ -13,6 +13,16 @@ constant default-replay-limit as number is 2097152
 constant replay-overhead as number is 256
 constant sample-epoch as text is "______________________"
 constant maximum-delta-units as number is 8192
+constant completed-reply-limit as number is 32
+
+!!! Recovery after journal rotation needs only the identities of successful
+!!! replies. Never retain transcript text, error details or tool payloads here.
+Completed-reply begin record
+    field thread-id as text
+    field scope-key as text
+    field request-id as text
+    field sequence as number
+end record
 
 Remote-event begin record
     field workspace as text
@@ -33,6 +43,8 @@ public Remote-event-journal begin record
     field last-scoped as number
     field bytes as number
     field entries as array of Remote-event
+    field completed as array of Completed-reply
+    field oldest-reply as number
     field event-limit as number
     field byte-limit as number
     field replay-limit as number
@@ -53,7 +65,7 @@ end record
 
 public make-remote-event-journal returns Remote-event-journal begin paragraph
     give build Remote-event-journal with epoch being ((random-remote-token with 16).unwrap-or with ""), sequence being 0,
-        minimum being 0, last-scoped being 0, bytes being 0, entries being [], event-limit being default-event-limit,
+        minimum being 0, last-scoped being 0, bytes being 0, entries being [], completed being [], oldest-reply being 0, event-limit being default-event-limit,
         byte-limit being default-byte-limit, replay-limit being default-replay-limit
 end paragraph
 
@@ -212,15 +224,37 @@ end paragraph
 public append-remote-turn-finished receives journal as Remote-event-journal, scope as Remote-turn-event-scope,
     cancelled as boolean, occurred as number returns boolean begin paragraph
     value reason is when cancelled give "cancelled" otherwise give "finished" end when
-    give append-turn-event with journal, scope, "turn.finished", (json-field with "finishReason", (json-text with reason)), occurred
+    value emitted is append-turn-event with journal, scope, "turn.finished", (json-field with "finishReason", (json-text with reason)), occurred
+    when not emitted or cancelled then give emitted end when
+    value reply is build Completed-reply with thread-id being scope.thread-id, request-id being scope.request-id,
+        scope-key being (remote-event-scope-key with scope.thread-id, scope.project-id), sequence being journal.sequence
+    when (the length of journal.completed) is less than completed-reply-limit then
+        append reply to journal.completed
+    otherwise
+        set journal.completed at journal.oldest-reply to reply
+        set journal.oldest-reply to (journal.oldest-reply plus 1) remainder completed-reply-limit
+    end when
+    give yes
+end paragraph
+
+append-turn-failure receives journal as Remote-event-journal, scope as Remote-turn-event-scope,
+    occurred as number, desktop as boolean returns boolean begin paragraph
+    value message is when desktop give "The host could not finish this turn."
+        otherwise give "The host could not finish this turn. You can retry after reconnecting." end when
+    value body is (json-field with "code", (json-text with "internal")) plus ","
+        plus (json-field with "userMessage", (json-text with message))
+        plus "," plus (json-field with "retryable", "true")
+    give append-turn-event with journal, scope, "turn.failed", body, occurred
 end paragraph
 
 public append-remote-turn-failed receives journal as Remote-event-journal, scope as Remote-turn-event-scope,
     occurred as number returns boolean begin paragraph
-    value body is (json-field with "code", (json-text with "internal")) plus ","
-        plus (json-field with "userMessage", (json-text with "The host could not finish this turn. You can retry after reconnecting."))
-        plus "," plus (json-field with "retryable", "true")
-    give append-turn-event with journal, scope, "turn.failed", body, occurred
+    give append-turn-failure with journal, scope, occurred, no
+end paragraph
+
+public append-desktop-turn-failed receives journal as Remote-event-journal, scope as Remote-turn-event-scope,
+    occurred as number returns boolean begin paragraph
+    give append-turn-failure with journal, scope, occurred, yes
 end paragraph
 
 reset-reason receives journal as Remote-event-journal, epoch-match as boolean, baseline as number, after as number returns text begin paragraph
@@ -267,6 +301,19 @@ end paragraph
 
 json-array receives items as array of text returns text begin paragraph
     give "[" plus (nil.std.text::join with (nil.std.collections::vec-from with items), ",") plus "]"
+end paragraph
+
+public remote-completed-replies receives journal as Remote-event-journal, baseline as number, allowed as array of text returns text begin paragraph
+    variable rows as array of text is []
+    repeat for index from 0 to (the length of journal.completed)
+        value slot is (journal.oldest-reply plus index) remainder completed-reply-limit
+        value reply is journal.completed at slot
+        when reply.sequence is at most baseline or not (scope-allows with allowed, reply.scope-key) then continue repeating end when
+        append ("{" plus (json-field with "threadId", (json-text with reply.thread-id)) plus ","
+            plus (json-field with "requestId", (json-text with reply.request-id)) plus ","
+            plus (json-field with "sequence", ((reply.sequence minus baseline) becomes text)) plus "}") to rows
+    end repeat
+    give json-array with rows
 end paragraph
 
 public replay-device-remote-events receives journal as Remote-event-journal, epoch as text, supplied as text, baseline as number,

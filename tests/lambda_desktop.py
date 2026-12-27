@@ -107,7 +107,7 @@ def relay(hub, client):
         assert bridge(sender, "lambda-relay:receive", OWNER) == []
 
 
-def check(package, root, sdk, chrome):
+def check(package, root, sdk, chrome, node=None):
     runtime = private_dir(root / "shared")
     profile = private_dir(root / "profile")
     env = {"XDG_RUNTIME_DIR": str(runtime)}
@@ -140,7 +140,7 @@ def check(package, root, sdk, chrome):
             store["threads"][0].update(providerId=provider, modelId=MODEL)
             bridge(port, "conversations:save", store)
             with chromium(root, chrome) as debugger:
-                subprocess.run([package / "vendor/nodejs/bin/node", Path(__file__).with_suffix(".mjs"),
+                subprocess.run([node or package / "vendor/nodejs/bin/node", Path(__file__).with_suffix(".mjs"),
                                 debugger, f"http://{HOST}:{port}/", OWNER], check=True, timeout=75)
             assert bridge(port, "surface:get") == "lambda"
             rows = bridge(port, "conversations:load")["threads"][0]["messages"]
@@ -155,6 +155,7 @@ if __name__ == "__main__":
     parser.add_argument("package", type=Path)
     parser.add_argument("--sdk", type=Path)
     parser.add_argument("--chrome", type=Path)
+    parser.add_argument("--node", type=Path, help="Node.js 22 executable for builds without a bundled Node runtime")
     args = parser.parse_args()
     with TemporaryDirectory(prefix="lambda-") as folder:
-        check(args.package.resolve(), Path(folder), args.sdk and args.sdk.resolve(), args.chrome)
+        check(args.package.resolve(), Path(folder), args.sdk and args.sdk.resolve(), args.chrome, args.node)

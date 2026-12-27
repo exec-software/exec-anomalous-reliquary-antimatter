@@ -10,24 +10,28 @@
  * The controls live in the bar rather than in a title bar of their own. A title bar above the bar
  * would be two bars, and the whole argument of this interface is that there is one surface.
  */
-import { useEffect, useState, type CSSProperties } from 'react';
+import { useEffect, useState, type CSSProperties, type ReactNode } from 'react';
 import type {
   DesktopPreferencesAPI, DesktopWindowState, WindowAction,
 } from '../../src/api/desktopPreferences';
 import { AboveIcon, CloseIcon, MaximiseIcon, MinimiseIcon, RestoreIcon } from './icons';
+import { desktopClientChromeRequested } from '../../src/ui-bridge/desktopWindow';
 
-/** Marks a region of the bar as somewhere a drag moves the window, or as somewhere it does not. */
-export const dragRegion = { WebkitAppRegion: 'drag' } as CSSProperties;
+/** Keep bar controls interactive beside the window's native drag region. */
 export const noDragRegion = { WebkitAppRegion: 'no-drag' } as CSSProperties;
 
 export function useWindowFrame() {
   const [state, setState] = useState<DesktopWindowState | null>(null);
-  const api = (window.electronAPI as unknown as { desktop?: DesktopPreferencesAPI }).desktop;
+  const api: DesktopPreferencesAPI | undefined = window.electronAPI?.desktop;
 
   useEffect(() => {
     let alive = true;
-    const stop = api?.onWindowState((next) => { if (alive) setState(next); });
-    void api?.windowState().then((next) => { if (alive) setState(next); }).catch(() => {});
+    let updated = false;
+    const stop = api?.onWindowState((next) => {
+      updated = true;
+      if (alive) setState(next);
+    });
+    void api?.windowState().then((next) => { if (alive && !updated) setState(next); }).catch(() => {});
     return () => { alive = false; stop?.(); };
   }, [api]);
 
@@ -35,19 +39,30 @@ export function useWindowFrame() {
     try { if (api) setState(await api.windowAction(name)); } catch { /* the window survives */ }
   };
 
-  // No desktop API at all is the Anomalous case, and the right answer there is no frame.
-  return { state, action, custom: !!state?.customChrome };
+  // NIL WebView keeps its system frame until the page publishes a drag region.
+  return { state, action, custom: !!state && (state.customChrome || desktopClientChromeRequested()) };
+}
+
+/** The operating system takes the gesture before the renderer receives pointer events. */
+export function WindowGrip({ children }: { children?: ReactNode }) {
+  return (
+    <div className="lam-window-drag lam-window-grip" data-nil-webview-region="drag">
+      <span aria-hidden="true" className="lam-window-grip-mark" />
+      {children}
+    </div>
+  );
 }
 
 export function WindowKeys({ state, action, Key }: {
   state: DesktopWindowState;
   action(name: WindowAction): void;
   Key: (props: {
-    onClick(): void; title: string; active?: boolean; children: React.ReactNode;
+    onClick(): void; title: string; active?: boolean; children: ReactNode;
   }) => JSX.Element;
 }) {
   return (
-    <span className="flex items-center" style={noDragRegion}>
+    <span role="group" aria-label="Window controls" data-nil-webview-region="no-drag"
+      className="lam-window-keys flex shrink-0 items-center" style={noDragRegion}>
       <Key
         onClick={() => action('toggle-always-on-top')}
         title="Keep this window above others"

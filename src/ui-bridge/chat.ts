@@ -326,11 +326,11 @@ function sendSteering(id: string, channel: 'chat:steer' | 'chat:steer-cancel', .
   return command;
 }
 
-export function steerLocalChat(id: string, note: string, immediate = false): Promise<boolean> {
-  return sendSteering(id, 'chat:steer', note, immediate);
+export function steerLocalChat(id: string, note: string, immediate = false, guidanceId?: string): Promise<boolean> {
+  return sendSteering(id, 'chat:steer', note, immediate, ...(guidanceId === undefined ? [] : [guidanceId]));
 }
 
-export async function guideLocalChat(id: string, voiceSessionId: string, note: string, remote?: RemoteDesktopSteeringIdentity): Promise<boolean> {
+export async function guideLocalChat(id: string, voiceSessionId: string, note: string, guidanceId: string, remote?: RemoteDesktopSteeringIdentity): Promise<boolean> {
   const start = starting.get(id);
   const owner = desktopWindowAuthority();
   if (!owner || !registering || departing) return false;
@@ -339,11 +339,11 @@ export async function guideLocalChat(id: string, voiceSessionId: string, note: s
   if (!start) return false;
   const turn = await start.catch(() => undefined);
   if (!turn || starting.get(id) !== start || page !== currentPage || departing) return false;
-  return invoke('chat:voice-guide', turn.id, turn.receipt, owner, currentPage, voiceSessionId, note);
+  return invoke('chat:voice-guide', turn.id, turn.receipt, owner, currentPage, voiceSessionId, note, guidanceId);
 }
 
-export function cancelLocalSteering(id: string): Promise<boolean> {
-  return sendSteering(id, 'chat:steer-cancel');
+export function cancelLocalSteering(id: string, guidanceId: string): Promise<boolean> {
+  return sendSteering(id, 'chat:steer-cancel', guidanceId);
 }
 
 export async function setLocalChatAccess(id: string, mode: 'read' | 'ask' | 'full'): Promise<boolean> {

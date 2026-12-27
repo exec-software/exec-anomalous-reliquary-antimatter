@@ -38,7 +38,7 @@ if [ "$target" != linux ]; then
     test -f "$a2e/a2e/package.py" && test -f "$a2e/a2e/probe_hosted.py" &&
         test -x "$a2e/tests/verify_profile.sh" &&
         test -f "$kernel/crates/anomalous-native-runtime/src/lib.rs" || {
-        echo 'Set A2E_ROOT to the A2E v4 development runtime and ANOMALOUS_ROOT to the kernel checkout. See docs/a2e.md.' >&2
+        echo 'Set A2E_ROOT to a compatible A2E v4 or v5 development runtime and ANOMALOUS_ROOT to the kernel checkout. See docs/a2e.md.' >&2
         exit 1
     }
 fi

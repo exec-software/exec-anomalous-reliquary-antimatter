@@ -205,7 +205,7 @@ def main():
         subprocess.run(["dbus-run-session", "--", sys.executable, str(Path(__file__).resolve()),
                         "--package", args.package, "--chrome", args.chrome, "--node", args.node, "--isolated", root, "--surface", args.surface,
                         *(["--voice"] if args.voice else [])],
-                       env=private_env(root / "env"), check=True, timeout=95)
+                       env=private_env(root / "env"), check=True, timeout=125)
     print("Desktop queue, cancel, immediate steering and Stop used the leased paired turn without exposing desktop notes to the paired client.")
 
 

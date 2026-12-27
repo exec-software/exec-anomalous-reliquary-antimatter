@@ -339,7 +339,9 @@ until [ -f "$session/server-ready" ]; do
         printf '%s\n' 'The Antimatter server exited before it was ready.' >&2
         exit "$status"
     fi
-    if [ "$attempts" -ge 120 ]; then
+    # A cold interpreter can spend over 30 seconds loading the server edition
+    # during a parallel build. Keep polling for up to a minute while it is alive.
+    if [ "$attempts" -ge 240 ]; then
         printf 'The Antimatter server did not become ready at http://127.0.0.1:%s/.\n' "$port" >&2
         exit 1
     fi

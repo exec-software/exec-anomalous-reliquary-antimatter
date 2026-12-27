@@ -53,6 +53,9 @@ def verify(bundle, room):
             snapshot.mkdir(mode=0o700)
             try:
                 assert turn.invoke("chat:steer", rejected, True) is False
+                # A failed explicit cancellation must leave the accepted note
+                # queued, even when its caller still has the correct identity.
+                assert turn.invoke("chat:steer-cancel", pending["id"]) is False
             finally:
                 snapshot.rmdir()
                 parked.rename(snapshot)

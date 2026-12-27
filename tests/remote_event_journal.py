@@ -9,6 +9,11 @@ from tempfile import TemporaryDirectory
 
 
 def verify(rows):
+    retained, late_pair, after, moved = map(json.loads, rows[-4:])
+    assert retained == [{"threadId": "thread", "requestId": f"run-{i}", "sequence": i} for i in range(3, 35)]
+    assert late_pair == [retained[-2] | {"sequence": 1}, retained[-1] | {"sequence": 2}]
+    assert after == moved == []
+    rows = rows[:-4]
     initial, expired, replay, late, local, local_expired, local_ahead, *pages = map(json.loads, rows[:-3])
     assert initial["reset"] is True and initial["cursor"]["sequence"] == 0 and initial["changes"] == []
     assert expired == {"kind": "reset", "reason": "cursor_expired",
@@ -37,6 +42,7 @@ def verify(rows):
                for event in events[:4])
     assert events[2]["payload"]["finishReason"] == "cancelled"
     assert events[3]["payload"]["code"] == "internal" and events[3]["payload"]["retryable"] is True
+    assert events[3]["payload"]["userMessage"] == "The host could not finish this turn. You can retry after reconnecting."
     assert omitted["events"] == allowed["events"][-1:] and omitted["cursor"] == allowed["cursor"]
     assert local["changes"] == [{"threadId": "local-thread", "kind": "turn"}, {"threadId": "other", "kind": "pin"}]
     assert local["cursor"]["sequence"] == allowed["cursor"]["sequence"] == 6
@@ -57,7 +63,7 @@ def main():
             result = subprocess.run([args.sdk / "bin/nilinterpreter", "--no-ai", program],
                                     text=True, capture_output=True, check=True, timeout=15)
             verify(result.stdout.splitlines())
-    print("Remote event journal enforced byte/count retention, exact cursor paging and the minimal local projection in textual and binary NIL.")
+    print("Remote event journal enforced replay bounds, scoped reply alerts and the minimal local projection in textual and binary NIL.")
 
 
 if __name__ == "__main__":

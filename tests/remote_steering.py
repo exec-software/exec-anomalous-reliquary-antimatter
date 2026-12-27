@@ -223,6 +223,15 @@ def verify(bundle, root):
         text = current["payload"]["note"].strip()
         post(previous)
         post(current)
+        # A delayed click on the desktop's old bubble cannot take control
+        # of a phone note in the same slot, even with the current text.
+        assert view.invoke("chat:steer-cancel", local_note["id"]) is False
+        assert view.invoke("chat:steer", private, True, local_note["id"]) is False
+        assert view.invoke("chat:steer", text, True, local_note["id"]) is False
+        assert view.invoke("chat:steer-cancel") is False
+        assert stored_thread(port, "controls")["messages"][-1]["meta"]["typedGuidance"] == [
+            {**local_note, "status": "cancelled"}
+        ]
         send = control(current, send=True)
         for command in (competing, legacy_now, control(current), send):
             assert post(command, observer, 409)["error"]["code"] == "STEER_CHANGED"

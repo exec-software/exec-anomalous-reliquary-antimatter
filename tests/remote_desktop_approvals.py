@@ -78,7 +78,11 @@ def verify(bundle, root):
         assert activity == other_activity and activity["toolName"] == "remember" and activity["awaitingApproval"]
         assert activity["argumentsPreview"] == "" and hidden_input not in json.dumps(activity)
         assert not {"args", "result", "token", "directory"} & activity.keys()
-        snapshot = get(operator, "/v1/bootstrap?threadId=allow")["selectedThread"]
+        approval = {"threadId": "allow", "requestId": "allow-answer", "approvalId": activity["approvalId"]}
+        reconnect = get(operator, "/v1/bootstrap?threadId=allow")
+        assert reconnect["chatAlerts"] == {"pendingApprovals": [approval], "completedReplies": []}
+        assert get(observer, "/v1/bootstrap")["chatAlerts"] == {"pendingApprovals": [], "completedReplies": []}
+        snapshot = reconnect["selectedThread"]
         assert snapshot["messages"][-1]["tools"] == [activity]
         assert get(operator, "/v1/threads/allow") == snapshot
         assert bridge(port, "memory:state", {"threadId": "allow"})["project"]["notes"] == []
@@ -95,9 +99,11 @@ def verify(bundle, root):
         original = root / "Original approved root"
         project.rename(original)
         project.mkdir()
+        assert get(operator, "/v1/bootstrap")["chatAlerts"]["pendingApprovals"] == []
         assert submit(decision, status=403)["error"]["code"] == "PROJECT_MISMATCH"
         project.rmdir()
         original.rename(project)
+        assert get(operator, "/v1/bootstrap")["chatAlerts"]["pendingApprovals"] == [approval]
         accepted = submit(decision)
         assert accepted["outcome"]["state"] == "applied" and accepted["receipt"]["requestId"] == "allow-answer"
         allow.done("complete")
@@ -108,16 +114,20 @@ def verify(bundle, root):
         observed = replay(observer, observer_cursor)
         assert all(row["event"]["kind"] != "approval.resolved" for row in observed["events"])
         assert submit(decision) == accepted | {"replayed": True}
+        assert get(operator, "/v1/bootstrap")["chatAlerts"]["pendingApprovals"] == []
         assert get(operator, "/v1/commands/allow-decision") == accepted["outcome"]
         assert get(observer, "/v1/commands/allow-decision", status=404)["error"]["code"] == "NOT_FOUND"
 
         decline = Run(port, model, "desktop-approval", "Decline fixture", "decline-answer", "decline")
         _, declined = pending(observer, observed["cursor"], "decline")
+        assert get(operator, "/v1/bootstrap")["chatAlerts"]["pendingApprovals"] == [
+            {"threadId": "decline", "requestId": "decline-answer", "approvalId": declined["approvalId"]}]
         denied = common | {"commandId": "decline-decision", "payload": {"requestId": "decline-answer",
                                                                           "approvalId": declined["approvalId"], "approved": False}}
         receipt = submit(denied, approvals)
         assert get(approvals, "/v1/commands/decline-decision") == receipt["outcome"]
         decline.done("complete")
+        assert get(operator, "/v1/bootstrap")["chatAlerts"]["pendingApprovals"] == []
         assert [note["id"] for note in bridge(port, "memory:state", {"threadId": "decline"})["project"]["notes"]] == ["accepted-note"]
         late = denied | {"commandId": "late-decision"}
         assert submit(late, approvals, 404)["error"]["code"] in {"APPROVAL_NOT_FOUND", "TURN_NOT_FOUND"}

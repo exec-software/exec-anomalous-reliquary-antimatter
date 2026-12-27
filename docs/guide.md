@@ -106,8 +106,9 @@ also checks active phone turns and project visibility.
 
 Run `python3 tests/lambda_desktop.py /path/to/antimatter-next --sdk /path/to/sdk --chrome /path/to/chrome`
 to check interface changes, draft and stream continuity, profile persistence,
-the local relay and Matrix card execution. The test uses disposable profiles
-and a loopback inference fixture.
+the local relay, Matrix card execution and the title bar at a narrow width.
+For a package without Node.js, add `--node /path/to/node` with a Node.js 22
+executable. The test uses disposable profiles and a loopback inference fixture.
 
 ### Check desktop Chat
 
@@ -214,7 +215,7 @@ required API. Use compatible development builds for desktop qualification.
 | --- | --- |
 | [NIL Framework](https://github.com/exec-software/exec-nil-framework) | Djinn needs a built compiler, the process runner with `run_wait`, bounded I/O and pattern support. The desktop needs a matching compiler, interpreter and standard library with verified rooted file operations including `read_versioned_rooted_snapshot`. |
 | [NIL Web](https://github.com/exec-software/exec-nil-framework-web) | The HTTP client needs verified HTTPS. The server needs `allow-large-post` for exact paths and `allow-large-post-segment` for a single identifier between fixed path components. |
-| [NIL WebView](https://github.com/exec-software/exec-nil-framework-webview) | Build the GTK provider and `nilwebview-open-text` together. Include the WebKit extension for preview inspection. |
+| [NIL WebView](https://github.com/exec-software/exec-nil-framework-webview) | [Public revision 42977ea](https://github.com/exec-software/exec-nil-framework-webview/commit/42977eabe09ad2908e2ec034f896c532d7ceb6f5) supplies the desktop APIs. Build the GTK provider and `nilwebview-open-text` together. Include the WebKit extension for preview inspection. |
 
 Export `DJINN_SDK` before setup. It selects a built framework tree or a
 flat SDK for the build tool. The public
@@ -385,6 +386,13 @@ and whether it reached the agent. If the app closes before delivery, a queued
 note reopens with **Delivery not confirmed**. Voice Conversation can also
 guide a running reply.
 
+Each control applies to the specific note you saw. If you replace a note,
+an old button cannot send or discard the replacement, even when both notes
+use the same words. If cancelling a typed note fails because the host
+cannot save the change, the original note stays queued. Use **Stop** to
+end the turn. Run `python3 tests/desktop_steering.py --package <bundle>`
+with Chrome and Node.js 22 to check Edit and Steer now in both interfaces.
+
 Only delivered corrections return to model context. On restart, Antimatter
 checks the conversation, prompt and reply before replaying up to 256 notes
 within 64,000 UTF-16 code units, favoring recent corrections. Long chats keep
@@ -436,6 +444,11 @@ frame on other displays. Antimatter can minimize, maximize, enter or leave
 fullscreen, and close the native main window. **Always on top** applies when
 the X11 window manager supports it. **About Antimatter** opens a fixed modal
 and focuses the existing dialog when reopened.
+
+With a custom window frame, drag Lambda's dotted grip to move the window.
+Double-click the grip to maximize or restore it. When the bar is a card on
+the desktop, the grip and window controls stay in the upper right corner.
+On narrow windows you can scroll the toolbar without moving the window controls.
 
 When a desktop tray host supports StatusNotifierItem, closing the main window
 keeps Antimatter running and clears its native Preview. Use **Show Antimatter**
@@ -677,6 +690,14 @@ phone can recover an undelivered draft after Stop. For completed replies,
 the host keeps these notes for up to ten minutes, subject to a shared limit
 of 32 receipt groups and 4 MiB. Stopping the listener clears the notes. A phone paired again
 gets a new identity and cannot read the earlier pairing's notes.
+
+A paired client can recover missed Chat alerts when it reconnects.
+The `chatAlerts` section of `/v1/bootstrap` lists pending approvals the device
+can resolve. For a turn started on a phone, only that phone can receive its
+approval alert. The host also keeps the last 32 successful reply identities
+in memory, filtered to the device's pairing and currently visible projects.
+Stopped and failed replies do not produce completion alerts. These records
+contain IDs and sequence numbers without messages, steering notes or tool data.
 
 The host keeps applied Remote command receipts for up to seven days. A separate
 history retains up to 50,000 paired creation, rename, pin, model, delete, and Chat start

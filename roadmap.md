@@ -38,9 +38,10 @@ a release or change the daily installation.
   and their four additional diagnostic matches. Verify the signed
   desktop and listener clock grants and separate server wall time.
   Keep the desktop smoke through setup and exit 0 working without the Linux
-  NIL interpreter. The v4 startup probe reaches the first verified listing
-  of the private download directory. Advance it to accepting HTTP requests
-  and connect the guest server to WebKit. Keep comparing `setup:get`,
+  NIL interpreter. The v5 probes list empty and populated download directories
+  and reach the first durable write for the private settings store. Verify
+  that write, advance the guest server to accepting HTTP requests and
+  connect it to WebKit. Keep comparing `setup:get`,
   `surface:get`, `surface:open-layout` and `user:get` against the Linux
   server in the paired desktop probe.
   Verify the setup wizard and Lambda desktop separately from the page check.

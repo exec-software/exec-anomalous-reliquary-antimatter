@@ -186,6 +186,7 @@ def verify(bundle, room):
     plans = {
         "Queue": [Reply("First."), Reply.ready("Answered.")],
         "Cancel": [Reply("Unchanged."),],
+        "Requeued": [Reply("Before."), Reply("After.")],
         "Interrupt": [Reply("Keep the start.\n", "discarded"), Reply.ready("After cut.")],
         "Before tools": [Reply("Before requesting a tool.", "unqueued"), Reply.ready("Read the new plan.")],
         "Approval": [waiting, Reply.ready("Read the correction.")],
@@ -214,6 +215,12 @@ def verify(bundle, room):
         replaced, revised = stored_thread(port)["messages"][-1]["meta"]["typedGuidance"]
         assert replaced == {**accepted, "status": "replaced"}
         assert revised["status"] == "queued" and revised["text"] == "Revised note."
+        assert revised["id"] != accepted["id"]
+        # A button on a superseded bubble must not affect the new instruction.
+        assert queued.invoke("chat:steer-cancel", accepted["id"]) is False
+        assert queued.invoke("chat:steer", accepted["text"], True, accepted["id"]) is False
+        assert queued.invoke("chat:steer", accepted["text"], True, revised["id"]) is False
+        assert stored_thread(port)["messages"][-1]["meta"]["typedGuidance"] == [replaced, revised]
         assert queued.invoke("chat:steer", "Revised note.", False)
         assert stored_thread(port)["messages"][-1]["meta"]["typedGuidance"] == [replaced, revised]
         plans["Queue"][0].release.set()
@@ -235,6 +242,34 @@ def verify(bundle, room):
         plans["Cancel"][0].release.set()
         cancelled.finish("Unchanged.")
         assert len(seen["Cancel"]) == 1
+
+        # A freshly queued copy of the same text has its own identity. A late
+        # Send or Cancel from the first copy must not touch the second copy.
+        requeued = Turn(port, source, "Requeued", tools=False)
+        requeued.partial("Before.")
+        note = "Use this direction again."
+        assert requeued.invoke("chat:steer", note, False)
+        first, = stored_thread(port)["messages"][-1]["meta"]["typedGuidance"]
+        assert requeued.invoke("chat:steer-cancel", first["id"])
+        assert requeued.invoke("chat:steer", note, False)
+        removed, second = stored_thread(port)["messages"][-1]["meta"]["typedGuidance"]
+        assert removed == {**first, "status": "cancelled"}
+        assert second["id"] != first["id"] and second["text"] == note and second["status"] == "queued"
+        assert requeued.invoke("chat:steer-cancel", first["id"]) is False
+        assert requeued.invoke("chat:steer", note, True, first["id"]) is False
+        assert stored_thread(port)["messages"][-1]["meta"]["typedGuidance"] == [removed, second]
+        assert requeued.invoke("chat:steer", f"  {note}  ", True, second["id"])
+        requeued.partial("Before.\n\nAfter.")
+        assert not plans["Requeued"][0].release.is_set()
+        assert requeued.invoke("chat:steer-cancel", second["id"]) is False
+        assert requeued.invoke("chat:steer", note, True, second["id"]) is False
+        plans["Requeued"][0].release.set()
+        plans["Requeued"][1].release.set()
+        requeued.finish("Before.\n\nAfter.", note)
+        delivered = {**second, "status": "delivered"}
+        assert stored_thread(port)["messages"][-1]["meta"]["typedGuidance"] == [removed, delivered]
+        assert list(map(json.loads, requeued.events_of("typed-guidance"))) == [[first], [removed], [second], [delivered]]
+        assert len(seen["Requeued"]) == 2 and seen["Requeued"][1]["messages"][-1] == {"role": "user", "content": note}
 
         abrupt = Turn(port, source, "Interrupt")
         abrupt.partial("Keep the start.\n")

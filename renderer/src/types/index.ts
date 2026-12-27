@@ -1941,8 +1941,8 @@ declare global {
         startAvatarStream(request: import('../../../src/api/types').ChatRequest): Promise<void>;
         remoteTurns(): Promise<RemoteDesktopTurnsSnapshot>;
         cancel(runId: string, remote?: RemoteDesktopTurnIdentity): Promise<boolean>;
-        steer(runId: string, text: string, now?: boolean, remote?: RemoteDesktopSteeringIdentity): Promise<boolean>;
-        unsteer(runId: string, remote?: RemoteDesktopSteeringIdentity): Promise<boolean>;
+        steer(runId: string, text: string, now?: boolean, target?: string | RemoteDesktopSteeringIdentity): Promise<boolean>;
+        unsteer(runId: string, target: string | RemoteDesktopSteeringIdentity): Promise<boolean>;
         /** Applies a permission change to a turn already running. False once it has ended. */
         setAccess(runId: string, mode: 'read' | 'ask' | 'full'): Promise<boolean>;
       };

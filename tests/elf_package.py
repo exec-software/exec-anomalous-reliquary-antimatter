@@ -130,7 +130,7 @@ def require_port_closed(port):
 
 
 @contextmanager
-def packaged_server(bundle, cwd, env, *, use_fixture_exchange=False, abrupt_shutdown=False, startup_timeout=30):
+def packaged_server(bundle, cwd, env, *, use_fixture_exchange=False, abrupt_shutdown=False, startup_timeout=60):
     port = unused_port()
     token = secrets.token_hex(16)
     env = env | {"ANTIMATTER_PORT": str(port), "ANTIMATTER_READY_TOKEN": token}
@@ -168,7 +168,7 @@ def packaged_server(bundle, cwd, env, *, use_fixture_exchange=False, abrupt_shut
             require_port_closed(port)
 
 
-def check_server(bundle, renderer, cwd, env, workspace, *, startup_timeout=30):
+def check_server(bundle, renderer, cwd, env, workspace, *, startup_timeout=60):
     workspace.mkdir()
     path = workspace / "note.txt"
     initial = "Original résumé ☀\r\n"
@@ -230,7 +230,8 @@ def check_gui(bundle, cwd, env):
     env = env | {"ANTIMATTER_PORT": str(port), "PATH": f"{xvfb.parent}:{SYSTEM_PATH}"}
     command = [dbus, "--", xvfb, "-a", bundle / "antimatter", "--smoke"]
     with launch(command, cwd, env) as (process, output):
-        assert process.wait(timeout=45) == 0, f"Packaged WebView smoke failed: {process.returncode}"
+        # Allow for the launcher's one-minute server deadline and the WebView.
+        assert process.wait(timeout=90) == 0, f"Packaged WebView smoke failed: {process.returncode}"
         output.seek(0)
         assert b"Antimatter WebView loaded the renderer and read application setup." in output.read()
         require_port_closed(port)

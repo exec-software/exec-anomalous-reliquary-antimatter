@@ -4,6 +4,43 @@ import { prepareRecoveryHistory, recoveryCheckpoint, recoveryCheckpointText } fr
 import { buildGuidanceTranscriptParts } from '../renderer/src/lib/conversationGuidance.ts';
 import { mergeHostThread, settleRestoredMessage } from '../renderer/src/lib/conversationSync.ts';
 import { sanitizeConversationRequest, visibleRequestMessages } from '../src/api/requestMessages.ts';
+import { beginTurn, deliverSteer, dropSteer, queueSteer, reconcileDesktopGuidance } from '../renderer/src/lib/liveTurns.ts';
+
+test('a rejected edit restores the live receipt unless it was delivered during the edit', () => {
+  const run = beginTurn({}, 'chat', { runId: 'run', source: null, startedAt: 10 });
+  const apply = (state, status) => reconcileDesktopGuidance(state, 'chat', 'run',
+    [{ id: 'one', status, text: 'First', at: 12, contentOffset: 3 }]);
+  const reject = (state) => dropSteer(state, 'run', state.chat.steer);
+  const pending = queueSteer(run, 'run', 'First');
+  const accepted = apply(pending, 'queued');
+  const edit = queueSteer(accepted, 'run', 'Replacement');
+  assert.deepEqual(reject(edit).chat.steer, accepted.chat.steer);
+  assert.deepEqual(reject(apply(queueSteer(pending, 'run', 'Replacement'), 'queued')).chat.steer, accepted.chat.steer);
+  assert.equal(reject(apply(edit, 'delivered')).chat.steer, null);
+  assert.equal(reject(apply(edit, 'cancelled')).chat.steer, null);
+  const spoken = queueSteer(run, 'run', 'Spoken', undefined, 'voice');
+  const replacement = queueSteer(spoken, 'run', 'Replacement');
+  assert.deepEqual(reject(replacement).chat.steer, spoken.chat.steer);
+  assert.equal(reject(deliverSteer(replacement, 'run', 'Spoken', undefined, 'voice')).chat.steer, null);
+});
+
+test('old guidance events and timers cannot clear the next copy of a note', () => {
+  const run = beginTurn({}, 'chat', { runId: 'run', source: null, startedAt: 10 });
+  const note = 'Use the next example.';
+  const receipt = (id, status) => ({ id, status, text: note, at: 12, contentOffset: 3 });
+  const apply = (state, ...changes) => reconcileDesktopGuidance(state, 'chat', 'run', changes);
+  const first = apply(queueSteer(run, 'run', note), receipt('one', 'queued'), receipt('one', 'delivered'));
+  assert.equal(first.chat.steer.delivered, true);
+  const next = apply(queueSteer(first, 'run', note), receipt('two', 'queued'));
+  assert.equal(next.chat.steer.guidanceId, 'two');
+  assert.equal(apply(next, receipt('one', 'cancelled'), receipt('one', 'delivered')), next);
+  assert.equal(reconcileDesktopGuidance(next, 'chat', 'other', [receipt('two', 'cancelled')]), next);
+  const delivered = apply(next, receipt('two', 'delivered'));
+  assert.equal(dropSteer(delivered, 'run', first.chat.steer), delivered);
+  assert.equal(dropSteer(delivered, 'run', delivered.chat.steer).chat.steer, null);
+  assert.equal(apply(next, receipt('two', 'cancelled')).chat.steer, null);
+  assert.equal(apply(next, receipt('two', 'undelivered')).chat.steer.note, note);
+});
 
 test('Particle interruptions preserve partial text and omit empty assistant rows from later model requests', () => {
   const visible = [
