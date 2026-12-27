@@ -24,6 +24,13 @@ a release or change the daily installation.
   test runtime. Compare native URL, title and revision results with real
   Linux inputs and record both entry-point barriers independently.
 
+## Assistant profiles
+
+- Keep [first-run setup](docs/adr/0004-profile-assistant.md) consistent
+  across the renderer, Linux host and signed A2E reader. Exercise upgrades,
+  interrupted setup, named-profile isolation and the main Chat request
+  alongside the existing context and specialist tests.
+
 ## Native Anomalous gates still open
 
 - Qualify the experimental signed A2E1 Reliquary profile or migrate it to

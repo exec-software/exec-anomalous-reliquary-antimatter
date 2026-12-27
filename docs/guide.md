@@ -15,6 +15,18 @@ model provider or an additional SDK.
 - [Whiteboards](#use-a-conversation-whiteboard) · [Private notes](#keep-private-chat-notes) · [Project conversations](#connect-chats-in-one-project)
 - [Port status](#port-status)
 
+## Choose your assistant
+
+New profiles start with **Atoma**. Change the name and working style during
+setup or under **Settings → General → Your assistant**. Chat, the workbench
+and the editor use that name. If you quit during setup, the wizard resumes
+with your saved choices. Existing profiles keep their assistant.
+
+Your selected model receives the name and style in main Chat requests.
+Keep sensitive details out of the working style. To use Chat without an
+identity prompt, set the name to **Antimatter** and clear the style.
+Specialist agents keep their own roles.
+
 ## Choose the desktop
 
 New and existing profiles without a saved choice open **Lambda**. In the

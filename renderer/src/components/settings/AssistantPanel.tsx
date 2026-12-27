@@ -13,7 +13,7 @@ export function AssistantFields({ value, onChange, disabled = false }: {
     <label className="block">
       <span className="mb-1 block text-xs font-medium text-ink">Assistant name</span>
       <input className={field} value={value.name} maxLength={ASSISTANT_NAME_LIMIT} disabled={disabled}
-        onChange={(event) => onChange({ ...value, name: event.target.value })} placeholder="Antimatter" />
+        onChange={(event) => onChange({ ...value, name: event.target.value })} placeholder={DEFAULT_ASSISTANT.name} />
     </label>
     <label className="block">
       <span className="mb-1 block text-xs font-medium text-ink">Personality and working style</span>

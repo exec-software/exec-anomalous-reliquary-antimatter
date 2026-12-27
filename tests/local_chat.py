@@ -12,6 +12,7 @@ import tempfile
 from threading import Event, Thread
 import time
 
+from assistant_setup import DEFAULT_IDENTITY
 from smoke import bridge, request, serve
 from elf_package import packaged_server, private_env
 
@@ -95,7 +96,7 @@ def inference_fixture(*, metadata_sent=None, release_measured=None, workspace_to
             assert set(received["messages"][-1]) == {"role", "content"}
             if prompt == "JSON completion":
                 assert received["messages"][:-1] == [
-                    {"role": "system", "content": "System instruction"},
+                    {"role": "system", "content": DEFAULT_IDENTITY + "\n\nSystem instruction"},
                     {"role": "user", "content": "First question\n\nAnother question"},
                     {"role": "assistant", "content": "Earlier answer"},
                 ]

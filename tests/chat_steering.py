@@ -13,6 +13,7 @@ from ssl import SSLEOFError
 import time
 
 from agent_tasks import application
+from assistant_setup import DEFAULT_IDENTITY
 from chat_partial_recovery import prepare, stored_thread
 from desktop_window_actions import until
 from elf_package import bridge
@@ -229,7 +230,7 @@ def verify(bundle, room):
         assert list(map(json.loads, queued.events_of("typed-guidance"))) == [[accepted], [replaced, revised], [delivered]]
         assert stored_thread(port)["messages"][-1]["meta"]["typedGuidance"] == [replaced, delivered]
         assert [(m["role"], m["content"]) for m in seen["Queue"][1]["messages"]] == [
-            ("user", "Queue"), ("assistant", "First."), ("user", "Revised note."),
+            ("system", DEFAULT_IDENTITY), ("user", "Queue"), ("assistant", "First."), ("user", "Revised note."),
         ]
         assert [entry["round"] for entry in queued.metrics if entry["metrics"]["phase"] == "started"] == [1, 2]
 
@@ -351,10 +352,12 @@ def verify_https(bundle, room):
             turn.partial(f"{name} prefix.")
             assert turn.invoke("chat:steer", f"New {name} note.", True)
             turn.finish(f"{name} prefix.\n\n{name} answer.", f"New {name} note.")
-            wire = seen[name][1][key]
-            assert [(item["role"], contents(item)) for item in wire] == [
-                ("user", name), ("assistant", f"{name} prefix."), ("user", f"New {name} note."),
-            ]
+            expected = [("user", name), ("assistant", f"{name} prefix."), ("user", f"New {name} note.")]
+            if protocol == "anthropic-messages":
+                assert seen[name][1]["system"] == DEFAULT_IDENTITY
+            else:
+                expected.insert(0, ("system", DEFAULT_IDENTITY))
+            assert [(item["role"], contents(item)) for item in seen[name][1][key]] == expected
         silent = Turn(port, source, "Quiet", tools=False)
         until(lambda: len(seen.get("Quiet", [])) == 1, "Messages waiting for its first output")
         assert silent.poll() == "running" and not silent.events_of("content")
