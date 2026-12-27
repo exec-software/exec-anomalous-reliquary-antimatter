@@ -29,7 +29,12 @@ CHILD = "Antimatter Models"
 def desktop(package, root, env):
     port = unused_port()
     with launch([package / "antimatter"], root, env | {"ANTIMATTER_PORT": str(port)}) as (app, _):
-        owner = until(lambda: authority(Path(env["TMPDIR"])), "main window authority", timeout=20)
+        def main_owner():
+            assert app.poll() is None, "The desktop launcher exited before the main window was authorized"
+            return authority(Path(env["TMPDIR"]))
+
+        # Allow the launcher's cold server startup plus the first WebView navigation.
+        owner = until(main_owner, "main window authority", timeout=80)
         window = until(lambda: windows_named("Antimatter"), "main Antimatter window", timeout=20)[0]
         yield port, owner, window
         assert bridge(port, "desktop:window-action", "close", owner)["platform"] == "linux"

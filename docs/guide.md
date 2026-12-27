@@ -1476,12 +1476,32 @@ other operating systems are outside this build. Phone commands stay in the
 confirmed project sandbox. Registered external llama.cpp services remain
 running when Antimatter quits.
 
-Chat Import accepts Claude export JSON, Claude Code and Codex JSONL, and
-OpenCode export JSON. The desktop app uses the native folder chooser for
-session and export folders. Previews
-expire in 15 minutes. Imports accept up to 32 MiB per file and 64 MiB per
-batch, with up to 24 MiB of imported history in the preview. Selected imports
-must fit within the 24 MiB import commit limit for the conversation store.
+Open an imported chat group in the sidebar and use its **Import** button.
+Choose individual files or a session folder to preview conversations.
+
+| Source | Supported files |
+| --- | --- |
+| Claude | Extracted Claude export JSON or Claude Code session JSONL |
+| Codex | Current or archived rollout JSONL |
+| OpenCode | Session JSON from `opencode export` |
+| Cursor | Markdown exports or agent transcript JSONL |
+| Antigravity | `transcript.jsonl` from a recorded session |
+| Gemini CLI | Session JSON or JSONL, including edits and rewinds |
+
+For all sources except OpenCode, the desktop also offers **Preview local chats**.
+Check the locations in the separate window and choose **Review chats** to
+inspect them. Antimatter skips links and looks for recognized session layouts.
+The newest files that fit the batch limits appear first. Select the chats
+and destination project before importing. Existing chats stay unchanged.
+
+Cursor, Antigravity and Gemini imports copy conversation text and leave out
+structured tool details. Some Cursor transcripts mix reasoning into replies.
+Choose a Markdown export to bring in the visible conversation. Check imported
+text for private details before continuing a chat with a provider.
+
+Previews expire in 15 minutes. Each batch accepts up to 200 files, 32 MiB
+per file and 64 MiB in total. The preview and the updated conversation store
+must each fit within 24 MiB.
 
 Open **Settings → Profile migration** to review your previous Antimatter
 installation by folder. The setup wizard also links to this page. Choose

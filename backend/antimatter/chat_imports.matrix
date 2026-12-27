@@ -16,7 +16,10 @@ read member-of, shape-of from antimatter.preferences
 read bounded-text, json-field, json-text from antimatter.projects
 read new-uuid from antimatter.identifiers
 read Confirmed-root from antimatter.workspace
-read Import-conversation, Import-report, parse-chat-import, parse-native-legacy-profile, import-id-valid, import-file-byte-limit, imported-payload-bytes,
+read window-authorized from antimatter.window_exchange
+read Scan-request, issue-scan-request, read-scan-decision from antimatter.chat_import_consent
+read default-chat-locations, discover-transcripts from antimatter.chat_import_defaults
+read Import-conversation, Import-report, import-source-name, parse-import-with-hint, cursor-file-id, parse-native-legacy-profile, import-id-valid, import-file-byte-limit, imported-payload-bytes,
     imported-tool-count, imported-thread-json, imported-pin-json, imported-pin-id from antimatter.chat_import_parser
 
 constant lifetime as number is 900000
@@ -60,10 +63,11 @@ end record
 
 public Chat-imports begin record
     field batches as array of Preview-job
+    field scan as Option of Scan-request
 end record
 
 public make-chat-imports returns Chat-imports begin paragraph
-    give build Chat-imports with batches being []
+    give build Chat-imports with batches being [], scan being Option.None
 end paragraph
 
 stamp returns number begin paragraph
@@ -111,8 +115,22 @@ public begin-import receives service as Chat-imports, options as `Value` returns
     give Result.Ok holding (json-text with (staged.unwrap with nothing))
 end paragraph
 
+external-source receives source as text returns boolean begin paragraph
+    give source equals "claude" or source equals "codex" or source equals "opencode"
+        or source equals "cursor" or source equals "antigravity" or source equals "gemini"
+end paragraph
+
+folder-patterns receives source as text returns array of text begin paragraph
+    consider source
+        when "cursor" then give ["**/*.jsonl", "**/*.md"]
+        when "gemini" then give ["**/*.jsonl", "**/*.json"]
+        when "opencode" then give ["**/*.json"]
+        otherwise give ["**/*.jsonl"]
+    end consider
+end paragraph
+
 begin-import-batch receives service as Chat-imports, source as text, mode as text, count as number returns Result of text, text begin paragraph
-    when (source does not equal "claude" and source does not equal "codex" and source does not equal "opencode" and source does not equal "antimatter")
+    when (not (external-source with source) and source does not equal "antimatter")
         or (mode does not equal "files" and mode does not equal "folder") or count is less than 1 or count is greater than file-limit then
         give nil.std.core::Result.Error holding "Choose between 1 and 200 local chat files in the matching import section."
     end when
@@ -163,20 +181,25 @@ valid-filename receives filename as text returns boolean begin paragraph
         and not (nil.std.text::contains with filename, (nil.std.text::from_byte with 92))
 end paragraph
 
-ingest-import-file receives job as Preview-job, filename as text, source as text, issue as text returns Result of text, text begin paragraph
+ingest-import-file receives job as Preview-job, filename as text, source as text, issue as text, identifier as text returns Result of text, text begin paragraph
     value lower is nil.std.text::to_lower with filename
     value json-file is nil.std.text::ends_with with lower, ".json"
     value json-lines is nil.std.text::ends_with with lower, ".jsonl"
-    value accepted is when job.source equals "opencode" or job.source equals "antimatter" give json-file
-        otherwise when job.mode equals "folder" give json-lines
-        otherwise give (json-file or json-lines) end when
+    value accepted is consider job.source
+        when "opencode" give json-file
+        when "antimatter" give json-file
+        when "cursor" give (json-lines or (nil.std.text::ends-with with lower, ".md"))
+        when "gemini" give (json-file or json-lines)
+        when "claude" give (json-lines or (job.mode equals "files" and json-file))
+        otherwise give json-lines
+    end consider
     value width is the length of source
     when accepted and issue equals "" and job.bytes plus width is greater than raw-batch-byte-limit then
         give Result.Error holding "This batch exceeds 64 MiB. Choose fewer chat files."
     end when
     set job.files to job.files plus 1
     when not accepted then
-        evaluate add-warning with job, filename, "Choose an extracted JSON export or a matching JSONL session file."
+        evaluate add-warning with job, filename, "Unsupported file extension. If this is from a different source, choose the matching import section."
         give nil.std.core::Result.Ok holding "null"
     end when
     when issue equals "oversized" then
@@ -188,7 +211,8 @@ ingest-import-file receives job as Preview-job, filename as text, source as text
         give nil.std.core::Result.Ok holding "null"
     end when
     set job.bytes to job.bytes plus width
-    value parsed is parse-chat-import with source
+    value hint is when identifier equals "" and job.source equals "cursor" and json-lines give (cursor-file-id with filename) otherwise give identifier end when
+    value parsed is parse-import-with-hint with source, job.source, hint
     when parsed.is-error with nothing then
         evaluate add-warning with job, filename, (parsed.unwrap-error with nothing)
         give nil.std.core::Result.Ok holding "null"
@@ -243,7 +267,7 @@ public add-import-file receives service as Chat-imports, id as text, filename as
     when (the length of source) is greater than file-byte-limit then
         give Result.Error holding "Use the chunked transfer to import chat files over 384 KiB."
     end when
-    give ingest-import-file with job, filename, source, issue
+    give ingest-import-file with job, filename, source, issue, ""
 end paragraph
 
 public add-import-chunk receives service as Chat-imports, options as `Value` returns Result of text, text begin paragraph
@@ -279,7 +303,7 @@ public add-import-chunk receives service as Chat-imports, options as `Value` ret
     when upload.received is less than expected then give Result.Ok holding "null" end when
     set job.upload to Option.None
     value source is nil.std.text::join with (nil.std.collections::vec-from with upload.chunks), ""
-    give ingest-import-file with job, filename, source, ""
+    give ingest-import-file with job, filename, source, "", ""
 end paragraph
 
 Stored-imports begin record
@@ -394,7 +418,8 @@ start-native-legacy-import receives service as Chat-imports, state-root as text,
     give preview
 end paragraph
 
-ingest-native-export receives job as Preview-job, root as RootedDirectory, relative as text returns Result of text, text begin paragraph
+ingest-native-export receives job as Preview-job, root as RootedDirectory, relative as text, hint as text,
+    expected-size as number, modified as number returns Result of text, text begin paragraph
     value filename is nil.std.io::basename with relative
     when not (valid-filename with filename) then
         set job.files to job.files plus 1
@@ -402,46 +427,61 @@ ingest-native-export receives job as Preview-job, root as RootedDirectory, relat
         give Result.Ok holding "null"
     end when
     value facts is nil.std.io::stat-verified-rooted-path with root.path, root.identity, relative
-    when facts.is-error with nothing then give ingest-import-file with job, filename, "", "unreadable" end when
+    when facts.is-error with nothing then give ingest-import-file with job, filename, "", "unreadable", "" end when
     value details is facts.unwrap with nothing
-    when details.size is greater than import-file-byte-limit then give ingest-import-file with job, filename, "", "oversized" end when
+    when details.size is greater than import-file-byte-limit then give ingest-import-file with job, filename, "", "oversized", "" end when
     when job.bytes plus details.size is greater than raw-batch-byte-limit then
         give Result.Error holding "This batch exceeds 64 MiB. Choose fewer chat files."
     end when
-    value loaded is nil.std.io::read-verified-rooted-snapshot with root.path, root.identity, relative, import-file-byte-limit
-    when loaded.is-error with nothing then give ingest-import-file with job, filename, "", "unreadable" end when
-    value decoded is nil.std.text::decode-utf8 with (loaded.unwrap with nothing).content, no
-    when decoded.is-error with nothing then give ingest-import-file with job, filename, "", "unreadable" end when
-    give ingest-import-file with job, filename, (decoded.unwrap with nothing), ""
+    when expected-size is at least 0 and (details.size does not equal expected-size or details.modified-ms does not equal modified) then
+        give ingest-import-file with job, filename, "", "unreadable", ""
+    end when
+    value loaded is nil.std.io::read-verified-rooted-snapshot with root.path, root.identity, relative, details.size
+    when loaded.is-error with nothing then give ingest-import-file with job, filename, "", "unreadable", "" end when
+    value snapshot is loaded.unwrap with nothing
+    when (the length of snapshot.content) does not equal details.size or snapshot.modified-ms does not equal details.modified-ms then
+        give ingest-import-file with job, filename, "", "unreadable", ""
+    end when
+    value decoded is nil.std.text::decode-utf8 with snapshot.content, no
+    when decoded.is-error with nothing then give ingest-import-file with job, filename, "", "unreadable", "" end when
+    give ingest-import-file with job, filename, (decoded.unwrap with nothing), "", hint
 end paragraph
 
 public import-native-export-folder receives service as Chat-imports, state-root as text, folder as text, source as text
     returns Result of text, text begin paragraph
-    when source does not equal "claude" and source does not equal "codex" and source does not equal "opencode" then
+    when not (external-source with source) then
         give Result.Error holding "Choose a supported chat import source."
     end when
     value message is "Choose a readable session or export folder with at most 200 matching chat files."
     value opened is nil.std.io::inspect-rooted-directory with folder
     when opened.is-error with nothing then give Result.Error holding message end when
     value root is opened.unwrap with nothing
-    value pattern is when source equals "opencode" give "**/*.json" otherwise give "**/*.jsonl" end when
-    value listed is nil.std.io::discover-verified-rooted-files with root.path, root.identity, pattern,
-        [".git", "node_modules"], [], yes, no, file-limit, 20000
-    when listed.is-error with nothing then give Result.Error holding message end when
-    value found is listed.unwrap with nothing
-    when found.truncated then give Result.Error holding message end when
-    when (the length of found.paths) equals 0 then
-        give Result.Error holding (when source equals "opencode" give "No OpenCode JSON exports were found in that folder."
-            otherwise give "No JSONL session files were found in that folder." end when)
+    variable paths as array of text is []
+    variable hidden as array of text is []
+    when source equals "antigravity" then append ".system_generated" to hidden end when
+    repeat for each pattern in (folder-patterns with source)
+        value listed is nil.std.io::discover-verified-rooted-files with root.path, root.identity, pattern,
+            [".git", "node_modules"], hidden, yes, no, file-limit, 20000
+        when listed.is-error with nothing then give Result.Error holding message end when
+        value found is listed.unwrap with nothing
+        when found.truncated or (the length of paths) plus (the length of found.paths) is greater than file-limit then
+            give Result.Error holding message
+        end when
+        repeat for each path in found.paths
+            append path to paths
+        end repeat
+    end repeat
+    when (the length of paths) equals 0 then
+        give Result.Error holding "No matching chat files were found in that folder."
     end when
-    value started is begin-import-batch with service, source, "folder", (the length of found.paths)
+    value started is begin-import-batch with service, source, "folder", (the length of paths)
     when started.is-error with nothing then give started end when
     value receipt is started.unwrap with nothing
     value batch is batch-for with service, receipt
     when batch.is-none with nothing then give Result.Error holding expired end when
     value job is batch.unwrap with nothing
-    repeat for each relative in found.paths
-        value ingested is ingest-native-export with job, root, relative
+    repeat for each relative in paths
+        value ingested is ingest-native-export with job, root, relative, "", -1, 0
         when ingested.is-error with nothing then
             evaluate discard-import with service, receipt
             give ingested
@@ -450,6 +490,81 @@ public import-native-export-folder receives service as Chat-imports, state-root 
     value preview is seal-import with service, state-root, receipt
     when preview.is-error with nothing then evaluate discard-import with service, receipt end when
     give preview
+end paragraph
+
+public retire-chat-scan receives service as Chat-imports, owner as text returns nothing begin paragraph
+    when service.scan.is-some with nothing and (service.scan.unwrap with nothing).owner equals owner then
+        set service.scan to Option.None
+    end when
+end paragraph
+
+public start-chat-scan receives service as Chat-imports, exchange as text, owner as text, source as text returns Result of text, text begin paragraph
+    when service.scan.is-some with nothing then
+        value active is service.scan.unwrap with nothing
+        when active.deadline is greater than (stamp with nothing) and active.owner equals owner then
+            give Result.Error holding "Another chat location review is open."
+        end when
+        set service.scan to Option.None
+    end when
+    value locations is default-chat-locations with source
+    when (the length of locations) equals 0 then give Result.Error holding "Choose files or a folder for this source." end when
+    value issued is issue-scan-request with exchange, owner, source, (import-source-name with source), locations
+    when issued.is-error with nothing then give Result.Error holding (issued.unwrap-error with nothing) end when
+    value request is issued.unwrap with nothing
+    set service.scan to Option.Some holding request
+    give Result.Ok holding (json-text with request.id)
+end paragraph
+
+prepare-default-chats receives service as Chat-imports, state-root as text, exchange as text, request as Scan-request
+    returns Result of text, text begin paragraph
+    value found is discover-transcripts with request.source, request.locations, file-limit, raw-batch-byte-limit
+    when found.is-error with nothing then give Result.Error holding (found.unwrap-error with nothing) end when
+    value selected is found.unwrap with nothing
+    value count is the length of selected.files
+    value started is begin-import-batch with service, request.source, "folder", (when count equals 0 give 1 otherwise give count end when)
+    when started.is-error with nothing then give started end when
+    value receipt is started.unwrap with nothing
+    value job is (batch-for with service, receipt).unwrap with nothing
+    when count equals 0 then
+        set job.capacity to 0
+        evaluate add-warning with job, request.label, "No supported local chats were found in the approved locations."
+    end when
+    when selected.omitted is greater than 0 then
+        evaluate add-warning with job, request.label, ((selected.omitted becomes text) plus " files exceeded the automatic import limits. Choose a smaller folder to review more.")
+    end when
+    repeat for each item in selected.files
+        when not (window-authorized with exchange, request.owner) then
+            evaluate discard-import with service, receipt
+            give Result.Error holding "The desktop window changed during review."
+        end when
+        value loaded is ingest-native-export with job, item.root, item.relative, item.hint, item.bytes, item.modified
+        when loaded.is-error with nothing then
+            evaluate discard-import with service, receipt
+            give loaded
+        end when
+    end repeat
+    value preview is seal-import with service, state-root, receipt
+    when preview.is-error with nothing then evaluate discard-import with service, receipt end when
+    give preview
+end paragraph
+
+public poll-chat-scan receives service as Chat-imports, state-root as text, exchange as text, owner as text, id as text
+    returns Result of text, text begin paragraph
+    constant stale as text is "This chat location review is invalid or expired."
+    when service.scan.is-none with nothing then give Result.Error holding stale end when
+    value request is service.scan.unwrap with nothing
+    when request.id does not equal id or request.owner does not equal owner then give Result.Error holding stale end when
+    when (stamp with nothing) is at least request.deadline then
+        set service.scan to Option.None
+        give Result.Error holding stale
+    end when
+    value decision is read-scan-decision with exchange, request
+    when decision.is-none with nothing then give Result.Ok holding ("{" plus (json-field with "done", "false") plus "}") end when
+    set service.scan to Option.None
+    value preview is when decision.unwrap with nothing give (prepare-default-chats with service, state-root, exchange, request)
+        otherwise give (Result.Ok holding "null") end when
+    when preview.is-error with nothing then give preview end when
+    give Result.Ok holding ("{" plus (json-field with "done", "true") plus "," plus (json-field with "preview", (preview.unwrap with nothing)) plus "}")
 end paragraph
 
 public add-import-sidebar receives service as Chat-imports, options as `Value` returns Result of text, text begin paragraph

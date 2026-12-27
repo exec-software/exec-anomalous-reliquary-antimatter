@@ -1,0 +1,166 @@
+book antimatter.chat_import_defaults
+
+read everything from nil.std.core
+read nil.std.io
+read RootedDirectory from nil.std.io
+read nil.std.system.environment
+read nil.std.text
+read conversation-uuid, import-file-byte-limit, import-id-valid from antimatter.chat_import_parser
+
+constant visit-limit as number is 30000
+constant large-scan as text is "Too many entries or an unreadable chat folder. Choose a smaller session folder."
+
+public Default-transcript begin record
+    field root as RootedDirectory
+    field relative as text
+    field hint as text
+    field bytes as number
+    field modified as number
+end record
+
+public Scan-results begin record
+    field files as array of Default-transcript
+    field omitted as number
+    field visited as number
+end record
+
+configured-base receives name as text, fallback as text returns text begin paragraph
+    value configured is (nil.std.system::get-environment-variable with name).unwrap-or with ""
+    when not (nil.std.text::starts-with with configured, "/") then give fallback end when
+    give nil.std.io::normalize with configured
+end paragraph
+
+!!! Only build the list for the native prompt. No file access before approval.
+public default-chat-locations receives source as text returns array of text begin paragraph
+    value home is configured-base with "HOME", ""
+    when home equals "" then give [] end when
+    consider source
+        when "claude" then give [((configured-base with "CLAUDE_CONFIG_DIR", (home plus "/.claude")) plus "/projects")]
+        when "codex" then begin block
+            value base is configured-base with "CODEX_HOME", (home plus "/.codex")
+            give [(base plus "/sessions"), (base plus "/archived_sessions")]
+        end block
+        when "cursor" then give [(home plus "/.cursor/projects")]
+        when "antigravity" then give [(home plus "/.gemini/antigravity/brain"),
+            (home plus "/.gemini/antigravity-cli/brain"), (home plus "/.gemini/antigravity-ide/brain")]
+        when "gemini" then give [((configured-base with "GEMINI_CLI_HOME", home) plus "/.gemini/tmp")]
+        otherwise give []
+    end consider
+end paragraph
+
+date-component receives name as text, digits as number returns boolean begin paragraph
+    when (the length of name) does not equal digits then give no end when
+    repeat for index from 0 to digits
+        value digit is nil.std.text::byte-at with name, index
+        when digit is less than 48 or digit is greater than 57 then give no end when
+    end repeat
+    give yes
+end paragraph
+
+!!! Only descend through recognized components of a source's session layout.
+next-level receives level as text, name as text returns text begin paragraph
+    value visible is not (nil.std.text::starts-with with name, ".")
+    consider level
+        when "codex" then give when date-component with name, 4 give "month" otherwise give "" end when
+        when "month" then give when date-component with name, 2 give "day" otherwise give "" end when
+        when "day" then give when date-component with name, 2 give "rollouts" otherwise give "" end when
+        when "claude" then give when visible give "claude-project" otherwise give "" end when
+        when "cursor" then give when visible give "cursor-project" otherwise give "" end when
+        when "cursor-project" then give when name equals "agent-transcripts" give "cursor-flat" otherwise give "" end when
+        when "cursor-flat" then give when visible give "cursor-nested" otherwise give "" end when
+        when "gemini" then give when visible give "gemini-project" otherwise give "" end when
+        when "gemini-project" then give when name equals "chats" give "gemini-chats" otherwise give "" end when
+        when "antigravity" then give when conversation-uuid with name give "brain" otherwise give "" end when
+        when "brain" then give when name equals ".system_generated" give "generated" otherwise give "" end when
+        when "generated" then give when name equals "logs" give "logs" otherwise give "" end when
+        otherwise give ""
+    end consider
+    give ""
+end paragraph
+
+matching-file receives level as text, name as text returns boolean begin paragraph
+    value lower is nil.std.text::to-lower with name
+    value lines is nil.std.text::ends-with with lower, ".jsonl"
+    consider level
+        when "rollouts" then give lines and (nil.std.text::starts-with with lower, "rollout-")
+        when "claude-project" then give lines
+        when "cursor-flat" then give lines
+        when "cursor-nested" then give lines
+        when "logs" then give name equals "transcript.jsonl"
+        when "gemini-chats" then give (lines or (nil.std.text::ends-with with lower, ".json")) and (nil.std.text::starts-with with lower, "session-")
+        otherwise give no
+    end consider
+end paragraph
+
+visit-directory receives found as Scan-results, root as RootedDirectory, directory as text, level as text,
+    identifier as text returns Result of boolean, text begin paragraph
+    value entries is nil.std.io::list-verified-rooted-directory with root.path, root.identity, directory, 10000
+    when entries.is-error with nothing then give Result.Error holding large-scan end when
+    value prefix is when directory equals "" give "" otherwise give (directory plus "/") end when
+    repeat for each entry in (entries.unwrap with nothing)
+        set found.visited to found.visited plus 1
+        when found.visited is greater than visit-limit then give Result.Error holding large-scan end when
+        value relative is prefix plus entry.name
+        when entry.kind equals "directory" then
+            value child is next-level with level, entry.name
+            when child equals "" then continue repeating end when
+            value hint is when level equals "antigravity" give (nil.std.text::to-lower with entry.name) otherwise give identifier end when
+            value visited is visit-directory with found, root, relative, child, hint
+            when visited.is-error with nothing then give visited end when
+        otherwise when entry.kind equals "file" and (matching-file with level, entry.name) then
+            when entry.size is greater than import-file-byte-limit or not (import-id-valid with entry.name) then
+                set found.omitted to found.omitted plus 1
+                continue repeating
+            end when
+            variable hint is identifier
+            when level equals "cursor-flat" or level equals "cursor-nested" then
+                value stem is nil.std.text::substring with entry.name, 0, ((the length of entry.name) minus 6)
+                set hint to when conversation-uuid with stem give (nil.std.text::to-lower with stem) otherwise give stem end when
+            end when
+            append (build Default-transcript with root being root, relative being relative, hint being hint,
+                bytes being entry.size, modified being entry.modified-ms) to found.files
+        end when
+    end repeat
+    give Result.Ok holding yes
+end paragraph
+
+public discover-transcripts receives source as text, locations as array of text, file-limit as number, byte-limit as number
+    returns Result of Scan-results, text begin paragraph
+    value found is build Scan-results with files being [], omitted being 0, visited being 0
+    value filesystem is nil.std.io::inspect-rooted-directory with "/"
+    when filesystem.is-error with nothing then give Result.Error holding large-scan end when
+    value anchor is filesystem.unwrap with nothing
+    repeat for each path in locations
+        value relative is nil.std.text::substring with path, 1, ((the length of path) minus 1)
+        value opened is nil.std.io::inspect-verified-rooted-directory with anchor.path, anchor.identity, relative
+        when opened.is-error with nothing then continue repeating end when
+        value root is opened.unwrap with nothing
+        when root.path does not equal path then continue repeating end when
+        value level is when source equals "codex" and (nil.std.io::basename with path) equals "archived_sessions"
+            give "rollouts" otherwise give source end when
+        value visited is visit-directory with found, root, "", level, ""
+        when visited.is-error with nothing then give Result.Error holding (visited.unwrap-error with nothing) end when
+    end repeat
+
+    !!! Prefer recent files across all approved locations. A path breaks timestamp ties.
+    variable order as array of text is []
+    repeat for index from 0 to (the length of found.files)
+        value item is found.files at index
+        value age is 9223372036854775807 minus (when item.modified is less than 0 give 0 otherwise give item.modified end when)
+        append ((nil.std.text::pad-left-char with (age becomes text), 19, "0") plus item.root.path plus "/" plus item.relative
+            plus (nil.std.text::from-byte with 0) plus (nil.std.text::pad-left-char with (index becomes text), 5, "0")) to order
+    end repeat
+    variable chosen as array of Default-transcript is []
+    variable bytes is 0
+    repeat for each key in (nil.std.core::sort-text with order)
+        when (the length of chosen) is at least file-limit then stop repeating end when
+        value index is (Convert.try-to-i64 with (nil.std.text::substring with key, ((the length of key) minus 5), 5)).unwrap with nothing
+        value item is found.files at index
+        when bytes plus item.bytes is greater than byte-limit then continue repeating end when
+        append item to chosen
+        set bytes to bytes plus item.bytes
+    end repeat
+    set found.omitted to found.omitted plus (the length of found.files) minus (the length of chosen)
+    set found.files to chosen
+    give Result.Ok holding found
+end paragraph

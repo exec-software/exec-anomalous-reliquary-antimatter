@@ -1,4 +1,7 @@
-import type { ChatImportPreview, ChatImportResult, ChatImportSource, ChatImportsAPI } from '../api/chatImports';
+import {
+  CHAT_IMPORT_EXTENSIONS, CHAT_IMPORT_LABELS, isDefaultChatImportSource,
+  type ChatImportPreview, type ChatImportResult, type ChatImportSource, type ChatImportsAPI, type DefaultChatImportSource,
+} from '../api/chatImports';
 import { desktopWindowAuthority } from './desktopWindow';
 import { invoke, publishChatImport, publishImportedSidebar } from './transport';
 
@@ -254,19 +257,29 @@ async function transferChatFile(batchId: string, file: File) {
   }
 }
 
-async function chooseNativeImportFolder(source: ChatImportSource, owner: string): Promise<ChatImportPreview | null> {
-  const receipt = await invoke<string>('chat-import:folder-start', source, owner);
+async function chooseNativeImport(mode: 'folder' | 'defaults', source: ChatImportSource, owner: string): Promise<ChatImportPreview | null> {
+  const receipt = await invoke<string>(`chat-import:${mode}-start`, source, owner);
   for (;;) {
-    const result = await invoke<{ done: boolean; preview?: ChatImportPreview | null }>('chat-import:folder-poll', receipt, owner);
+    if (desktopWindowAuthority() !== owner) throw new Error('The desktop window changed. Choose the chats again.');
+    const result = await invoke<{ done: boolean; preview?: ChatImportPreview | null }>(`chat-import:${mode}-poll`, receipt, owner);
     if (result.done) return result.preview ?? null;
     await new Promise(resolve => window.setTimeout(resolve, 180));
   }
 }
 
+async function chooseNativeDefaults(source: DefaultChatImportSource): Promise<ChatImportPreview | null> {
+  const owner = desktopWindowAuthority();
+  if (!owner || !isDefaultChatImportSource(source)) throw new Error('Local chat discovery is unavailable for this source or window.');
+  return chooseNativeImport('defaults', source, owner);
+}
+
 export const chatImportsBridge: ChatImportsAPI = {
+  get chooseDefaults() {
+    return desktopWindowAuthority() ? chooseNativeDefaults : undefined;
+  },
   async choose({ source, mode }) {
     const owner = desktopWindowAuthority();
-    if (mode === 'folder' && owner) return chooseNativeImportFolder(source, owner);
+    if (mode === 'folder' && owner) return chooseNativeImport('folder', source, owner);
     if (source === 'antimatter') {
       const picked = await pickFiles(mode, '.json', mode === 'folder');
       if (!picked?.length) return null;
@@ -282,13 +295,13 @@ export const chatImportsBridge: ChatImportsAPI = {
         throw failure;
       }
     }
-    const picked = await pickFiles(mode, source === 'opencode' ? '.json' : '.json,.jsonl');
+    // Claude's conversations.json is a direct export. Its session directories also contain unrelated JSON.
+    const extensions = (mode === 'folder' && source === 'claude' ? ['jsonl'] : CHAT_IMPORT_EXTENSIONS[source])
+      .map((extension) => `.${extension}`);
+    const picked = await pickFiles(mode, extensions.join(','));
     if (!picked?.length) return null;
-    const extension = source === 'opencode' ? '.json' : '.jsonl';
-    const files = mode === 'folder' ? picked.filter((file) => file.name.toLowerCase().endsWith(extension)) : picked;
-    if (!files.length) throw new Error(source === 'opencode'
-      ? 'No OpenCode JSON exports were found in that folder.'
-      : 'No JSONL session files were found in that folder.');
+    const files = picked.filter((file) => extensions.some((extension) => file.name.toLowerCase().endsWith(extension)));
+    if (!files.length) throw new Error(`Choose ${CHAT_IMPORT_LABELS[source]} files (${extensions.join(', ')}).`);
     if (files.length > 200) throw new Error('Choose no more than 200 chat files per batch.');
     if (files.reduce((bytes, file) => bytes + (file.size <= directFileLimit ? file.size : 0), 0) > directBatchLimit) {
       throw new Error('This batch exceeds 64 MiB. Choose fewer chat files.');
@@ -297,7 +310,11 @@ export const chatImportsBridge: ChatImportsAPI = {
     const receipt = await invoke<string>('chat-import:begin', { source, mode, fileCount: files.length });
     try {
       for (const file of files) await transferChatFile(receipt, file);
-      return await invoke<ChatImportPreview>('chat-import:preview', receipt);
+      const preview = await invoke<ChatImportPreview>('chat-import:preview', receipt);
+      if (mode === 'files' && picked.length !== files.length) {
+        preview.warnings.push(`Skipped files with unsupported extensions. Choose ${extensions.join(' or ')} files.`);
+      }
+      return preview;
     } catch (failure) {
       await invoke('chat-import:discard', receipt).catch(() => undefined);
       throw failure;

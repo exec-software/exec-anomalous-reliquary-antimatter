@@ -54,3 +54,12 @@ a release or change the daily installation.
   guest. Compare edit, save, exit and reopen against the Linux reference
   with the same application and asset identities. A hosted pass leaves this
   gate open.
+
+## Conversation import
+
+- Keep the [review and consent contract](docs/adr/0001-review-local-chat-imports.md)
+  covered by the Linux picker and restart tests. The desktop can preview local
+  Claude Code, Codex, Cursor, Antigravity and Gemini CLI transcripts.
+- OpenCode session exports work today. A direct database preview requires
+  a NIL SQLite connection that cannot create or modify the source. Qualify
+  that provider independently and retain manual exports on older SDKs.

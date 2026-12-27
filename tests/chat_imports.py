@@ -135,6 +135,138 @@ def transfer(port, batch, name, source):
     assert offset == expected
 
 
+def manual_transcripts(port):
+    """Exercise the same preview and commit boundary as a file or folder selection."""
+    def lines(rows):
+        return "\n".join(json.dumps(row, ensure_ascii=False) for row in rows)
+
+    def import_text(source, fmt, selection, turns, mode="files"):
+        before = bridge(port, "conversations:load")
+        preview = prepare(port, source, selection, mode)
+        assert "HIDDEN_" not in json.dumps(preview)
+        assert preview["fileCount"] == len(selection) and len(preview["candidates"]) == 1, preview
+        candidate, = preview["candidates"]
+        assert (candidate["source"], candidate["format"]) == (source, fmt)
+        assert candidate["messageCount"] == len(turns) and candidate["toolCount"] == 0
+        assert not candidate["alreadyImported"] and bridge(port, "conversations:load") == before
+        receipt = commit(port, preview["batchId"], [candidate["id"]])
+        imported, = receipt["importedThreadIds"]
+        snapshot = bridge(port, "conversations:load")
+        assert "HIDDEN_" not in json.dumps(snapshot)
+        thread, = [item for item in snapshot["threads"] if item["id"] == imported]
+        origin = thread["importedFrom"]
+        assert (origin["source"], origin["format"]) == (source, fmt) and origin["externalId"]
+        assert thread["accessMode"] == "ask" and thread["directory"] is None and "workspaceBinding" not in thread
+        assert [(message["role"], message["content"]) for message in thread["messages"]] == turns
+        assert all("tools" not in message["meta"] for message in thread["messages"])
+        if fmt != "cursor-markdown":
+            assert candidate["createdAt"] == thread["createdAt"] == STAMP_MS
+            assert thread["updatedAt"] == STAMP_MS + 60000
+        return thread, " ".join(preview["warnings"])
+
+    later = "2026-09-26T12:01:00Z"
+    cursor_id = "cea47a98-6018-4c88-a567-cba4f984ec18"
+    question = {"role": "user", "timestamp": STAMP, "message": {"content": [
+        {"type": "text", "text": "\u00a0<git_status>HIDDEN_GIT</git_status>\u2009<user_query>\nCount the petals.\n</user_query>\u3000"},
+    ]}}
+    cursor = lines([
+        {"type": "metadata", "overview": "HIDDEN_OVERVIEW"},
+        question,
+        {"role": "user", "message": {"content": "<user_info>HIDDEN_INFO</user_info>"}},
+        {"role": "user", "message": {"content": "HIDDEN_SYNTHETIC"}, "synthetic": True},
+        {"role": "assistant", "timestamp": later, "message": {"content": [
+            {"type": "text", "thought": True, "text": "HIDDEN_THOUGHT"},
+            {"type": "text", "text": "<think>HIDDEN_PLAN</think>\nI count five."},
+            {"type": "tool_use", "input": {"flower": "HIDDEN_INPUT"}},
+            {"type": "text", "text": "[REDACTED]\n\nOne is folded."},
+            {"type": "text", "text": "[REDACTED]-file"},
+        ]}},
+    ])
+    thread, warnings = import_text("cursor", "cursor-jsonl", [(cursor_id.upper() + ".jsonl", cursor)],
+                                   [("user", "Count the petals."), ("assistant", "I count five.\n\nOne is folded.\n\n[REDACTED]-file")])
+    assert thread["importedFrom"]["externalId"] == cursor_id and "reasoning" in warnings
+
+    markdown = "\r\n".join([
+        "# Sundial notes", "_Exported on 9/26/2026 at 08:00 EDT from Cursor (4.0)_", "",
+        "---", "**User**", "", "    noon", "", "---", "", "Keep that divider.", "",
+        "---", "", "**Cursor**", "", "```md", "---", "**User**", "```", "Done.", "",
+        "---", "**User**", "Thanks!", "",
+    ])
+    thread, warnings = import_text("cursor", "cursor-markdown", [("first.md", markdown), ("renamed.md", markdown)],
+                                   [("user", "    noon\n\n---\n\nKeep that divider."),
+                                    ("assistant", "```md\n---\n**User**\n```\nDone."), ("user", "Thanks!")])
+    assert thread["title"] == "Sundial notes" and "duplicate" in warnings
+
+    gravity = lines([
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Map the trail.", "created_at": STAMP},
+        {"type": "USER_INPUT", "source": "SYSTEM", "content": "HIDDEN_SYSTEM"},
+        {"type": "GENERIC", "source": "MODEL", "content": "HIDDEN_RESULT"},
+        {"type": "PLANNER_RESPONSE", "source": "MODEL", "content": "Head east…", "created_at": later,
+         "thinking": "HIDDEN_REASONING", "tool_calls": [{"args": "HIDDEN_ARGS"}], "truncated_fields": ["content"]},
+    ])
+    _, warnings = import_text("antigravity", "antigravity-jsonl", [("transcript.jsonl", gravity)],
+                              [("user", "Map the trail."), ("assistant", "Head east…")], mode="folder")
+    assert "shortened" in warnings
+
+    header = {"sessionId": "garden-session", "projectHash": "HIDDEN_PROJECT", "startTime": STAMP, "lastUpdated": later}
+    session = {**header, "memoryScratchpad": {"summary": "HIDDEN_SUMMARY"}, "messages": [
+        {"id": "setup", "type": "user", "content": "\ufeff\u00a0<session_context>HIDDEN_SETUP</session_context>"},
+        {"id": "blank", "type": "gemini", "content": "\u00a0\u2000\u3000"},
+        {"id": "ask", "type": "user", "content": "HIDDEN_ORIGINAL", "displayContent": [
+            {"text": "Which "}, {"text": "tree? "}, {"fileData": {"mimeType": "image/png", "fileUri": "HIDDEN_FILE"}}]},
+        {"id": "reply", "type": "gemini", "content": [{"text": "HIDDEN_THOUGHT", "thought": True},
+            {"functionCall": {"args": "HIDDEN_CALL"}}, {"text": "Cherry."}], "toolCalls": [{"result": "HIDDEN_OUTPUT"}]},
+        {"id": "tool", "type": "user", "content": [{"functionResponse": {"response": "HIDDEN_RESULT"}}, {"text": "HIDDEN_EXTRA"}]},
+        {"id": "more", "type": "user", "content": [{"text": "Where?", "functionResponse": None},
+            {"text": "\u202f<hook_context>HIDDEN_HOOK</hook_context>"}]},
+    ]}
+    thread, _ = import_text("gemini", "gemini-session", [("orchard.json", json.dumps(session))], [
+        ("user", "Which tree? [Imported image omitted — attachment data is not loaded.]"),
+        ("assistant", "Cherry."), ("user", "Where?"),
+    ])
+    assert thread["importedFrom"]["externalId"] == header["sessionId"]
+    journal = [
+        {"$set": {**header, "sessionId": "route-session"}},
+        {"id": "draft", "type": "user", "content": "HIDDEN_DRAFT"},
+        {"$set": {"messages": [{"id": "one", "type": "user", "content": "How far?"},
+                               {"id": "two", "type": "gemini", "content": "HIDDEN_OLD"}]}},
+        {"id": "three", "type": "user", "content": "HIDDEN_REWIND"},
+        {"id": "four", "type": "gemini", "content": "HIDDEN_BRANCH"},
+        {"$rewindTo": "three"},
+        {"id": "five", "type": "user", "content": "HIDDEN_BEFORE_PATCH"},
+        {"id": "six", "type": "gemini", "content": "HIDDEN_REMOVED"},
+        {"$patch": {"id": "five", "content": "In km.", "removeIds": ["six"], "orderIds": ["five", "two"],
+                    "updates": [{"id": "two", "content": [{"text": "7 km."}], "toolCalls": [{"result": "HIDDEN_EDIT"}]}]}},
+    ]
+    thread, _ = import_text("gemini", "gemini-session", [("route.jsonl", lines(journal))],
+                            [("user", "How far?"), ("user", "In km."), ("assistant", "7 km.")], mode="folder")
+    assert thread["importedFrom"]["externalId"] == "route-session"
+
+    before = bridge(port, "conversations:load")
+    for source, bad in [
+        ("cursor", [("ordinary.md", "# Memo\n\n**User**\nHIDDEN_NOT_AN_EXPORT"),
+                    ("empty.md", "# Empty\n_Exported on Monday from Cursor_\n")]),
+        ("antigravity", [("mixed.jsonl", gravity + "\n" + json.dumps(question)), ("broken.jsonl", gravity + '\n{"bad":')]),
+        ("gemini", [("rewind.jsonl", lines(journal + [{"$rewindTo": 7}])),
+                    ("patch.jsonl", lines(journal + [{"$patch": {"removeIds": "five"}}])),
+                    ("mixed.jsonl", lines(journal + [{"$set": {"sessionId": "other"}}]))]),
+        ("cursor", [("other.jsonl", gravity)]),
+    ]:
+        preview = prepare(port, source, bad)
+        assert preview["candidates"] == [] and "HIDDEN_" not in json.dumps(preview)
+        assert all(any(name in warning for warning in preview["warnings"]) for name, _ in bad), preview
+        if bad[0][0] == "other.jsonl":
+            assert "different source" in " ".join(preview["warnings"])
+        bridge(port, "chat-import:discard", preview["batchId"])
+    assert bridge(port, "conversations:load") == before
+
+    # A shorter transcript with the same UUID, a renamed file and a different
+    # serialization of an existing session must stay duplicates after restart.
+    return [("cursor", cursor_id + ".jsonl", lines([question])),
+            ("cursor", "copied.md", markdown), ("antigravity", "copy.jsonl", gravity),
+            ("gemini", "route.json", json.dumps({**header, "sessionId": "route-session", "messages": session["messages"]}))]
+
+
 def run_staged(profile, package):
     files = fixture()
     with import_server(profile, package) as port:
@@ -187,7 +319,16 @@ def run_staged(profile, package):
         saved = bridge(port, "conversations:load")
         assert len(saved["threads"]) == 4
         assert "Never import this padding" not in json.dumps(saved)
+        duplicates = manual_transcripts(port)
+        saved = bridge(port, "conversations:load")
+        assert len(saved["threads"]) == 9 and "HIDDEN_" not in (profile / "conversations.json").read_text()
     with import_server(profile, package) as port:
+        assert bridge(port, "conversations:load") == saved
+        for source, name, contents in duplicates:
+            preview = prepare(port, source, [(name, contents)])
+            candidate, = preview["candidates"]
+            assert candidate["alreadyImported"]
+            assert commit(port, preview["batchId"], [candidate["id"]]) == {"importedThreadIds": [], "skipped": 1}
         assert bridge(port, "conversations:load") == saved
 
 
