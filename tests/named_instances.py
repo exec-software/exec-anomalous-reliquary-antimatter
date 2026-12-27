@@ -72,7 +72,8 @@ def available_instance(env, prefix, other=None):
 def server(bundle, root, env, port):
     token = secrets.token_hex(16)
     with launch([bundle / "antimatter", "--serve"], root, env | {"ANTIMATTER_READY_TOKEN": token}) as (app, _):
-        deadline = time.monotonic() + 20
+        # Match packaged_server. Loading the edition precedes the profile lock.
+        deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
             assert app.poll() is None, app.returncode
             try:
@@ -95,18 +96,24 @@ def check_concurrent(bundle, root, env):
     second, profile_b, port_b = available_instance(env, "QA", port_a)
     with server(bundle, root, first, port_a), server(bundle, root, second, port_b):
         assert profile_a.is_dir() and profile_b.is_dir()
-        assert bridge(port_a, "setup:complete")["showOnStartup"] is False
-        assert bridge(port_b, "setup:get")["showOnStartup"] is True
+        fresh = bridge(port_b, "setup:get")
+        assert fresh["showOnStartup"] is True and fresh["assistant"]["name"] == "Atoma"
+        assert bridge(port_a, "setup:get") == fresh
+        custom = {**fresh["assistant"], "name": "Ada"}
+        assert bridge(port_a, "setup:assistant", {"name": "Ada"}) == {**fresh, "assistant": custom}
+        completed = bridge(port_a, "setup:complete")
+        assert completed["showOnStartup"] is False and completed["assistant"] == custom
+        assert bridge(port_b, "setup:get") == fresh
         # Another name and another port still must not bypass the lock on A.
         duplicate = second | {"ANTIMATTER_PORT": str(unused_port()), "ANTIMATTER_STATE_DIR": str(profile_a)}
         with launch([bundle / "antimatter", "--serve"], root, duplicate) as (app, log):
-            assert app.wait(timeout=10) == 3
+            assert app.wait(timeout=60) == 3
             log.seek(0)
             assert b"Cannot open Antimatter state." in log.read()
-        assert bridge(port_a, "setup:get")["showOnStartup"] is False
-        assert bridge(port_b, "setup:get")["showOnStartup"] is True
+        assert bridge(port_a, "setup:get") == completed
+        assert bridge(port_b, "setup:get") == fresh
     with server(bundle, root, first, port_a):
-        assert bridge(port_a, "setup:get")["showOnStartup"] is False
+        assert bridge(port_a, "setup:get") == completed
     assert not (Path(env["XDG_DATA_HOME"]) / "antimatter-next").exists()
 
 
@@ -130,7 +137,7 @@ def check_desktop(bundle, root, env):
     """
     with launch(["dbus-run-session", "--", xvfb, "-a", "sh", "-eu", "-c", script, "check-title", bundle / "antimatter"],
                 root, settings) as (process, _):
-        assert process.wait(timeout=40) == 0
+        assert process.wait(timeout=90) == 0
     require_port_closed(port)
     assert profile.is_dir()
 

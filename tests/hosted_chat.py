@@ -11,6 +11,7 @@ import tempfile
 from threading import Thread
 import time
 
+from assistant_setup import DEFAULT_IDENTITY
 from elf_package import packaged_server, private_env
 from local_chat import wait_for_update
 from smoke import bridge, serve
@@ -132,8 +133,12 @@ def hosted_fixture(directory):
             assert payload["model"] == model and payload["stream"] is True
             assert "tools" not in payload
             assert "return_progress" not in payload and "cache_prompt" not in payload
+            expected = [
+                {"role": "system", "content": DEFAULT_IDENTITY},
+                {"role": "user", "content": "Say hello"},
+            ]
             if self.path == "/chat/v1/chat/completions":
-                assert payload["messages"][-1] == {"role": "user", "content": "Say hello"}
+                assert payload["messages"] == expected
                 self.events([
                     {"choices": [{"delta": {"role": "assistant"}, "finish_reason": None}],
                      "prompt_progress": {"total": 19, "cache": 3, "processed": 7, "time_ms": 10}},
@@ -149,7 +154,7 @@ def hosted_fixture(directory):
                 ], delay_after_first=0.18)
                 return
             assert self.path in ("/responses/v1/responses", "/zen/v1/responses")
-            assert payload["input"][-1] == {"role": "user", "content": "Say hello"}
+            assert payload["input"] == expected
             assert "messages" not in payload
             assert payload["max_output_tokens"] == 16 and payload["store"] is False
             self.events([

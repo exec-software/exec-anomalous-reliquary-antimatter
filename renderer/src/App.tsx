@@ -62,7 +62,7 @@ import {
   offerProjectLearning,
 } from './projectLearning';
 import { loadDebugOverlay, saveDebugOverlay, useInferenceMetrics } from './lib/inferenceMetrics';
-import type { AssistantSettings } from '../../src/api/setup';
+import { DEFAULT_ASSISTANT, type AssistantSettings } from '../../src/api/setup';
 import type { RemoteDesktopTurnsSnapshot } from '../../src/api/remoteDesktopTurns';
 import { DeveloperPage } from './components/developer/DeveloperPage';
 import { ImportChatsPage } from './components/imports/ImportChatsPage';
@@ -261,7 +261,7 @@ export default function App({ surface: initialSurface = 'legacy' }: { surface?: 
   const [surface, setSurface] = useState(initialSurface);
   const [chatOutputs] = useState(createChatOutputs);
   const lambdaSurface = surface === 'lambda';
-  const [assistant, setAssistant] = useState<AssistantSettings>({ name: 'Antimatter', personality: '' });
+  const [assistant, setAssistant] = useState<AssistantSettings>(() => ({ ...DEFAULT_ASSISTANT }));
   const [showSetup, setShowSetup] = useState(false);
   const [setupResolved, setSetupResolved] = useState(!window.electronAPI.setup);
   const hagExperimental = useHagExperimental();
@@ -2710,7 +2710,7 @@ export default function App({ surface: initialSurface = 'legacy' }: { surface?: 
     {
       id: 'universe',
       title: 'Universe',
-      says: 'The workbench this install is wearing, with Atoma alongside it.',
+      says: `Use the workbench with ${assistant.name} alongside it.`,
       /*
        * Atoma is passed as a callback rather than mounted inside the page: the conversation is
        * application state and where the panel sits is part of a universe's layout, so each side
@@ -2720,6 +2720,7 @@ export default function App({ surface: initialSurface = 'legacy' }: { surface?: 
       render: ({ leave, open }) => (
         <UniversePage
           onLeave={leave}
+          assistantName={assistant.name}
           // Code is a universe served by a page it already had. The switcher goes there rather
           // than assembling a worse copy of the Code tab out of generic panels.
           onOpenPage={(target) => open(target)}
@@ -2784,6 +2785,7 @@ export default function App({ surface: initialSurface = 'legacy' }: { surface?: 
             one, and the gate is the page's own presence rather than a route.
           */}
           <Avatar
+            assistantName={assistant.name}
             source={{
               providerId: resolvedProvider?.id ?? '',
               model: selectedModel?.id ?? '',
