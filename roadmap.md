@@ -6,6 +6,9 @@ a release or change the daily installation.
 
 ## Build and comparison gates
 
+- Check the [Particle resume result](docs/adr/0003-particle-resume-result.md)
+  against the public and development compilers when changing shared history.
+  Run the named chat and default interrupted chat tests on both.
 - Keep `setup.sh`, Djinn project inspection and the audited paired build working
   from the maintained starter sources. The bundled Djinn uses the local
   Execute starter snapshot of 2026-12-25, with project target dispatch,
