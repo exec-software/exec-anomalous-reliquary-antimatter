@@ -49,9 +49,9 @@ Chat, file access and terminal sessions require the application host.
 ## Run the Linux development build
 
 **The desktop requires compatible development builds** of
-[NIL Framework](https://github.com/exec-software/exec-nil-framework),
-[NIL Web](https://github.com/exec-software/exec-nil-framework-web) and
-[NIL WebView](https://github.com/exec-software/exec-nil-framework-webview).
+[NIL Framework](https://github.com/exec-software/exec-nilf),
+[NIL Web](https://github.com/exec-software/exec-nilf-web) and
+[NIL WebView](https://github.com/exec-software/exec-nilf-webview).
 The public default branches do not yet provide every required API.
 Check the [SDK requirements](docs/guide.md#sdk-prerequisites) and
 [Linux packages](docs/guide.md#run-the-linux-development-build) before
