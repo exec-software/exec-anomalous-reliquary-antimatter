@@ -1,6 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
-import { FileInput, FolderOpen, X } from 'lucide-react';
-import type { ChatImportPreview, ChatImportResult, ChatImportSource, ChatImportsAPI } from '../../../../src/api/chatImports';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { FileInput, FolderOpen, FolderSearch, X } from 'lucide-react';
+import {
+  CHAT_IMPORT_EXTENSIONS, CHAT_IMPORT_FORMATS, CHAT_IMPORT_LABELS, isDefaultChatImportSource,
+  type ChatImportPreview, type ChatImportResult, type ChatImportSource, type ChatImportsAPI, type ExternalChatImportSource,
+} from '../../../../src/api/chatImports';
 import type { Project } from '../../types';
 
 interface Props {
@@ -13,11 +16,25 @@ interface Props {
   onChooseAntimatter?(): void;
   folder?: { api: ChatImportsAPI; hasSidebar: boolean };
 }
-const formatLabel = { 'claude-export': 'Claude export', 'claude-code': 'Claude Code', 'codex-rollout': 'Codex session', 'opencode-export': 'OpenCode export', 'antimatter-snapshot': 'Antimatter v55 snapshot' };
+const pickerHelp: Record<ExternalChatImportSource, string> = {
+  claude: 'Export Claude chats from Settings → Privacy, extract the download, and choose conversations.json. For Claude Code, choose JSONL sessions or a project folder under ~/.claude/projects.',
+  codex: 'Choose rollout JSONL files or a date folder under ~/.codex/sessions. Archived sessions are in ~/.codex/archived_sessions. The history.jsonl file contains only prompts.',
+  opencode: 'Choose an exported OpenCode session JSON file or a folder of exports. To export a session, run this command in a terminal.',
+  cursor: 'Choose a Cursor Markdown export for the visible conversation. You can also choose agent transcripts under ~/.cursor/projects. Some JSONL versions mix reasoning with assistant replies.',
+  antigravity: 'Choose transcript.jsonl from an Antigravity session with transcript logging enabled. Antimatter copies explicit user prompts and model replies.',
+  gemini: 'Choose a Gemini CLI session file or a chats folder under ~/.gemini/tmp. For session journals, Antimatter imports the conversation after edits and rewinds.',
+};
 const button = 'rounded-md border border-line px-3 py-2 text-xs text-ink-2 hover:bg-surface-3 hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:cursor-default disabled:opacity-40';
+
+function subscribeDesktopReady(refresh: () => void) {
+  window.addEventListener('antimatter:desktop-window-ready', refresh);
+  return () => window.removeEventListener('antimatter:desktop-window-ready', refresh);
+}
 
 export function ImportChatsPage({ source, projects, projectId, threadCount, onClose, onOpenThread, onChooseAntimatter, folder }: Props) {
   const api = folder?.api ?? window.electronAPI.chatImports;
+  const chooseDefaults = useSyncExternalStore(subscribeDesktopReady, () => api.chooseDefaults, () => undefined);
+  const previewDefaults = !folder && isDefaultChatImportSource(source) && chooseDefaults ? () => chooseDefaults(source) : null;
   const [preview, setPreview] = useState<ChatImportPreview | null>(null);
   const [selected, setSelected] = useState<string[]>([]);
   const [destination, setDestination] = useState(projectId);
@@ -38,11 +55,13 @@ export function ImportChatsPage({ source, projects, projectId, threadCount, onCl
   }, [api]);
   const capacity = Math.max(0, 200 - threadCount);
   const available = preview?.candidates.filter((item) => !item.alreadyImported) ?? [];
-  async function choose(mode: 'files' | 'folder') {
+  async function choose(mode: 'files' | 'folder' | 'defaults') {
     if (pending.current) return;
-    pending.current = true; setBusy('Reading selected chats…'); setError(''); setResult(null);
+    pending.current = true;
+    setBusy(mode === 'defaults' ? 'Waiting for permission and preparing the preview…' : 'Reading selected chats…');
+    setError(''); setResult(null);
     try {
-      const next = await api.choose({ source, mode });
+      const next = mode === 'defaults' ? await previewDefaults?.() : await api.choose({ source, mode });
       if (!alive.current) { if (next) await api.discard(next.batchId); return; }
       if (next) {
         const previous = batch.current;
@@ -84,7 +103,7 @@ export function ImportChatsPage({ source, projects, projectId, threadCount, onCl
     } catch (cause) { if (alive.current) setError(cause instanceof Error ? cause.message : 'Import failed. No chats were replaced.'); }
     finally { pending.current = false; if (alive.current) setBusy(''); }
   }
-  const label = { claude: 'Claude', codex: 'Codex', opencode: 'OpenCode', antimatter: 'Antimatter v55' }[source];
+  const label = CHAT_IMPORT_LABELS[source];
   const legacy = source === 'antimatter';
   return <div className={folder ? "rounded-lg border border-line bg-surface" : "absolute inset-0 overflow-y-auto bg-surface"}>
     <header className="sticky top-0 z-10 flex items-center gap-2 border-b border-line bg-surface-2 px-4 py-2.5">
@@ -96,22 +115,24 @@ export function ImportChatsPage({ source, projects, projectId, threadCount, onCl
         <h2 id="import-instructions" className="text-sm font-medium text-ink">Bring your conversations into Antimatter</h2>
         <p className="mt-2 text-xs leading-5 text-ink-2">Select files, review the list, then choose what to import. Originals stay untouched. Re-importing the same conversation skips it instead of overwriting your Antimatter copy.</p>
         {legacy ? !folder && <p className="mt-2 text-xs leading-5 text-ink-2">Choose conversations.json or the Antimatter v55 profile folder at <code>~/.antimatter</code>. The folder option also restores saved tool arguments and results from tool-activity. Imported tool cards show historical records.</p>
-          : source === 'claude' ? <p className="mt-2 text-xs leading-5 text-ink-2">For Claude chats, export data from Settings → Privacy, extract the download, and choose conversations.json. For Claude Code, choose JSONL sessions or a project folder under ~/.claude/projects.</p>
-          : source === 'codex' ? <p className="mt-2 text-xs leading-5 text-ink-2">Choose Codex rollout JSONL files, or a date folder under ~/.codex/sessions. Archived sessions can be selected from ~/.codex/archived_sessions. Prompt-only history.jsonl and cloud-only chats are not full session transcripts.</p>
           : <div className="mt-2 space-y-2 text-xs leading-5 text-ink-2">
-            <p>Export a session from OpenCode, then choose the JSON file. You can select several exports or a folder containing exported sessions.</p>
-            <pre className="overflow-x-auto rounded-md border border-line bg-surface-2 p-3 text-ink"><code>opencode export SESSION_ID &gt; session.json</code></pre>
-            <p>Use the JSON session export, not the Markdown transcript. Check your installed CLI's help if its command layout differs. Raw databases, storage folders, and share URLs are not supported. Export first; do not select your OpenCode data directory.</p>
+            <p>{pickerHelp[source]}</p>
+            {source === 'opencode' && <>
+              <pre className="overflow-x-auto rounded-md border border-line bg-surface-2 p-3 text-ink"><code>opencode export SESSION_ID &gt; session.json</code></pre>
+              <p>The file picker accepts exported sessions only. It skips databases, Markdown transcripts and share URLs.</p>
+            </>}
           </div>}
         {legacy ? <p className="mt-2 text-xs leading-5 text-ink-3">Review the restored text before continuing a chat with your selected provider.</p>
-          : <p className="mt-2 text-xs leading-5 text-ink-3">Text and supported tool history are copied; commands never replay. Original system prompts, permissions, working directories, provider settings, and live agent links are not adopted. Unsupported media is noted, not fetched. Chat text may contain private data: review it before continuing, which sends the chat to your selected provider.</p>}
+          : <p className="mt-2 text-xs leading-5 text-ink-3">Antimatter copies text and supported tool history. Imported commands never replay. Attachments stay unloaded. Each chat starts with fresh permissions and no workspace. Review the text for private data before continuing. Continuing sends chat text to your selected provider.</p>}
+        {previewDefaults && <p className="mt-2 text-xs leading-5 text-ink-2">To find local {label} chats, review the default locations in the desktop permission dialog. Antimatter reads them only after you approve. You then choose which chats to import.</p>}
         <div className="mt-3 flex flex-wrap gap-2">
+          {previewDefaults && <button type="button" className={`${button} flex items-center gap-2`} disabled={!!busy} onClick={() => void choose('defaults')}><FolderSearch size={14} />Preview local chats</button>}
           {!folder && <button type="button" className={`${button} flex items-center gap-2`} disabled={!!busy} onClick={() => void choose('files')}><FileInput size={14} />{legacy ? 'Choose conversation file' : 'Choose files'}</button>}
           <button type="button" className={`${button} flex items-center gap-2`} disabled={!!busy} onClick={() => void choose('folder')}><FolderOpen size={14} />{folder ? 'Review conversations' : legacy ? 'Choose v55 profile folder' : source === 'opencode' ? 'Choose export folder' : 'Choose session folder'}</button>
           {!legacy && onChooseAntimatter && <button type="button" className={button} disabled={!!busy} onClick={onChooseAntimatter}>Import from Antimatter v55</button>}
         </div>
         {legacy ? <p className="mt-2 text-[11px] text-ink-3">Up to 32 MiB per snapshot and 24 MiB of imported history in the preview.</p>
-          : <p className="mt-2 text-[11px] text-ink-3">{source === 'opencode' ? 'Exported JSON only.' : 'JSON / JSONL only.'} Up to 32 MiB per file, 64 MiB per batch, and 200 session files. Imported chats must fit in the 24 MiB conversation store. {source === 'opencode' ? 'Large export collections: choose a smaller folder.' : 'Large session trees: choose a smaller date or project folder.'}</p>}
+          : <p className="mt-2 text-[11px] text-ink-3">Choose {CHAT_IMPORT_EXTENSIONS[source].map((extension) => `.${extension}`).join(' or ')} files. Up to 32 MiB per file, 64 MiB per batch, and 200 session files. Imported chats must fit in the 24 MiB conversation store.</p>}
       </section>
       {busy && <p role="status" className="text-xs text-accent">{busy}</p>}
       {error && <p role="alert" className="rounded-md border border-danger/40 bg-danger/5 p-3 text-xs text-danger">{error}</p>}
@@ -149,7 +170,7 @@ export function ImportChatsPage({ source, projects, projectId, threadCount, onCl
             {preview.candidates.map((item) => <label key={item.id} className="flex items-start gap-3 border-b border-line-soft p-3 last:border-0 hover:bg-surface-2">
               <input type="checkbox" aria-label={`Import ${item.title}`} className="mt-0.5 accent-primary" disabled={item.alreadyImported} checked={selected.includes(item.id)} onChange={(event) => setSelected((current) => event.target.checked ? [...current, item.id] : current.filter((id) => id !== item.id))} />
               <span className="min-w-0"><span className="block break-words text-xs font-medium text-ink">{item.title}</span>
-                <span className="mt-1 block text-[11px] text-ink-3">{formatLabel[item.format]} · {item.messageCount} messages · {item.toolCount} tool calls · {item.createdAt > 0 ? new Date(item.createdAt).toLocaleDateString() : 'Date unavailable'}{item.pinned ? ' · Pinned conversation' : ''}{item.messagePinCount ? ` · ${item.messagePinCount} pinned ${item.messagePinCount === 1 ? 'message' : 'messages'}` : ''}{item.hasTextDraft ? ' · Text draft' : ''}{item.alreadyImported ? ' · Already imported' : ''}</span></span>
+                <span className="mt-1 block text-[11px] text-ink-3">{CHAT_IMPORT_FORMATS[item.format].label} · {item.messageCount} messages · {item.toolCount} tool calls · {item.createdAt > 0 ? new Date(item.createdAt).toLocaleDateString() : 'Date unavailable'}{item.pinned ? ' · Pinned conversation' : ''}{item.messagePinCount ? ` · ${item.messagePinCount} pinned ${item.messagePinCount === 1 ? 'message' : 'messages'}` : ''}{item.hasTextDraft ? ' · Text draft' : ''}{item.alreadyImported ? ' · Already imported' : ''}</span></span>
             </label>)}
           </div>
           <p className="my-3 text-[11px] text-ink-3">Preview expires after 15 minutes. Existing chats, drafts, and pins are never replaced. The current store holds up to 200 conversations.</p>

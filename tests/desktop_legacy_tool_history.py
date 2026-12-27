@@ -115,11 +115,49 @@ def verify(bundle, root, env):
 def verify_export_folders(bundle, root, env):
     formats = fixture()
     long_result = "Saved native folder output π 🧪.\n" + "Retained β data " * 80000
+    records = [json.loads(line) for line in formats["codex"][1].splitlines()]
+    output, = (row for row in records if row["payload"].get("type") == "function_call_output")
+    output["payload"]["output"] = long_result
+
+    def jsonl(*rows):
+        return "\n".join(json.dumps(row, ensure_ascii=False) for row in rows)
+
+    cursor = jsonl(
+        {"role": "user", "message": {"content": "<user_info>FORBIDDEN-context</user_info><user_query>Shape?</user_query>"}},
+        {"role": "assistant", "message": {"content": [{"type": "text", "text": "Triangle."},
+             {"type": "tool_use", "input": {"hidden": "FORBIDDEN-tool"}}]}},
+    )
+    markdown = "# Shape notes\n_Exported on Monday from Cursor_\n---\n**User**\nColour?\n---\n**Cursor**\nGreen."
+    gravity = jsonl(
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Location?"},
+        {"type": "USER_INPUT", "source": "SYSTEM", "content": "FORBIDDEN-injected"},
+        {"type": "PLANNER_RESPONSE", "source": "MODEL", "content": "North.", "thinking": "FORBIDDEN-thought"},
+    )
+    header = {"sessionId": "native-garden", "projectHash": "FORBIDDEN-project"}
+    session = json.dumps({**header, "messages": [
+        {"id": "a", "type": "user", "content": "Tree?"},
+        {"id": "b", "type": "gemini", "content": "Oak.", "toolCalls": [{"result": "FORBIDDEN-result"}]},
+    ]})
+    journal = jsonl({**header, "sessionId": "native-weather"},
+                    {"id": "a", "type": "user", "content": "Forecast?"},
+                    {"id": "b", "type": "gemini", "content": "Rain."})
     cases = {
-        "claude": ("code", "Choose a Claude Code session folder", "claude-code", "Current Code branch"),
-        "codex": ("codex", "Choose a Codex session folder", "codex-rollout", "Codex reply"),
-        "opencode": ("opencode", "Choose an OpenCode export folder", "opencode-export", "OpenCode response"),
+        "claude": ("Choose a Claude Code session folder", [(*formats["code"], "claude-code", "Current Code branch")]),
+        "codex": ("Choose a Codex session folder", [(formats["codex"][0], jsonl(*records), "codex-rollout", "Codex reply")]),
+        "opencode": ("Choose an OpenCode export folder", [(*formats["opencode"], "opencode-export", "OpenCode response")]),
+        "cursor": ("Choose a Cursor transcript folder", [
+            ("a123b456-ccdd-4eab-8910-0123456789af.jsonl", cursor, "cursor-jsonl", "Triangle."),
+            ("notes.md", markdown, "cursor-markdown", "Green."),
+        ]),
+        "antigravity": ("Choose an Antigravity transcript folder", [
+            ("transcript.jsonl", gravity, "antigravity-jsonl", "North."),
+        ]),
+        "gemini": ("Choose a Gemini CLI session folder", [
+            ("session-tree.json", session, "gemini-session", "Oak."),
+            ("session-rain.jsonl", journal, "gemini-session", "Rain."),
+        ]),
     }
+    text_only = {"cursor", "antigravity", "gemini"}
     selector, poll = "chat-import:folder-start", "chat-import:folder-poll"
     with packaged_server(bundle, root, env) as port:
         bridge(port, "setup:complete")
@@ -129,23 +167,26 @@ def verify_export_folders(bundle, root, env):
         reject(port, selector, 403, "codex", "a" * 48)
         reject(port, selector, 422, "wrong source", owner)
         saved = {}
-        for source, (key, title, expected_format, content) in cases.items():
+        for source, (title, exports) in cases.items():
             selected = private_dir(root / source)
             nested = private_dir(selected / "nested sessions")
-            filename, contents = formats[key]
-            if source == "codex":
-                records = [json.loads(line) for line in contents.splitlines()]
-                output, = (row for row in records if row["payload"].get("type") == "function_call_output")
-                output["payload"]["output"] = long_result
-                contents = "\n".join(json.dumps(row, ensure_ascii=False) for row in records)
-            extension = Path(filename).suffix
-            valid = nested / filename
-            put_private(valid, contents.encode())
+            if source == "antigravity":
+                for part in ("f4f3e977-7288-41cd-9c81-16b566edab92", ".system_generated", "logs"):
+                    nested = private_dir(nested / part)
+            originals = {}
+            for filename, contents, _, _ in exports:
+                valid = nested / filename
+                originals[valid] = contents.encode()
+                put_private(valid, originals[valid])
+                extension = valid.suffix
+                outside = root / (f"outside-{source}" + extension)
+                put_private(outside, b"FORBIDDEN-outside-selection")
+                (nested / ("outside" + extension)).symlink_to(outside)
+            extension = Path(exports[0][0]).suffix
             put_private(nested / ("unreadable" + extension), b"\xff invalid UTF-8")
-            outside = root / (f"outside-{source}" + extension)
-            put_private(outside, b"FORBIDDEN-outside-selection")
-            (nested / ("outside" + extension)).symlink_to(outside)
             put_private(nested / "unrelated.txt", b"FORBIDDEN-different-extension")
+            hidden = private_dir(selected / ".private")
+            put_private(hidden / ("hidden" + extension), b"FORBIDDEN-hidden-directory")
             receipt = bridge(port, selector, source, owner)
             reject(port, poll, 403, receipt, "a" * 48)
             reject(port, "workspace:poll-pick", 422, receipt)
@@ -156,27 +197,45 @@ def verify_export_folders(bundle, root, env):
                 return answer if answer["done"] else None
 
             preview = until(ready, f"native {source} folder reviewed", timeout=22)["preview"]
-            assert preview["fileCount"] == 2, preview
-            assert "unreadable" in " ".join(preview["warnings"]).lower() and "outside" not in json.dumps(preview)
-            entry, = preview["candidates"]
-            assert (entry["source"], entry["format"]) == (source, expected_format)
+            assert preview["fileCount"] == len(exports) + 1, preview
+            assert "unreadable" in " ".join(preview["warnings"]).lower()
+            encoded = json.dumps(preview)
+            assert all(marker not in encoded for marker in ("outside", "FORBIDDEN", str(selected)))
+            entries = preview["candidates"]
+            assert all(entry["source"] == source for entry in entries)
+            assert sorted(entry["format"] for entry in entries) == sorted(item[2] for item in exports)
+            if source in text_only:
+                assert all(entry["toolCount"] == 0 and entry["messageCount"] == 2 for entry in entries)
             reject(port, poll, 422, receipt, owner)
             receipt = bridge(port, "chat-import:commit", {"batchId": preview["batchId"],
-                "ids": [entry["id"]], "projectId": "inbox"})
-            saved[source], = receipt["importedThreadIds"]
-            assert valid.read_bytes() == contents.encode()
+                "ids": [entry["id"] for entry in entries], "projectId": "inbox"})
+            saved[source] = receipt["importedThreadIds"]
+            assert len(set(saved[source])) == len(exports) and receipt["skipped"] == 0
+            assert all(path.read_bytes() == original for path, original in originals.items())
         assert bridge(port, "mcp:workspaceState") == before
 
     with packaged_server(bundle, root, env) as port:
         state = bridge(port, "conversations:load")
-        for source, thread in saved.items():
-            conversation, = (entry for entry in state["threads"] if entry["id"] == thread)
-            assert conversation["importedFrom"]["source"] == source
-            assert cases[source][3] in [message["content"] for message in conversation["messages"]]
-            assert "FORBIDDEN" not in json.dumps(conversation)
-            if source == "codex":
-                tool, = (tool for message in conversation["messages"] for tool in message["meta"].get("tools", []))
-                assert tool["result"] == long_result
+        by_id = {row["id"]: row for row in state["threads"]}
+        for source, threads in saved.items():
+            remaining = {(fmt, reply) for _, _, fmt, reply in cases[source][1]}
+            for thread in threads:
+                conversation = by_id[thread]
+                origin = conversation["importedFrom"]
+                assert origin["source"] == source
+                messages = conversation["messages"]
+                replies = {message["content"] for message in messages if message["role"] == "assistant"}
+                match, = (pair for pair in remaining if pair[0] == origin["format"] and pair[1] in replies)
+                remaining.remove(match)
+                assert "FORBIDDEN" not in json.dumps(conversation)
+                if source in text_only:
+                    assert conversation["accessMode"] == "ask" and conversation["directory"] is None
+                    assert "workspaceBinding" not in conversation
+                    assert all("tools" not in message["meta"] for message in messages)
+                if source == "codex":
+                    tool, = (tool for message in messages for tool in message["meta"].get("tools", []))
+                    assert tool["result"] == long_result
+            assert not remaining
 
 
 def main():
@@ -201,7 +260,7 @@ def main():
                 manager.terminate()
                 manager.wait(timeout=5)
     if args.exports:
-        print("Packaged GTK imported selected Claude Code, Codex and OpenCode folders and ignored symbolic links.")
+        print("Packaged GTK imported all six selected chat sources and ignored unrelated hidden folders and symbolic links.")
     else:
         print("Packaged GTK restored exact v55 tool data across restart and refused replay and symbolic-link sidecars.")
 

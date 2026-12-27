@@ -89,6 +89,9 @@ public import-source-name receives source as text returns text begin paragraph
     consider source
         when "claude" then give "Claude"
         when "codex" then give "Codex"
+        when "cursor" then give "Cursor"
+        when "antigravity" then give "Antigravity"
+        when "gemini" then give "Gemini CLI"
         when "antimatter" then give "Antimatter v55"
         otherwise give "OpenCode"
     end consider
@@ -380,9 +383,10 @@ finish-transcript receives transcript as Import-conversation, report as Import-r
     repeat for each message in transcript.messages
         when message.stamped is greater than transcript.updated then set transcript.updated to message.stamped end when
         when title equals "" and message.role equals "user" then
-            value end-of-line is nil.std.text::index-of-literal-from with message.content, newline, 0
-            value first-line is when end-of-line is less than 0 give message.content
-                otherwise give (nil.std.text::substring with message.content, 0, end-of-line)
+            value prompt is transcript-start with message.content
+            value end-of-line is nil.std.text::index-of-literal-from with prompt, newline, 0
+            value first-line is when end-of-line is less than 0 give prompt
+                otherwise give (nil.std.text::substring with prompt, 0, end-of-line)
             end when
             set title to paragraph-text with first-line, 240
         end when
@@ -868,24 +872,575 @@ read-chat-lines receives input as text returns Result of array of `Value`, text 
     give nil.std.core::Result.Ok holding rows
 end paragraph
 
-decode-chat-lines receives source as text, file-key as text, report as Import-report returns Result of boolean, text begin paragraph
-    value decoded is read-chat-lines with source
-    when decoded.is-error with nothing then give nil.std.core::Result.Error holding (decoded.unwrap-error with nothing) end when
-    value rows is decoded.unwrap with nothing
-    variable claude as boolean is no
-    variable codex as boolean is no
+constant conversation-pattern is (nil.std.text::compile-pattern with "[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}").unwrap with nothing
+
+public conversation-uuid receives identifier as text returns boolean begin paragraph
+    give (the length of identifier) equals 36 and ((nil.std.text::full-match with conversation-pattern, identifier).unwrap-or with Option.None).is-some with nothing
+end paragraph
+
+public cursor-file-id receives filename as text returns text begin paragraph
+    when (the length of filename) does not equal 42 then give "" end when
+    value lower is nil.std.text::to-lower with filename
+    value stem is nil.std.text::substring with lower, 0, 36
+    when (nil.std.text::ends-with with lower, ".jsonl") and (conversation-uuid with stem) then give stem end when
+    give ""
+end paragraph
+
+cursor-role receives row as `Value` returns text begin paragraph
+    value role is entry-text with row, "role"
+    when not (is-message-role with role) then give "" end when
+    value message is member-of with row, "message"
+    when not (import-has with message, "content") then give "" end when
+    when (import-has with message, "role") and (entry-text with message, "role") does not equal role then give "" end when
+    give role
+end paragraph
+
+antigravity-role receives row as `Value` returns text begin paragraph
+    value kind is entry-text with row, "type"
+    when kind equals "USER_INPUT" and (entry-text with row, "source") equals "USER_EXPLICIT" then give "user" end when
+    when kind equals "PLANNER_RESPONSE" and (entry-text with row, "source") equals "MODEL" then give "assistant" end when
+    give ""
+end paragraph
+
+!!! Transcript envelopes follow JavaScript whitespace (including NBSP and BOM).
+!!! Use NIL's Unicode folding only on the separator, never on the message body.
+transcript-space receives input as text, offset as number returns number begin paragraph
+    when offset is at least (the length of input) then give 0 end when
+    value first is nil.std.text::byte-at with input, offset
+    when first equals 32 or (first is at least 9 and first is at most 13) then give 1 end when
+    when first is less than 194 or first is at least 240 then give 0 end when
+    value width is when first is less than 224 give 2 otherwise give 3 end when
+    value scalar is nil.std.text::substring with input, offset, width
+    give when (nil.std.text::fold-whitespace with scalar, no) equals " " give width otherwise give 0 end when
+end paragraph
+
+transcript-start receives input as text returns text begin paragraph
+    variable start is 0
+    repeat while start is less than (the length of input)
+        value skip is transcript-space with input, start
+        when skip equals 0 then stop repeating end when
+        set start to start plus skip
+    end repeat
+    when start equals 0 then give input end when
+    give nil.std.text::substring with input, start, ((the length of input) minus start)
+end paragraph
+
+cursor-visible-text receives input as text, role as text returns text begin paragraph
+    value prompt is role equals "user"
+    variable remaining is transcript-start with input
+    variable stripped is no
+    repeat for depth from 0 to 64
+        variable skip as number is 0
+        when not prompt and (nil.std.text::starts-with with remaining, "[REDACTED]") then
+            when (the length of remaining) equals 10 or (transcript-space with remaining, 10) is greater than 0 then set skip to 10 end when
+        otherwise when nil.std.text::starts-with with remaining, "<" then
+            value tags is when prompt give ["user_info", "system_reminder", "system_notification", "timestamp", "git_status", "attached_files", "cursor_rules", "rules"]
+                otherwise give ["think", "thinking"] end when
+            repeat for each tag in tags
+                when not (nil.std.text::starts-with with remaining, ("<" plus tag plus ">")) then continue repeating end when
+                value close is "</" plus tag plus ">"
+                value boundary is nil.std.text::index-of-literal-from with remaining, close, 0
+                when boundary is less than 0 then give "" end when
+                set skip to boundary plus (the length of close)
+                stop repeating
+            end repeat
+        end when
+        when skip equals 0 then
+            when prompt and (nil.std.text::starts-with with remaining, "<user_query>") then
+                value end-tag is nil.std.text::last-index-of with remaining, "</user_query>"
+                when end-tag is less than 12 then give "" end when
+                value suffix is nil.std.text::substring with remaining, (end-tag plus 13), ((the length of remaining) minus end-tag minus 13)
+                when (transcript-start with suffix) does not equal "" then give "" end when
+                value body is nil.std.text::substring with remaining, 12, (end-tag minus 12)
+                value crlf is (nil.std.text::from-byte with 13) plus newline
+                value first is when (nil.std.text::starts-with with body, crlf) give 2
+                    otherwise when (nil.std.text::starts-with with body, newline) give 1 otherwise give 0 end when
+                value last is when (nil.std.text::ends-with with body, crlf) give 2
+                    otherwise when (nil.std.text::ends-with with body, newline) give 1 otherwise give 0 end when
+                when (the length of body) is at most (first plus last) then give "" end when
+                give nil.std.text::substring with body, first, ((the length of body) minus first minus last)
+            end when
+            give when stripped give remaining otherwise give input end when
+        end when
+        set stripped to yes
+        set remaining to transcript-start with (nil.std.text::substring with remaining, skip, ((the length of remaining) minus skip))
+    end repeat
+    give ""
+end paragraph
+
+cursor-content receives row as `Value`, role as text, report as Import-report returns Result of text, text begin paragraph
+    when (entry-true with row, "isMeta") or (entry-true with row, "synthetic") then give Result.Ok holding "" end when
+    value raw is member-of with (member-of with row, "message"), "content"
+    when (shape-of with raw) equals "text" then give Result.Ok holding (cursor-visible-text with (decoded-text with raw), role) end when
+    when (shape-of with raw) does not equal "array" then give Result.Ok holding "" end when
+    value opened is array-entries with raw, maximum-records
+    when opened.is-error with nothing then give Result.Error holding (opened.unwrap-error with nothing) end when
+    variable pieces as array of text is []
+    repeat for each block in (opened.unwrap with nothing)
+        value kind is entry-text with block, "type"
+        when entry-true with block, "thought" then continue repeating end when
+        when kind equals "text" then
+            value visible is cursor-visible-text with (entry-text with block, "text"), role
+            when visible does not equal "" then append visible to pieces end when
+        otherwise when kind equals "image" or kind equals "image_url" then
+            append (visible-content with block, report, 0) to pieces
+        end when
+    end repeat
+    give Result.Ok holding (nil.std.text::join with (nil.std.collections::vec-from with pieces), (newline plus newline))
+end paragraph
+
+antigravity-content receives row as `Value`, report as Import-report returns Result of text, text begin paragraph
+    value truncated is member-of with row, "truncated_fields"
+    when (shape-of with truncated) equals "array" then
+        value fields is array-entries with truncated, maximum-records
+        when fields.is-error with nothing then give Result.Error holding (fields.unwrap-error with nothing) end when
+        repeat for each field-name in (fields.unwrap with nothing)
+            when (decoded-text with field-name) equals "content" then
+                evaluate warn with report, "An Antigravity transcript contains shortened text. Only available text was imported."
+                stop repeating
+            end when
+        end repeat
+    end when
+    give Result.Ok holding (entry-text with row, "content")
+end paragraph
+
+read-text-transcript receives rows as array of `Value`, source as text, identifier as text, report as Import-report returns Result of boolean, text begin paragraph
+    value cursor is source equals "cursor"
+    value date-key is when cursor give "timestamp" otherwise give "created_at" end when
+    when cursor then
+        evaluate warn with report, "Some Cursor JSONL versions combine assistant prose with reasoning in text blocks. Use the Markdown export to import the visible chat when available."
+    end when
+    variable created as number is 0
+    repeat for each row in rows
+        value role is when cursor give (cursor-role with row) otherwise give (antigravity-role with row) end when
+        when role equals "" then continue repeating end when
+        set created to import-record-time with row, date-key, 0, report
+        when created is greater than 0 then stop repeating end when
+    end repeat
+    value transcript is make-transcript with source, (source plus "-jsonl"), identifier, "", created, created
+    when transcript.problem does not equal "" then give Result.Error holding transcript.problem end when
+    repeat for each row in rows
+        value role is when cursor give (cursor-role with row) otherwise give (antigravity-role with row) end when
+        when role equals "" then continue repeating end when
+        value content is when cursor give (cursor-content with row, role, report) otherwise give (antigravity-content with row, report) end when
+        when content.is-error with nothing then give Result.Error holding (content.unwrap-error with nothing) end when
+        value visible is content.unwrap with nothing
+        when (transcript-start with visible) does not equal "" then
+            evaluate add-visible with transcript, role, (import-record-time with row, date-key, created, report), visible, yes
+        end when
+    end repeat
+    evaluate finish-transcript with transcript, report
+    give Result.Ok holding yes
+end paragraph
+
+constant cursor-stamp is (nil.std.text::compile-pattern with "_Exported on .+ from Cursor(?: [(].*[)])?_").unwrap with nothing
+
+cursor-fence receives line as text returns text begin paragraph
+    value width is the length of line
+    variable first as number is 0
+    repeat while first is less than 4 and first is less than width and (nil.std.text::byte-at with line, first) equals 32
+        set first to first plus 1
+    end repeat
+    when first equals 4 or (first plus 3) is greater than width then give "" end when
+    value mark is nil.std.text::byte-at with line, first
+    when mark does not equal 96 and mark does not equal 126 then give "" end when
+    variable last is first
+    repeat while last is less than width and (nil.std.text::byte-at with line, last) equals mark
+        set last to last plus 1
+    end repeat
+    when (last minus first) is less than 3 then give "" end when
+    give nil.std.text::substring with line, first, (last minus first)
+end paragraph
+
+cursor-lines receives lines as array of text, first as number, last as number returns text begin paragraph
+    when first is at least last then give "" end when
+    when (first plus 1) equals last then give lines at first end when
+    value middle is first plus ((last minus first) over 2)
+    give (cursor-lines with lines, first, middle) plus newline plus (cursor-lines with lines, middle, last)
+end paragraph
+
+append-cursor-turn receives transcript as Import-conversation, role as text, lines as array of text, start as number, ending as number returns nothing begin paragraph
+    when role equals "" then give nothing end when
+    variable first is start
+    variable last is ending
+    repeat while first is less than last and (nil.std.text::trim-ascii with (lines at first)) equals ""
+        set first to first plus 1
+    end repeat
+    repeat while last is greater than first and (nil.std.text::trim-ascii with (lines at (last minus 1))) equals ""
+        set last to last minus 1
+    end repeat
+    when first is less than last then evaluate add-visible with transcript, role, 0, (cursor-lines with lines, first, last), yes end when
+end paragraph
+
+read-cursor-markdown receives input as text, file-key as text, report as Import-report returns Result of boolean, text begin paragraph
+    variable lines as array of text is []
+    value width is the length of input
+    variable offset as number is 0
+    repeat while offset is less than width
+        when (the length of lines) is at least 100000 then give Result.Error holding "This Cursor export contains too many lines." end when
+        value next is nil.std.text::index-of-literal-from with input, newline, offset
+        value ending is when next is less than 0 give width otherwise give next end when
+        value cr is ending is greater than offset and (nil.std.text::byte-at with input, (ending minus 1)) equals 13
+        append (nil.std.text::substring with input, offset, (ending minus offset minus (when cr give 1 otherwise give 0 end when))) to lines
+        set offset to ending plus 1
+    end repeat
+    value count is the length of lines
+    variable header as number is 1
+    repeat while header is less than count and (nil.std.text::trim-ascii with (lines at header)) equals ""
+        set header to header plus 1
+    end repeat
+    when header is at least count or (the length of (lines at 0)) is at most 2 then give Result.Error holding "Choose a supported Cursor Markdown export." end when
+    value stamp is nil.std.text::trim-end with (lines at header)
+    when ((nil.std.text::full-match with cursor-stamp, stamp).unwrap-or with Option.None).is-none with nothing then
+        give Result.Error holding "Choose a supported Cursor Markdown export."
+    end when
+    value name is nil.std.text::substring with (lines at 0), 2, ((the length of (lines at 0)) minus 2)
+    value transcript is make-transcript with "cursor", "cursor-markdown", ("cursor-markdown-" plus file-key), name, 0, 0
+    variable role as text is ""
+    variable fence as text is ""
+    variable first is header plus 1
+    variable previous as number is minus 1
+    variable divider as boolean is no
+    repeat for index from (header plus 1) to count
+        value line is nil.std.text::trim-end with (lines at index)
+        when line equals "" then continue repeating end when
+        value mark is cursor-fence with line
+        when fence does not equal "" then
+            when (nil.std.text::starts-with with mark, fence) and (nil.std.text::trim-start with line) equals mark then set fence to "" end when
+        otherwise when mark does not equal "" then
+            set fence to mark
+        otherwise when (previous is less than 0 or divider) and (in-list with ["**User**", "**Cursor**", "**Assistant**", "**Agent**"], line) then
+            evaluate append-cursor-turn with transcript, role, lines, first, previous
+            when (the length of transcript.messages) is at least maximum-jsonl-records then give Result.Error holding "This chat file contains too many records." end when
+            set role to when line equals "**User**" give "user" otherwise give "assistant" end when
+            set first to index plus 1
+        end when
+        set divider to in-list with ["---", " ---", "  ---", "   ---"], line
+        set previous to index
+    end repeat
+    evaluate append-cursor-turn with transcript, role, lines, first, count
+    evaluate finish-transcript with transcript, report
+    give Result.Ok holding yes
+end paragraph
+
+!!! A Gemini CLI file can be a snapshot or a journal. Replay the journal before
+!!! reading message text so discarded branches cannot affect titles or warnings.
+Gemini-event begin record
+    field operation as text
+    field row as `Value`
+    field group as number
+    field slot as number
+end record
+
+Gemini-journal begin record
+    field keys as array of text
+    field events as array of Gemini-event
+    field problem as text
+end record
+
+Gemini-message begin record
+    field row as `Value`
+    field content as `Value`
+    field position as number
+    field reordered as number
+end record
+
+constant invalid-gemini-id as text is "A Gemini CLI record is missing a required identifier or its identifier is invalid."
+constant invalid-gemini-patch as text is "A Gemini CLI message patch is invalid."
+
+gemini-header receives row as `Value` returns boolean begin paragraph
+    give (shape-of with (member-of with row, "sessionId")) equals "text"
+        and (shape-of with (member-of with row, "projectHash")) equals "text"
+end paragraph
+
+is-gemini-session receives row as `Value` returns boolean begin paragraph
+    give (gemini-header with row) or (gemini-header with (member-of with row, "$set"))
+end paragraph
+
+gemini-id-valid receives key as text returns boolean begin paragraph
+    give (import-id-valid with key) and (nil.std.text::trim with key) does not equal ""
+end paragraph
+
+gemini-event-for receives journal as Gemini-journal, operation as text, key as text, row as `Value`, group as number returns nothing begin paragraph
+    when journal.problem does not equal "" then give nothing end when
+    when operation does not equal "reset" and not (gemini-id-valid with key) then
+        set journal.problem to invalid-gemini-id
+    otherwise when (the length of journal.events) is at least (maximum-jsonl-records times 8) then
+        set journal.problem to "The Gemini CLI journal has too many message operations."
+    otherwise
+        append key to journal.keys
+        append (build Gemini-event with operation being operation, row being row, group being group, slot being 0) to journal.events
+    end when
+end paragraph
+
+gemini-update receives journal as Gemini-journal, row as `Value` returns nothing begin paragraph
+    when (shape-of with row) does not equal "object" then
+        set journal.problem to invalid-gemini-patch
+    otherwise when import-has with row, "id" then
+        value key is entry-text with row, "id"
+        when not (gemini-id-valid with key) then
+            set journal.problem to invalid-gemini-id
+        otherwise when import-has with row, "content" then
+            evaluate gemini-event-for with journal, "update", key, row, 0
+        end when
+    end when
+end paragraph
+
+gemini-patch receives journal as Gemini-journal, patch as `Value`, group as number returns nothing begin paragraph
+    evaluate gemini-update with journal, patch
+    repeat for each field-name in ["updates", "removeIds", "orderIds"]
+        when journal.problem does not equal "" then give nothing end when
+        when not (import-has with patch, field-name) then continue repeating end when
+        value opened is array-entries with (member-of with patch, field-name), maximum-records
+        when opened.is-error with nothing then
+            set journal.problem to invalid-gemini-patch
+            give nothing
+        end when
+        repeat for each item in (opened.unwrap with nothing)
+            when field-name equals "updates" then
+                evaluate gemini-update with journal, item
+            otherwise
+                evaluate gemini-event-for with journal, field-name, (decoded-text with item), item, group
+            end when
+            when journal.problem does not equal "" then give nothing end when
+        end repeat
+    end repeat
+end paragraph
+
+!!! Assign one slot per distinct ID. Sorting only the indices avoids a linear
+!!! name search for every patch and leaves the original event order intact.
+gemini-slots receives journal as Gemini-journal returns array of Gemini-message begin paragraph
+    variable slots as array of Gemini-message is []
+    variable previous as text is ""
+    value empty is (null-value with nothing).unwrap with nothing
+    repeat for each offset in (nil.std.core::stable-sort-indices-text with journal.keys, no)
+        value key is journal.keys at offset
+        when key does not equal previous or (the length of slots) equals 0 then
+            append (build Gemini-message with row being empty, content being empty, position being (minus 1), reordered being (minus 1)) to slots
+            set previous to key
+        end when
+        value event is journal.events at offset
+        set event.slot to (the length of slots) minus 1
+    end repeat
+    give slots
+end paragraph
+
+replay-gemini receives journal as Gemini-journal returns Result of array of Gemini-message, text begin paragraph
+    value slots is gemini-slots with journal
+    variable ordered as array of Gemini-message is []
+    variable count as number is 0
+    repeat for each event in journal.events
+        value message is slots at event.slot
+        when event.operation equals "rewind" or event.operation equals "reset" then
+            !!! A missing rewind target clears the branch. The target itself
+            !!! is removed as well. Each position can be popped only once.
+            value start is when event.operation equals "rewind" and message.position is at least 0 give message.position otherwise give 0 end when
+            repeat for index from start to count
+                value removed is ordered at index
+                when removed.position equals index then set removed.position to minus 1 end when
+            end repeat
+            set count to start
+            continue repeating
+        otherwise when event.operation equals "removeIds" then
+            set message.position to minus 1
+            continue repeating
+        otherwise when event.operation equals "update" then
+            when message.position is at least 0 then set message.content to member-of with event.row, "content" end when
+            continue repeating
+        otherwise when event.operation equals "orderIds" then
+            when message.position is less than 0 or message.reordered equals event.group then continue repeating end when
+            set message.reordered to event.group
+        otherwise
+            set message.row to event.row
+            set message.content to member-of with event.row, "content"
+            when message.position is at least 0 then continue repeating end when
+        end when
+        !!! Reordering appends an existing message once, in the requested
+        !!! order. Its old position becomes stale without shifting the array.
+        set message.position to count
+        when count equals (the length of ordered) then append message to ordered
+        otherwise set ordered at count to message end when
+        set count to count plus 1
+    end repeat
+    variable active as array of Gemini-message is []
+    repeat for index from 0 to count
+        value message is ordered at index
+        when message.position does not equal index then continue repeating end when
+        when (the length of active) is at least maximum-jsonl-records then
+            give nil.std.core::Result.Error holding "This Gemini CLI session has too many messages."
+        end when
+        append message to active
+    end repeat
+    give nil.std.core::Result.Ok holding active
+end paragraph
+
+gemini-parts receives content as `Value` returns Result of array of `Value`, text begin paragraph
+    when (shape-of with content) equals "array" then give array-entries with content, maximum-records end when
+    give nil.std.core::Result.Ok holding [content]
+end paragraph
+
+gemini-tool-field receives part as `Value`, key as text returns boolean begin paragraph
+    value marker is member-of with part, key
+    consider shape-of with marker
+        when "null" then give no
+        when "text" then give (decoded-text with marker) does not equal ""
+        when "boolean" then give (bool-value with marker).unwrap-or with no
+        when "number" then give ((as-i64 with marker).unwrap-or with 1) does not equal 0
+        otherwise give yes
+    end consider
+end paragraph
+
+gemini-part-text receives part as `Value`, original-user as boolean, report as Import-report returns text begin paragraph
+    when (entry-true with part, "thought") or (gemini-tool-field with part, "functionCall") or (gemini-tool-field with part, "functionResponse") then
+        give ""
+    end when
+    value node is when (shape-of with part) equals "text" give part otherwise give (member-of with part, "text") end when
+    when (shape-of with node) equals "text" then
+        value prose is decoded-text with node
+        when original-user then
+            value start is transcript-start with prose
+            when (nil.std.text::starts-with with start, "<session_context>") or (nil.std.text::starts-with with start, "<hook_context>") then
+                give ""
+            end when
+        end when
+        give prose
+    end when
+    variable media is member-of with part, "inlineData"
+    when (shape-of with media) equals "null" then set media to member-of with part, "fileData" end when
+    when (shape-of with media) does not equal "object" then give "" end when
+    value mime is entry-text with media, "mimeType"
+    value label is when nil.std.text::starts-with with mime, "image/" give "image"
+        otherwise when nil.std.text::starts-with with mime, "audio/" give "audio" otherwise give "file" end when
+    evaluate warn with report, "Attachments were retained as placeholders. No attachment files or URLs were opened."
+    give "[Imported " plus label plus " omitted — attachment data is not loaded.]"
+end paragraph
+
+gemini-text receives message as Gemini-message, user as boolean, report as Import-report returns Result of text, text begin paragraph
+    variable parts is gemini-parts with message.content
+    when parts.is-error with nothing then give nil.std.core::Result.Error holding "Imported content has too many blocks." end when
+    variable original-user is user
+    when user then
+        !!! A function response is a synthetic user turn, including any
+        !!! accompanying prompt fragments. Never surface it as a human request.
+        repeat for each part in (parts.unwrap with nothing)
+            when gemini-tool-field with part, "functionResponse" then give nil.std.core::Result.Ok holding "" end when
+        end repeat
+        value display is member-of with message.row, "displayContent"
+        when (shape-of with display) does not equal "null" then
+            set original-user to no
+            set parts to gemini-parts with display
+            when parts.is-error with nothing then give nil.std.core::Result.Error holding "Imported content has too many blocks." end when
+        end when
+    end when
+    variable segments as array of text is []
+    repeat for each part in (parts.unwrap with nothing)
+        append (gemini-part-text with part, original-user, report) to segments
+    end repeat
+    give nil.std.core::Result.Ok holding (nil.std.text::join with (nil.std.collections::vec-from with segments), "")
+end paragraph
+
+read-gemini receives rows as array of `Value`, file-key as text, report as Import-report returns Result of boolean, text begin paragraph
+    value journal is build Gemini-journal with keys being [], events being [], problem being ""
+    variable identifier as text is ""
+    variable created as number is 0
+    variable updated as number is 0
+    repeat for offset from 0 to (the length of rows)
+        value row is rows at offset
+        value metadata is when import-has with row, "$set" give (member-of with row, "$set") otherwise give row end when
+        when offset equals 0 and not (gemini-header with metadata) then
+            give nil.std.core::Result.Error holding "A Gemini CLI session must start with its session metadata."
+        end when
+        when import-has with row, "$rewindTo" then
+            evaluate gemini-event-for with journal, "rewind", (entry-text with row, "$rewindTo"), row, 0
+        otherwise when import-has with row, "$patch" then
+            evaluate gemini-patch with journal, (member-of with row, "$patch"), offset
+        otherwise when import-has with row, "id" then
+            evaluate gemini-event-for with journal, "write", (entry-text with row, "id"), row, 0
+        otherwise
+            value metadata-kind is shape-of with metadata
+            when metadata-kind does not equal "object" then
+                give nil.std.core::Result.Error holding "A Gemini CLI session metadata update is invalid."
+            end when
+            when import-has with metadata, "sessionId" then
+                value key is entry-text with metadata, "sessionId"
+                when not (gemini-id-valid with key) then give nil.std.core::Result.Error holding invalid-gemini-id end when
+                when identifier does not equal "" and identifier does not equal key then
+                    give nil.std.core::Result.Error holding "Mixed Gemini CLI session identifiers cannot be imported as one transcript."
+                end when
+                set identifier to key
+            end when
+            set created to import-record-time with metadata, "startTime", created, report
+            set updated to import-record-time with metadata, "lastUpdated", updated, report
+            when import-has with metadata, "messages" then
+                value checkpoint is array-entries with (member-of with metadata, "messages"), maximum-records
+                when checkpoint.is-error with nothing then
+                    give nil.std.core::Result.Error holding "A Gemini CLI session messages checkpoint is invalid or too large."
+                end when
+                evaluate gemini-event-for with journal, "reset", "", metadata, 0
+                repeat for each item in (checkpoint.unwrap with nothing)
+                    when (shape-of with item) does not equal "object" then
+                        give nil.std.core::Result.Error holding "A Gemini CLI message is not an object."
+                    end when
+                    evaluate gemini-event-for with journal, "write", (entry-text with item, "id"), item, 0
+                    when journal.problem does not equal "" then stop repeating end when
+                end repeat
+            end when
+        end when
+        when journal.problem does not equal "" then give nil.std.core::Result.Error holding journal.problem end when
+    end repeat
+    when identifier equals "" then give nil.std.core::Result.Error holding invalid-gemini-id end when
+    value replayed is replay-gemini with journal
+    when replayed.is-error with nothing then give nil.std.core::Result.Error holding (replayed.unwrap-error with nothing) end when
+    value transcript is make-transcript with "gemini", "gemini-session", identifier, "", created, updated
+    repeat for each message in (replayed.unwrap with nothing)
+        value kind is entry-text with message.row, "type"
+        when kind does not equal "user" and kind does not equal "gemini" then continue repeating end when
+        value rendered is gemini-text with message, (kind equals "user"), report
+        when rendered.is-error with nothing then give nil.std.core::Result.Error holding (rendered.unwrap-error with nothing) end when
+        value content is rendered.unwrap with nothing
+        when (transcript-start with content) equals "" then continue repeating end when
+        value role is when kind equals "user" give "user" otherwise give "assistant" end when
+        value stamp is import-record-time with message.row, "timestamp", created, report
+        evaluate add-visible with transcript, role, stamp, content, yes
+    end repeat
+    evaluate finish-transcript with transcript, report
+    give nil.std.core::Result.Ok holding yes
+end paragraph
+
+decode-chat-rows receives rows as array of `Value`, file-key as text, report as Import-report,
+    source-hint as text, id-hint as text returns Result of boolean, text begin paragraph
+    variable formats as array of text is []
     variable history as boolean is no
     repeat for each row in rows
         value row-kind is entry-text with row, "type"
-        when in-list with ["session_meta", "response_item", "event_msg"], row-kind then set codex to yes end when
-        when (is-message-role with row-kind) and (shape-of with (member-of with row, "message")) equals "object" then set claude to yes end when
+        when (in-list with ["session_meta", "response_item", "event_msg"], row-kind) and not (in-list with formats, "codex") then
+            append "codex" to formats
+        end when
+        value cursor is cursor-role with row
+        when (is-message-role with row-kind) and (entry-text with (member-of with row, "message"), "role") equals row-kind then
+            when not (in-list with formats, "claude") then append "claude" to formats end when
+        otherwise when cursor does not equal "" and not (in-list with formats, "cursor") then
+            append "cursor" to formats
+        end when
+        when (antigravity-role with row) does not equal "" and not (in-list with formats, "antigravity") then append "antigravity" to formats end when
+        when (is-gemini-session with row) and not (in-list with formats, "gemini") then append "gemini" to formats end when
         when (import-has with row, "session_id") and (import-has with row, "text") then set history to yes end when
     end repeat
-    when claude and codex then give nil.std.core::Result.Error holding "Mixed Claude and Codex records must be imported separately." end when
-    when claude then give read-claude-code with rows, file-key, report end when
-    when codex then give read-codex with rows, file-key, report end when
-    when history then give nil.std.core::Result.Error holding "Prompt history is not a complete conversation. Choose a Codex rollout file." end when
-    give nil.std.core::Result.Error holding "Choose a supported chat export or an Antimatter v55 conversation snapshot."
+    when (in-list with formats, "claude") and (in-list with formats, "codex") then
+        give Result.Error holding "Mixed Claude and Codex records must be imported separately."
+    end when
+    when (the length of formats) is greater than 1 then give Result.Error holding "Mixed chat formats cannot be imported as one transcript." end when
+    when (the length of formats) equals 1 then
+        value source is formats at 0
+        when source equals "claude" then give read-claude-code with rows, file-key, report end when
+        when source equals "codex" then give read-codex with rows, file-key, report end when
+        when source equals "gemini" then give read-gemini with rows, file-key, report end when
+        value hint is when source-hint equals "" or source-hint equals source give id-hint otherwise give "" end when
+        value identifier is first-text with hint, (source plus "-jsonl-" plus file-key)
+        give read-text-transcript with rows, source, identifier, report
+    end when
+    when history then give Result.Error holding "Prompt history is not a complete conversation. Choose a Codex rollout file." end when
+    give Result.Error holding "Choose a supported chat export or an Antimatter v55 conversation snapshot."
 end paragraph
 
 legacy-milliseconds receives node as `Value`, fallback-value as number returns number begin paragraph
@@ -1126,9 +1681,14 @@ read-antimatter-snapshot receives snapshot as `Value`, report as Import-report, 
     give nil.std.core::Result.Ok holding yes
 end paragraph
 
-decode-chat-source receives raw as text, file-key as text, report as Import-report returns Result of boolean, text begin paragraph
+decode-chat-source receives raw as text, file-key as text, report as Import-report,
+    source-hint as text, id-hint as text returns Result of boolean, text begin paragraph
     value decoded is from-json-bounded with raw, import-file-byte-limit
-    when decoded.is-error with nothing then give decode-chat-lines with raw, file-key, report end when
+    when decoded.is-error with nothing then
+        value rows is read-chat-lines with raw
+        when rows.is-error with nothing then give Result.Error holding (rows.unwrap-error with nothing) end when
+        give decode-chat-rows with (rows.unwrap with nothing), file-key, report, source-hint, id-hint
+    end when
     value node is decoded.unwrap with nothing
     value shape is shape-of with node
     when import-has with node, "threads" then give read-antimatter-snapshot with node, report, Option.None end when
@@ -1139,8 +1699,10 @@ decode-chat-source receives raw as text, file-key as text, report as Import-repo
         give read-claude-export with (rows.unwrap with nothing), file-key, report
     end when
     when import-has with node, "chat_messages" then give read-claude-export with [node], file-key, report end when
+    when is-gemini-session with node then give read-gemini with [node], file-key, report end when
     when (import-has with node, "info") or (import-has with node, "messages") then give read-opencode with node, report end when
-    give decode-chat-lines with raw, file-key, report
+    when shape does not equal "object" then give Result.Error holding "Import line 1 must contain a JSON object." end when
+    give decode-chat-rows with [node], file-key, report, source-hint, id-hint
 end paragraph
 
 trim-chat-source receives input as text returns text begin paragraph
@@ -1151,20 +1713,28 @@ trim-chat-source receives input as text returns text begin paragraph
     give source
 end paragraph
 
-public parse-chat-import receives input as text returns Result of Import-report, text begin paragraph
-    value source is trim-chat-source with input
-    when source equals "" then give nil.std.core::Result.Error holding "The selected chat export is empty." end when
-    value digest is nil.std.io::sha256_hex with (nil.std.text::to_bytes with source)
+public parse-import-with-hint receives input as text, source as text, external-id as text returns Result of Import-report, text begin paragraph
+    when (the length of input) is greater than import-file-byte-limit then give Result.Error holding "The selected file exceeds the 32 MiB import limit." end when
+    value document is when (nil.std.text::starts-with with input, "﻿") give (nil.std.text::substring with input, 3, ((the length of input) minus 3))
+        otherwise give input end when
+    value raw is trim-chat-source with input
+    when raw equals "" then give nil.std.core::Result.Error holding "The selected chat export is empty." end when
+    value digest is nil.std.io::sha256_hex with (nil.std.text::to_bytes with raw)
     when digest.is-error with nothing then give nil.std.core::Result.Error holding "Could not identify this chat export." end when
     value key is nil.std.text::substring with (digest.unwrap with nothing), 0, 32
     value report is new-report with nothing
-    value decoded is decode-chat-source with source, key, report
+    value decoded is when (nil.std.text::starts-with with document, "# ") give (read-cursor-markdown with document, key, report)
+        otherwise give (decode-chat-source with raw, key, report, source, external-id) end when
     when decoded.is-error with nothing then give nil.std.core::Result.Error holding (decoded.unwrap-error with nothing) end when
     when (the length of report.conversations) equals 0 then
         when in-list with report.warnings, oversized-history then give Result.Error holding oversized-history end when
         give nil.std.core::Result.Error holding "The import has no supported user or assistant history."
     end when
     give nil.std.core::Result.Ok holding report
+end paragraph
+
+public parse-chat-import receives input as text returns Result of Import-report, text begin paragraph
+    give parse-import-with-hint with input, "", ""
 end paragraph
 
 public parse-native-legacy-profile receives selected as text, expected-identity as text returns Result of Import-report, text begin paragraph

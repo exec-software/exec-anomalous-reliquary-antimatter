@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 
-const [debuggerUrl, pageUrl, conversationFile, sidebarFile] = process.argv.slice(2);
+const [debuggerUrl, pageUrl, conversationFile, sidebarFile, cursor, gravity, gemini] = process.argv.slice(2);
 const socket = new WebSocket(debuggerUrl);
 await new Promise((resolve, reject) => {
   socket.addEventListener('open', resolve, { once: true });
@@ -69,6 +69,23 @@ try {
   await command('Page.enable');
   await command('Page.setInterceptFileChooserDialog', { enabled: true });
   await command('Page.navigate', { url: new URL('?surface=legacy', pageUrl).href });
+  if (cursor) {
+    for (const [source, format, file] of [
+      ['Cursor', 'Cursor export', cursor],
+      ['Antigravity', 'Antigravity transcript', gravity],
+      ['Gemini CLI', 'Gemini CLI session', gemini],
+    ]) {
+      await click(control(`Import ${source} chats`));
+      await waitFor(control('Choose files'));
+      assert(!(await evaluate(`Boolean(${control('Preview local chats')})`)), 'No native scans in a browser');
+      await choose('Choose files', file);
+      await waitFor(mainText('Review 1 conversation'));
+      assert(await evaluate(mainText(format)));
+      assert(await evaluate(`(${control('Import 0 selected')}).disabled`));
+      await click(control('Done'));
+      await waitFor(`!(${control('Choose files')})`);
+    }
+  }
   await click(control('Import Claude chats'));
   await click(control('Import from Antimatter v55'));
   if (!sidebarFile) {

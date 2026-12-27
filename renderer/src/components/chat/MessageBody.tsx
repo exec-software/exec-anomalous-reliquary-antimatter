@@ -3,6 +3,7 @@ import { AGENT_REPORT, splitWork, startsAgent, unfinishedSubagents } from '../..
 import { voiceGuidanceStatusLabel } from '../../lib/conversationVoice';
 import { buildGuidanceTranscriptParts, type GuidanceTranscriptPart } from '../../lib/conversationGuidance';
 import { typedGuidanceStatusLabel } from '../../../../src/api/typedGuidance';
+import { CHAT_IMPORT_LABELS } from '../../../../src/api/chatImports';
 import { prepareMarkdownFragments } from '../../lib/markdown';
 import { buildTranscriptParts, type TranscriptTextPart } from '../../lib/transcript';
 import type { Message, ToolActivity } from '../../types';
@@ -25,6 +26,7 @@ interface Props {
 }
 
 const NO_TOOLS: readonly ToolActivity[] = [];
+const IMPORTED_HISTORY_NAMES = new Set(Object.values(CHAT_IMPORT_LABELS).map((label) => `Imported ${label} history`));
 // Parsing a large growing Markdown tree on each update can preempt typing on the same thread.
 const LIVE_MARKDOWN_LIMIT = 8 * 1024;
 
@@ -71,10 +73,7 @@ const MessageBodyContent = memo(function MessageBodyContent({ message, isActive 
   const hasActiveTool = tools.some(
     (activity) => activity.awaitingApproval || activity.status === 'pending' || activity.status === 'running'
   );
-  const historical = Boolean(importedHistory && (
-    message.meta?.sourceName === 'Imported Claude history' || message.meta?.sourceName === 'Imported Codex history'
-    || message.meta?.sourceName === 'Imported OpenCode history'
-  ));
+  const historical = importedHistory && IMPORTED_HISTORY_NAMES.has(message.meta?.sourceName ?? '');
   const thoughtTokens = message.meta?.reasoningTokens;
   const waitingFor = isActive && waitingOnAgents ? unfinishedSubagents(tools) : [];
   const waitingOnPerson = isActive && tools.some((activity) => activity.awaitingApproval);

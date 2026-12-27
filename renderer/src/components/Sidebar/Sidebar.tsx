@@ -1,7 +1,7 @@
 import { memo, useCallback, useMemo, useRef, useState, type DragEvent, type MouseEvent, type ReactNode } from 'react';
 import { ArrowDown, ArrowUp, ChevronDown, ChevronRight, Folder, FolderPlus, Import, MessageSquare, MessageSquareQuote, MoreHorizontal, Pencil, Pin, PinOff, Plus, Trash2 } from 'lucide-react';
 import type { PinnedConversation, Project, Thread, Draft } from '../../types';
-import type { ExternalChatImportSource } from '../../../../src/api/chatImports';
+import { CHAT_IMPORT_LABELS, CHAT_IMPORT_SOURCES as sources, type ExternalChatImportSource } from '../../../../src/api/chatImports';
 import { ALL_CHATS_PROJECT, UNGROUPED_PROJECT, reorderVisibleSidebarRows, sidebarDescendants, sidebarProjectForThread, type ChatSection, type SidebarProject } from '../../../../src/api/sidebar';
 import { importedChatSource, isPinnedThread, loadImportedSidebarGroups, sidebarLists, type PinnedRow, type SidebarLists } from '../../lib/pins';
 import type { SidebarWorkspace } from '../../lib/sidebarWorkspace';
@@ -34,8 +34,7 @@ interface Props {
 
 const rowClass = (active: boolean) => `flex w-full items-start gap-2 rounded-md border-l-2 px-2.5 py-2 text-left transition ${active ? 'border-primary bg-primary/10' : 'border-transparent hover:bg-surface-3/60'}`;
 const iconButton = 'rounded p-1 text-ink-3 transition hover:bg-surface-3 hover:text-ink focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent';
-const sources = ['claude', 'codex', 'opencode'] as const;
-const sourceTitle = (source: ExternalChatImportSource) => `${source === 'claude' ? 'Claude' : source === 'codex' ? 'Codex' : 'OpenCode'} chats`;
+const sourceTitle = (source: ExternalChatImportSource) => `${CHAT_IMPORT_LABELS[source]} chats`;
 const pinKey = (row: PinnedRow) => row.kind === 'conversation' ? `thread:${row.thread.id}` : `message:${row.entry.id}`;
 const sectionKeys = (lists: SidebarLists, section: ChatSection): string[] => section === 'pinned' ? lists.pinned.map(pinKey)
   : (section === 'recent' ? lists.recent : lists.imported[section.slice(9) as ExternalChatImportSource]).map((thread) => `thread:${thread.id}`);
