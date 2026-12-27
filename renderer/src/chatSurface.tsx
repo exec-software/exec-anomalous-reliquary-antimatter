@@ -160,6 +160,8 @@ export interface ChatSurface {
   title: string;
   /** Show or hide the transcript's outputs, subagents and sources. */
   activityPanel?: { open: boolean; toggle(): void };
+  /** Open the active conversation's connections and show its queued agent notes. */
+  coordination?: { open: boolean; pending: number; onToggle(): void };
   /**
    * How the transcript is being read, and the other ways it could be.
    *
@@ -188,6 +190,10 @@ export interface ChatSurface {
   navigation?: HostNavigationRequest;
   /** Enter a host route through its normal settings and navigation handling. */
   openPage?(id: string): void;
+}
+
+export function coordinationLabel(pending: number): string {
+  return pending ? `Connected chats, ${pending} queued ${pending === 1 ? 'note' : 'notes'}` : 'Connected chats';
 }
 
 const ChatSurfaceContext = createContext<ChatSurface | null>(null);

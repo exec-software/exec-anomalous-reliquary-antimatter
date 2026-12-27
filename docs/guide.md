@@ -1415,17 +1415,29 @@ conversation removes its notes. Run `python3 tests/chat_notes.py` to verify the
 
 ## Connect chats in one project
 
-Open **Connected chats** in a conversation header and choose another chat
-with the same confirmed working folder. A connection lets either model read
-bounded pages of visible user and assistant messages. A model with write
-access can also queue a note. Notes join active turns between steps. Use
+Open **Connected chats** in the Lambda transcript controls or the classic
+chat header. Search eligible titles, filter by connection or activity, and
+choose **Connect** beside a chat in the same confirmed folder. Filtering
+the list stays on your desktop.
+
+A connection lets either chat's selected model search and read visible
+user and assistant messages in the other chat. For example, ask it to
+find a build error in your connected chats and read the surrounding
+messages. Search checks the current chat and its direct connections.
+Results include short excerpts and message IDs. Narrow the search to
+one chat or request older pages if results were truncated.
+
+**Read only** permits searching and reading. **Ask first** and **Full
+access** also let the model queue a note for a connected chat. Notes
+join active turns between steps. Use
 **Continue with notes** to read queued notes in an idle chat while keeping
 your existing draft. Disconnecting or changing either working folder revokes
 the connection and dismisses its queued notes.
 
 Run `python3 tests/chat_coordination.py --package <elf-package>` for grants and
-v55 persistence. `tests/chat_coordination_tools.py` checks all three Chat
-protocols, including delivery, cancellation and recovery of unaccepted notes.
+v55 persistence. `tests/chat_coordination_tools.py` checks search and note
+delivery across all three Chat protocols. Run
+`node tests/connected_chat_search.mjs` to check both desktop interfaces.
 
 ## Export a conversation's Carbon
 

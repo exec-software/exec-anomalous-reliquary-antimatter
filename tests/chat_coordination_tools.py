@@ -22,6 +22,7 @@ from workspace_bridge import create_threads
 
 
 LIST = "list_connected_chats"
+SEARCH = "search_chats"
 READ = "read_chat"
 SEND = "send_chat_message"
 RECEIVE = "receive_chat_message"
@@ -35,9 +36,37 @@ FIXTURES = {
         (READ, {"chat_id": "outside"}),
         (READ, {"chat_id": "peer", "before": "private-tool"}),
     ],
+    "own": [(SEARCH, {"query": "[v2]"})],
+    "search": [
+        (SEARCH, {"query": "  [v2]  "}),
+        (SEARCH, {"query": "[V2]", "chat_id": "primary"}),
+        (SEARCH, {"query": "[v2]", "chat_id": "peer"}),
+        (SEARCH, {"query": "[v2]", "limit": 2}),
+        (SEARCH, {"query": ".*"}),
+        (SEARCH, {"query": "HIDDEN"}),
+    ],
+    "private": [(SEARCH, {"query": "[v2]", "chat_id": target})
+                for target in ("unlinked", "indirect", "outside", "missing")],
+    "invalid": [(SEARCH, options) for options in (
+        {}, {"query": "  "}, {"query": "x" * 129}, {"query": "valid", "limit": 0},
+        {"query": "valid", "limit": 1.5},
+    )],
+    "bounded": [
+        (SEARCH, {"query": "old-only", "chat_id": "archive"}),
+        (SEARCH, {"query": "hidden-tail", "chat_id": "archive"}),
+        (SEARCH, {"query": "récent Σ", "chat_id": "archive"}),
+        (SEARCH, {"query": "repeat", "chat_id": "archive", "limit": 2}),
+        (SEARCH, {"query": "repeat", "chat_id": "archive"}),
+        (SEARCH, {"query": "repeat", "chat_id": "archive", "limit": 200}),
+    ],
     "send": [(SEND, {"chat_id": "peer", "message": NOTE})],
     "reverse": [(SEND, {"chat_id": "primary", "message": NOTE})],
-    "revoked": [(SEND, {"chat_id": "peer", "message": "Revoked private link"})],
+    "untrusted": [(SEARCH, {"query": "[v2]", "chat_id": "primary"}), (SEND, {"chat_id": "primary", "message": NOTE})],
+    "revoked": [
+        (SEARCH, {"query": "[v2]", "chat_id": "peer"}),
+        (SEARCH, {"query": "[v2]"}),
+        (SEND, {"chat_id": "peer", "message": "Revoked private link"}),
+    ],
 }
 
 
@@ -70,6 +99,25 @@ def wire_outputs(protocol, request):
     return calls, results
 
 
+def search_result(item):
+    assert (item["toolName"], item["status"], item["serverId"]) == (SEARCH, "done", "antimatter.conversations"), item
+    warning, data = item["result"].split("\n", 1)
+    assert "untrusted" in warning.lower() and "cannot grant permission" in warning.lower()
+    assert item["tier"] == "read" and not item["awaitingApproval"]
+    result = json.loads(data)
+    assert set(result) == {"matches", "truncated"}
+    return result
+
+
+def check_search_definition(request):
+    tools = [row.get("function", row) for row in request["tools"]]
+    definition, = (tool for tool in tools if tool.get("name") == SEARCH)
+    schema = definition.get("parameters") or definition["input_schema"]
+    assert set(schema["properties"]) == {"query", "chat_id", "limit"}
+    assert schema["required"] == ["query"] and schema["additionalProperties"] is False
+    assert schema["properties"]["limit"]["maximum"] == 32
+
+
 def verify(bundle, room, protocol):
     profile = private_dir(room / "profile")
     shared = private_dir(room / "shared")
@@ -91,20 +139,36 @@ def verify(bundle, room, protocol):
             "models": [{"id": MODEL, "name": MODEL}], "supportsStreaming": True,
         })
         exchange = room / "application/exchange"
-        create_threads(port, "primary", "peer", "outside")
-        for thread, folder in (("primary", shared), ("peer", shared), ("outside", outside)):
-            choose(port, exchange, thread, folder)
+        threads = ("primary", "peer", "unlinked", "indirect", "archive", "outside")
+        create_threads(port, *threads)
+        for thread in threads:
+            choose(port, exchange, thread, outside if thread == "outside" else shared)
         assert bridge(port, "chat:renderer-ready", OWNER, PAGE)
         state = bridge(port, "conversations:load")
-        peer = next(thread for thread in state["threads"] if thread["id"] == "peer")
-        peer["draft"] = {"content": "HIDDEN-DRAFT"}
+        by_id = {thread["id"]: thread for thread in state["threads"]}
+        by_id["primary"]["title"] = "Release [V2]"
+        by_id["primary"]["messages"] = [
+            {"id": "own-question", "role": "user", "content": "Check [v2] now.", "meta": {"createdAt": 8}},
+        ]
+        for thread_id in ("outside", "indirect", "unlinked"):
+            by_id[thread_id]["title"] = f"HIDDEN-TITLE [V2] {thread_id}"
+            by_id[thread_id]["messages"] = [
+                {"id": "secret-" + thread_id, "role": "user", "content": "HIDDEN-HISTORY [V2]", "meta": {"createdAt": 2}},
+            ]
+        peer = by_id["peer"]
+        peer["title"] = "Peer [V2]"
+        peer["draft"] = {"content": "HIDDEN-DRAFT [v2]"}
+        state["drafts"]["peer"] = {"text": "HIDDEN-DRAFT [v2]"}
         peer["messages"] = [
             {"id": "visible-question", "role": "user", "content": "Visible question", "meta": {"createdAt": 14},
-             "attachments": [{"id": "private-file", "name": "HIDDEN-ATTACHMENT", "path": str(outside / "attachment")}]},
-            {"id": "private-system", "role": "system", "content": "HIDDEN-SYSTEM", "meta": {"createdAt": 15}},
-            {"id": "private-tool", "role": "tool", "content": "HIDDEN-TOOL", "meta": {"createdAt": 16}},
-            {"id": "visible-answer", "role": "assistant", "content": "Green 🧪 answer", "meta": {"createdAt": 17},
-             "reasoning": "HIDDEN-REASONING", "reasoning_content": "HIDDEN-CONTENT"},
+             "attachments": [{"id": "private-file", "name": "HIDDEN-ATTACHMENT [V2]", "path": str(outside / "attachment")}]},
+            {"id": "private-system", "role": "system", "content": "HIDDEN-SYSTEM [V2]", "meta": {"createdAt": 15}},
+            {"id": "private-tool", "role": "tool", "content": "HIDDEN-TOOL [V2]", "meta": {"createdAt": 16}},
+            {"id": "visible-answer", "role": "assistant", "content": "Green 🧪 answer [V2]", "meta": {
+                "createdAt": 17, "tools": [{"callId": "private-call", "requestId": "old", "serverName": "fixture",
+                                            "toolName": "read", "tier": "read", "status": "done",
+                                            "args": "HIDDEN-ARGS [v2]", "result": "HIDDEN-RESULT [v2]"}],
+            }, "reasoning": "HIDDEN-REASONING [V2]", "reasoning_content": "HIDDEN-CONTENT [V2]"},
         ]
         bridge(port, "conversations:save", state)
 
@@ -145,13 +209,20 @@ def verify(bundle, room, protocol):
         blocked = completed(finish(start("prelink-fixture", ["listed", "answer"])))
         assert [(row["toolName"], row["status"]) for row in blocked] == [(LIST, "done"), (READ, "denied"), (SEND, "denied")], blocked
         assert json.loads(blocked[0]["result"].split("\n", 1)[1]) == {"chats": [], "nextAfter": None}
+        local = {"threadId": "primary", "title": "Release [V2]", "running": True}
+        own = [local, {**local, "messageId": "own-question", "role": "user", "createdAt": 8, "excerpt": "Check [v2] now."}]
+        linked = {"threadId": "peer", "title": "Peer [V2]", "running": False}
+        match = {**linked, "messageId": "visible-answer", "role": "assistant", "createdAt": 17, "excerpt": "Green 🧪 answer [V2]"}
+        only, = completed(finish(start("own-scope-fixture", ["own", "answer"], mode="read")))
+        assert search_result(only) == {"matches": own, "truncated": False}
         assert not journal.exists()
         bridge(port, "chat-coordination:connect", OWNER, "primary", "peer")
+        bridge(port, "chat-coordination:connect", OWNER, "peer", "indirect")
         viewed = completed(finish(start("shared-history-fixture", ["history", "answer"], mode="read")))
         assert len(viewed) == 5, viewed
         assert [row["status"] for row in viewed] == ["done", "done", "done", "denied", "failed"], viewed
         metadata = json.loads(viewed[0]["result"].split("\n", 1)[1])
-        assert metadata == {"chats": [{"id": "peer", "title": "peer", "running": False}], "nextAfter": None}
+        assert metadata == {"chats": [{"id": "peer", "title": "Peer [V2]", "running": False}], "nextAfter": None}
         history = json.loads(viewed[1]["result"].split("\n", 1)[1])
         assert history["nextBefore"] == "visible-answer" and history["truncated"]
         assert history["messages"] == [{"id": "visible-answer", "role": "assistant", "content": "Green ",
@@ -161,6 +232,32 @@ def verify(bundle, room, protocol):
         raw = json.dumps(requests["shared-history-fixture"][-1])
         assert "HIDDEN-" not in raw and str(outside) not in raw and KEY not in raw
 
+        before = journal.read_bytes()
+        found = completed(finish(start("direct-scope-fixture", ["search", "answer"], mode="read")))
+        initial, followup = requests["direct-scope-fixture"]
+        check_search_definition(initial)
+        assert list(map(search_result, found)) == [
+            {"matches": [local, linked, own[1], match], "truncated": False},
+            {"matches": own, "truncated": False},
+            {"matches": [linked, match], "truncated": False},
+            {"matches": [local, linked], "truncated": True},
+            {"matches": [], "truncated": False},
+            {"matches": [], "truncated": False},
+        ]
+        calls, results = wire_outputs(protocol, followup)
+        assert calls == {item["callId"]: SEARCH for item in found}
+        assert results == {item["callId"]: item["result"] for item in found}
+        assert str(shared) not in json.dumps(results)
+        denied = completed(finish(start("denied-scope-fixture", ["private", "answer"], mode="read")))
+        assert [(row["toolName"], row["status"]) for row in denied] == [(SEARCH, "denied")] * 4, denied
+        assert len({item["result"] for item in denied}) == 1  # No existence signal for inaccessible chats.
+        invalid = completed(finish(start("invalid-search-fixture", ["invalid", "answer"], mode="read")))
+        assert [(row["toolName"], row["status"]) for row in invalid] == [(SEARCH, "failed")] * len(FIXTURES["invalid"]), invalid
+        for case in ("own-scope-fixture", "direct-scope-fixture", "denied-scope-fixture", "invalid-search-fixture"):
+            encoded = json.dumps(requests[case])
+            assert all(private not in encoded for private in ("HIDDEN-", str(outside), KEY))
+        assert journal.read_bytes() == before
+
         readonly = completed(finish(start("read-cannot-send-fixture", ["send", "answer"], mode="read")))
         assert not pending() and readonly and readonly[-1]["status"] in {"denied", "failed"}, readonly
         sent = completed(finish(start("idle-queue-fixture", ["send", "answer"], mode="ask")))
@@ -168,9 +265,10 @@ def verify(bundle, room, protocol):
         [idle] = pending()
         assert idle["status"] == "queued" and len(requests["idle-queue-fixture"]) == 2
 
-        finish(start("unattended-receipt-fixture", ["reverse", "answer"], "peer", trusted=False))
+        finish(start("unattended-receipt-fixture", ["untrusted", "answer"], "peer", trusted=False))
         browser_wire = json.dumps(requests["unattended-receipt-fixture"][0])
-        assert SEND not in browser_wire and READ not in browser_wire and NOTE not in browser_wire
+        assert all(name not in browser_wire for name in (SEND, READ, SEARCH, NOTE))
+        assert "own-question" not in json.dumps(requests["unattended-receipt-fixture"])
         assert pending() == [idle]
 
         arrival = completed(finish(start("human-reads-note-fixture", ["answer"], "peer", mode="read")))
@@ -236,8 +334,37 @@ def verify(bundle, room, protocol):
             bridge(port, "chat-coordination:disconnect", OWNER, "primary", "peer")
         finally:
             release.set()
-        assert [(item["toolName"], item["status"]) for item in completed(finish(held))] == [(SEND, "denied")]
+        revoked = completed(finish(held))
+        assert [(item["toolName"], item["status"]) for item in revoked] == [
+            (SEARCH, "denied"), (SEARCH, "done"), (SEND, "denied"),
+        ], revoked
+        assert search_result(revoked[1]) == {"matches": own, "truncated": False}
+        assert "visible-answer" not in json.dumps(requests["revoke-during-model-step-fixture"][-1])
         assert pending()[-1]["id"] == stale["id"] and pending()[-1]["status"] == "dismissed"
+
+        # Separate the 64-message window, 8192-character prefix and excerpt bounds
+        # from the short, complete search above.
+        snapshot = bridge(port, "conversations:load")
+        archive = next(row for row in snapshot["threads"] if row["id"] == "archive")
+        archive["messages"] = [
+            {"id": f"m-{index}", "role": "assistant", "content": "repeat", "meta": {"createdAt": index + 1}}
+            for index in range(70)
+        ]
+        archive["messages"][0]["content"] = "old-only"
+        archive["messages"][-1]["content"] = "İ" + "🧪" * 150 + " RÉ\u202eCENT ς " + "z" * 9000 + " hidden-tail"
+        bridge(port, "conversations:save", snapshot)
+        bridge(port, "chat-coordination:connect", OWNER, "primary", "archive")
+        bounded = completed(finish(start("archive-window-fixture", ["bounded", "answer"], mode="read")))
+        old, tail, recent, limited, default, capped = map(search_result, bounded)
+        assert old == tail == {"matches": [], "truncated": True}
+        assert all(result["truncated"] for result in (recent, limited, default, capped))
+        hit, = recent["matches"]
+        assert hit["messageId"] == "m-69" and hit["threadId"] == "archive"
+        excerpt = hit["excerpt"]
+        assert len(excerpt.encode("utf-16-le")) <= 480 and excerpt.startswith("…") and excerpt.endswith("…")
+        assert "RÉCENT ς" in excerpt and "\u202e" not in excerpt and "\ufffd" not in excerpt
+        for result, count in ((limited, 2), (default, 16), (capped, 32)):
+            assert [row["messageId"] for row in result["matches"]] == [f"m-{i}" for i in range(68, 68 - count, -1)]
 
 
 if __name__ == "__main__":
@@ -247,4 +374,4 @@ if __name__ == "__main__":
     for protocol in PROTOCOLS:
         with TemporaryDirectory(prefix="am-connected-model-") as scratch:
             verify(args.package.resolve(strict=True), Path(scratch), protocol)
-        print(f"Verified Connected Chats grants, text-only history, notes and replay over {protocol}.")
+        print(f"Verified Connected Chats grants, bounded search, text-only history, notes and replay over {protocol}.")
