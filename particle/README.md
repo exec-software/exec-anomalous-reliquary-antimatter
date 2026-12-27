@@ -106,6 +106,14 @@ Press Ctrl+C during a reply to stop and keep the text that arrived. Use
 closes it. Use `/sync` to retry a failed save or `/save <path>` to export a
 local copy if another client changed the chat before your reply could be saved.
 
+If the connection closes before the model sends its completion marker,
+Particle keeps the partial reply and offers `/resume`. A later reply has
+its own completion marker.
+
+Particle shows terminal control characters as replacement marks (`�`).
+Multi-line replies keep line breaks and indentation. This changes what
+appears on screen while preserving the original conversation text.
+
 ## Two shapes, chosen for you
 
 `particle` opens the surface. `particle ask` writes one answer to standard
@@ -127,6 +135,7 @@ particle ask "what changed in this diff" < diff.txt
 | --- | --- |
 | `src/particle/types.matrix` | every record, on one page |
 | `src/particle/history.matrix` | primary desktop discovery, visible chat text and revision-checked saves |
+| `src/particle/presentation.matrix` | how chat text, model names and notices appear in the terminal |
 | `src/particle/settings.matrix` | the NILData settings file, and what happens when it is absent |
 | `src/particle/provider.matrix` | the chat-completions wire, whole and streamed |
 | `src/particle/commands.matrix` | the slash commands |

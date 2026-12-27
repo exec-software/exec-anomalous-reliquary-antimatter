@@ -129,6 +129,10 @@ def check_wire(program: Path, scratch: Path) -> None:
         if asked.stdout.strip() != "A particle is small.":
             raise AssertionError(f"`particle ask` did not read the answer back: {asked.stdout!r}")
 
+        displayed = run_particle(program, ["ask", fake_server.DISPLAY_QUESTION], env)
+        assert displayed.returncode == 0
+        assert displayed.stdout.strip() == "Café 日� then text.", "plain output changed text or wrote a control character"
+
         seen = run_particle(program, ["doctor"], env)
         if seen.returncode != 0 or "Particle is ready." not in seen.stdout:
             raise AssertionError(f"`particle doctor` did not pass against a working server: {seen.stdout}")
@@ -346,6 +350,13 @@ def check_shared_history(program: Path, scratch: Path) -> None:
         for length in (256, 257):
             del host.chats["t" * length]
 
+        # A title remains one row even when the host supplied a tab, LF or C1 control.
+        host.chats["display-title"] = dict(host.chats[fake_server.ARCHIVE_CHAT_ID], id="display-title",
+                                           title="Title\tone\n日\u0085end")
+        listed = run_particle(program, ["chats"], env)
+        assert listed.returncode == 0 and "Title�one�日�end" in listed.stdout
+        del host.chats["display-title"]
+
         with particle_surface(program, ["resume", fake_server.DESKTOP_CHAT_ID], env) as surface:
             surface.expect(fake_server.DESKTOP_REPLY)
             surface.expect(fake_server.ARCHIVE_TITLE, surface.enter("/chats"))
@@ -397,6 +408,24 @@ def check_shared_history(program: Path, scratch: Path) -> None:
             assert model.requests[-1]["messages"][-3:] == [
                 *desktop_turn, {"role": "user", "content": question},
             ], "Particle used stale history after another client updated the chat"
+
+            surface.expect("stream ended early", surface.enter(fake_server.DROPPED_QUESTION))
+            expect_write(fake_server.DESKTOP_CHAT_ID, 12, fake_server.DROPPED_QUESTION,
+                         fake_server.DROPPED_REPLY, True)
+            surface.expect(fake_server.FINISHED_REPLY, surface.enter(fake_server.FINISHED_QUESTION))
+            expect_write(fake_server.DESKTOP_CHAT_ID, 13, fake_server.FINISHED_QUESTION,
+                         fake_server.FINISHED_REPLY, False)
+
+            # Only presentation changes. History and subsequent model input
+            # keep both the Unicode text and the original control character.
+            offset = surface.enter(fake_server.DISPLAY_QUESTION)
+            surface.expect("Café 日� then text.", offset)
+            assert b"\x07" not in surface.output[offset:]
+            expect_write(fake_server.DESKTOP_CHAT_ID, 14, fake_server.DISPLAY_QUESTION,
+                         fake_server.DISPLAY_REPLY, False)
+            surface.enter(question)
+            expect_write(fake_server.DESKTOP_CHAT_ID, 15, question, answer, False)
+            assert model.requests[-1]["messages"][-2] == {"role": "assistant", "content": fake_server.DISPLAY_REPLY}
             host.active = fake_server.ARCHIVE_CHAT_ID
             surface.expect(fake_server.ARCHIVE_MESSAGE, surface.enter("/open"))
 
