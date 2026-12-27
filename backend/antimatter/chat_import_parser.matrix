@@ -41,6 +41,7 @@ Import-message begin record
     field stamped as number
     field content as text
     field tools as array of Import-tool
+    field failed as boolean
 end record
 
 Import-pin begin record
@@ -153,6 +154,10 @@ public import-id-valid receives identifier as text returns boolean begin paragra
     give yes
 end paragraph
 
+nonblank-import-id receives key as text returns boolean begin paragraph
+    give (import-id-valid with key) and (nil.std.text::trim with key) does not equal ""
+end paragraph
+
 in-list receives values as array of text, wanted as text returns boolean begin paragraph
     repeat for each candidate in values
         when wanted equals candidate then give yes end when
@@ -202,6 +207,17 @@ array-entries receives node as `Value`, limit as number returns Result of array 
     give nil.std.core::Result.Ok holding entries
 end paragraph
 
+attachment-placeholder receives label as text, report as Import-report returns text begin paragraph
+    evaluate warn with report, "Attachments were retained as placeholders. No attachment files or URLs were opened."
+    give "[Imported " plus label plus " omitted — attachment data is not loaded.]"
+end paragraph
+
+media-placeholder receives mime as text, report as Import-report returns text begin paragraph
+    value label is when nil.std.text::starts-with with mime, "image/" give "image"
+        otherwise when nil.std.text::starts-with with mime, "audio/" give "audio" otherwise give "file" end when
+    give attachment-placeholder with label, report
+end paragraph
+
 visible-content receives node as `Value`, report as Import-report, depth as number returns text begin paragraph
     when depth is greater than 15 then
         evaluate warn with report, "Some content was nested too deeply to import."
@@ -231,11 +247,10 @@ visible-content receives node as `Value`, report as Import-report, depth as numb
     end when
     when in-list with ["image", "input_image", "image_url", "audio", "input_audio", "output_audio",
             "document", "file", "attachment", "input_file"], block then
-        evaluate warn with report, "Attachments were retained as placeholders. No attachment files or URLs were opened."
         value label is when (nil.std.text::contains with block, "image") give "image"
             otherwise when (nil.std.text::contains with block, "audio") give "audio"
             otherwise give "document" end when
-        give "[Imported " plus label plus " omitted — attachment data is not loaded.]"
+        give attachment-placeholder with label, report
     end when
     evaluate warn with report, "Unsupported content blocks were retained as placeholders."
     give "[Unsupported imported content block omitted.]"
@@ -271,7 +286,7 @@ message-for receives transcript as Import-conversation, role as text, stamp as n
         value prior is transcript.messages at (count minus 1)
         when prior.role equals "assistant" then give prior end when
     end when
-    value message is build Import-message with role being role, stamped being stamp, content being "", tools being []
+    value message is build Import-message with role being role, stamped being stamp, content being "", tools being [], failed being no
     append message to transcript.messages
     give message
 end paragraph
@@ -742,17 +757,70 @@ opencode-stamp receives node as `Value`, key as text returns number begin paragr
     give when stamp is at least 0 and stamp is at most 8640000000000000 give stamp otherwise give minus 1 end when
 end paragraph
 
+opencode-file receives item as `Value` returns boolean begin paragraph
+    give (entry-text with item, "type") equals "file" and (shape-of with (member-of with item, "mime")) equals "text"
+        and (shape-of with (member-of with item, "url")) equals "text"
+end paragraph
+
+!!! Keep historical output local to the tool record. Never promote it to message content.
+opencode-output receives state as `Value`, tool-id as text, report as Import-report returns Result of Import-output, text begin paragraph
+    value status is entry-text with state, "status"
+    variable output as text is ""
+    variable failed is yes
+    when status equals "completed" then
+        when (shape-of with (member-of with state, "output")) does not equal "text" then
+            give Result.Error holding "A completed OpenCode tool lacks its output text."
+        end when
+        when import-has with (member-of with state, "time"), "compacted" then
+            when (opencode-stamp with state, "compacted") is less than 0 then
+                give Result.Error holding "An OpenCode tool has an invalid compaction timestamp."
+            end when
+            set output to "[Historical note: OpenCode compacted this tool result. Complete original output is unavailable.]"
+            evaluate warn with report, "Compacted OpenCode tool results were marked failed. Cleared output was omitted."
+        otherwise
+            set output to entry-text with state, "output"
+            set failed to no
+        end when
+        when import-has with state, "attachments" then
+            value attachments is array-entries with (member-of with state, "attachments"), maximum-records
+            when attachments.is-error with nothing then give Result.Error holding "OpenCode tool attachments require a bounded array." end when
+            variable lines as array of text is [output]
+            repeat for each item in (attachments.unwrap with nothing)
+                when not (opencode-file with item) then give Result.Error holding "An OpenCode tool attachment is malformed." end when
+                append (attachment-placeholder with "tool attachment", report) to lines
+            end repeat
+            set output to nil.std.text::join with (nil.std.collections::vec-from with lines), newline
+        end when
+    otherwise when status equals "error" then
+        when (shape-of with (member-of with state, "error")) does not equal "text" then
+            give Result.Error holding "A failed OpenCode tool lacks its error text."
+        end when
+        set output to entry-text with state, "error"
+        value metadata is member-of with state, "metadata"
+        when (entry-true with metadata, "interrupted") and (shape-of with (member-of with metadata, "output")) equals "text" then
+            set output to output plus newline plus "[Historical partial output before interruption]" plus newline plus (entry-text with metadata, "output")
+        end when
+    otherwise when status equals "pending" or status equals "running" then
+        set output to "[Historical tool execution was unfinished when exported. Antimatter did not resume it.]"
+        evaluate warn with report, "Pending or running OpenCode tools were marked failed and will not resume."
+    otherwise
+        give Result.Error holding "An OpenCode tool has an unsupported state."
+    end when
+    give Result.Ok holding (build Import-output with id being tool-id, body being output, failed being failed)
+end paragraph
+
 read-opencode receives root as `Value`, report as Import-report returns Result of boolean, text begin paragraph
     value info is member-of with root, "info"
     value identifier is entry-text with info, "id"
     value created is opencode-stamp with info, "created"
     value updated is opencode-stamp with info, "updated"
-    when not (import-id-valid with identifier) or created is less than 0 or updated is less than created then
+    when not (nonblank-import-id with identifier) or created is less than 0 or updated is less than created then
         give nil.std.core::Result.Error holding "The OpenCode session identifier or timestamps are invalid."
     end when
     when (shape-of with (member-of with info, "revert")) does not equal "null" then
         give nil.std.core::Result.Error holding "Resolve the OpenCode undo state before importing this session."
     end when
+    when import-has with info, "parentID" then evaluate warn with report, "OpenCode child sessions were imported independently." end when
     value envelopes is array-entries with (member-of with root, "messages"), maximum-records
     when envelopes.is-error with nothing then give nil.std.core::Result.Error holding "Expected an OpenCode export with a messages array." end when
     value transcript is make-transcript with "opencode", "opencode-export", identifier, (entry-text with info, "title"), created, updated
@@ -764,7 +832,7 @@ read-opencode receives root as `Value`, report as Import-report returns Result o
         value message-id is entry-text with entry, "id"
         value role is entry-text with entry, "role"
         value stamp is opencode-stamp with entry, "created"
-        when not (import-id-valid with message-id) or (in-list with ids, message-id) or (entry-text with entry, "sessionID") does not equal identifier
+        when not (nonblank-import-id with message-id) or (in-list with ids, message-id) or (entry-text with entry, "sessionID") does not equal identifier
             or not (is-message-role with role) or stamp is less than 0 then
             give nil.std.core::Result.Error holding "OpenCode message ownership, role, or timestamp is invalid."
         end when
@@ -779,13 +847,16 @@ read-opencode receives root as `Value`, report as Import-report returns Result o
         end when
         value parts is array-entries with (member-of with envelope, "parts"), maximum-records
         when parts.is-error with nothing then give nil.std.core::Result.Error holding "An OpenCode message lacks its parts array." end when
+        when role equals "assistant" and (import-has with entry, "summary") and (shape-of with (member-of with entry, "summary")) does not equal "boolean" then
+            give Result.Error holding "An OpenCode assistant summary flag is invalid."
+        end when
         value summary is entry-true with entry, "summary"
         when summary then evaluate warn with report, "OpenCode compaction summaries were omitted." end when
         variable message as Option of Import-message is Option.None
         repeat for each part in (parts.unwrap with nothing)
             value part-id is entry-text with part, "id"
             value kind is entry-text with part, "type"
-            when not (import-id-valid with part-id) or (in-list with part-ids, part-id) or (entry-text with part, "sessionID") does not equal identifier
+            when not (nonblank-import-id with part-id) or (in-list with part-ids, part-id) or (entry-text with part, "sessionID") does not equal identifier
                 or (entry-text with part, "messageID") does not equal message-id or kind equals "" then
                 give nil.std.core::Result.Error holding "OpenCode part ownership is invalid or duplicated."
             end when
@@ -795,36 +866,50 @@ read-opencode receives root as `Value`, report as Import-report returns Result o
             variable content as text is ""
             consider kind
                 when "text" then begin block
-                    when not (entry-true with part, "ignored") and not (entry-true with part, "synthetic") then
+                    when (shape-of with (member-of with part, "text")) does not equal "text" then
+                        give Result.Error holding "An OpenCode text part lacks text."
+                    end when
+                    repeat for each flag in ["ignored", "synthetic"]
+                        when (import-has with part, flag) and (shape-of with (member-of with part, flag)) does not equal "boolean" then
+                            give Result.Error holding "An OpenCode text flag is invalid."
+                        end when
+                    end repeat
+                    when (entry-true with part, "ignored") or (entry-true with part, "synthetic") then
+                        evaluate warn with report, "OpenCode synthetic context and ignored text were omitted."
+                    otherwise
                         set content to entry-text with part, "text"
                     end when
                 end block
                 when "tool" then begin block
                     value tool-id is entry-text with part, "callID"
                     value state is member-of with part, "state"
-                    value status is entry-text with state, "status"
-                    when role does not equal "assistant" or not (import-id-valid with tool-id)
-                        or not (in-list with ["pending", "running", "error", "completed"], status) then
+                    value name is entry-text with part, "tool"
+                    value input is member-of with state, "input"
+                    when role does not equal "assistant" or not (nonblank-import-id with tool-id)
+                        or (nil.std.text::trim with name) equals "" or (shape-of with input) does not equal "object" then
                         give nil.std.core::Result.Error holding "An OpenCode historical tool record has invalid ownership or state."
                     end when
+                    value captured is opencode-output with state, tool-id, report
+                    when captured.is-error with nothing then give Result.Error holding (captured.unwrap-error with nothing) end when
                     when message.is-none with nothing then
                         set message to Option.Some holding (message-for with transcript, role, stamp, yes)
                     end when
-                    evaluate record-call with transcript, (message.unwrap with nothing), tool-id, (entry-text with part, "tool"),
-                        (plain-arguments with (member-of with state, "input"))
-                    value compacted is (shape-of with (member-of with (member-of with state, "time"), "compacted")) does not equal "null"
-                    value output is when status equals "completed" and not compacted give (entry-text with state, "output")
-                        otherwise when status equals "error" give (entry-text with state, "error")
-                        otherwise give "[Historical tool output was unfinished or unavailable when exported.]" end when
-                    evaluate record-output with transcript, tool-id, output, (status does not equal "completed" or compacted)
+                    value owner is message.unwrap with nothing
+                    when (the length of owner.tools) is at least 2000 then give Result.Error holding "An OpenCode message exceeds the 2,000-tool import limit." end when
+                    evaluate record-call with transcript, owner, tool-id, name, (plain-arguments with input)
+                    append (captured.unwrap with nothing) to transcript.outputs
                 end block
                 when "file" then begin block
-                    evaluate warn with report, "Attachments were retained as placeholders. No attachment files or URLs were opened."
-                    set content to "[Imported attachment omitted — attachment data is not loaded.]"
+                    when not (opencode-file with part) then give Result.Error holding "An OpenCode file part is malformed." end when
+                    set content to media-placeholder with (entry-text with part, "mime"), report
                 end block
                 when "reasoning" then evaluate warn with report, "Hidden reasoning and encrypted content were omitted."
                 otherwise begin block
-                    when not (in-list with ["step-start", "step-finish", "snapshot", "patch", "retry", "compaction", "subtask", "agent", "system", "developer", "config"], kind) then
+                    when in-list with ["step-start", "step-finish", "snapshot", "patch", "retry"], kind then
+                        evaluate warn with report, "OpenCode bookkeeping, snapshots, patches and retry metadata were omitted."
+                    otherwise when in-list with ["compaction", "subtask", "agent", "system", "developer", "config"], kind then
+                        evaluate warn with report, "OpenCode compaction, agent and configuration instructions were omitted."
+                    otherwise
                         evaluate warn with report, "Unsupported OpenCode parts were retained as placeholders."
                         set content to "[Unsupported imported OpenCode part omitted.]"
                     end when
@@ -836,9 +921,12 @@ read-opencode receives root as `Value`, report as Import-report returns Result o
             end when
             evaluate append-content with (message.unwrap with nothing), content, yes
         end repeat
-        when role equals "assistant" and (shape-of with (member-of with entry, "error")) does not equal "null" then
+        when role equals "assistant" and (import-has with entry, "error") then
+            evaluate warn with report, "Some OpenCode responses ended with an error. Available history was retained."
             when message.is-none with nothing then set message to Option.Some holding (message-for with transcript, role, stamp, yes) end when
-            evaluate append-content with (message.unwrap with nothing), "[Historical note: this response ended with an error.]", yes
+            value interrupted is message.unwrap with nothing
+            set interrupted.failed to yes
+            evaluate append-content with interrupted, "[Historical note: this OpenCode response ended with an error.]", yes
         end when
     end repeat
     when transcript.problem does not equal "" then give nil.std.core::Result.Error holding transcript.problem end when
@@ -1157,13 +1245,9 @@ is-gemini-session receives row as `Value` returns boolean begin paragraph
     give (gemini-header with row) or (gemini-header with (member-of with row, "$set"))
 end paragraph
 
-gemini-id-valid receives key as text returns boolean begin paragraph
-    give (import-id-valid with key) and (nil.std.text::trim with key) does not equal ""
-end paragraph
-
 gemini-event-for receives journal as Gemini-journal, operation as text, key as text, row as `Value`, group as number returns nothing begin paragraph
     when journal.problem does not equal "" then give nothing end when
-    when operation does not equal "reset" and not (gemini-id-valid with key) then
+    when operation does not equal "reset" and not (nonblank-import-id with key) then
         set journal.problem to invalid-gemini-id
     otherwise when (the length of journal.events) is at least (maximum-jsonl-records times 8) then
         set journal.problem to "The Gemini CLI journal has too many message operations."
@@ -1178,7 +1262,7 @@ gemini-update receives journal as Gemini-journal, row as `Value` returns nothing
         set journal.problem to invalid-gemini-patch
     otherwise when import-has with row, "id" then
         value key is entry-text with row, "id"
-        when not (gemini-id-valid with key) then
+        when not (nonblank-import-id with key) then
             set journal.problem to invalid-gemini-id
         otherwise when import-has with row, "content" then
             evaluate gemini-event-for with journal, "update", key, row, 0
@@ -1308,11 +1392,7 @@ gemini-part-text receives part as `Value`, original-user as boolean, report as I
     variable media is member-of with part, "inlineData"
     when (shape-of with media) equals "null" then set media to member-of with part, "fileData" end when
     when (shape-of with media) does not equal "object" then give "" end when
-    value mime is entry-text with media, "mimeType"
-    value label is when nil.std.text::starts-with with mime, "image/" give "image"
-        otherwise when nil.std.text::starts-with with mime, "audio/" give "audio" otherwise give "file" end when
-    evaluate warn with report, "Attachments were retained as placeholders. No attachment files or URLs were opened."
-    give "[Imported " plus label plus " omitted — attachment data is not loaded.]"
+    give media-placeholder with (entry-text with media, "mimeType"), report
 end paragraph
 
 gemini-text receives message as Gemini-message, user as boolean, report as Import-report returns Result of text, text begin paragraph
@@ -1363,7 +1443,7 @@ read-gemini receives rows as array of `Value`, file-key as text, report as Impor
             end when
             when import-has with metadata, "sessionId" then
                 value key is entry-text with metadata, "sessionId"
-                when not (gemini-id-valid with key) then give nil.std.core::Result.Error holding invalid-gemini-id end when
+                when not (nonblank-import-id with key) then give nil.std.core::Result.Error holding invalid-gemini-id end when
                 when identifier does not equal "" and identifier does not equal key then
                     give nil.std.core::Result.Error holding "Mixed Gemini CLI session identifiers cannot be imported as one transcript."
                 end when
@@ -1655,7 +1735,7 @@ read-antimatter-snapshot receives snapshot as `Value`, report as Import-report, 
                 when opened.is-ok with nothing then set history to opened.unwrap with nothing
                 otherwise evaluate warn with report, "Some v55 tool history exceeded the import limits." end when
             end when
-            value entry is build Import-message with role being role, stamped being instant, content being content, tools being []
+            value entry is build Import-message with role being role, stamped being instant, content being content, tools being [], failed being no
             when (the length of history) is greater than 0 then evaluate read-legacy-tools with conversation, entry, history, sidecar, report end when
             when entry.content equals "" and (the length of entry.tools) equals 0 then
                 append (minus 1) to visible-offsets
@@ -1818,6 +1898,7 @@ message-json receives transcript as Import-conversation, message as Import-messa
     variable metadata is "{" plus (json-field with "createdAt", stamped)
         plus "," plus (json-field with "sourceName", (json-text with ("Imported " plus (import-source-name with transcript.source) plus " history")))
     when message.role equals "assistant" then set metadata to metadata plus "," plus (json-field with "finishedAt", stamped) end when
+    when message.failed then set metadata to metadata plus "," plus (json-field with "failed", "true") end when
     when (the length of tools) is greater than 0 then set metadata to metadata plus "," plus (json-field with "tools", (json-items with tools)) end when
     value content is chat-json-string with message.content
     when content.is-error with nothing then give Result.Error holding "The imported message exceeds the conversation store limit." end when

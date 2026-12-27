@@ -1,0 +1,290 @@
+book antimatter.opencode_database
+
+read everything from nil.std.core
+read nil.std.text
+read nil.std.io
+read nil.std.datetime
+read nil.std.db.database
+read window-authorized from antimatter.window_exchange
+read Open-row, Open-budget, charge-records, limit-reached, opencode-document from antimatter.opencode_transcript
+
+constant driver as text is "sqlite-readonly"
+constant unsupported as text is "This OpenCode database layout is unavailable. Choose an exported session JSON file."
+constant unreadable as text is "Could not read this OpenCode database safely. Choose session JSON exports."
+constant invalid-record as text is "A session contained an oversized or invalid record."
+constant session-columns as text is begin text
+    CASE WHEN typeof(id)='text' AND length(CAST(id AS BLOB)) <= 256 THEN id END AS session_key,
+    CASE WHEN typeof(title)='text' AND length(CAST(title AS BLOB)) <= 8192 THEN title END,
+    CASE WHEN typeof(time_created)='integer' THEN time_created END,
+    CASE WHEN typeof(time_updated)='integer' THEN time_updated END AS updated,
+    revert IS NOT NULL, parent_id IS NOT NULL,
+    CASE WHEN typeof(parent_id)='text' AND length(CAST(parent_id AS BLOB)) <= 256 THEN parent_id END
+end text
+constant data-column as text is begin text
+    CASE WHEN typeof(data)='text' AND length(CAST(data AS BLOB)) <= 8388608 THEN data END
+end text
+
+public OpenCode-batch begin record
+    field documents as array of text
+    field warnings as array of text
+    field budget as Open-budget
+    field bytes as number
+    field rendered as number
+    field deadline as number
+end record
+
+Schema begin record
+    field legacy as boolean
+    field current as boolean
+    field projected as boolean
+end record
+
+public opencode-available returns boolean begin paragraph
+    give nil.std.db::db-available with driver
+end paragraph
+
+cell receives rows as number, index as number, column as number returns text begin paragraph
+    give (nil.std.db::db-cell with rows, index, column).unwrap-or with ""
+end paragraph
+
+timestamp receives raw as text returns number begin paragraph
+    value stamp is (Convert.try-to-i64 with raw).unwrap-or with -1
+    give when stamp is at least 0 and stamp is at most 8640000000000000 give stamp otherwise give -1 end when
+end paragraph
+
+constant session-id is (nil.std.text::compile-pattern with "ses[a-zA-Z0-9_-]*").unwrap with nothing
+
+valid-session receives id as text returns boolean begin paragraph
+    give ((nil.std.text::full-match with session-id, id).unwrap-or with Option.None).is-some with nothing
+end paragraph
+
+!!! Accept ordinary tables only. Never substitute a view for a transcript table.
+read-schema receives connection as number, batch as OpenCode-batch returns Result of Schema, text begin paragraph
+    constant sql as text is begin text
+        SELECT name, type='table' AND upper(ltrim(sql)) LIKE 'CREATE TABLE %'
+        FROM main.sqlite_schema WHERE name IN ('session','message','part','session_v2','session_message','session_part')
+    end text
+    value result is nil.std.db::db-execute with connection, sql, [], [], 1500
+    when result.is-error with nothing then give Result.Error holding unsupported end when
+    value rows is result.unwrap with nothing
+    variable v1 is 0
+    variable v2 is 0
+    variable projected is no
+    variable invalid-parts is no
+    variable newer is no
+    repeat for index from 0 to ((nil.std.db::db-rows with rows).unwrap-or with 0)
+        value name is cell with rows, index, 0
+        value ordinary is (cell with rows, index, 1) equals "1"
+        when name equals "session_v2" then set newer to yes end when
+        when name equals "session_part" then
+            set projected to ordinary
+            set invalid-parts to not ordinary
+        otherwise when ordinary then
+            when name equals "session_v2" or name equals "session_message" then set v2 to v2 plus 1
+            otherwise set v1 to v1 plus 1 end when
+        end when
+    end repeat
+    evaluate (nil.std.db::db-release with rows).unwrap-or with 0
+    value current is v2 equals 2 and not invalid-parts
+    when not current and v1 does not equal 3 then give Result.Error holding unsupported end when
+    when newer and not current then
+        append "Only legacy OpenCode sessions were reviewed. Export newer sessions as JSON to review them." to batch.warnings
+    end when
+    give Result.Ok holding (build Schema with legacy being (v1 equals 3), current being current, projected being projected)
+end paragraph
+
+session-query receives layout as Schema returns text begin paragraph
+    variable sql as text is ""
+    when layout.current then set sql to "SELECT 'v2', " plus session-columns plus " FROM main.session_v2" end when
+    when layout.legacy then
+        when layout.current then set sql to sql plus " UNION ALL " end when
+        set sql to sql plus "SELECT 'v1', " plus session-columns plus " FROM main.session AS older"
+        when layout.current then
+            set sql to sql plus " WHERE NOT EXISTS (SELECT 1 FROM main.session_v2 AS newer WHERE newer.id=older.id)"
+        end when
+    end when
+    give sql plus " ORDER BY updated DESC, session_key LIMIT 201"
+end paragraph
+
+!!! Fixed projections. Only the bound session and numeric page limits vary.
+records-query receives version as text, for-parts as boolean returns text begin paragraph
+    constant key as text is "CASE WHEN typeof(id)='text' AND length(CAST(id AS BLOB))<=256 THEN id END, "
+    constant parent as text is "CASE WHEN typeof(message_id)='text' AND length(CAST(message_id AS BLOB))<=256 THEN message_id END, "
+    constant kind as text is "CASE WHEN typeof(type)='text' AND length(CAST(type AS BLOB))<=64 THEN type END, "
+    constant created as text is "CASE WHEN typeof(time_created)='integer' THEN time_created END, "
+    when for-parts then
+        when version equals "v1" then
+            give "SELECT " plus key plus parent plus "'', 0, " plus data-column
+                plus " FROM main.part WHERE session_id=?1 ORDER BY message_id,id"
+        end when
+        give "SELECT '', " plus parent plus kind plus "0, " plus data-column
+            plus " FROM main.session_part WHERE session_id=?1 ORDER BY message_id,ordinal"
+    end when
+    when version equals "v1" then
+        give "SELECT " plus key plus "'', '', " plus created plus data-column
+            plus " FROM main.message WHERE session_id=?1 ORDER BY time_created,id"
+    end when
+    give "SELECT " plus key plus "'', " plus kind plus created plus data-column
+        plus " FROM main.session_message WHERE session_id=?1 ORDER BY seq"
+end paragraph
+
+load-rows receives connection as number, sql as text, identifier as text, batch as OpenCode-batch, initial as number
+    returns Result of array of Open-row, text begin paragraph
+    variable records as array of Open-row is []
+    variable width is 256
+    repeat while (the length of records) is at most 4000
+        when (nil.std.datetime::monotonic_milliseconds with nothing) is at least batch.deadline then
+            give Result.Error holding limit-reached
+        end when
+        value page is sql plus " LIMIT ?2 OFFSET ?3"
+        value offset is the length of records
+        value result is nil.std.db::db-execute with connection, page, [identifier, (width becomes text), (offset becomes text)], [no, no, no], 2000
+        when result.is-error with nothing then
+            !!! Retry a large group of individually valid rows below NIL's materialized result cap.
+            when width is greater than 1 and (result.unwrap-error with nothing) equals "database: result size limit exceeded" then
+                set width to width over 2
+            otherwise
+                give Result.Error holding invalid-record
+            end when
+        otherwise
+            value rows is result.unwrap with nothing
+            value count is (nil.std.db::db-rows with rows).unwrap-or with -1
+            variable issue is ""
+            when count is less than 0 then
+                set issue to unreadable
+            otherwise when not (charge-records with batch.budget, count) then
+                set issue to limit-reached
+            otherwise when offset plus count is greater than 4000 then
+                set issue to invalid-record
+            otherwise
+                repeat for index from 0 to count
+                    value data is cell with rows, index, 4
+                    value kind is cell with rows, index, 2
+                    set batch.bytes to batch.bytes plus (the length of data)
+                    when batch.bytes is greater than 67108864 then
+                        set issue to limit-reached
+                        stop repeating
+                    end when
+                    when data equals "" or batch.bytes minus initial is greater than 33554432
+                        or ((nil.std.db::db-is-null with rows, index, 2).unwrap-or with 1) does not equal 0 then
+                        set issue to invalid-record
+                        stop repeating
+                    end when
+                    append (build Open-row with id being (cell with rows, index, 0), parent being (cell with rows, index, 1),
+                        kind being kind, created being (timestamp with (cell with rows, index, 3)), data being data) to records
+                end repeat
+            end when
+            evaluate (nil.std.db::db-release with rows).unwrap-or with 0
+            when issue does not equal "" then give Result.Error holding issue end when
+            when count is less than width then give Result.Ok holding records end when
+        end when
+    end repeat
+    give Result.Error holding invalid-record
+end paragraph
+
+
+session-document receives connection as number, rows as number, index as number, layout as Schema, batch as OpenCode-batch
+    returns Result of text, text begin paragraph
+    value version is cell with rows, index, 0
+    value identifier is cell with rows, index, 1
+    value title is cell with rows, index, 2
+    value created is timestamp with (cell with rows, index, 3)
+    value updated is timestamp with (cell with rows, index, 4)
+    when (cell with rows, index, 5) does not equal "0" then
+        give Result.Error holding "Skipped an OpenCode session with a pending revert to avoid importing undone messages."
+    end when
+    when not (valid-session with identifier) or created is less than 0 or updated is less than created
+        or ((cell with rows, index, 6) equals "1" and not (valid-session with (cell with rows, index, 7))) then
+        give Result.Error holding invalid-record
+    end when
+    value initial is batch.bytes
+    value messages is load-rows with connection, (records-query with version, no), identifier, batch, initial
+    when messages.is-error with nothing then give Result.Error holding (messages.unwrap-error with nothing) end when
+    when version equals "v2" then
+        repeat for each message in (messages.unwrap with nothing)
+            when message.kind does not equal "user" and message.kind does not equal "assistant" and message.kind does not equal "idle" then
+                append "OpenCode control messages such as agent changes and compaction were omitted." to batch.warnings
+                stop repeating
+            end when
+        end repeat
+    end when
+    variable parts as array of Open-row is []
+    when version equals "v1" or layout.projected then
+        value loaded is load-rows with connection, (records-query with version, yes), identifier, batch, initial
+        when loaded.is-error with nothing then give Result.Error holding (loaded.unwrap-error with nothing) end when
+        set parts to loaded.unwrap with nothing
+    end when
+    value document is opencode-document with version, identifier, title, created, updated, (messages.unwrap with nothing), parts, batch.budget
+    when (document.is-ok with nothing) and (cell with rows, index, 6) equals "1" then
+        append "OpenCode child sessions were imported independently." to batch.warnings
+    end when
+    give document
+end paragraph
+
+read-sessions receives connection as number, exchange as text, owner as text, batch as OpenCode-batch
+    returns Result of OpenCode-batch, text begin paragraph
+    !!! Keep the schema, session list, messages and parts in one SQLite snapshot.
+    value started is nil.std.db::db-execute with connection, "BEGIN", [], [], 1500
+    when started.is-error with nothing then give Result.Error holding unreadable end when
+    evaluate (nil.std.db::db-release with (started.unwrap with nothing)).unwrap-or with 0
+    value tables is read-schema with connection, batch
+    when tables.is-error with nothing then give Result.Error holding unsupported end when
+    value layout is tables.unwrap with nothing
+    value result is nil.std.db::db-execute with connection, (session-query with layout), [], [], 2000
+    when result.is-error with nothing then give Result.Error holding unsupported end when
+    value rows is result.unwrap with nothing
+    value count is (nil.std.db::db-rows with rows).unwrap-or with -1
+    repeat for index from 0 to count
+        when not (window-authorized with exchange, owner) then stop repeating end when
+        when index is at least 200 or (nil.std.datetime::monotonic_milliseconds with nothing) is at least batch.deadline then
+            append limit-reached to batch.warnings
+            stop repeating
+        end when
+        value loaded is session-document with connection, rows, index, layout, batch
+        when loaded.is-error with nothing then
+            value issue is loaded.unwrap-error with nothing
+            append issue to batch.warnings
+            when issue equals limit-reached then stop repeating end when
+        otherwise
+            value document is loaded.unwrap with nothing
+            set batch.rendered to batch.rendered plus (the length of document)
+            when batch.rendered is greater than 67108864 then
+                append limit-reached to batch.warnings
+                stop repeating
+            end when
+            append document to batch.documents
+        end when
+    end repeat
+    evaluate (nil.std.db::db-release with rows).unwrap-or with 0
+    when count is less than 0 or not (window-authorized with exchange, owner) then give Result.Error holding unreadable end when
+    give Result.Ok holding batch
+end paragraph
+
+
+public read-opencode-database receives path as text, exchange as text, owner as text returns Result of OpenCode-batch, text begin paragraph
+    when not (opencode-available with nothing) or not (window-authorized with exchange, owner)
+        or not (nil.std.text::starts-with with path, "/") then give Result.Error holding unreadable end when
+    value budget is build Open-budget with remaining being 100000
+    value batch is build OpenCode-batch with documents being [], warnings being [], budget being budget, bytes being 0,
+        rendered being 0, deadline being ((nil.std.datetime::monotonic_milliseconds with nothing) plus 20000)
+    value filesystem is nil.std.io::inspect-rooted-directory with "/"
+    when filesystem.is-error with nothing then give Result.Error holding unreadable end when
+    value root is filesystem.unwrap with nothing
+    value relative is nil.std.text::substring with path, 1, ((the length of path) minus 1)
+    repeat for each suffix in ["", "-journal", "-wal", "-shm"]
+        value probe is nil.std.io::probe-verified-rooted-path with root.path, root.identity, (relative plus suffix)
+        value kind is probe.unwrap-or with ""
+        when kind equals "missing" and suffix equals "" then
+            append "No local OpenCode database was found. You can still choose exported session JSON." to batch.warnings
+            give Result.Ok holding batch
+        end when
+        when kind does not equal "file" and kind does not equal "missing" then give Result.Error holding unreadable end when
+    end repeat
+    value opened is nil.std.db::db-open with driver, path, 1500
+    when opened.is-error with nothing then give Result.Error holding unreadable end when
+    value connection is opened.unwrap with nothing
+    value reviewed is read-sessions with connection, exchange, owner, batch
+    !!! Closing also ends the read transaction on every error path.
+    evaluate (nil.std.db::db-close with connection).unwrap-or with 0
+    give reviewed
+end paragraph

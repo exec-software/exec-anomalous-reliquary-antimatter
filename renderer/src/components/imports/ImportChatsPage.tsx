@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { FileInput, FolderOpen, FolderSearch, X } from 'lucide-react';
 import {
-  CHAT_IMPORT_EXTENSIONS, CHAT_IMPORT_FORMATS, CHAT_IMPORT_LABELS, isDefaultChatImportSource,
+  CHAT_IMPORT_EXTENSIONS, CHAT_IMPORT_FORMATS, CHAT_IMPORT_LABELS, isExternalChatImportSource,
   type ChatImportPreview, type ChatImportResult, type ChatImportSource, type ChatImportsAPI, type ExternalChatImportSource,
 } from '../../../../src/api/chatImports';
 import type { Project } from '../../types';
@@ -34,7 +34,18 @@ function subscribeDesktopReady(refresh: () => void) {
 export function ImportChatsPage({ source, projects, projectId, threadCount, onClose, onOpenThread, onChooseAntimatter, folder }: Props) {
   const api = folder?.api ?? window.electronAPI.chatImports;
   const chooseDefaults = useSyncExternalStore(subscribeDesktopReady, () => api.chooseDefaults, () => undefined);
-  const previewDefaults = !folder && isDefaultChatImportSource(source) && chooseDefaults ? () => chooseDefaults(source) : null;
+  const [databaseAvailable, setDatabaseAvailable] = useState(false);
+  useEffect(() => {
+    if (source !== 'opencode' || folder || !chooseDefaults || !api.databaseAvailable) return;
+    let active = true;
+    void api.databaseAvailable().catch(() => false).then(available => {
+      if (active) setDatabaseAvailable(available);
+    });
+    return () => { active = false; };
+  }, [source, folder, api, chooseDefaults]);
+  const previewDefaults = !folder && isExternalChatImportSource(source) && chooseDefaults
+    && (source !== 'opencode' || databaseAvailable) ? () => chooseDefaults(source) : null;
+  const [previewUnit, setPreviewUnit] = useState<'file' | 'session'>('file');
   const [preview, setPreview] = useState<ChatImportPreview | null>(null);
   const [selected, setSelected] = useState<string[]>([]);
   const [destination, setDestination] = useState(projectId);
@@ -68,6 +79,7 @@ export function ImportChatsPage({ source, projects, projectId, threadCount, onCl
         batch.current = next.batchId;
         if (previous && previous !== next.batchId) void api.discard(previous).catch(() => undefined);
         setSidebarSelected(false); setRestoreGroups(false);
+        setPreviewUnit(mode === 'defaults' && source === 'opencode' ? 'session' : 'file');
         setPreview(next);
         setSelected([]);
       }
@@ -124,7 +136,9 @@ export function ImportChatsPage({ source, projects, projectId, threadCount, onCl
           </div>}
         {legacy ? <p className="mt-2 text-xs leading-5 text-ink-3">Review the restored text before continuing a chat with your selected provider.</p>
           : <p className="mt-2 text-xs leading-5 text-ink-3">Antimatter copies text and supported tool history. Imported commands never replay. Attachments stay unloaded. Each chat starts with fresh permissions and no workspace. Review the text for private data before continuing. Continuing sends chat text to your selected provider.</p>}
-        {previewDefaults && <p className="mt-2 text-xs leading-5 text-ink-2">To find local {label} chats, review the default locations in the desktop permission dialog. Antimatter reads them only after you approve. You then choose which chats to import.</p>}
+        {previewDefaults && <p className="mt-2 text-xs leading-5 text-ink-2">{source === 'opencode'
+          ? 'To preview up to 200 recent sessions, review the OpenCode database location in the desktop permission dialog. Antimatter opens the database read-only after you approve.'
+          : <>To find local {label} chats, review the default locations in the desktop permission dialog. Antimatter reads them only after you approve. You then choose which chats to import.</>}</p>}
         <div className="mt-3 flex flex-wrap gap-2">
           {previewDefaults && <button type="button" className={`${button} flex items-center gap-2`} disabled={!!busy} onClick={() => void choose('defaults')}><FolderSearch size={14} />Preview local chats</button>}
           {!folder && <button type="button" className={`${button} flex items-center gap-2`} disabled={!!busy} onClick={() => void choose('files')}><FileInput size={14} />{legacy ? 'Choose conversation file' : 'Choose files'}</button>}
@@ -144,7 +158,7 @@ export function ImportChatsPage({ source, projects, projectId, threadCount, onCl
         {!!result.importedThreadIds.length && <button type="button" className={`${button} mt-3`} onClick={() => onOpenThread(result.importedThreadIds[0])}>Open first imported chat</button>}
       </section>}
       {preview && <section aria-labelledby="import-review">
-        <div className="flex flex-wrap items-center justify-between gap-2"><h2 id="import-review" className="text-sm font-medium text-ink">Review {preview.candidates.length} conversation{preview.candidates.length === 1 ? '' : 's'}</h2><span className="text-xs text-ink-3">{preview.fileCount} file{preview.fileCount === 1 ? '' : 's'} inspected</span></div>
+        <div className="flex flex-wrap items-center justify-between gap-2"><h2 id="import-review" className="text-sm font-medium text-ink">Review {preview.candidates.length} conversation{preview.candidates.length === 1 ? '' : 's'}</h2><span className="text-xs text-ink-3">{preview.fileCount} {previewUnit}{preview.fileCount === 1 ? '' : 's'} inspected</span></div>
         {!!preview.warnings.length && <details open className="my-3 rounded-md border border-warning/40 bg-warning/5 p-3 text-xs text-ink-2">
           <summary className="cursor-pointer font-medium text-warning">Import notes ({preview.warnings.length})</summary>
           <ul className="mt-2 max-h-40 list-disc space-y-1 overflow-y-auto break-words pl-4">{preview.warnings.map((warning, index) => <li key={index}>{warning}</li>)}</ul>
