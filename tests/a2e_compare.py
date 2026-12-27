@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (C) MMVIII - MMXXVI Execute Software.  All rights reserved.
+# SPDX-License-Identifier: MIT
 """Compare a Linux release with a hosted Anomalous build of the same Antimatter sources."""
 
 import argparse
@@ -25,6 +27,9 @@ RUNTIME = ("bin/nilinterpreter", "bin/nilbuild", "lib/libnilwebview.so")
 ROLES = ("server", "desktop")
 STARTUP_SCHEMA = "a2e.linux.probe.v4"
 CATALOG_SCHEMA = "a2e.linux.probe.v5"
+HEALTH_SCHEMA = a2e_state.HEALTH_SCHEMA
+PARTICLE_SCHEMA = a2e_state.PARTICLE_SCHEMA
+LOCAL_LIMITS = {HEALTH_SCHEMA: 256, PARTICLE_SCHEMA: 288}
 DESKTOP_OPS = [
     "webview.v1.configure", "webview.v1.window", "webview.v1.show", "webview.v1.close",
     "std_time.monotonic_milliseconds", "webview.v1.poll", "webview.v1.event_number",
@@ -43,9 +48,9 @@ CATALOG_OPS = [
 ]
 
 
-def expected_probe_policy(schema, adapter):
-    if schema not in (STARTUP_SCHEMA, CATALOG_SCHEMA):
-        raise AssertionError("Expected a signed v4 startup or v5 catalog policy")
+def expected_probe_policy(schema, adapter, pattern=None):
+    if schema not in (STARTUP_SCHEMA, CATALOG_SCHEMA, *LOCAL_LIMITS):
+        raise AssertionError("Expected a signed v4 startup, v5 catalog, v10 or v11 health policy")
     expected = {
         "schema": schema,
         "adapter_sha256": adapter,
@@ -57,7 +62,7 @@ def expected_probe_policy(schema, adapter):
         "startup": {"random_bytes": 24, "draws": 1, "root": "/state",
                     "git_candidates": ["/usr/bin/git", "/bin/git"], "child": "model-downloads"},
     }
-    if schema == CATALOG_SCHEMA:
+    if schema in (CATALOG_SCHEMA, *LOCAL_LIMITS):
         expected["operations"]["server"] = SERVER_OPS + CATALOG_OPS
         expected["catalog"] = {
             "path": "/state/model-downloads", "limit": 4096, "reply_bytes": 1024,
@@ -67,12 +72,53 @@ def expected_probe_policy(schema, adapter):
             "snapshot_bytes": 4096, "journal_bytes": 16, "draws": 1,
             "settings": "/state/dimension-settings", "lock": "settings.lock", "checksum": "ADKS1-empty",
         }
+    if schema in LOCAL_LIMITS:
+        if not pattern:
+            raise AssertionError("Missing SDK pattern adapter")
+        expected["operations"]["server"].extend([
+            "file.write_bytes_durable", "file.is_private_regular_file", "file.read_regular_bytes",
+            "file.file_lock_is_held", "regex.search", "net.wait", "net.next_ready", "net.accept",
+            "net.set_no_delay", "net.peer_address", "net.receive", "net.received", "net.send_some",
+            "net.unwatch", "net.close",
+        ])
+        expected["pattern_sha256"] = pattern
+        expected["settings"] = {
+            "fixtures": ["settings", "settings-reopen"], "path": "/state/dimension-settings/settings.bin",
+            "read_limit": 262144, "reopen": "same-inode-read-only",
+            "create_sha256": sha256(a2e_state.INITIAL_STORE).hexdigest(),
+            "replace_sha256": sha256(a2e_state.MIGRATION_STORE).hexdigest(),
+        }
+        expected["relay"] = {
+            "fixtures": list(a2e_state.RELAY), "random_bytes": 8, "draws": 1,
+            "runtime": "/runtime", "home": "/home", "sdk_candidates": list(a2e_state.SDK_PATHS),
+            "missing": ["model-download-location", "goetic-preferences.json"],
+        }
+        expected["engine"] = {
+            "fixtures": list(a2e_state.ENGINE), "keyring": "off", "search_path": "/usr/bin:/bin",
+            "beholdd": list(a2e_state.BEHOLDD), "manifest": a2e_state.MANIFEST, "read_limit": 65536,
+            "missing": ["/home/.beholdd/config.v2.yaml", "/state/vendor/beholdd/share/config.example.yaml",
+                        "/state/vulkan-workload-selection.json", "/state/image-generation.json",
+                        "/state/audio-generation.json"],
+            "tools": ["git", "gh"],
+        }
+        expected["movie"] = {
+            "fixtures": list(a2e_state.MOVIE), "call_limit": 8192, "clock_limit": 96, "local_limit": LOCAL_LIMITS[schema],
+            "missing": list(a2e_state.MOVIE_FILES), "rooted_missing": ["/state/universes", "/state/node-agent"],
+            "profile_missing": ["/state/desktop-avatar.json", "/state/features.json", "/state/local-providers.json"],
+            "wait": {"timeout_ms": 100, "count": 1, "ready": 0},
+        }
+        expected["health"] = {
+            "fixtures": list(a2e_state.HEALTH), "call_limit": 8192, "clock_limit": 128, "local_limit": LOCAL_LIMITS[schema],
+            "clients": 1, "wait": {"timeout_ms": 100, "count": 2, "ready": 1},
+            "request": {"method": "GET", "path": "/healthz", "max_bytes": 128},
+            "response": {"status": 200, "max_bytes": 1024},
+        }
     return expected
 
 
-def check_probe_policy(policy, adapter):
+def check_probe_policy(policy, adapter, pattern=None):
     """Check the signed authority independently of the runtime verifier."""
-    expected = expected_probe_policy(policy["schema"], adapter)
+    expected = expected_probe_policy(policy["schema"], adapter, pattern)
     # Compare the two descriptors byte-for-byte against their own editions below.
     actual = policy.copy()
     for key in ("desktop_anpg", "listener_anpg"):
@@ -179,7 +225,9 @@ def check_manifest(linux, hosted, verified, files, report):
             or receipt["roles"] != {role: manifest["roles"][role]["sha256"] for role in ROLES}):
         raise AssertionError("Inspection receipt disagrees with the signed runtime or application manifest")
     policy = manifest["linux_probe"]
-    check_probe_policy(policy, fingerprint(hosted / "libexec/probe-webview")["sha256"])
+    pattern = (fingerprint(hosted / "libexec/probe-pattern")["sha256"]
+               if policy["schema"] in LOCAL_LIMITS else None)
+    check_probe_policy(policy, fingerprint(hosted / "libexec/probe-webview")["sha256"], pattern)
     report["linux_probe_policy"] = policy
 
     image = verified / "antimatter-next.an"
@@ -346,12 +394,41 @@ def compare(options, report):
         if report["native_functions"]["reliquary_sha256"] != report["reliquary"]["sha256"]:
             raise AssertionError("Native functions were executed from a different Reliquary")
         probes = report["linux_probes"] = {"server": {}, "desktop": {}}
-        catalog = report["linux_probe_policy"]["schema"] == CATALOG_SCHEMA
-        a2e_state.check(linux, hosted, root, probes["server"], catalog=catalog)
+        schema = report["linux_probe_policy"]["schema"]
+        listing = {STARTUP_SCHEMA: (), CATALOG_SCHEMA: a2e_state.CATALOG}.get(schema, a2e_state.LISTING)
+        a2e_state.check(linux, hosted, root, probes["server"], listing=listing, schema=schema)
         a2e_desktop.check(linux, hosted, root, probes["desktop"], options.gui)
-        required = {"startup", *a2e_state.CATALOG} if catalog else {"startup"}
-        if not required <= probes["server"]["scenarios"].keys():
-            raise AssertionError("Missing signed server startup or catalog comparison")
+        for scenario in ("startup", *listing):
+            row = probes["server"]["scenarios"][scenario]
+            if not (row["matches_linux_listener"] and row["linux_model_downloads_private"]):
+                raise AssertionError(f"Missing Linux startup evidence for {scenario}")
+            if scenario != "startup" and not (row["matches_linux_catalog"] and row["linux_catalog"]["enumerated"]
+                                               and row["linux_settings"]):
+                raise AssertionError(f"Missing Linux catalog and settings evidence for {scenario}")
+            if scenario in a2e_state.SETTINGS and not (
+                    row["matches_linux_settings"] and row["settings"] == row["linux_settings"]):
+                raise AssertionError(f"Settings mismatch for {scenario}")
+            if scenario in a2e_state.WITH_RELAY and not (
+                    row["matches_linux_relay"] and row["linux_relay"]["random_bytes"] == [24, 16, 8]):
+                raise AssertionError(f"Relay startup mismatch for {scenario}")
+            if scenario in ("relay", "relay-reopen") and row["blocked"]["interop"] != "keyring.lookup_begin":
+                raise AssertionError(f"Unexpected keyring boundary for {scenario}")
+            if scenario in a2e_state.WITH_ENGINE and not (
+                    row["matches_linux_engine"] and row["linux_engine"]["manifest_no_follow"]
+                    and row["linux_engine"]["keyring"] == row["keyring"] == "off"
+                    and row["linux_engine"]["search_path"] == row["search_path"] == "/usr/bin:/bin"
+                    and row["blocked"]["interop"] == ("net.wait" if scenario in a2e_state.WITH_MOVIE else "convert.try_to_f64")):
+                raise AssertionError(f"Engine startup mismatch for {scenario}")
+            if scenario in a2e_state.WITH_MOVIE and not (
+                    row["matches_linux_movie"] and row["matches_linux_profile"]
+                    and row["linux_profile"]["second_poll"]
+                    and row["linux_profile"]["ready"] == int(scenario in a2e_state.HEALTH)
+                    and row["linux_profile"]["listener_poll_ms"] == 100):
+                raise AssertionError(f"Movie preferences or listener poll mismatch for {scenario}")
+            if scenario in a2e_state.HEALTH and not (
+                    row["matches_linux_health"] and row["linux_health"]["status"] == 200
+                    and row["linux_health"]["client_eof"] and row["linux_health"]["listener_only_after_close"]):
+                raise AssertionError(f"HTTP exchange or connection cleanup mismatch for {scenario}")
         if options.gui:
             paired = probes["desktop"]["scenarios"]["paired"]
             if (not paired["matches_linux"] or paired["paired_server"]["sha256"] != originals["server"]["sha256"]

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Copyright (C) MMVIII - MMXXVI Execute Software.  All rights reserved.
+# SPDX-License-Identifier: MIT
 """Exercise signed Antimatter functions in ANPG using a live Linux workspace and renderer."""
 
 import argparse
@@ -168,7 +170,7 @@ def check(linux, guest, report):
                 entry["args"] = list(args)
             report["checks"].append(entry)
 
-        with packaged_server(linux, root, private_env(root / "server")) as port:
+        with packaged_server(linux, root, private_env(root / "server"), startup_timeout=90) as port:
             check_desktop(port, call)
             report["workspace"] = check_workspace(port, root / "test workspace", call)
 
