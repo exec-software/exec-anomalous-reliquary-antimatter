@@ -1,4 +1,4 @@
-# 0005 · Run the paired workspace and scheduler without a desktop
+# 0006 · Run the paired workspace and scheduler without a desktop
 
 Proposed on 2026-12-27 for standalone Linux.
 
