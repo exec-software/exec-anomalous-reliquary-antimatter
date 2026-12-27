@@ -39,9 +39,11 @@ a release or change the daily installation.
   desktop and listener clock grants and separate server wall time.
   Keep the desktop smoke through setup and exit 0 working without the Linux
   NIL interpreter. The v5 probes list empty and populated download directories
-  and reach the first durable write for the private settings store. Verify
-  that write, advance the guest server to accepting HTTP requests and
-  connect it to WebKit. Keep comparing `setup:get`,
+  and reach the first durable write for the private settings store.
+  The v10 comparison checks that write and the read-only restart,
+  relay and engine discovery, an idle turn and one private HTTP request
+  per launch. Exercise repeated requests and renderer traffic before
+  connecting the guest server to WebKit. Keep comparing `setup:get`,
   `surface:get`, `surface:open-layout` and `user:get` against the Linux
   server in the paired desktop probe.
   Verify the setup wizard and Lambda desktop separately from the page check.

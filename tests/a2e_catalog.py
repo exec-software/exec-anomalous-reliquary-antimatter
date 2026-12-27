@@ -1,3 +1,5 @@
+# Copyright (C) MMVIII - MMXXVI Execute Software.  All rights reserved.
+# SPDX-License-Identifier: MIT
 """Exercise the signed probe comparison with synthetic policy and service mutations."""
 
 from copy import deepcopy
@@ -36,6 +38,33 @@ class CatalogChecks(unittest.TestCase):
                           {"missing": []}, {"lock": "other.lock"}, {"checksum": "other"}):
                 with self.subTest(patch=patch), self.assertRaises(AssertionError):
                     compare.check_probe_policy(dict(policy, catalog=policy["catalog"] | patch), "adapter")
+
+    def test_health_policy_extends_the_exact_catalog_scope(self):
+        policy = deepcopy(compare.expected_probe_policy(compare.HEALTH_SCHEMA, "adapter", "matcher"))
+        policy.update(desktop_anpg="desktop", listener_anpg="listener")
+        compare.check_probe_policy(policy, "adapter", "matcher")
+        prior = compare.expected_probe_policy(compare.CATALOG_SCHEMA, "adapter")
+        self.assertEqual(policy["catalog"], prior["catalog"])
+        self.assertEqual(policy["operations"]["desktop"], prior["operations"]["desktop"])
+        for matcher in (None, "other"):
+            with self.subTest(matcher=matcher), self.assertRaises(AssertionError):
+                compare.check_probe_policy(policy, "adapter", matcher)
+        for family, field, value in (
+                ("catalog", "limit", 4096.0), ("settings", "reopen", "rewrite"),
+                ("relay", "draws", True), ("engine", "keyring", "auto"),
+                ("movie", "clock_limit", 128), ("health", "clients", 2),
+                ("health", "request", dict(policy["health"]["request"], path="/")),
+                ("health", "wait", dict(policy["health"]["wait"], count=3)),
+                ("health", "response", dict(policy["health"]["response"], max_bytes=1025))):
+            changed = deepcopy(policy)
+            changed[family][field] = value
+            with self.subTest(family=family, field=field), self.assertRaises(AssertionError):
+                compare.check_probe_policy(changed, "adapter", "matcher")
+        for role in ("server", "desktop"):
+            changed = deepcopy(policy)
+            changed["operations"][role].append("net.accept")
+            with self.subTest(role=role), self.assertRaises(AssertionError):
+                compare.check_probe_policy(changed, "adapter", "matcher")
 
     def test_target_inventory(self):
         rows = [{"namespace": "std_time", "target": "now", "sites": 2},
