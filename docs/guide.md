@@ -214,7 +214,7 @@ required API. Use compatible development builds for desktop qualification.
 | --- | --- |
 | [NIL Framework](https://github.com/exec-software/exec-nil-framework) | Djinn needs a built compiler, the process runner with `run_wait`, bounded I/O and pattern support. The desktop needs a matching compiler, interpreter and standard library with verified rooted file operations including `read_versioned_rooted_snapshot`. |
 | [NIL Web](https://github.com/exec-software/exec-nil-framework-web) | The HTTP client needs verified HTTPS. The server needs `allow-large-post` for exact paths and `allow-large-post-segment` for a single identifier between fixed path components. |
-| [NIL WebView](https://github.com/exec-software/exec-nil-framework-webview) | Build the GTK provider and `nilwebview-open-text` together. Include the WebKit extension for preview inspection. |
+| [NIL WebView](https://github.com/exec-software/exec-nil-framework-webview) | [Public revision 42977ea](https://github.com/exec-software/exec-nil-framework-webview/commit/42977eabe09ad2908e2ec034f896c532d7ceb6f5) supplies the desktop APIs. Build the GTK provider and `nilwebview-open-text` together. Include the WebKit extension for preview inspection. |
 
 Export `DJINN_SDK` before setup. It selects a built framework tree or a
 flat SDK for the build tool. The public
@@ -384,6 +384,13 @@ interrupt generation. The transcript shows where you entered each correction
 and whether it reached the agent. If the app closes before delivery, a queued
 note reopens with **Delivery not confirmed**. Voice Conversation can also
 guide a running reply.
+
+Each control applies to the specific note you saw. If you replace a note,
+an old button cannot send or discard the replacement, even when both notes
+use the same words. If cancelling a typed note fails because the host
+cannot save the change, the original note stays queued. Use **Stop** to
+end the turn. Run `python3 tests/desktop_steering.py --package <bundle>`
+with Chrome and Node.js 22 to check Edit and Steer now in both interfaces.
 
 Only delivered corrections return to model context. On restart, Antimatter
 checks the conversation, prompt and reply before replaying up to 256 notes

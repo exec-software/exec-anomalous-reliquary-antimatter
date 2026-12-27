@@ -1,4 +1,5 @@
 import type { ContextReport, LivenessNote, ProviderConfig, StreamStats } from '../types';
+import type { TypedGuidance } from '../../../src/api/typedGuidance';
 
 /**
  * Which conversations are working, and what each of them is doing.
@@ -37,6 +38,7 @@ export interface QueuedSteer {
   note: string;
   delivered: boolean;
   pairedNoteId?: string;
+  guidanceId?: string;
 }
 
 export interface LiveTurn {
@@ -53,6 +55,8 @@ export interface LiveTurn {
   error: string;
   context: ContextReport | null;
   steer: QueuedSteer | null;
+  /** A local replacement is provisional until its checkpoint succeeds. */
+  priorSteer?: QueuedSteer;
 }
 
 export type LiveTurns = Readonly<Record<string, LiveTurn>>;
@@ -154,6 +158,7 @@ export function endTurn(
       runId: null,
       source: null,
       steer: null,
+      priorSteer: undefined,
       stats: {
         ...turn.stats,
         phase: ending.failed ? 'error' : 'done',
@@ -212,20 +217,26 @@ export function noteContext(turns: LiveTurns, report: ContextReport): LiveTurns 
   return { ...turns, [threadId]: { ...turns[threadId], context: report } };
 }
 
-export function queueSteer(turns: LiveTurns, runId: string, note: string, pairedNoteId?: string): LiveTurns {
+export function queueSteer(turns: LiveTurns, runId: string, note: string, pairedNoteId?: string, guidanceId?: string): LiveTurns {
   const threadId = threadOf(turns, runId);
   if (!threadId) return turns;
-  return { ...turns, [threadId]: { ...turns[threadId], steer: {
-    runId, note, delivered: false, ...(pairedNoteId ? { pairedNoteId } : {}),
+  const turn = turns[threadId];
+  const priorSteer = turn.steer?.guidanceId && !turn.steer.delivered ? turn.steer : turn.priorSteer;
+  return { ...turns, [threadId]: { ...turn, priorSteer, steer: {
+    runId, note, delivered: false, ...(pairedNoteId ? { pairedNoteId } : {}), ...(guidanceId ? { guidanceId } : {}),
   } } };
 }
 
 /** The model took the note up. */
-export function deliverSteer(turns: LiveTurns, runId: string, note: string, pairedNoteId?: string): LiveTurns {
+export function deliverSteer(turns: LiveTurns, runId: string, note: string, pairedNoteId?: string, guidanceId?: string): LiveTurns {
   const threadId = threadOf(turns, runId);
   if (!threadId) return turns;
   const turn = turns[threadId];
-  if (!turn.steer || turn.steer.runId !== runId || turn.steer.note !== note || turn.steer.pairedNoteId !== pairedNoteId) return turns;
+  if (guidanceId && turn.priorSteer?.guidanceId === guidanceId) {
+    return { ...turns, [threadId]: { ...turn, priorSteer: undefined } };
+  }
+  if (!turn.steer || turn.steer.runId !== runId || turn.steer.note !== note || turn.steer.pairedNoteId !== pairedNoteId ||
+    turn.steer.guidanceId !== guidanceId) return turns;
   return { ...turns, [threadId]: { ...turn, steer: { ...turn.steer, delivered: true } } };
 }
 
@@ -236,14 +247,46 @@ export function deliverSteer(turns: LiveTurns, runId: string, note: string, pair
 export function dropSteer(
   turns: LiveTurns,
   runId: string,
-  only?: Pick<QueuedSteer, 'note' | 'delivered' | 'pairedNoteId'>
+  only?: Pick<QueuedSteer, 'note' | 'delivered' | 'pairedNoteId' | 'guidanceId'>
 ): LiveTurns {
   const threadId = threadOf(turns, runId);
   if (!threadId) return turns;
   const turn = turns[threadId];
+  if (only?.guidanceId && turn.priorSteer?.guidanceId === only.guidanceId) {
+    return { ...turns, [threadId]: { ...turn, priorSteer: undefined } };
+  }
   if (!turn.steer || turn.steer.runId !== runId) return turns;
-  if (only && (turn.steer.note !== only.note || turn.steer.delivered !== only.delivered || turn.steer.pairedNoteId !== only.pairedNoteId)) return turns;
-  return { ...turns, [threadId]: { ...turn, steer: null } };
+  if (only && (turn.steer.note !== only.note || turn.steer.delivered !== only.delivered ||
+    turn.steer.pairedNoteId !== only.pairedNoteId || turn.steer.guidanceId !== only.guidanceId)) return turns;
+  return { ...turns, [threadId]: { ...turn, steer: turn.priorSteer ?? null, priorSteer: undefined } };
+}
+
+/** Bind a local bubble to the host receipt. Later updates must name the same note,
+ * even when the user queues the exact same words twice. A stopped turn still
+ * needs its undelivered text for draft recovery. */
+export function reconcileDesktopGuidance(turns: LiveTurns, threadId: string, runId: string, changes: readonly TypedGuidance[]): LiveTurns {
+  const turn = turns[threadId];
+  if (!turn || turn.remote || turn.runId !== runId) return turns;
+  let steer: QueuedSteer | null = turn.steer;
+  let priorSteer = turn.priorSteer;
+  for (const entry of changes) {
+    if (entry.status === 'queued') {
+      const accepted = { runId, note: entry.text, guidanceId: entry.id, delivered: false };
+      if (!steer || (!steer.guidanceId && steer.note === entry.text)) {
+        steer = accepted;
+        priorSteer = undefined;
+      } else if (!steer.guidanceId) {
+        // The previous receipt arrived while a newer request was pending.
+        priorSteer = accepted;
+      }
+      continue;
+    }
+    if (priorSteer?.guidanceId === entry.id) priorSteer = undefined;
+    if (!steer || steer.delivered || steer.guidanceId !== entry.id || steer.note !== entry.text) continue;
+    if (entry.status === 'replaced' || entry.status === 'cancelled') steer = null;
+    else if (entry.status === 'delivered') steer = { ...steer, delivered: true };
+  }
+  return steer === turn.steer && priorSteer === turn.priorSteer ? turns : { ...turns, [threadId]: { ...turn, steer, priorSteer } };
 }
 
 /** A deleted conversation takes its record with it. */

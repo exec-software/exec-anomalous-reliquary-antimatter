@@ -108,6 +108,7 @@ import {
   noteContext,
   noteError,
   queueSteer,
+  reconcileDesktopGuidance,
   runningThreads,
   runOf,
   threadOf,
@@ -782,6 +783,10 @@ export default function App({ surface: initialSurface = 'legacy' }: { surface?: 
   );
   /** The open conversation's turn — idle, running, or settled with its last result still on it. */
   const activeTurn = turnFor(turns, activeThreadId);
+  const visibleSteer = activeTurn.steer?.runId === activeTurn.runId ? activeTurn.steer : null;
+  const steerTarget = activeTurn.remote && activeThreadId && visibleSteer?.pairedNoteId
+    ? { threadId: activeThreadId, responseMessageId: activeTurn.remote.responseMessageId, noteId: visibleSteer.pairedNoteId }
+    : visibleSteer?.guidanceId;
   const activeThreadIsStreaming = activeTurn.runId !== null;
   useIdleCompaction(hydrated ? activeThreadId : null, activeThreadIsStreaming);
   const activeInferenceEvents = inferenceHistory[activeTurn.runId ?? activeTurn.remote?.runId ?? [...(activeThread?.messages ?? [])].reverse().find((message) => message.role === 'assistant')?.id ?? ''] ?? [];
@@ -1177,7 +1182,7 @@ export default function App({ surface: initialSurface = 'legacy' }: { surface?: 
   useEffect(refreshPerson, [refreshPerson]);
   useEffect(() => window.electronAPI.onMemoryChanged(refreshPerson), [refreshPerson]);
 
-  useEffect(() => window.electronAPI.onChatGuidance?.(({ threadId, responseMessageId, guidance }) => {
+  useEffect(() => window.electronAPI.onChatGuidance?.(({ threadId, runId, responseMessageId, guidance }) => {
     setThreads((current) => current.map((thread) => thread.id !== threadId ? thread : {
       ...thread,
       messages: thread.messages.map((message) => message.id !== responseMessageId || message.role !== 'assistant' ? message : {
@@ -1189,15 +1194,24 @@ export default function App({ surface: initialSurface = 'legacy' }: { surface?: 
         },
       }),
     }));
-  }), []);
+    const previous = turnsRef.current[threadId]?.steer;
+    changeTurns((current) => reconcileDesktopGuidance(current, threadId, runId, guidance));
+    const updated = turnsRef.current[threadId]?.steer;
+    if (updated?.delivered && !previous?.delivered) {
+      window.setTimeout(() => changeTurns((current) => dropSteer(current, runId, updated)), 1800);
+    }
+  }), [changeTurns]);
 
-  // The model took the note up. Say so, then let the bubble go.
+  // Typed notes use the durable receipt above. Spoken guidance has its own identity.
   useEffect(
     () =>
       window.electronAPI.onChatSteered(({ id, note }) => {
+        const voice = voiceGuidanceRef.current.get(id);
+        if (!voice || voice.remote || voice.entry.text !== note) return;
         finishVoiceGuidance(id, 'delivered', note);
-        changeTurns((current) => deliverSteer(current, id, note));
-        window.setTimeout(() => changeTurns((current) => dropSteer(current, id, { note, delivered: true })), 1800);
+        const guidanceId = voice.entry.id;
+        changeTurns((current) => deliverSteer(current, id, note, undefined, guidanceId));
+        window.setTimeout(() => changeTurns((current) => dropSteer(current, id, { note, delivered: true, guidanceId })), 1800);
       }),
     [changeTurns, finishVoiceGuidance]
   );
@@ -1745,9 +1759,9 @@ export default function App({ surface: initialSurface = 'legacy' }: { surface?: 
           entry: { id, text: spoken, at: Date.now(), contentOffset, status: 'queued' as const } };
         voiceGuidanceRef.current.set(runId, receipt);
         const paired = remote ? { threadId: activeThreadId, responseMessageId: responseId, noteId: id } : undefined;
-        changeTurns((current) => queueSteer(current, runId, spoken, paired?.noteId));
+        changeTurns((current) => queueSteer(current, runId, spoken, paired?.noteId, remote ? undefined : id));
         const pending = turnFor(turnsRef.current, activeThreadId).steer;
-        if (await guideLocalChat(runId, sessionId, spoken, paired).catch(() => false)) {
+        if (await guideLocalChat(runId, sessionId, spoken, id, paired).catch(() => false)) {
           receipt.accepted = true;
           saveVoiceGuidance(runId);
           return 'Voice guidance queued for this reply.';
@@ -1772,18 +1786,13 @@ export default function App({ surface: initialSurface = 'legacy' }: { surface?: 
     setThreads((prev) => prev.map((thread) => (thread.id === threadId ? { ...thread, title } : thread)));
   };
 
-  const restoreUnsentSteer = (threadId: string, runId: string, note: string, pairedNoteId?: string) => {
-    const pending = turnFor(turnsRef.current, threadId).steer;
-    if (!pending || pending.runId !== runId || pending.note !== note || pending.pairedNoteId !== pairedNoteId || pending.delivered) return;
-    changeTurns((current) => dropSteer(current, runId, pending));
-    restoreSteerDraft(threadId, runId, note);
-  };
-
   /** Queues a note for this conversation's turn, to land when its model is between things. */
   const handleSteer = (text: string) => {
     const threadId = activeThreadId;
     if (!threadId) return;
-    const { runId, remote } = turnFor(turnsRef.current, threadId);
+    const { runId, remote, steer } = turnFor(turnsRef.current, threadId);
+    // An identical submission is already queued and will emit no second receipt.
+    if (!remote && steer && !steer.delivered && steer.note === text && !voiceGuidanceRef.current.has(steer.runId)) return;
     // The turn can finish between the keystroke and its submission.
     if (!runId) {
       if (!handleSubmit(text, [])) queueMicrotask(() => restoreSteerDraft(threadId, null, text));
@@ -1792,11 +1801,17 @@ export default function App({ surface: initialSurface = 'legacy' }: { surface?: 
     const paired = remote ? { threadId, responseMessageId: remote.responseMessageId,
       noteId: crypto.randomUUID().replaceAll('-', '') } : undefined;
     changeTurns((current) => queueSteer(current, runId, text, paired?.noteId));
+    const pending = turnFor(turnsRef.current, threadId).steer;
+    const restoreUnsentSteer = () => {
+      if (!pending || turnFor(turnsRef.current, threadId).steer !== pending) return;
+      changeTurns((current) => dropSteer(current, runId, pending));
+      restoreSteerDraft(threadId, runId, text);
+    };
     void window.electronAPI.chat.steer(runId, text, false, paired).then((queued) => {
       if (queued) finishVoiceGuidance(runId, 'undelivered');
-      else restoreUnsentSteer(threadId, runId, text, paired?.noteId);
+      else restoreUnsentSteer();
     }).catch((error) => {
-      restoreUnsentSteer(threadId, runId, text, paired?.noteId);
+      restoreUnsentSteer();
       showToast({ tone: 'danger', title: 'Could not queue steering note',
         body: error instanceof Error ? error.message : String(error), key: 'chat-steering' });
     });
@@ -1804,15 +1819,12 @@ export default function App({ surface: initialSurface = 'legacy' }: { surface?: 
 
   const handleSteerNow = () => {
     const threadId = activeThreadId;
-    const { steer: pending, remote } = turnFor(turnsRef.current, threadId);
-    if (!pending || !threadId) return;
-    const paired = remote && pending.pairedNoteId ? {
-      threadId, responseMessageId: remote.responseMessageId, noteId: pending.pairedNoteId,
-    } : undefined;
-    void window.electronAPI.chat.steer(pending.runId, pending.note, true, paired).then((queued) => {
-      if (!queued) restoreUnsentSteer(threadId, pending.runId, pending.note, pending.pairedNoteId);
+    const pending = visibleSteer;
+    if (!pending || pending.delivered || !threadId || !steerTarget) return;
+    void window.electronAPI.chat.steer(pending.runId, pending.note, true, steerTarget).then((queued) => {
+      if (!queued) showToast({ tone: 'info', title: 'Steering note changed',
+        body: 'Review the current note and try again.', key: 'chat-steering' });
     }).catch((error) => {
-      restoreUnsentSteer(threadId, pending.runId, pending.note, pending.pairedNoteId);
       showToast({ tone: 'danger', title: 'Could not interrupt for steering',
         body: error instanceof Error ? error.message : String(error), key: 'chat-steering' });
     });
@@ -1820,15 +1832,12 @@ export default function App({ surface: initialSurface = 'legacy' }: { surface?: 
 
   const handleCancelSteer = (editing: boolean) => {
     const threadId = activeThreadId;
-    const { steer: pending, remote } = turnFor(turnsRef.current, threadId);
-    if (!pending || pending.delivered || !threadId) return;
-    const paired = remote && pending.pairedNoteId ? {
-      threadId, responseMessageId: remote.responseMessageId, noteId: pending.pairedNoteId,
-    } : undefined;
-    void window.electronAPI.chat.unsteer(pending.runId, paired).then((cancelled) => {
+    const pending = visibleSteer;
+    if (!pending || pending.delivered || !threadId || !steerTarget) return;
+    void window.electronAPI.chat.unsteer(pending.runId, steerTarget).then((cancelled) => {
       if (!cancelled) {
-        showToast({ tone: 'info', title: 'Steering already handed to the agent',
-          body: 'Send another correction to change direction.', key: 'steer-cancel' });
+        showToast({ tone: 'info', title: 'Could not cancel this note',
+          body: 'Check the current note before trying again.', key: 'steer-cancel' });
         return;
       }
       finishVoiceGuidance(pending.runId, 'undelivered', pending.note);
@@ -2339,17 +2348,17 @@ export default function App({ surface: initialSurface = 'legacy' }: { surface?: 
     turn in flight nor speak -- two controls that exist, are reachable by keyboard, and had
     nowhere to appear.
   */
-  const steerElement = activeTurn.steer && activeTurn.steer.runId === activeTurn.runId ? (
+  const steerElement = visibleSteer ? (
     <div className="px-4">
-      <div className="mx-auto w-full max-w-3xl">
+      <fieldset className="mx-auto min-w-0 w-full max-w-3xl disabled:opacity-60" disabled={!steerTarget && !visibleSteer.delivered}>
         <PendingSteer
-          note={activeTurn.steer.note}
-          delivered={activeTurn.steer.delivered}
+          note={visibleSteer.note}
+          delivered={visibleSteer.delivered}
           onEdit={() => handleCancelSteer(true)}
           onCancel={() => handleCancelSteer(false)}
           onSteerNow={handleSteerNow}
         />
-      </div>
+      </fieldset>
     </div>
   ) : null;
 
@@ -2504,7 +2513,7 @@ export default function App({ surface: initialSurface = 'legacy' }: { surface?: 
         });
     }}
     onSteer={handleSteer}
-    pendingSteer={!!activeTurn.steer && !activeTurn.steer.delivered}
+    pendingSteer={!!visibleSteer && !visibleSteer.delivered}
   />
   );
 

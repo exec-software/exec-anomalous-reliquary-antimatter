@@ -618,10 +618,11 @@ window.electronAPI = {
     cancel: (runId: string, remote?: RemoteDesktopTurnIdentity) =>
       remote ? stopRemoteDesktopTurn(runId, remote) : cancelLocalChat(runId),
     /** Queues a note for the running turn. `now` cuts the current generation short. */
-    steer: (runId: string, note: string, now = false, remote?: RemoteDesktopSteeringIdentity) =>
-      remote ? steerRemoteDesktopTurn(runId, remote, now ? 'send' : 'queue', now ? '' : note) : steerLocalChat(runId, note, now),
-    unsteer: (runId: string, remote?: RemoteDesktopSteeringIdentity) =>
-      remote ? steerRemoteDesktopTurn(runId, remote, 'cancel') : cancelLocalSteering(runId),
+    steer: (runId: string, note: string, now = false, target?: string | RemoteDesktopSteeringIdentity) =>
+      typeof target === 'object' ? steerRemoteDesktopTurn(runId, target, now ? 'send' : 'queue', now ? '' : note)
+        : steerLocalChat(runId, note, now, target),
+    unsteer: (runId: string, target: string | RemoteDesktopSteeringIdentity) =>
+      typeof target === 'object' ? steerRemoteDesktopTurn(runId, target, 'cancel') : cancelLocalSteering(runId, target),
     /**
      * Changes the permissions of a turn already in flight, so the next tool call it makes is
      * gated on the new mode. Returns false when the turn had already finished.

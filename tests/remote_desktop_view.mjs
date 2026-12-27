@@ -1,43 +1,10 @@
+import { openRenderer } from './steering_driver.mjs';
 import assert from 'node:assert/strict';
 import { readFile, stat, writeFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const [debugUrl, origin, owner, marker, prefix, privateReasoning, continued, cancelledNote, sentNote, surface] = process.argv.slice(2);
-const socket = new WebSocket(debugUrl);
-await new Promise((resolve, reject) => {
-  socket.addEventListener('open', resolve, { once: true });
-  socket.addEventListener('error', reject, { once: true });
-});
-let id = 0;
-const pending = new Map();
-socket.addEventListener('message', ({ data }) => {
-  const reply = JSON.parse(data);
-  pending.get(reply.id)?.(reply);
-  pending.delete(reply.id);
-});
-
-async function command(method, params = {}) {
-  const requestId = ++id;
-  const waiting = new Promise((resolve) => pending.set(requestId, resolve));
-  socket.send(JSON.stringify({ id: requestId, method, params }));
-  const reply = await waiting;
-  assert(!reply.error && !reply.result?.exceptionDetails, JSON.stringify(reply));
-  return reply.result;
-}
-
-async function evaluate(expression, awaitPromise = false) {
-  return (await command('Runtime.evaluate', { expression, returnByValue: true, awaitPromise })).result.value;
-}
-
-async function wait(expression, awaitPromise = false) {
-  const deadline = Date.now() + 12_000;
-  do {
-    const result = await evaluate(expression, awaitPromise);
-    if (result) return result;
-    await delay(75);
-  } while (Date.now() < deadline);
-  throw new Error(`Timed out waiting for ${expression}\n${await evaluate('document.body?.innerText')}`);
-}
+const { socket, command, evaluate, wait, click } = await openRenderer(debugUrl);
 
 const stop = 'document.querySelector(\'button[aria-label="Stop generating"]\')';
 const queue = 'document.querySelector(\'button[aria-label="Queue steer"]\')';
@@ -51,18 +18,6 @@ const snapshot = () => evaluate('window.electronAPI.chat.remoteTurns()', true);
 const steeringReceipt = (note, status) =>
   `[...document.querySelectorAll('aside[aria-label="Your steering note"]')].some(row =>
     row.innerText.includes(${JSON.stringify(note)}) && row.innerText.includes(${JSON.stringify(status)}))`;
-
-async function click(selector) {
-  const position = await evaluate(`{
-    const button = ${selector};
-    button.scrollIntoView({ block: 'nearest' });
-    const bounds = button.getBoundingClientRect();
-    ({ x: bounds.left + bounds.width / 2, y: bounds.top + bounds.height / 2 });
-  }`);
-  await command('Input.dispatchMouseEvent', { type: 'mouseMoved', ...position });
-  await command('Input.dispatchMouseEvent', { type: 'mousePressed', button: 'left', clickCount: 1, ...position });
-  await command('Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'left', clickCount: 1, ...position });
-}
 
 async function queueNote(note) {
   await evaluate('document.querySelector(\'textarea[placeholder^="Steer the model"]\').focus()');

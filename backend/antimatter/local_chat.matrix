@@ -288,7 +288,8 @@ end record
 Desktop-steering begin record
     field queued as text
     field device-pending as Option of Device-guidance
-    field typed-pending as boolean
+    field typed-id as text
+    field voice-id as text
     field typed-notes as `Value`
     field immediate as boolean
     field delivered as number
@@ -3272,6 +3273,7 @@ start-next-chat-round receives turn as Chat-turn, after-tools as boolean, notes-
         when instruction does not equal "" then
             evaluate resolve-typed-guidance with turn, "delivered"
             evaluate resolve-device-guidance with steer, "delivered"
+            set steer.voice-id to ""
             set steer.queued to ""
             set steer.immediate to no
             set steer.delivered to steer.delivered plus 1
@@ -6714,7 +6716,7 @@ end paragraph
 make-turn-steering returns Desktop-steering begin paragraph
     give build Desktop-steering with queued being "", immediate being no, delivered being 0,
         device-pending being Option.None,
-        typed-pending being no, typed-notes being ((new-array with nothing).unwrap with nothing),
+        typed-id being "", voice-id being "", typed-notes being ((new-array with nothing).unwrap with nothing),
         paired-desktop-id being "", paired-desktop-state being "",
         separate being no, ends-with-line being no, ends-with-paragraph being no, boundaries being [], private-record being ""
 end paragraph
@@ -6755,19 +6757,20 @@ publish-typed-guidance receives turn as Chat-turn, steer as Desktop-steering, ou
     when proposed.is-none with nothing then give no end when
     value change is proposed.unwrap with nothing
     value room is (the length of turn.events) is at most 2046 and turn.event-bytes plus (the length of change.changes) is at most 524288
-    when not room and instruction does not equal "" then give no end when
+    value must-record is instruction does not equal "" or outcome equals "cancelled"
+    when not room and must-record then give no end when
     value result is checkpoint-chat-answer with staged.state-root, turn.thread-key, staged.user-id, turn.identifier,
         visible, 0, "running", "", staged.prompt-sha, [], (Option.Some holding change.checkpoint)
     when not (result.unwrap-or with no) then
-        !!! Losing the initial checkpoint must leave the previous queue intact.
-        !!! A later disk error must never hold a cancelled turn open.
-        when instruction does not equal "" then give no end when
+        !!! Queue edits must commit before changing the live slot. Stop and
+        !!! provider delivery have already happened and cannot be rolled back.
+        when must-record then give no end when
         when (the length of turn.events) is less than 2046 and turn.event-bytes is less than 524160 then
             evaluate append-turn-event with turn, "guidance-warning", "Could not save the steering status to this conversation."
         end when
     end when
     set steer.typed-notes to change.checkpoint
-    set steer.typed-pending to instruction does not equal ""
+    set steer.typed-id to change.queued-id
     when (the length of turn.events) is at most 2046 and turn.event-bytes plus (the length of change.changes) is at most 524288 then
         evaluate append-turn-event with turn, "typed-guidance", change.changes
     end when
@@ -6777,7 +6780,7 @@ end paragraph
 resolve-typed-guidance receives turn as Chat-turn, outcome as text returns nothing begin paragraph
     when turn.steering.is-none with nothing then give nothing end when
     value steer is turn.steering.unwrap with nothing
-    when steer.typed-pending then evaluate publish-typed-guidance with turn, steer, outcome, "" end when
+    when steer.typed-id does not equal "" then evaluate publish-typed-guidance with turn, steer, outcome, "" end when
 end paragraph
 
 resolve-device-guidance receives steer as Desktop-steering, outcome as text returns nothing begin paragraph
@@ -6794,32 +6797,50 @@ queue-steer receives chat as Local-chat, identifier as text, receipt as text, in
     value content is nil.std.text::trim with instruction
     when content equals "" or (the length of content) is greater than maximum-remote-steer-bytes
         or (nil.std.text::utf16-length with content) is greater than typed-character-limit then give no end when
-    when typed and steer.typed-pending and steer.queued equals content then
+    when typed and steer.typed-id does not equal "" and steer.queued equals content then
         set steer.immediate to immediate
         give yes
     end when
     when steer.delivered is at least typed-note-limit then give no end when
     value turn is (find-turn with chat, identifier).unwrap with nothing
     when typed then
-        value prior is when steer.typed-pending give "replaced" otherwise give "" end when
+        value prior is when steer.typed-id does not equal "" give "replaced" otherwise give "" end when
         when not (publish-typed-guidance with turn, steer, prior, content) then give no end when
     otherwise
         evaluate resolve-typed-guidance with turn, "replaced"
     end when
     evaluate resolve-device-guidance with steer, "replaced"
+    set steer.voice-id to ""
     when steer.paired-desktop-state equals "queued" then set steer.paired-desktop-state to "discarded" end when
     set steer.queued to content
     set steer.immediate to immediate
     give yes
 end paragraph
 
-public queue-local-steer receives chat as Local-chat, identifier as text, receipt as text, instruction as text, immediate as boolean
+!!! A command from a rendered bubble names the note that was shown.
+!!! A mismatch must never fall through to submitting a new instruction.
+desktop-steer-matches receives steer as Desktop-steering, note-id as text returns boolean begin paragraph
+    when steer.device-pending.is-some with nothing or steer.queued equals "" then give no end when
+    give note-id equals "" or note-id equals steer.typed-id or note-id equals steer.voice-id
+end paragraph
+
+public queue-local-steer receives chat as Local-chat, identifier as text, receipt as text, instruction as text, immediate as boolean, note-id as text
     returns boolean begin paragraph
+    value found is authorized-steer with chat, identifier, receipt
+    when found.is-none with nothing then give no end when
+    value steer is found.unwrap with nothing
+    when steer.device-pending.is-some with nothing then give no end when
+    when note-id does not equal "" then
+        when not immediate or not (desktop-steer-matches with steer, note-id)
+            or (nil.std.text::trim with instruction) does not equal steer.queued then give no end when
+        set steer.immediate to yes
+        give yes
+    end when
     give queue-steer with chat, identifier, receipt, instruction, immediate, yes
 end paragraph
 
 public queue-voice-guidance receives chat as Local-chat, identifier as text, receipt as text, thread as text,
-    page as text, owner as text, instruction as text returns boolean begin paragraph
+    page as text, owner as text, instruction as text, note-id as text returns boolean begin paragraph
     when thread equals "" or not (active-command-page with chat, page, owner) then give no end when
     value found is find-turn with chat, identifier
     when found.is-none with nothing then give no end when
@@ -6828,7 +6849,9 @@ public queue-voice-guidance receives chat as Local-chat, identifier as text, rec
         or (turn.recovery.unwrap with nothing).page does not equal page then give no end when
     value state is authorized-steer with chat, identifier, receipt
     when state.is-none with nothing or (state.unwrap with nothing).queued does not equal "" then give no end when
-    give queue-steer with chat, identifier, receipt, instruction, no, no
+    when not (queue-steer with chat, identifier, receipt, instruction, no, no) then give no end when
+    set (state.unwrap with nothing).voice-id to note-id
+    give yes
 end paragraph
 
 !!! Reserve room for the UUID, timestamp, position, longest status and delimiters.
@@ -6843,7 +6866,7 @@ public revoke-device-guidance receives chat as Local-chat, device-id as text ret
         when turn.phase does not equal "running" or turn.steering.is-none with nothing then continue repeating end when
         value pending is (turn.steering.unwrap with nothing).device-pending
         when pending.is-some with nothing and (pending.unwrap with nothing).device-id equals device-id then
-            evaluate cancel-local-steer with chat, turn.identifier, turn.receipt
+            evaluate cancel-pending-steer with chat, turn.identifier, turn.receipt
         end when
     end repeat
 end paragraph
@@ -6883,7 +6906,7 @@ public control-remote-steer receives chat as Local-chat, identifier as text, rec
     when not (can-control-remote-steer with chat, identifier, receipt, device-id, note-id, action, instruction) then give no end when
     value turn is (find-turn with chat, identifier).unwrap with nothing
     value steer is turn.steering.unwrap with nothing
-    when action equals "cancel" then give cancel-local-steer with chat, identifier, receipt end when
+    when action equals "cancel" then give cancel-pending-steer with chat, identifier, receipt end when
     when action equals "send" then
         set steer.immediate to yes
         give yes
@@ -6928,12 +6951,20 @@ public remote-steering-json receives chat as Local-chat, identifier as text, rec
     give "[" plus (nil.std.text::join with (nil.std.collections::vec-from with rows), ",") plus "]"
 end paragraph
 
-public cancel-local-steer receives chat as Local-chat, identifier as text, receipt as text returns boolean begin paragraph
+public cancel-local-steer receives chat as Local-chat, identifier as text, receipt as text, note-id as text returns boolean begin paragraph
+    value found is authorized-steer with chat, identifier, receipt
+    when found.is-none with nothing or not (desktop-steer-matches with (found.unwrap with nothing), note-id) then give no end when
+    give cancel-pending-steer with chat, identifier, receipt
+end paragraph
+
+cancel-pending-steer receives chat as Local-chat, identifier as text, receipt as text returns boolean begin paragraph
     value found is authorized-steer with chat, identifier, receipt
     when found.is-none with nothing then give no end when
     value steer is found.unwrap with nothing
     when steer.queued equals "" then give no end when
-    evaluate resolve-typed-guidance with ((find-turn with chat, identifier).unwrap with nothing), "cancelled"
+    when steer.typed-id does not equal "" and not (publish-typed-guidance with ((find-turn with chat, identifier).unwrap with nothing),
+        steer, "cancelled", "") then give no end when
+    set steer.voice-id to ""
     evaluate resolve-device-guidance with steer, "cancelled"
     when steer.paired-desktop-state equals "queued" then set steer.paired-desktop-state to "discarded" end when
     set steer.queued to ""
@@ -6957,7 +6988,7 @@ public control-paired-desktop-steer receives chat as Local-chat, response as tex
     when note-id does not equal steer.paired-desktop-id then give no end when
     when action equals "send" and steer.paired-desktop-state equals "delivered" then give yes end when
     when steer.paired-desktop-state does not equal "queued" then give no end when
-    when action equals "cancel" then give cancel-local-steer with chat, response, receipt end when
+    when action equals "cancel" then give cancel-pending-steer with chat, response, receipt end when
     when action does not equal "send" then give no end when
     set steer.immediate to yes
     give yes

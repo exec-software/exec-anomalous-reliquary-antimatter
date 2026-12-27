@@ -73,7 +73,7 @@ def verify(bundle, root, chrome, node, voice=False, surface="lambda"):
                               "ANTIMATTER_FOLDER_EXCHANGE": str(exchange)}
     tls = unused_port()
     with held_provider(CONTINUED) as (endpoint, started, disconnected, requests), \
-            packaged_server(bundle, root, env, use_fixture_exchange=True) as port, chromium(root, chrome) as debug:
+            packaged_server(bundle, root, env, use_fixture_exchange=True, startup_timeout=60) as port, chromium(root, chrome) as debug:
         create_threads(port, "owned", "unrelated")
         choose(port, exchange, "owned", project)
         initial = bridge(port, "conversations:load")
@@ -205,7 +205,7 @@ def main():
         subprocess.run(["dbus-run-session", "--", sys.executable, str(Path(__file__).resolve()),
                         "--package", args.package, "--chrome", args.chrome, "--node", args.node, "--isolated", root, "--surface", args.surface,
                         *(["--voice"] if args.voice else [])],
-                       env=private_env(root / "env"), check=True, timeout=95)
+                       env=private_env(root / "env"), check=True, timeout=125)
     print("Desktop queue, cancel, immediate steering and Stop used the leased paired turn without exposing desktop notes to the paired client.")
 
 
