@@ -315,6 +315,14 @@ export NILWEBVIEW_PROVIDER="$NIL_WEBVIEW_ROOT/build/native/libnilwebview.so"
 creating a package. It reports which setting and API need attention. The
 Linux build verifies the native ABI and compiles both programs. Browser
 development runs the same server checks without requiring WebView.
+
+Use `nilcompiler`, `nilinterpreter`, and `nilbuild` built from the source
+checkout selected by `NIL_STD`. An `Unknown WebView intrinsic` during the
+build or `Failed to resolve intrinsic::text.index_of_literal_from` when
+loading a conversation indicates that the selected tools lack capabilities
+used by those sources. Rebuild or replace the application SDK together and
+point `NIL_SDK` at that build before repackaging.
+
 Direct script invocations read the environment. Djinn's build driver can
 also load application overrides from the ignored `build/djinn.paths` file.
 
@@ -363,8 +371,10 @@ and the full upstream license and third-party notices against
 `vendor/nodejs/manifest.json`. Code can debug standalone `.js`, `.mjs`, and
 `.cjs` files with the bundled Node.js or a compatible executable on `PATH`.
 
-Run `python3 tests/elf_package.py` to check the bundle after relocation, or add
-`--gui` to exercise native startup under a graphical or virtual display.
+Run `python3 tests/elf_package.py --package artifacts/current/linux` to check
+a Djinn-built bundle after relocation, including conversation loading after a
+restart. Add `--gui` to exercise native startup under a graphical or virtual
+display.
 
 The service binds to IPv4 loopback and accepts only the expected host. Renderer
 bridge writes require a same-origin JSON request. Next stores local data in
