@@ -6,6 +6,10 @@ a release or change the daily installation.
 
 ## Build and comparison gates
 
+- Follow [ADR 0015](docs/adr/0015-nilf-bootstrap.md) when refreshing Djinn.
+  Verify a recursive NIL Framework checkout and keep the application SDK
+  preflight separate from the build tool's compiler selection.
+
 - Check the [Particle resume result](docs/adr/0003-particle-resume-result.md)
   against the public and development compilers when changing shared history.
   Run the named chat and default interrupted chat tests on both.

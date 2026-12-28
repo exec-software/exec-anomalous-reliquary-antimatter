@@ -25,11 +25,18 @@ application in that environment. Signing material belongs outside this
 repository. Do not commit locally generated keys, images or runtime traces.
 
 Follow the [Linux dependency instructions](../readme.md#run-the-linux-development-build)
-and install the locked renderer dependencies with `npm ci`. Keep sibling
-checkouts of `exec-nil-framework` with a built compiler for Djinn,
-`exec-anomalous-linux-a2eruntime` for packaging and `exec-anomalous` for
-independent verification. Override their locations with `DJINN_SDK`,
-`A2E_ROOT` and `ANOMALOUS_ROOT`. A2E needs x86-64 Linux, Python 3.11+ with `cryptography`, a C11
+and install the locked renderer dependencies with `npm ci`. For Djinn, use
+a recursive [NIL Framework checkout](guide.md#sdk-prerequisites) with a built
+compiler. Both `exec-nil-framework` and `exec-nilf` work as sibling names.
+Keep `exec-anomalous-linux-a2eruntime` alongside the app for packaging and
+`exec-anomalous` for independent verification. Override their locations with
+`DJINN_SDK`, `A2E_ROOT` and `ANOMALOUS_ROOT`.
+
+The application needs its own compatible `NIL_SDK` and `NIL_STD`. A2E builds
+the pattern and WebView adapters from the matching compiler sources, including
+`Context::set_minimum_window_size`. Run `./scripts/package-elf.sh --check-sdk`
+for the application source checks, then build both packages to test the native
+interfaces. A2E needs x86-64 Linux, Python 3.11+ with `cryptography`, a C11
 compiler, GNU binutils, OpenSSL development files, liblz4.so.1 and a Rust
 compiler with edition 2024 support. The loopback checks in `build compare`
 require Python 3.12+, Linux user and network namespaces, procfs, util-linux

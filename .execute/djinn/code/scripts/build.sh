@@ -71,6 +71,7 @@ if [ -n "${DJINN_SDK:-}" ]; then
 else
     set -- "$exec_dir/djinn-runtime/nil-sdk/bin" \
         "$exec_dir/../../exec-nil-framework" \
+        "$exec_dir/../../exec-nilf" \
         "${NIL_SDK:-}"
 fi
 for candidate do
