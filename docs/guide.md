@@ -298,8 +298,8 @@ Use these revisions together while the reviews are open.
 
 | Component | Tested revision |
 | --- | --- |
-| Framework and its 21 pinned components | [e2d471a](https://github.com/exec-software/exec-nilf/tree/e2d471a2bd19382ed73d69b8b5a1680df8965c39) |
-| Web | [d6c8a8d](https://github.com/exec-software/exec-nilf-web/tree/d6c8a8df13982546eb13ef4ef4eb36b22e9cfdc9) |
+| Framework and its 21 pinned components | [3acb31d](https://github.com/exec-software/exec-nilf/tree/3acb31d9c4f4a9debd2df98c05aaeb10a565719a) |
+| Web | [d983e56](https://github.com/exec-software/exec-nilf-web/tree/d983e56aef9519185f3f1755ff3c6ee34a975867) |
 | WebView and native provider | [29c0a93](https://github.com/exec-software/exec-nilf-webview/tree/29c0a93ca881be9aa6df786aa3dd6111562fdc2a) |
 
 Install the C++ and LLVM development tools, CMake, pkg-config, GTK4,
@@ -310,10 +310,10 @@ run the following. The explicit fetches work while reviews are pending.
 Keep the CMake build tree for the A2E adapter checks.
 
 ```sh
-git -C ../exec-nilf fetch origin e2d471a2bd19382ed73d69b8b5a1680df8965c39
+git -C ../exec-nilf fetch origin 3acb31d9c4f4a9debd2df98c05aaeb10a565719a
 git -C ../exec-nilf switch --detach FETCH_HEAD
 git -C ../exec-nilf submodule update --init --recursive
-git -C ../exec-nilf-web fetch origin d6c8a8df13982546eb13ef4ef4eb36b22e9cfdc9
+git -C ../exec-nilf-web fetch origin d983e56aef9519185f3f1755ff3c6ee34a975867
 git -C ../exec-nilf-web switch --detach FETCH_HEAD
 git -C ../exec-nilf-webview fetch origin 29c0a93ca881be9aa6df786aa3dd6111562fdc2a
 git -C ../exec-nilf-webview switch --detach FETCH_HEAD
