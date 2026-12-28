@@ -65,8 +65,14 @@ there before rebuilding. Particle checks for the new sibling names first.
 For each missing sibling it also accepts the previous `exec-nil-framework`,
 `exec-nil-framework-shell` or `exec-nil-framework-web` directory. To choose
 other locations, set `NIL_FRAMEWORK`, `NIL_SHELL` and `NIL_WEB` to their
-source roots. Each override takes precedence over discovery. Particle also
-recognizes the compiler under `build/cmake/bin` from NIL's SDK build script.
+source roots. Each override takes precedence over discovery.
+
+`NIL_FRAMEWORK` also accepts a flat SDK. In a framework checkout Particle
+first looks for a complete Djinn package matching `VERSION` under
+`.execute/djinn-void/packages` (`nilf-v` or `nil-framework-v`). Then it checks
+`build/bin`, `.execute/djinn-void/cmake/bin`, `build/cmake/bin` and the installed
+`sdk` directory. It uses the selected build's compiler, interpreter and
+standard library together.
 
 Then write a settings file and check it:
 

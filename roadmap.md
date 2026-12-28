@@ -13,9 +13,8 @@ a release or change the daily installation.
   and the resulting packages pass the desktop tests.
 - Follow [ADR 0015](docs/adr/0015-nilf-bootstrap.md) when refreshing Djinn.
   Keep file sizes and directory checks unambiguous in the application
-  and the shared Execute starter. Verify SDK selection separately from
-  the application preflight.
-
+  and the [shared Execute starter](https://github.com/exec-software/exec/pull/4).
+  Verify SDK selection separately from the application preflight.
 - Check the [Particle resume result](docs/adr/0003-particle-resume-result.md)
   against the public and development compilers when changing shared history.
   Run the named chat and default interrupted chat tests on both.
@@ -92,6 +91,6 @@ a release or change the daily installation.
   covered by the Linux picker and restart tests. The desktop can preview local
   Claude Code, Codex, Cursor, Antigravity and Gemini CLI transcripts.
 - [OpenCode database preview](docs/adr/0002-read-only-opencode.md) uses the
-  optional [NIL read-only SQLite driver](https://github.com/exec-software/exec-nil-framework/pull/95).
+  optional [NIL read-only SQLite driver](https://github.com/exec-software/exec-nilf/pull/95).
   Recheck both frontends and the desktop fixtures when the packaged SDK
   picks it up. Keep session JSON imports available on older runtimes.

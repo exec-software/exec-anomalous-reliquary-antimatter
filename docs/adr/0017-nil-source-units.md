@@ -21,12 +21,22 @@ missing standard library and print the submodule command.
 
 Lambda checks the shorter SDK paths inside a desktop session after the
 explicit setting and before the two older paths. A sessionless start keeps
-the existing signed A2E relay probes. No new guest filesystem access is
-required.
+the existing signed A2E relay probes. A health check alone has no need to
+select an assistant. With no launcher session, wait until the first valid
+non-health request before initializing setup under the profile lock.
+The browser and desktop launchers still initialize setup before reporting
+readiness. A windowless Atoma Host keeps its existing profile. No new
+guest filesystem access is required.
 
 Use the qualified directory and file size calls from [ADR 0006](0006-djinn-qualified-nil-imports.md).
 Keep the established Djinn search order from [ADR 0015](0015-nilf-bootstrap.md).
 The desktop and Particle prefer the shorter names for sibling checkouts.
+Follow the [Execute starter's version selection](https://github.com/exec-software/exec/pull/4)
+for installed Djinn packages. Use only the three-part release named by
+the framework's `VERSION` file. Cached packages for other releases may
+belong to a different compiler and standard library. Require an executable
+interpreter alongside the compiler when selecting a bundle toolchain.
+Otherwise the compiler can embed an unrelated interpreter from `PATH`.
 Keep the Djinn and application SDK selections independent. The public
 framework at `76668871` builds the driver and Particle. The desktop still
 needs compatible standard library and Web sources for verified files,
@@ -47,6 +57,7 @@ and run the following commands in the application checkout.
 
 ```sh
 python3 -B tests/sdk_paths.py -v
+python3 -B tests/sdk_preflight.py
 python3 -B particle/tests/build_layout.py
 ./particle/scripts/build.sh
 ```
@@ -57,3 +68,6 @@ and repeat the check. Build the package and run the relocated Linux and
 Lambda tests with a disposable profile. Confirm that the configured SDK
 wins over both sibling names and that an empty submodule produces recovery
 instructions without changing the checkout.
+
+Run `python3 -B tests/assistant_setup.py --package artifacts/current/linux`
+and check both signed relay and health requests on first launch and restart.

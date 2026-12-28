@@ -13,7 +13,7 @@ the writer or reading arbitrary user-selected SQL would exceed that purpose.
 
 Keep the [existing consent and preview flow](0001-review-local-chat-imports.md).
 Offer discovery on the main desktop only when NIL advertises
-[`sqlite-readonly`](https://github.com/exec-software/exec-nil-framework/pull/95).
+[`sqlite-readonly`](https://github.com/exec-software/exec-nilf/pull/95).
 This check runs without opening a user file. Show the exact XDG data path
 in the native dialog. After approval, check the file and existing SQLite
 sidecars for links and unexpected file types. Open once using the read-only

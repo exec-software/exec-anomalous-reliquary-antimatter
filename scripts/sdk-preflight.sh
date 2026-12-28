@@ -10,6 +10,31 @@ antimatter_sibling() {
     fi
 }
 
+# Follow the framework's VERSION. Other releases can share this cache.
+antimatter_checkout_sdk() (
+    if [ -f "$1/VERSION" ] && [ ! -L "$1/VERSION" ]; then
+        release=$(head -c 257 -- "$1/VERSION")
+        case "$release" in *[!0-9.]*) release="" ;; esac
+        if [ "${#release}" -lt 256 ] && printf '%s' "$release" | grep -Eq '^[0-9]+[.][0-9]+[.][0-9]+$'; then
+            for prefix in nilf-v nil-framework-v; do
+                candidate="$1/.execute/djinn-void/packages/$prefix$release"
+                if [ -f "$candidate/nilcompiler" ] && [ -x "$candidate/nilcompiler" ] &&
+                        [ -f "$candidate/nilinterpreter" ] && [ -x "$candidate/nilinterpreter" ] &&
+                        [ -f "$candidate/nilbuild" ] && [ -x "$candidate/nilbuild" ] &&
+                        [ -f "$candidate/nilstd/prelude.ny" ]; then
+                    printf '%s\n' "$candidate"
+                    return
+                fi
+            done
+        fi
+    fi
+    if [ -f "$1/sdk/nilcompiler" ] || [ -f "$1/sdk/bin/nilcompiler" ]; then
+        printf '%s\n' "$1/sdk"
+    else
+        printf '%s\n' "$1"
+    fi
+)
+
 antimatter_sdk_paths() {
     sdk=${NIL_SDK:-"$1/build/nil-sdk"}
     nil_web=${NIL_WEB_ROOT:-"$1/build/deps/nil-web"}
@@ -17,8 +42,7 @@ antimatter_sdk_paths() {
     if [ -z "${NIL_WEB_ROOT:-}" ] && [ ! -d "$nil_web" ]; then nil_web=$(antimatter_sibling "$1" -web); fi
     if [ -z "${NIL_WEBVIEW_ROOT:-}" ] && [ ! -d "$webview" ]; then webview=$(antimatter_sibling "$1" -webview); fi
     if [ -z "${NIL_SDK:-}" ] && [ ! -d "$sdk" ]; then
-        sdk=$(antimatter_sibling "$1" "")
-        if [ -f "$sdk/sdk/nilcompiler" ] || [ -f "$sdk/sdk/bin/nilcompiler" ]; then sdk=$sdk/sdk; fi
+        sdk=$(antimatter_checkout_sdk "$(antimatter_sibling "$1" "")")
     fi
 
     # A framework checkout has *directories* named nilcompiler and nilbuild.
@@ -27,6 +51,8 @@ antimatter_sdk_paths() {
         sdk_bin=$sdk/bin
         if [ -f "$sdk/build/bin/nilcompiler" ]; then
             sdk_bin=$sdk/build/bin
+        elif [ -f "$sdk/.execute/djinn-void/cmake/bin/nilcompiler" ]; then
+            sdk_bin=$sdk/.execute/djinn-void/cmake/bin
         elif [ -f "$sdk/build/cmake/bin/nilcompiler" ]; then
             sdk_bin=$sdk/build/cmake/bin
         fi

@@ -25,14 +25,18 @@ def check(root):
     write(project / "build/make-docs", "#!/bin/sh\nexit 0\n", executable=True)
     calls = project / "build/calls"
 
-    def sources(name, compiler):
-        framework, shell, web = (root / (name + suffix) for suffix in ("", "-shell", "-web"))
-        write(framework / compiler,
+    def tools(binaries, stdlib):
+        write(binaries / "nilcompiler",
               '#!/bin/sh\nprintf "%s\\n" "$0" "$@" >> build/calls\n', executable=True)
-        write(framework / "nilstd/src/prelude.ny")
+        write(binaries / "nilinterpreter", "#!/bin/sh\nexit 1\n", executable=True)
+        write(stdlib / "prelude.ny")
+        return [binaries / "nilcompiler", stdlib]
+
+    def sources(name, binaries):
+        framework, shell, web = (root / (name + suffix) for suffix in ("", "-shell", "-web"))
         (shell / "src/nilshell").mkdir(parents=True)
         (web / "src/nilweb").mkdir(parents=True)
-        return framework, shell, web, compiler
+        return framework, shell, web, tools(framework / binaries, framework / "nilstd/src")
 
     def run(expected, **overrides):
         calls.unlink(missing_ok=True)
@@ -42,21 +46,48 @@ def check(root):
             assert result.returncode == 1 and not calls.exists(), result
             return result.stderr
         assert result.returncode == 0, result
-        framework, shell, web, compiler = expected
+        _, shell, web, sdk = expected
         paths = [Path(item).resolve() for item in calls.read_text().splitlines() if item.startswith("/")]
-        program = [framework / compiler, framework / "nilstd/src", shell / "src"]
+        program = sdk + [shell / "src"]
         assert paths == program + (program + [web / "src"] if web else []), paths
 
-    legacy = sources("exec-nil-framework", "build/bin/nilcompiler")
+    legacy = sources("exec-nil-framework", "build/bin")
     run(legacy)
-    current = sources("exec-nilf", "build/cmake/bin/nilcompiler")
+    current = sources("exec-nilf", "build/cmake/bin")
     run(current)
     run(legacy, NIL_FRAMEWORK=legacy[0], NIL_SHELL=legacy[1], NIL_WEB=legacy[2])
     run((*current[:2], None, current[3]), NIL_WEB=root / "absent")
     assert "NIL_FRAMEWORK" in run(None, NIL_FRAMEWORK=root / "absent")
     assert "NIL_SHELL" in run(None, NIL_SHELL=root / "absent")
-    write(current[0] / "nilf.units.json", "{}")
-    (current[0] / "nilstd/src/prelude.ny").unlink()
+    framework = current[0]
+    void = framework / ".execute/djinn-void"
+    djinn = tools(void / "cmake/bin", framework / "nilstd/src")
+    run((*current[:3], djinn))
+    version = framework / "VERSION"
+    write(version, "1.2.3\n")
+    packages = void / "packages"
+    older = packages / "nilf-v1.2.2"
+    tools(older, older / "nilstd")
+    run((*current[:3], djinn))
+    for prefix in ("nil-framework-v", "nilf-v"):
+        package = packages / (prefix + "1.2.3")
+        bundled = tools(package, package / "nilstd")
+        run((*current[:3], bundled))
+        run((*current[:3], bundled), NIL_FRAMEWORK=package)
+    for invalid in ("1.2", "1.2.3/.", "1.2.3\n1.2.3"):
+        write(version, invalid)
+        run((*current[:3], djinn))
+    write(root / "outside", "1.2.3")
+    version.unlink()
+    version.symlink_to(root / "outside")
+    run((*current[:3], djinn))
+    version.unlink()
+    write(version, "1.2.3")
+    (packages / "nilf-v1.2.3/nilinterpreter").unlink()
+    (packages / "nil-framework-v1.2.3/nilstd/prelude.ny").unlink()
+    run((*current[:3], djinn))
+    write(framework / "nilf.units.json", "{}")
+    (framework / "nilstd/src/prelude.ny").unlink()
     assert "git submodule update --init --recursive" in run(None)
 
 

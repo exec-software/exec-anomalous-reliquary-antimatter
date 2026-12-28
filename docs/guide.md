@@ -289,8 +289,11 @@ Keep the application compiler, runtime and standard library together.
 Explicit environment variables take precedence over the project-local
 `build/nil-sdk` and `build/deps` directories. For sibling checkouts the
 application scripts look for `exec-nilf`, `exec-nilf-web` and `exec-nilf-webview` first.
-The older `exec-nil-framework` names still work. An SDK in `sdk/` and
-source builds in `build/bin/` or `build/cmake/bin/` are supported.
+The older `exec-nil-framework` names still work. Automatic discovery accepts
+a flat SDK under `sdk/` and compiler builds under `build/bin/`,
+`build/cmake/bin/` or `.execute/djinn-void/cmake/bin/`. For Djinn packages
+under `.execute/djinn-void/packages/`, the version must match the framework's
+`VERSION` file. Both `nilf-v` and `nil-framework-v` package names are supported.
 
 The following example assumes compatible development checkouts. Here
 `nil-app` is the application framework tree. Use `CMAKE_SKIP_RPATH=ON`

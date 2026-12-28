@@ -22,7 +22,7 @@ TOOLS = ("nilcompiler", "nilinterpreter", "nilbuild")
 def install(folder, standard):
     folder.mkdir(parents=True, exist_ok=True)
     for name in TOOLS:
-        (folder / name).touch()
+        (folder / name).touch(mode=0o700)
     standard.mkdir(parents=True, exist_ok=True)
     (standard / "prelude.ny").touch()
 
@@ -72,10 +72,37 @@ class SDKPaths(unittest.TestCase):
         web, view = self.parent / "exec-nilf-web", self.parent / "exec-nilf-webview"
         for module in TOOLS:
             (root / module).mkdir(parents=True)
-        for suffix in ("build/cmake/bin", "build/bin"):
+        for suffix in ("build/cmake/bin", ".execute/djinn-void/cmake/bin", "build/bin"):
             install(root / suffix, std)
             self.check(root / suffix, std, web, view)
         self.check(root / "build/bin", std, web, view, NIL_SDK=root / "build")
+
+    def test_matching_djinn_package(self):
+        root = self.parent / "exec-nilf"
+        web, view = self.parent / "exec-nilf-web", self.parent / "exec-nilf-webview"
+        cache = root / ".execute/djinn-void/packages"
+        installed = root / "sdk"
+        install(installed, installed / "nilstd")
+        version = root / "VERSION"
+        version.write_text("1.2.3\n")
+        stale = cache / "nilf-v9.9.9"
+        install(stale, stale / "nilstd")
+        self.check(installed, installed / "nilstd", web, view)
+        for prefix in ("nil-framework-v", "nilf-v"):
+            selected = cache / (prefix + "1.2.3")
+            install(selected, selected / "nilstd")
+            self.check(selected, selected / "nilstd", web, view)
+        (selected / "nilinterpreter").chmod(0o600)
+        alternative = cache / "nil-framework-v1.2.3"
+        self.check(alternative, alternative / "nilstd", web, view)
+        (selected / "nilinterpreter").chmod(0o700)
+        self.check(installed, installed / "nilstd", web, view, NIL_SDK=installed)
+        version.write_text("1.2.3\n9.9.9\n")
+        self.check(installed, installed / "nilstd", web, view)
+        version.unlink()
+        version.symlink_to(root / "other")
+        (root / "other").write_text("9.9.9")
+        self.check(installed, installed / "nilstd", web, view)
 
     def test_explicit_overrides_are_authoritative(self):
         selected = self.parent / "overrides"
