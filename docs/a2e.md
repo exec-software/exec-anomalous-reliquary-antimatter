@@ -11,8 +11,13 @@ use the same WebView and the same optional vendor payloads.
 
 ## Build the pair
 
-Use an A2E development checkout that supports `a2e.linux.probe.v4` or
-`a2e.linux.probe.v5`. It must contain `a2e/package.py`, `a2e/probe_hosted.py`,
+For the full comparison, use [A2E with v11 support](https://github.com/exec-software/exec-anomalous-linux-a2eruntime/pull/2)
+and the matching SDK pattern adapter. The paired driver requests
+`--wide-locals` for the Particle-enabled server. This allows 288 local
+slots per frame for the movie and health probes. See
+[ADR 0014](adr/0014-a2e-particle-locals.md). The comparator also accepts
+earlier signed v4, v5 and v10 pairs and checks their original limits. The runtime
+checkout must contain `a2e/package.py`, `a2e/probe_hosted.py`,
 `native/probe_webview.cpp`, `tests/verify_profile.sh` and
 `tests/check_native.py`. A checkout without these files cannot assemble
 the hosted edition. Use `.execute/djinn.an build linux` for the standalone
@@ -20,15 +25,23 @@ application in that environment. Signing material belongs outside this
 repository. Do not commit locally generated keys, images or runtime traces.
 
 Follow the [Linux dependency instructions](../readme.md#run-the-linux-development-build)
-and install the locked renderer dependencies with `npm ci`. Keep sibling
-checkouts of `exec-nil-framework` with a built compiler for Djinn,
-`exec-anomalous-linux-a2eruntime` for packaging and `exec-anomalous` for
-independent verification. Override their locations with `DJINN_SDK`,
-`A2E_ROOT` and `ANOMALOUS_ROOT`. A2E needs x86-64 Linux, Python 3.10+ with `cryptography`, a C11
+and install the locked renderer dependencies with `npm ci`. For Djinn, use
+a recursive [NIL Framework checkout](guide.md#sdk-prerequisites) with a built
+compiler. Both `exec-nil-framework` and `exec-nilf` work as sibling names.
+Keep `exec-anomalous-linux-a2eruntime` alongside the app for packaging and
+`exec-anomalous` for independent verification. Override their locations with
+`DJINN_SDK`, `A2E_ROOT` and `ANOMALOUS_ROOT`.
+
+The application needs its own compatible `NIL_SDK` and `NIL_STD`. A2E builds
+the pattern and WebView adapters from the matching compiler sources, including
+`Context::set_minimum_window_size`. Run `./scripts/package-elf.sh --check-sdk`
+for the application source checks, then build both packages to test the native
+interfaces. A2E needs x86-64 Linux, Python 3.11+ with `cryptography`, a C11
 compiler, GNU binutils, OpenSSL development files, liblz4.so.1 and a Rust
 compiler with edition 2024 support. The loopback checks in `build compare`
 require Python 3.12+, Linux user and network namespaces, procfs, util-linux
-`unshare` with `--keep-caps` and iproute2.
+`unshare` with `--keep-caps`, iproute2 and `strace`. The engine fixtures
+expect Beholdd to be absent from the system search path.
 
 Run these commands in the application checkout.
 
@@ -201,6 +214,103 @@ checksum operation for an empty settings store. No random bytes belong in
 the report. The guest stops at `file.write_bytes_durable` before it can
 accept HTTP requests. These two probes also return 1 with a blocked location.
 
+The v11 policy includes the following scenarios introduced across v6
+through v10. Each command runs in a disposable profile and exits 1 with
+a receipt at the expected service limit.
+
+```sh
+./a2e probe antimatter-next.re server settings
+./a2e probe antimatter-next.re server settings-reopen
+./a2e probe antimatter-next.re server relay
+./a2e probe antimatter-next.re server relay-reopen
+./a2e probe antimatter-next.re server engine
+./a2e probe antimatter-next.re server engine-reopen
+./a2e probe antimatter-next.re server movie
+./a2e probe antimatter-next.re server movie-reopen
+./a2e probe antimatter-next.re server health
+./a2e probe antimatter-next.re server health-reopen
+```
+
+The v6 `server settings` test runs the guest through initial publication,
+two reads of the 70-byte empty store and replacement with the 176-byte
+default profile migration. `server settings-reopen` records this sequence
+in `first_launch`, closes the first task and starts a second guest in the
+same temporary profile. It reacquires both locks, reads the migrated
+settings once and performs no writes. Expect 59 service replies on first
+launch and 48 on restart. Both return 1 at the Lambda relay's eight-byte
+`random.hex` request, after the earlier startup and journal draws.
+
+Compare `settings`, `linux_settings` and `matches_linux_settings` in
+each receipt. `linux_publications` records the independent Linux process's
+create and replacement events and the two intervening reads. If replacement
+wins the race to inspect the initial bytes, `initial_verified` is false.
+The final file, permissions, held lock and checksum must always match.
+The second Linux run must reuse the lock file and leave the store unchanged.
+The test never uses the user's profile. See
+[ADR 0008](adr/0008-a2e-settings-comparison.md) for the restart checks
+and display test limits.
+
+The v7 `server relay` and `server relay-reopen` tests continue through
+the eight-byte draw, the private runtime and two compiler candidates.
+They check two missing files, hash the virtual state root and run the
+SDK matcher on the empty endpoint, the default Goetic URL and its port.
+Expect 70 replies on first launch and 59 on restart. Both stop with exit
+1 at `keyring.lookup_begin` before any keyring operation. The Linux test
+sets `ANTIMATTER_KEYRING=off` and reaches listener polling. Inspect
+`linux_relay` and `matches_linux_relay` for the shared observations,
+including entropy lengths and missing paths. See
+[ADR 0009](adr/0009-a2e-relay-comparison.md) for the scope.
+
+The v8 `server engine` and `server engine-reopen` tests give the guest
+the same `ANTIMATTER_KEYRING=off` and `PATH=/usr/bin:/bin` as Linux.
+Inspect `linux_engine` and `matches_linux_engine` for the absent Beholdd
+installation, the failed no-follow manifest read, Git and gh metadata
+and missing media settings. Both processes stop at `convert.try_to_f64`
+while validating the default audio profile. When both tools are in
+`/usr/bin` there are 82 replies on first launch and 71 after restart.
+Each fallback to `/bin` adds one reply. The application never runs
+these tools during discovery. See
+[ADR 0010](adr/0010-a2e-engine-comparison.md) for the evidence.
+
+The v9 `server movie` and `server movie-reopen` probes continue through
+three missing movie bindings, the remaining default profile lookups and
+one idle turn on the private listener. Check `matches_linux_movie` and
+`matches_linux_profile` alongside `linux_movie` and `linux_profile`.
+With Git and gh in `/usr/bin` the guest completes 107 requests on first
+launch and 96 after restart. Both runs record 77 monotonic samples
+with Particle, or 75 on the earlier v10 reference.
+The first `net.wait` times out after 100 ms and `net.next_ready` returns
+zero. A second wait reaches the signed limit at line 369 and exits 1.
+The Linux trace independently confirms two idle timeouts on the same
+listener. Neither fixture exercises guest HTTP handling. See
+[ADR 0011](adr/0011-a2e-movie-comparison.md) for the comparison.
+
+The v10 `server health` and `server health-reopen` probes exercise
+one real `GET /healthz` on private loopback. The guest accepts a client,
+reads the request, generates the reply and closes the connection.
+Two waits report one ready socket each. The third wait reaches the
+signed limit at line 369 and exits 1. With Git and gh in `/usr/bin`,
+expect 132 service replies on first launch and 121 on restart, with
+113 monotonic samples each with Particle, or 110 on the v10 reference.
+The command's raw receipt includes
+`net.received` and the response digest in `net.send_some`.
+
+In `comparison.json`, check `matches_linux_health` and `linux_health`,
+including the nested `first_launch` on restart. The comparator runs
+the matching Linux server independently and checks the entire HTTP 200
+response, including headers, against the guest. The default response
+is 330 bytes, with the 15-byte body `antimatter-next`. It also checks
+client EOF and a return to polling just the listener. See
+[ADR 0013](adr/0013-a2e-health-comparison.md).
+Run `python3 -B tests/check_a2e_health.py artifacts/current/comparison.json`
+to check that altered replies and Linux socket traces are rejected.
+
+The comparison runs up to four isolated server profiles concurrently.
+First launch and restart stay together in each fixture. Reports keep
+the declared scenario order. See [ADR 0012](adr/0012-a2e-independent-profiles.md).
+If Djinn reaches its ten-minute limit on a busy host, the same comparison
+driver is available as `scripts/build-targets.sh compare`.
+
 `desktop smoke` runs the signed desktop through navigation, renderer setup,
 window close and exit 0. A Linux HTTP controller serves verified renderer
 bytes and only the `setup:get` bridge call. It uses the signed server's
@@ -237,7 +347,8 @@ The separate `linux_probes` section records the disposable scenarios,
 including ordered replies and matches against the unchanged Linux build.
 Only the hosted path runs the full editor workflow. Ordinary launches
 and the original server probes keep only `edition_read`. The listener,
-startup, catalog and desktop probes use separate signed descriptors with `clock_read`.
+startup, catalog, settings, relay, engine, movie, health and desktop probes
+use separate signed descriptors with `clock_read`.
 Their committed samples are in `anpg.monotonic_ms`. The Linux server fixture supplies
 wall time after locking and records it in the `std_time.now` reply.
 
@@ -246,6 +357,7 @@ renderer, raw and packed programs and statically encoded service calls. Those
 calls identify areas to exercise. The comparison checks each probe's declared
 operations against the static list and rejects unexpected grants or limits.
 Run `python3 tests/a2e_catalog.py` for the isolated policy and receipt tests.
+Use `python3 tests/check_a2e_profiles.py` for scheduling and restart checks.
 See [open qualification work](../roadmap.md) for the remaining native boundaries.
 
 

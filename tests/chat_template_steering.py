@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 
 from agent_tasks import application
+from assistant_setup import DEFAULT_IDENTITY
 from chat_partial_recovery import prepare
 from desktop_window_actions import until
 from elf_package import bridge
@@ -109,6 +110,9 @@ def verify(bundle, root):
                 scenario(prompt, 2, failed=True)
             scenario("retry-failed", 3, failed=True)
             initial, original, repaired = scenario("strict", 3)
+            for attempt in (initial, original, repaired):
+                system, = [row["content"] for row in attempt["messages"] if row["role"] == "system"]
+                assert system.startswith(DEFAULT_IDENTITY) and system.count(DEFAULT_IDENTITY) == 1
             assert not any(str(row.get("content")).startswith(BOUNDARY) for row in original["messages"])
             assert repaired["messages"][-2]["role"] == "assistant" and repaired["messages"][-2]["content"].startswith(BOUNDARY)
             assert repaired["messages"][:-2] == original["messages"][:-1]

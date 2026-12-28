@@ -38,7 +38,7 @@ if [ "$target" != linux ]; then
     test -f "$a2e/a2e/package.py" && test -f "$a2e/a2e/probe_hosted.py" &&
         test -x "$a2e/tests/verify_profile.sh" &&
         test -f "$kernel/crates/anomalous-native-runtime/src/lib.rs" || {
-        echo 'Set A2E_ROOT to a compatible A2E v4 or v5 development runtime and ANOMALOUS_ROOT to the kernel checkout. See docs/a2e.md.' >&2
+        echo 'Set A2E_ROOT to a compatible A2E v11 runtime and ANOMALOUS_ROOT to the kernel checkout. See docs/a2e.md.' >&2
         exit 1
     }
 fi
@@ -48,7 +48,7 @@ trap 'rm -rf -- "$stage"' EXIT
 trap 'exit 1' HUP INT TERM
 ./scripts/package-elf.sh "$stage/linux"
 if [ "$target" != linux ]; then
-    (cd "$a2e" && python3 -m a2e.package "$stage/linux" "$stage/anomalous")
+    (cd "$a2e" && python3 -m a2e.package "$stage/linux" "$stage/anomalous" --wide-locals)
     "$a2e/tests/verify_profile.sh" "$kernel" "$stage/anomalous"
     python3 "$a2e/tests/check_delivery.py" "$stage/anomalous"
     python3 "$a2e/tests/check_reliquary.py" "$stage/anomalous"

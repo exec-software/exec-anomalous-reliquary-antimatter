@@ -6,6 +6,15 @@ a release or change the daily installation.
 
 ## Build and comparison gates
 
+- Check [NIL source units and SDK selection](docs/adr/0017-nil-source-units.md)
+  with a fresh recursive checkout. The public compiler builds Djinn and
+  Particle. Keep the desktop on matching development sources until the
+  public standard library and Web APIs pass `scripts/package-elf.sh --check-sdk`
+  and the resulting packages pass the desktop tests.
+- Follow [ADR 0015](docs/adr/0015-nilf-bootstrap.md) when refreshing Djinn.
+  Keep file sizes and directory checks unambiguous in the application
+  and the [shared Execute starter](https://github.com/exec-software/exec/pull/4).
+  Verify SDK selection separately from the application preflight.
 - Check the [Particle resume result](docs/adr/0003-particle-resume-result.md)
   against the public and development compilers when changing shared history.
   Run the named chat and default interrupted chat tests on both.
@@ -27,6 +36,24 @@ a release or change the daily installation.
   test runtime. Compare native URL, title and revision results with real
   Linux inputs and record both entry-point barriers independently.
 
+## Assistant profiles
+
+- Keep [first-run setup](docs/adr/0004-profile-assistant.md) consistent
+  across the renderer, Linux host and signed A2E reader. Exercise upgrades,
+  interrupted setup, named-profile isolation and the main Chat request
+  alongside the existing context and specialist tests.
+
+- Verify [Atoma Host](docs/adr/0016-atoma-host.md) on standalone Linux with
+  one ordinary profile owner, paired TLS resume and a scheduled task.
+  Keep desktop-only features and the browser bridge out of host mode.
+  Native Anomalous service startup remains open.
+
+## Connected chats
+
+- Check [bounded conversation search](docs/adr/0007-connected-chat-search.md)
+  in Lambda and classic. Keep filtering local and check direct links at
+  tool dispatch, including revocation while a model response is in flight.
+
 ## Native Anomalous gates still open
 
 - Qualify the experimental signed A2E1 Reliquary profile or migrate it to
@@ -42,9 +69,12 @@ a release or change the daily installation.
   desktop and listener clock grants and separate server wall time.
   Keep the desktop smoke through setup and exit 0 working without the Linux
   NIL interpreter. The v5 probes list empty and populated download directories
-  and reach the first durable write for the private settings store. Verify
-  that write, advance the guest server to accepting HTTP requests and
-  connect it to WebKit. Keep comparing `setup:get`,
+  and reach the first durable write for the private settings store.
+  The v11 comparison checks that write and the read-only restart,
+  relay and engine discovery, an idle turn and one private HTTP request
+  per launch. Keep the signed local limits and the additional Particle
+  clock samples covered. Exercise repeated requests and renderer traffic before
+  connecting the guest server to WebKit. Keep comparing `setup:get`,
   `surface:get`, `surface:open-layout` and `user:get` against the Linux
   server in the paired desktop probe.
   Verify the setup wizard and Lambda desktop separately from the page check.
@@ -60,6 +90,7 @@ a release or change the daily installation.
 - Keep the [review and consent contract](docs/adr/0001-review-local-chat-imports.md)
   covered by the Linux picker and restart tests. The desktop can preview local
   Claude Code, Codex, Cursor, Antigravity and Gemini CLI transcripts.
-- OpenCode session exports work today. A direct database preview requires
-  a NIL SQLite connection that cannot create or modify the source. Qualify
-  that provider independently and retain manual exports on older SDKs.
+- [OpenCode database preview](docs/adr/0002-read-only-opencode.md) uses the
+  optional [NIL read-only SQLite driver](https://github.com/exec-software/exec-nilf/pull/95).
+  Recheck both frontends and the desktop fixtures when the packaged SDK
+  picks it up. Keep session JSON imports available on older runtimes.

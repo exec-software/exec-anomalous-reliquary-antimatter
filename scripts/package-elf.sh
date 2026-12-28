@@ -55,23 +55,9 @@ case $name in
     .|..|/) fail 'Choose a name for the package output directory.' ;;
 esac
 
-sdk=${NIL_SDK:-"$root/build/nil-sdk"}
-nil_web=${NIL_WEB_ROOT:-"$root/build/deps/nil-web"}
-webview=${NIL_WEBVIEW_ROOT:-"$root/build/deps/nil-webview"}
-if [ -z "${NIL_SDK:-}" ] && [ ! -d "$sdk" ]; then sdk="$root/../exec-nil-framework/sdk"; fi
-if [ -z "${NIL_WEB_ROOT:-}" ] && [ ! -d "$nil_web" ]; then nil_web="$root/../exec-nil-framework-web"; fi
-if [ -z "${NIL_WEBVIEW_ROOT:-}" ] && [ ! -d "$webview" ]; then webview="$root/../exec-nil-framework-webview"; fi
+. "$root/scripts/sdk-preflight.sh"
+antimatter_sdk_paths "$root"
 
-compiler=${NIL_COMPILER:-"$sdk/nilcompiler"}
-interpreter=${NIL_INTERPRETER:-"$sdk/nilinterpreter"}
-builder=${NIL_BUILDER:-"$sdk/nilbuild"}
-if [ -z "${NIL_COMPILER:-}" ] && [ ! -f "$compiler" ]; then compiler="$sdk/bin/nilcompiler"; fi
-if [ -z "${NIL_INTERPRETER:-}" ] && [ ! -f "$interpreter" ]; then interpreter="$sdk/bin/nilinterpreter"; fi
-if [ -z "${NIL_BUILDER:-}" ] && [ ! -f "$builder" ]; then builder="$sdk/bin/nilbuild"; fi
-
-stdlib=${NIL_STD:-"$sdk/nilstd"}
-if [ -z "${NIL_STD:-}" ] && [ "$sdk" = "$root/build/nil-sdk" ]; then stdlib="$root/build/deps/nil/nilstd/src"; fi
-if [ -d "$stdlib/src" ]; then stdlib="$stdlib/src"; fi
 nil_license=${NIL_LICENSE:-"$stdlib/../../LICENSE"}
 if [ -z "${NIL_LICENSE:-}" ] && [ ! -f "$nil_license" ]; then nil_license="$sdk/LICENSE"; fi
 
@@ -83,7 +69,6 @@ esac
 for executable in "$compiler" "$interpreter" "$builder"; do
     [ -f "$executable" ] && [ -x "$executable" ] || fail "NIL executable unavailable at $executable. Check NIL_SDK and binary overrides."
 done
-. "$root/scripts/sdk-preflight.sh"
 antimatter_check_sdk_sources "$stdlib" "$nil_web" "$webview"
 [ -f "$provider" ] || fail "WebView provider unavailable at $provider. Set NILWEBVIEW_PROVIDER to the built library."
 provider_directory=$(dirname -- "$provider")

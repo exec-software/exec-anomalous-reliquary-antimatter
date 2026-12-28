@@ -1,4 +1,88 @@
-# Sourced after the caller has resolved its SDK layout and overrides.
+# Copyright (C) 2008 - 2026 Execute Software. All rights reserved.
+# SPDX-License-Identifier: MIT
+# Shared by the browser server, desktop launcher and Linux packager.
+# A selected SDK and its standard library must describe the same build.
+antimatter_sibling() {
+    if [ -d "$1/../exec-nilf$2" ] || [ ! -d "$1/../exec-nil-framework$2" ]; then
+        printf '%s\n' "$1/../exec-nilf$2"
+    else
+        printf '%s\n' "$1/../exec-nil-framework$2"
+    fi
+}
+
+# Follow the framework's VERSION. Other releases can share this cache.
+antimatter_checkout_sdk() (
+    if [ -f "$1/VERSION" ] && [ ! -L "$1/VERSION" ]; then
+        release=$(head -c 257 -- "$1/VERSION")
+        case "$release" in *[!0-9.]*) release="" ;; esac
+        if [ "${#release}" -lt 256 ] && printf '%s' "$release" | grep -Eq '^[0-9]+[.][0-9]+[.][0-9]+$'; then
+            for prefix in nilf-v nil-framework-v; do
+                candidate="$1/.execute/djinn-void/packages/$prefix$release"
+                if [ -f "$candidate/nilcompiler" ] && [ -x "$candidate/nilcompiler" ] &&
+                        [ -f "$candidate/nilinterpreter" ] && [ -x "$candidate/nilinterpreter" ] &&
+                        [ -f "$candidate/nilbuild" ] && [ -x "$candidate/nilbuild" ] &&
+                        [ -f "$candidate/nilstd/prelude.ny" ]; then
+                    printf '%s\n' "$candidate"
+                    return
+                fi
+            done
+        fi
+    fi
+    if [ -f "$1/sdk/nilcompiler" ] || [ -f "$1/sdk/bin/nilcompiler" ]; then
+        printf '%s\n' "$1/sdk"
+    else
+        printf '%s\n' "$1"
+    fi
+)
+
+antimatter_sdk_paths() {
+    sdk=${NIL_SDK:-"$1/build/nil-sdk"}
+    nil_web=${NIL_WEB_ROOT:-"$1/build/deps/nil-web"}
+    webview=${NIL_WEBVIEW_ROOT:-"$1/build/deps/nil-webview"}
+    if [ -z "${NIL_WEB_ROOT:-}" ] && [ ! -d "$nil_web" ]; then nil_web=$(antimatter_sibling "$1" -web); fi
+    if [ -z "${NIL_WEBVIEW_ROOT:-}" ] && [ ! -d "$webview" ]; then webview=$(antimatter_sibling "$1" -webview); fi
+    if [ -z "${NIL_SDK:-}" ] && [ ! -d "$sdk" ]; then
+        sdk=$(antimatter_checkout_sdk "$(antimatter_sibling "$1" "")")
+    fi
+
+    # A framework checkout has *directories* named nilcompiler and nilbuild.
+    sdk_bin=$sdk
+    if [ ! -f "$sdk/nilcompiler" ]; then
+        sdk_bin=$sdk/bin
+        if [ -f "$sdk/build/bin/nilcompiler" ]; then
+            sdk_bin=$sdk/build/bin
+        elif [ -f "$sdk/.execute/djinn-void/cmake/bin/nilcompiler" ]; then
+            sdk_bin=$sdk/.execute/djinn-void/cmake/bin
+        elif [ -f "$sdk/build/cmake/bin/nilcompiler" ]; then
+            sdk_bin=$sdk/build/cmake/bin
+        fi
+    fi
+    compiler=${NIL_COMPILER:-"$sdk_bin/nilcompiler"}
+    interpreter=${NIL_INTERPRETER:-"$sdk_bin/nilinterpreter"}
+    builder=${NIL_BUILDER:-"$sdk_bin/nilbuild"}
+
+    stdlib=${NIL_STD:-"$sdk/nilstd"}
+    if [ -z "${NIL_STD:-}" ]; then
+        if [ "$sdk" = "$1/build/nil-sdk" ]; then
+            stdlib="$1/build/deps/nil/nilstd/src"
+        elif [ "${sdk##*/}" = build ] && [ ! -d "$stdlib" ] && [ -d "$sdk/../nilstd" ]; then
+            stdlib="$sdk/../nilstd"
+        fi
+    fi
+    if [ -d "$stdlib/src" ]; then stdlib=$stdlib/src; fi
+    if [ ! -f "$stdlib/prelude.ny" ]; then
+        case "$stdlib" in
+            */nilstd/src) framework_root=${stdlib%/nilstd/src} ;;
+            */nilstd) framework_root=${stdlib%/nilstd} ;;
+            *) return 0 ;;
+        esac
+        if [ -f "$framework_root/nilf.units.json" ]; then
+            printf 'NIL standard library missing in %s. Run git submodule update --init --recursive in the framework checkout.\n' "$framework_root" >&2
+            return 1
+        fi
+    fi
+}
+
 # Browser development needs only NIL and NIL Web. Packaging also needs WebView.
 antimatter_check_sdk_sources() (
     missing=0

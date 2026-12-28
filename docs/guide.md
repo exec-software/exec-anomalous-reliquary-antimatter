@@ -7,13 +7,26 @@ model provider or an additional SDK.
 
 ## In this guide
 
-- [Choose the desktop](#choose-the-desktop) · [Check desktop Chat](#check-desktop-chat)
+- [Choose your assistant](#choose-your-assistant) · [Choose the desktop](#choose-the-desktop) · [Check desktop Chat](#check-desktop-chat)
+- [Run Atoma Host on Linux](#run-atoma-host-on-linux)
 - [Standalone Linux package](#run-the-standalone-elf-build) · [Linux development build](#run-the-linux-development-build) · [Hosted A2E](a2e.md)
 - [NIL projects](#work-with-nil-projects-and-files) · [Rust and C++](#work-with-rust-and-c-in-code) · [Workspace review](#review-a-local-workspace) · [Terminal](#open-a-terminal)
 - [Source files on the Board](#arrange-source-files-on-the-board) · [Goetic boards](#work-on-a-goetic-board)
 - [Browse public models](#browse-and-download-public-models) · [Connect a model](#connect-a-model)
 - [Whiteboards](#use-a-conversation-whiteboard) · [Private notes](#keep-private-chat-notes) · [Project conversations](#connect-chats-in-one-project)
 - [Port status](#port-status)
+
+## Choose your assistant
+
+New profiles start with **Atoma**. Change the name and working style during
+setup or under **Settings → General → Your assistant**. Chat, the workbench
+and the editor use that name. If you quit during setup, the wizard resumes
+with your saved choices. Existing profiles keep their assistant.
+
+Your selected model receives the name and style in main Chat requests.
+Keep sensitive details out of the working style. To use Chat without an
+identity prompt, set the name to **Antimatter** and clear the style.
+Specialist agents keep their own roles.
 
 ## Choose the desktop
 
@@ -187,6 +200,33 @@ Set `ANTIMATTER_PORT` to choose another port. The launcher stores state in
 by `ANTIMATTER_STATE_DIR`. Desktop mode starts its own loopback server and stops
 it when Antimatter quits.
 
+## Run Atoma Host on Linux
+
+To keep paired conversations and scheduled tasks available without a window,
+open **Settings → General → Your assistant → Open Remote settings** on the
+desktop. Enable Remote, choose the intended network address, and pair your
+device. Confirm its workspace and model access. Quit the desktop completely.
+
+Run `./antimatter-next/antimatter --atoma-host` from an extracted bundle or
+`~/.local/bin/antimatter-next --atoma-host` after a standard installation.
+Use the same account and ordinary profile, with the keyring unlocked.
+Wait for **[atoma-host] Ready** before connecting the paired client.
+The host uses the saved TLS listener. It leaves the browser port closed.
+
+Only one process can own the profile. Stop the host with **Ctrl+C** before
+reopening it on the desktop to change access or pair another device.
+Paired devices receive the assistant name. The selected model receives
+the working style, and desktop steering notes stay private. Phone commands
+remain confined to confirmed workspaces.
+
+For an optional user service, review the [sample unit](atoma-host.service)
+and adjust its executable path for your installation. Copy it to
+`~/.config/systemd/user/atoma-host.service`, run `systemctl --user daemon-reload`,
+then `systemctl --user start atoma-host.service`. Use
+`journalctl --user -u atoma-host.service` to check readiness and
+`systemctl --user stop atoma-host.service` to release the profile.
+Keyring access may require a logged-in desktop session.
+
 ## Run the Linux development build
 
 The build was tested with Node.js 22.11. Use CMake and a C++ toolchain with
@@ -217,28 +257,56 @@ required API. Use compatible development builds for desktop qualification.
 | [NIL Web](https://github.com/exec-software/exec-nilf-web) | The HTTP client needs verified HTTPS. The server needs `allow-large-post` for exact paths and `allow-large-post-segment` for a single identifier between fixed path components. |
 | [NIL WebView](https://github.com/exec-software/exec-nilf-webview) | [Public revision 42977ea](https://github.com/exec-software/exec-nilf-webview/commit/42977eabe09ad2908e2ec034f896c532d7ceb6f5) supplies the desktop APIs. Build the GTK provider and `nilwebview-open-text` together. Include the WebKit extension for preview inspection. |
 
-Export `DJINN_SDK` before setup. It selects a built framework tree or a
-flat SDK for the build tool. The public
-[process branch](https://github.com/exec-software/exec-nilf/tree/68c2b8e64e30364f0b854eb218a0953d0ed1592b)
-has the declarations Djinn checks, but it lacks the application's versioned
-file operations. Point `NIL_SDK` and `NIL_STD` at the matching runtime and
-standard library from a compatible application build.
+### Build Djinn with the public framework
 
-The example uses sibling source trees with out-of-tree builds named `build`.
-Here `nil-app` is the application framework checkout. Both SDKs may share
-one checkout if it supports all the required APIs. Configure native builds
-with `CMAKE_SKIP_RPATH=ON`.
+NIL now tracks the compiler, interpreter, standard library and other
+source units as Git submodules. For an existing framework checkout, run
+`git submodule update --init --recursive` there. For a fresh checkout,
+start in the directory that contains the Antimatter repository.
 
 ```sh
-export DJINN_SDK="$(cd ../exec-nil-framework && pwd)"
-export NIL_SDK="$(cd ../nil-app/build && pwd)"
-export NIL_STD="$(cd ../nil-app/nilstd/src && pwd)"
-export NIL_WEB_ROOT="$(cd ../exec-nil-framework-web && pwd)"
-export NIL_WEBVIEW_ROOT="$(cd ../exec-nil-framework-webview && pwd)"
-export NILWEBVIEW_PROVIDER="$NIL_WEBVIEW_ROOT/build/native/libnilwebview.so"
-./scripts/package-elf.sh --check-sdk
+git clone --recurse-submodules https://github.com/exec-software/exec-nilf.git
+cmake -S exec-nilf -B exec-nilf/build -DCMAKE_BUILD_TYPE=Release -DNIL_ENABLE_LLVM=OFF -DCMAKE_SKIP_RPATH=ON
+cmake --build exec-nilf/build --target nilcompiler nilinterpreter nilbuild
+cd exec-anomalous-reliquary-antimatter
 ./setup.sh
 .execute/djinn.an inspect
+```
+
+For Djinn, an explicit `DJINN_SDK` selects a built framework tree or
+flat SDK. Without it the build checks the installed runtime and then
+the existing `exec-nil-framework` sibling before `exec-nilf`. Set the
+variable when testing a new compiler beside an existing installation.
+The [earlier process revision](https://github.com/exec-software/exec-nilf/tree/68c2b8e64e30364f0b854eb218a0953d0ed1592b)
+documents the original Djinn requirements. The [21-unit framework](https://github.com/exec-software/exec-nilf/tree/76668871ca2a4da85434397f6640cb777ea52cdb)
+can build Djinn. Its standard library still lacks several desktop APIs,
+including verified file operations and background processes. The public
+Web checkout also lacks bounded HTTPS and per-route upload controls.
+
+### Select the desktop SDK
+
+Keep the application compiler, runtime and standard library together.
+Explicit environment variables take precedence over the project-local
+`build/nil-sdk` and `build/deps` directories. For sibling checkouts the
+application scripts look for `exec-nilf`, `exec-nilf-web` and `exec-nilf-webview` first.
+The older `exec-nil-framework` names still work. Automatic discovery accepts
+a flat SDK under `sdk/` and compiler builds under `build/bin/`,
+`build/cmake/bin/` or `.execute/djinn-void/cmake/bin/`. For Djinn packages
+under `.execute/djinn-void/packages/`, the version must match the framework's
+`VERSION` file. Both `nilf-v` and `nil-framework-v` package names are supported.
+
+The following example assumes compatible development checkouts. Here
+`nil-app` is the application framework tree. Use `CMAKE_SKIP_RPATH=ON`
+for the native builds. For A2E use the application build directory with
+its CMake cache so the pattern adapter can verify the interpreter.
+
+```sh
+export NIL_SDK="$(cd ../nil-app/build && pwd)"
+export NIL_STD="$(cd ../nil-app/nilstd/src && pwd)"
+export NIL_WEB_ROOT="$(cd ../exec-nilf-web && pwd)"
+export NIL_WEBVIEW_ROOT="$(cd ../exec-nilf-webview && pwd)"
+export NILWEBVIEW_PROVIDER="$NIL_WEBVIEW_ROOT/build/native/libnilwebview.so"
+./scripts/package-elf.sh --check-sdk
 .execute/djinn.an build linux
 ./artifacts/current/linux/antimatter
 ```
@@ -1385,17 +1453,29 @@ conversation removes its notes. Run `python3 tests/chat_notes.py` to verify the
 
 ## Connect chats in one project
 
-Open **Connected chats** in a conversation header and choose another chat
-with the same confirmed working folder. A connection lets either model read
-bounded pages of visible user and assistant messages. A model with write
-access can also queue a note. Notes join active turns between steps. Use
+Open **Connected chats** in the Lambda transcript controls or the classic
+chat header. Search eligible titles, filter by connection or activity, and
+choose **Connect** beside a chat in the same confirmed folder. Filtering
+the list stays on your desktop.
+
+A connection lets either chat's selected model search and read visible
+user and assistant messages in the other chat. For example, ask it to
+find a build error in your connected chats and read the surrounding
+messages. Search checks the current chat and its direct connections.
+Results include short excerpts and message IDs. Narrow the search to
+one chat or request older pages if results were truncated.
+
+**Read only** permits searching and reading. **Ask first** and **Full
+access** also let the model queue a note for a connected chat. Notes
+join active turns between steps. Use
 **Continue with notes** to read queued notes in an idle chat while keeping
 your existing draft. Disconnecting or changing either working folder revokes
 the connection and dismisses its queued notes.
 
 Run `python3 tests/chat_coordination.py --package <elf-package>` for grants and
-v55 persistence. `tests/chat_coordination_tools.py` checks all three Chat
-protocols, including delivery, cancellation and recovery of unaccepted notes.
+v55 persistence. `tests/chat_coordination_tools.py` checks search and note
+delivery across all three Chat protocols. Run
+`node tests/connected_chat_search.mjs` to check both desktop interfaces.
 
 ## Export a conversation's Carbon
 
@@ -1493,16 +1573,25 @@ Choose individual files or a session folder to preview conversations.
 | --- | --- |
 | Claude | Extracted Claude export JSON or Claude Code session JSONL |
 | Codex | Current or archived rollout JSONL |
-| OpenCode | Session JSON from `opencode export` |
+| OpenCode | Session JSON from `opencode export` or a local database on supported desktops |
 | Cursor | Markdown exports or agent transcript JSONL |
 | Antigravity | `transcript.jsonl` from a recorded session |
 | Gemini CLI | Session JSON or JSONL, including edits and rewinds |
 
-For all sources except OpenCode, the desktop also offers **Preview local chats**.
+On the desktop, choose **Preview local chats** to find supported histories.
 Check the locations in the separate window and choose **Review chats** to
 inspect them. Antimatter skips links and looks for recognized session layouts.
 The newest files that fit the batch limits appear first. Select the chats
 and destination project before importing. Existing chats stay unchanged.
+
+For OpenCode, the button appears when the desktop runtime supports read-only
+SQLite. The dialog shows `$XDG_DATA_HOME/opencode/opencode.db`, or
+`~/.local/share/opencode/opencode.db` when the data directory is unset.
+Review up to 200 recent sessions. Antimatter skips pending reverts and
+recognizes sessions you already imported from JSON. Media stays unloaded.
+Tool history stays local and interrupted commands do not resume. If a session
+is missing, the database is busy or the button is unavailable, choose a
+session JSON export instead.
 
 Cursor, Antigravity and Gemini imports copy conversation text and leave out
 structured tool details. Some Cursor transcripts mix reasoning into replies.

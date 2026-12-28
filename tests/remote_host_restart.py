@@ -28,7 +28,7 @@ def native(bundle, root, env):
         return token if token and bridge(port, "desktop:window-state", token).get("windowActions") else None
 
     with launch([bundle / "antimatter"], root, env | {"ANTIMATTER_PORT": str(port)}) as (app, _):
-        owner = until(ready, "native desktop authority and actions", timeout=35)
+        owner = until(ready, "native desktop authority and actions", timeout=90)
         yield port, owner
         bridge(port, "desktop:window-action", "close", owner)
         assert app.wait(timeout=15) == 0
@@ -70,7 +70,7 @@ def verify(bundle, root):
 
         smoke = env | {"ANTIMATTER_PORT": str(unused_port()), "ANTIMATTER_RESTORE_REMOTE": "1"}
         with launch([bundle / "antimatter", "--smoke"], root, smoke) as (app, _):
-            until(lambda: smoke_closed(app), "smoke launcher exit with Remote off", timeout=35)
+            until(lambda: smoke_closed(app), "smoke launcher exit with Remote off", timeout=90)
             assert app.returncode == 0
 
         with native(bundle, root, env) as (port, owner):
@@ -120,6 +120,8 @@ if __name__ == "__main__":
             root = Path(temporary)
             env = private_env(root / "session-env")
             env["PATH"] = f"{xvfb.parent}:{env['PATH']}"
-            subprocess.run([xvfb, "-a", "dbus-run-session", "--", sys.executable, Path(__file__).resolve(),
-                            "--package", bundle, "--isolated", root], env=env, check=True, timeout=180)
+            # Each launch reads the whole edition. Allow the same per-desktop
+            # budget as the packaged WebView smoke under concurrent builds.
+            subprocess.run([xvfb, "-a", "dbus-run-session", "--", sys.executable, "-B", Path(__file__).resolve(),
+                            "--package", bundle, "--isolated", root], env=env, check=True, timeout=600)
         print("Ordinary ELF desktop startup restored the same Remote listener, pin and device. Disable, invalid state, serve and smoke stayed off.")

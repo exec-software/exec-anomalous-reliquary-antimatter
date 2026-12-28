@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from urllib.parse import quote
 
 from agent_tasks import application
-from chat_imports import prepare, STAMP, STAMP_MS
+from chat_imports import fixture, prepare, STAMP, STAMP_MS
 from elf_package import HOST, bridge
 from movie_media import private_dir, put_private
 from remote_desktop_view import chromium
@@ -173,6 +173,9 @@ def check_renderer(package, room, browser):
     # Check the external import pages in the same renderer before migrating v55.
     # Each preview is dismissed, without selecting or saving any of these chats.
     cursor, gravity, gemini = room / "cursor.md", room / "transcript.jsonl", room / "session-test.json"
+    name, content = fixture()["opencode"]
+    opencode = room / name
+    put_private(opencode, content.encode())
     put_private(cursor, b"# Orbit\n_Exported on Monday from Cursor_\n\n---\n**User**\n\nFind Mercury.")
     put_private(gravity, json.dumps({"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Find Venus."}).encode())
     put_private(gemini, json.dumps({"sessionId": "planets", "projectHash": "fixture", "startTime": STAMP,
@@ -180,7 +183,7 @@ def check_renderer(package, room, browser):
     with application(package, room / "renderer-app", profile) as (port, _), chromium(room, browser) as debugger:
         initial_desktop(port)
         subprocess.run(["node", Path(__file__).with_suffix(".mjs"), debugger, f"http://{HOST}:{port}/",
-                        conversation_file, sidebar_file, cursor, gravity, gemini], check=True, timeout=90)
+                        conversation_file, sidebar_file, cursor, gravity, gemini, opencode], check=True, timeout=90)
         assert all(row.get("importedFrom", {}).get("source", "antimatter") == "antimatter"
                    for row in bridge(port, "conversations:load")["threads"])
 

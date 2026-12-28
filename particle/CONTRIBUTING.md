@@ -6,15 +6,17 @@ you a build.
 
 ## Building and checking
 
+Follow the [checkout instructions](README.md#getting-it-running), then run
+the layout check and the build from the Particle directory.
+
 ```sh
-NIL_FRAMEWORK=../../exec-nil-framework \
-NIL_SHELL=../../exec-nil-framework-shell \
-NIL_WEB=../../exec-nil-framework-web \
-  ./scripts/build.sh
+python3 -I tests/build_layout.py
+./scripts/build.sh
 ```
 
-`--build-only` skips the checks and the manual. Everything else runs all three
-kinds of check and regenerates `docs/manual.html`.
+`--build-only` skips the program checks and the manual. The full build runs
+all three kinds of program check and regenerates `docs/manual.html` when
+NIL Web is available.
 
 ## What a change needs
 

@@ -267,6 +267,80 @@ def manual_transcripts(port):
             ("gemini", "route.json", json.dumps({**header, "sessionId": "route-session", "messages": session["messages"]}))]
 
 
+def opencode_history(port):
+    """Keep interrupted tool output local and exclude attachment payloads from every surface."""
+    session = "open-historical-tools"
+
+    def message(key, role, parts, **fields):
+        return {
+            "info": {"id": key, "sessionID": session, "role": role, "time": {"created": STAMP_MS}, **fields},
+            "parts": [{"id": key + str(index), "sessionID": session, "messageID": key, **part}
+                      for index, part in enumerate(parts)],
+        }
+
+    def tool(key, status, **fields):
+        return {"type": "tool", "callID": key, "tool": "read_history",
+                "state": {"status": status, "input": {}, **fields}}
+
+    def media(mime):
+        return {"type": "file", "mime": mime, "url": "HIDDEN_URL", "filename": "HIDDEN_NAME"}
+
+    def document(*parts, **flags):
+        return json.dumps({
+            "info": {"id": session, "time": {"created": STAMP_MS, "updated": STAMP_MS + 1}},
+            "messages": [
+                message("u", "user", [{"type": "text", "text": "Historical media"}, media("image/png"),
+                                      media("audio/wav"), media("application/octet-stream")]),
+                message("a", "assistant", parts, parentID="u", **flags),
+            ],
+        })
+
+    before = bridge(port, "conversations:load")
+    bad = [
+        document({"type": "text", "text": "HIDDEN_TEXT", "synthetic": "true"}),
+        document({"type": "text", "text": "HIDDEN_SUMMARY"}, summary="true"),
+        document({"type": "file", "mime": "image/png"}),
+        document(tool("x", "error")),
+        document(tool(" ", "running")),
+        document(tool("x", "completed", output="HIDDEN_COMPACTED", time={"compacted": -1})),
+        document(tool("x", "completed", output="bad attachment", attachments=[{"type": "file"}])),
+        document(tool("x", "completed", output="too many", attachments=[{}] * 4001)),
+    ]
+    malformed = prepare(port, "opencode", [(f"bad-{i}.json", body) for i, body in enumerate(bad)])
+    assert not malformed["candidates"] and "HIDDEN_" not in json.dumps(malformed), malformed
+    assert all(any(f"bad-{i}.json" in warning for warning in malformed["warnings"]) for i in range(len(bad)))
+    assert any("bounded array" in warning for warning in malformed["warnings"])
+    bridge(port, "chat-import:discard", malformed["batchId"])
+    body = document(
+        {"type": "text", "text": "Partial reply"},
+        tool("file", "completed", output="Tool answer", attachments=[media("image/png"), media("audio/wav")]),
+        tool("interrupted", "error", error="Stopped", metadata={"interrupted": True, "output": "Partial line 🧪"}),
+        tool("error", "error", error="Unrelated", metadata={"interrupted": False, "output": "HIDDEN_METADATA"}),
+        tool("compact", "completed", output="HIDDEN_COMPACTED", time={"compacted": STAMP_MS}),
+        error={"message": "HIDDEN_PROVIDER_ERROR"},
+    )
+    preview = prepare(port, "opencode", [("history.json", body)])
+    assert bridge(port, "conversations:load") == before
+    assert all(marker not in json.dumps(preview) for marker in ("HIDDEN_", "Partial line", "Tool answer"))
+    candidate, = preview["candidates"]
+    assert candidate["toolCount"] == 4
+    receipt = commit(port, preview["batchId"], [candidate["id"]])
+    saved = bridge(port, "conversations:load")
+    thread, = [item for item in saved["threads"] if item["id"] in receipt["importedThreadIds"]]
+    user, reply = thread["messages"]
+    assert all(f"[Imported {kind} omitted" in user["content"] for kind in ("image", "audio", "file"))
+    assert reply["meta"]["failed"] and reply["content"].startswith("Partial reply\n\n[Historical note")
+    assert "Partial line" not in reply["content"] and "Tool answer" not in reply["content"]
+    files, interrupted, error, compacted = reply["meta"]["tools"]
+    assert files["status"] == "done" and files["result"].startswith("Tool answer\n")
+    assert files["result"].count("[Imported tool attachment omitted") == 2
+    assert interrupted["result"] == "Stopped\n[Historical partial output before interruption]\nPartial line 🧪"
+    assert error["result"] == "Unrelated" and "compacted" in compacted["result"]
+    assert all(item["status"] == "failed" and not item["awaitingApproval"] for item in (interrupted, error, compacted))
+    assert "HIDDEN_" not in json.dumps(saved)
+    return saved
+
+
 def run_staged(profile, package):
     files = fixture()
     with import_server(profile, package) as port:
@@ -322,6 +396,8 @@ def run_staged(profile, package):
         duplicates = manual_transcripts(port)
         saved = bridge(port, "conversations:load")
         assert len(saved["threads"]) == 9 and "HIDDEN_" not in (profile / "conversations.json").read_text()
+        saved = opencode_history(port)
+        assert "HIDDEN_" not in (profile / "conversations.json").read_text()
     with import_server(profile, package) as port:
         assert bridge(port, "conversations:load") == saved
         for source, name, contents in duplicates:

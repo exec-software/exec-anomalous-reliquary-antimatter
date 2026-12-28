@@ -2,8 +2,9 @@
 set -eu
 
 usage() {
-    printf '%s\n' 'Usage: antimatter [--serve | --smoke | --uninstall | --help]' \
+    printf '%s\n' 'Usage: antimatter [--serve | --atoma-host | --smoke | --uninstall | --help]' \
         '  --serve  Serve Antimatter on the local browser without opening a desktop window.' \
+        '  --atoma-host  Run the configured Remote workspace and scheduler without a desktop or browser.' \
         '  --smoke  Open the desktop, check renderer startup, and exit.' \
         '  --uninstall  Remove the managed per-user installation and keep your data.' \
         'Set ANTIMATTER_INSTANCE to run a named profile on a separate local port.'
@@ -15,6 +16,7 @@ unset ANTIMATTER_RESTORE_REMOTE
 if [ "$#" -eq 1 ]; then
     case $1 in
         --serve) mode=serve ;;
+        --atoma-host) mode=host ;;
         --smoke) mode=smoke ;;
         --uninstall) mode=uninstall ;;
         --help) usage; exit 0 ;;
@@ -81,6 +83,16 @@ if [ ! -f "$programs/instance.sh" ] || [ ! -x "$interpreter" ] || [ ! -x "$build
 fi
 
 . "$programs/instance.sh"
+if [ "$mode" = host ]; then
+    if [ -n "${ANTIMATTER_INSTANCE+x}" ] || [ -n "$suffix" ]; then
+        echo '[atoma-host] Use the ordinary Linux profile, without a named instance.' >&2
+        exit 2
+    fi
+    if [ "${ANTIMATTER_KEYRING:-auto}" = off ]; then
+        echo '[atoma-host] The operating-system keyring is required.' >&2
+        exit 2
+    fi
+fi
 antimatter_instance_configure
 export ANTIMATTER_RENDERER_DIR ANTIMATTER_NIL_BUILDER ANTIMATTER_NIL_INTERPRETER
 
@@ -268,7 +280,7 @@ if ! lock_managed_launch; then
     exit 1
 fi
 
-if [ "$mode" != serve ]; then
+if [ "$mode" != serve ] && [ "$mode" != host ]; then
     # The native inspector is local to its desktop window.
     unset WEBKIT_INSPECTOR_SERVER WEBKIT_INSPECTOR_HTTP_SERVER
     if [ ! -f "$programs/desktop.nil$suffix" ] || [ ! -f "$provider" ]; then
@@ -310,9 +322,11 @@ else
 fi
 mkdir -p -- "$(dirname -- "$ANTIMATTER_STATE_DIR")"
 
-if [ "$mode" = serve ]; then
+if [ "$mode" = serve ] || [ "$mode" = host ]; then
     unset ANTIMATTER_FOLDER_EXCHANGE
-    "$interpreter" --no-ai --memory-mode=safe "$editions/server.nil" 8>&- &
+    set --
+    if [ "$mode" = host ]; then set -- -- --atoma-host; fi
+    "$interpreter" --no-ai --memory-mode=safe "$editions/server.nil" "$@" 8>&- &
     server_pid=$!
     status=0
     wait "$server_pid" || status=$?

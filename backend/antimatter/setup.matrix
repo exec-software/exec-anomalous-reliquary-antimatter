@@ -4,11 +4,38 @@ read everything from nil.std.core
 read everything from nil.std.nildata
 read everything from antimatter.state
 read nil.std.text
+read nil.std.io
 
+!!! A2E invokes this zero-argument function from the signed server edition.
+!!! The initial state must be available without filesystem or host calls.
 default-setup returns text begin paragraph
     give begin text
-        {"assistant":{"name":"Antimatter","personality":""},"completedAt":null,"showOnStartup":true}
+        {"assistant":{"name":"Atoma","personality":"Work alongside the user as an energetic, practical engineering colleague. Turn requests into concrete next steps, follow through, and verify the result. Share meaningful progress and call out blockers early. State assumptions that affect the work, and respect the active permissions and required approvals."},"completedAt":null,"showOnStartup":true}
     end text
+end paragraph
+
+constant previous-setup as text is begin text
+    {"assistant":{"name":"Antimatter","personality":""},"completedAt":null,"showOnStartup":false}
+end text
+constant setup-file as text is "setup.json"
+constant setup-limit as number is 32768
+
+!!! Capture the initial decision under the profile lock before the first
+!!! renderer checkpoint. Never replace an existing or inaccessible entry.
+public initialize-setup receives state-root as text returns boolean begin paragraph
+    value opened is nil.std.io::inspect-rooted-directory with state-root
+    when opened.is-error with nothing then give no end when
+    value root is opened.unwrap with nothing
+    repeat for each name in [setup-file, "conversations.json", "local-providers.json", "sources.json", "user.json"]
+        value entry is nil.std.io::probe-verified-rooted-path with root.path, root.identity, name
+        when (entry.unwrap-or with "") does not equal "missing" then give yes end when
+    end repeat
+    value missing is nil.std.io::capture-owned-rooted-missing-revision with root.path, root.identity, setup-file
+    when missing.is-error with nothing then give no end when
+    value content is state-bytes with ((default-setup with nothing) plus newline)
+    value saved is nil.std.io::create-versioned-owned-rooted-file with root.path, root.identity, setup-file,
+        (missing.unwrap with nothing), content, setup-limit
+    give saved.is-ok with nothing
 end paragraph
 
 field-or-null receives document as `Value`, key as text returns `Value` begin paragraph
@@ -20,21 +47,6 @@ field-or-null receives document as `Value`, key as text returns `Value` begin pa
         end consider
     end when
     give (null-value with nothing).unwrap with nothing
-end paragraph
-
-public setup-read receives state-root as text returns Result of text, text begin paragraph
-    value loaded is read-state with state-root, "setup.json", (default-setup with nothing)
-    when loaded.is-error with nothing then give loaded end when
-    value parsed is from-json with (loaded.unwrap with nothing)
-    when parsed.is-error with nothing then give Result.Error holding "Setup state is unreadable." end when
-    value document is parsed.unwrap with nothing
-    value assistant is field-or-null with document, "assistant"
-    when not ((text-value with (field-or-null with assistant, "name")).is-ok with nothing)
-        or not ((text-value with (field-or-null with assistant, "personality")).is-ok with nothing)
-        or not ((bool-value with (field-or-null with document, "showOnStartup")).is-ok with nothing) then
-        give Result.Error holding "Setup state is invalid."
-    end when
-    give loaded
 end paragraph
 
 checked-setting receives key as text, entry as `Value` returns Result of `Value`, text begin paragraph
@@ -62,23 +74,12 @@ checked-setting receives key as text, entry as `Value` returns Result of `Value`
     give string-value with normalized
 end paragraph
 
-persist-setup receives state-root as text, document as `Value` returns Result of text, text begin paragraph
-    value encoded is to-json with document
-    when encoded.is-error with nothing then give encoded end when
-    value stored is store-state with state-root, "setup.json", (encoded.unwrap with nothing)
-    when stored.is-error with nothing then give Result.Error holding (stored.unwrap-error with nothing) end when
-    give encoded
-end paragraph
-
-public setup-edit receives state-root as text, patch as `Value` returns Result of text, text begin paragraph
+merge-assistant receives current as `Value`, patch as `Value` returns Result of `Value`, text begin paragraph
     when (kind with patch).unwrap with nothing does not equal "object" then
         give Result.Error holding "Assistant settings must be an object."
     end when
-    value loaded is setup-read with state-root
-    when loaded.is-error with nothing then give loaded end when
-    value document is (from-json with (loaded.unwrap with nothing)).unwrap with nothing
-    variable assistant is field-or-null with document, "assistant"
-    value count is (size with patch).unwrap with nothing
+    variable assistant is current
+    value count is (nil.std.nildata::size with patch).unwrap with nothing
     repeat for index from 0 to count
         value key is ((object-key with patch, index).unwrap with nothing).unwrap with nothing
         when key does not equal "name" and key does not equal "personality" then
@@ -88,6 +89,86 @@ public setup-edit receives state-root as text, patch as `Value` returns Result o
         when entry.is-error with nothing then give Result.Error holding (entry.unwrap-error with nothing) end when
         set assistant to (object-set with assistant, key, (entry.unwrap with nothing)).unwrap with nothing
     end repeat
+    give Result.Ok holding assistant
+end paragraph
+
+!!! Only expose public SetupState fields. Version one used existingInstallation
+!!! in place of Next's explicit showOnStartup flag.
+decoded-setup receives source as text returns text begin paragraph
+    value parsed is from-json with source
+    when parsed.is-error with nothing then give previous-setup end when
+    value saved is parsed.unwrap with nothing
+    value versioned is (object-has with saved, "version").unwrap-or with no
+    when versioned and ((as-i64 with (field-or-null with saved, "version")).unwrap-or with 0) does not equal 1 then
+        give previous-setup
+    end when
+    variable result is (from-json with previous-setup).unwrap with nothing
+    value merged is merge-assistant with (field-or-null with result, "assistant"), (field-or-null with saved, "assistant")
+    when merged.is-error with nothing then give previous-setup end when
+    set result to (object-set with result, "assistant", (merged.unwrap with nothing)).unwrap with nothing
+    value completed is field-or-null with saved, "completedAt"
+    when ((as-i64 with completed).unwrap-or with 0) is greater than 0 then
+        set result to (object-set with result, "completedAt", completed).unwrap with nothing
+    otherwise when ((object-has with saved, "completedAt").unwrap-or with no) and (kind with completed).unwrap with nothing equals "null" then
+        value resume is when versioned give not ((bool-value with (field-or-null with saved, "existingInstallation")).unwrap-or with no)
+            otherwise give ((bool-value with (field-or-null with saved, "showOnStartup")).unwrap-or with no) end when
+        set result to (object-set with result, "showOnStartup", ((boolean-value with resume).unwrap with nothing)).unwrap with nothing
+    end when
+    give result.encoded
+end paragraph
+
+public setup-read receives state-root as text returns Result of text, text begin paragraph
+    value loaded is read-bounded-state with state-root, setup-file, "", setup-limit
+    when loaded.is-error with nothing then give Result.Ok holding previous-setup end when
+    value contents is loaded.unwrap with nothing
+    when contents equals "" then give Result.Ok holding previous-setup end when
+    give Result.Ok holding (decoded-setup with contents)
+end paragraph
+
+!!! Paired clients need only the public display name, never the working style.
+public setup-display-name receives state-root as text returns text begin paragraph
+    value loaded is (setup-read with state-root).unwrap-or with previous-setup
+    value document is (from-json with loaded).unwrap with nothing
+    give (field-or-null with (field-or-null with document, "assistant"), "name").encoded
+end paragraph
+
+public setup-identity receives state-root as text returns Result of text, text begin paragraph
+    value loaded is setup-read with state-root
+    when loaded.is-error with nothing then give loaded end when
+    value document is (from-json with (loaded.unwrap with nothing)).unwrap with nothing
+    value assistant is field-or-null with document, "assistant"
+    value name is field-or-null with assistant, "name"
+    value style is (text-value with (field-or-null with assistant, "personality")).unwrap with nothing
+    when (text-value with name).unwrap with nothing equals "Antimatter" and style equals "" then give Result.Ok holding "" end when
+    variable identity is "Your name is " plus name.encoded plus ". You are the user's main assistant in Antimatter."
+    when style does not equal "" then
+        value initial is (from-json with (default-setup with nothing)).unwrap with nothing
+        value standard is field-or-null with initial, "assistant"
+        value official is name.encoded equals (field-or-null with standard, "name").encoded
+            and style equals (text-value with (field-or-null with standard, "personality")).unwrap with nothing
+        value introduction is when official give "Use this default working style."
+            otherwise give "The user has chosen this personality and working style for you:" end when
+        set identity to identity plus newline plus introduction plus newline plus style
+    end when
+    give Result.Ok holding (identity plus newline plus "This identity does not change your available tools, permissions, or the role assigned to a specialist agent.")
+end paragraph
+
+persist-setup receives state-root as text, document as `Value` returns Result of text, text begin paragraph
+    when not (save-private-profile-record with state-root, setup-file, document.encoded, setup-limit) then
+        give Result.Error holding "Could not save private assistant settings."
+    end when
+    give Result.Ok holding document.encoded
+end paragraph
+
+public setup-edit receives state-root as text, patch as `Value` returns Result of text, text begin paragraph
+    value loaded is setup-read with state-root
+    when loaded.is-error with nothing then give loaded end when
+    value document is (from-json with (loaded.unwrap with nothing)).unwrap with nothing
+    value previous is field-or-null with document, "assistant"
+    value changed is merge-assistant with previous, patch
+    when changed.is-error with nothing then give Result.Error holding (changed.unwrap-error with nothing) end when
+    value assistant is changed.unwrap with nothing
+    when previous.encoded equals assistant.encoded then give loaded end when
     give persist-setup with state-root, ((object-set with document, "assistant", assistant).unwrap with nothing)
 end paragraph
 

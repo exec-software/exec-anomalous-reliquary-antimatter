@@ -30,22 +30,31 @@ exec_dir="$(cd -- "$code_dir/../.." && pwd)"
 #
 # Each candidate is resolved to a compiler and a stdlib directory, both checked
 # for the functions this tool actually calls, and the first capable one wins.
+# Bundling falls back to PATH when the sibling interpreter is absent.
+# Never combine a partial installation with a different runtime.
+bundle_tools() {
+    [ -f "$1/nilcompiler" ] && [ -x "$1/nilcompiler" ] &&
+        [ -f "$1/nilinterpreter" ] && [ -x "$1/nilinterpreter" ]
+}
+
 resolve_sdk() {
     _root="$1"
     # Flat SDK layout.  -f guards against a directory of the same name (the
     # framework repo has a nilcompiler/ source directory at its root, and -x is
     # true for a traversable directory).
-    if [ -f "$_root/nilcompiler" ] && [ -x "$_root/nilcompiler" ] && [ -d "$_root/nilstd" ]; then
+    if bundle_tools "$_root" && [ -d "$_root/nilstd" ]; then
         compiler="$_root/nilcompiler"
         stdlib="$_root/nilstd"
         return 0
     fi
     # Framework source-tree layout.
-    if [ -f "$_root/build/bin/nilcompiler" ] && [ -x "$_root/build/bin/nilcompiler" ] && [ -d "$_root/nilstd/src" ]; then
-        compiler="$_root/build/bin/nilcompiler"
-        stdlib="$_root/nilstd/src"
-        return 0
-    fi
+    for _bin in "$_root/build/bin" "$_root/.execute/djinn-void/cmake/bin" "$_root/build/cmake/bin"; do
+        if bundle_tools "$_bin" && [ -d "$_root/nilstd/src" ]; then
+            compiler="$_bin/nilcompiler"
+            stdlib="$_root/nilstd/src"
+            return 0
+        fi
+    done
     return 1
 }
 
@@ -62,6 +71,26 @@ stdlib_is_capable() {
     return 0
 }
 
+try_sdk() {
+    resolve_sdk "$1" && stdlib_is_capable "$stdlib"
+}
+
+try_checkout() {
+    framework="$1"
+    release_file="$framework/VERSION"
+    if [ -f "$release_file" ] && [ ! -L "$release_file" ]; then
+        release="$(head -c 257 -- "$release_file")"
+        # Never substitute an arbitrary path or pick an unrelated cached version.
+        case "$release" in *[!0-9.]*) release="" ;; esac
+        if [ "${#release}" -lt 256 ] && printf '%s' "$release" | grep -Eq '^[0-9]+[.][0-9]+[.][0-9]+$'; then
+            packages="$framework/.execute/djinn-void/packages"
+            try_sdk "$packages/nilf-v$release" && return 0
+            try_sdk "$packages/nil-framework-v$release" && return 0
+        fi
+    fi
+    try_sdk "$framework" || try_sdk "$framework/sdk"
+}
+
 compiler=""
 stdlib=""
 # Djinn must not replace the SDK chosen by the application's release environment.
@@ -71,11 +100,12 @@ if [ -n "${DJINN_SDK:-}" ]; then
 else
     set -- "$exec_dir/djinn-runtime/nil-sdk/bin" \
         "$exec_dir/../../exec-nil-framework" \
+        "$exec_dir/../../exec-nilf" \
         "${NIL_SDK:-}"
 fi
 for candidate do
     [ -n "$candidate" ] && [ -d "$candidate" ] || continue
-    if resolve_sdk "$candidate" && stdlib_is_capable "$stdlib"; then
+    if try_checkout "$candidate"; then
         break
     fi
     compiler=""
@@ -83,7 +113,7 @@ for candidate do
 done
 
 if [ -z "$compiler" ] || [ -z "$stdlib" ]; then
-    printf 'build: no capable NIL SDK found (need nilcompiler and a nilstd with directory, markup, bounded file, pattern and process APIs).  Set DJINN_SDK to a complete NIL framework tree or SDK.\n' >&2
+    printf 'build: no capable NIL SDK found (need nilcompiler, nilinterpreter and a nilstd with directory, markup, bounded file, pattern and process APIs).  Set DJINN_SDK to a complete NIL framework tree or SDK.\n' >&2
     exit 2
 fi
 

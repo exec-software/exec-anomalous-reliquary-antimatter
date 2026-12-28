@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Activity, CircleCheck, CircleDot, CircleAlert, Gauge, GitBranchPlus, Layers, Link2, LoaderCircle, NotebookPen, PanelRight, Timer, Waves } from 'lucide-react';
+import { coordinationLabel, type ChatSurface } from '../../chatSurface';
 import { formatElapsedMilliseconds, formatElapsedSeconds } from '../../lib/duration';
 import { isBundledNativeSource } from '../../lib/inferenceUx';
 import { estimateTokens } from '../../lib/telemetry';
@@ -29,7 +30,7 @@ interface Props {
   onChangeViewMode: (mode: ViewMode) => void;
   assistantName?: string;
   debug?: { open: boolean; onToggle(): void };
-  coordination?: { open: boolean; pending: number; onToggle(): void };
+  coordination?: ChatSurface['coordination'];
   /** The panel beside the transcript: whether it is showing, and whether there is room for it. */
   panel?: { open: boolean; available: boolean; onToggle: () => void };
 }
@@ -235,7 +236,16 @@ export function ChatHeader({ stats, inference, sessionStartedAt, error, context,
           </button>}
           {thread && <button type="button" onClick={() => void openNotes()} disabled={!notesReady || openingNotes} aria-label="Chat notes" title="Notes for this chat"
             className="rounded-md p-1.5 text-ink-3 transition hover:bg-surface-3 hover:text-ink"><NotebookPen size={15} /></button>}
-          {coordination && <button type="button" onClick={coordination.onToggle} aria-pressed={coordination.open} aria-label={`Connected chats${coordination.pending ? `, ${coordination.pending} queued notes` : ''}`} title="Connect chats in the same working folder and review agent notes" className={`inline-flex items-center gap-1 rounded-md p-1.5 transition ${coordination.open ? 'bg-primary/15 text-primary' : 'text-ink-3 hover:bg-surface-3 hover:text-ink'}`}><Link2 size={15} />{coordination.pending > 0 && <span className="rounded bg-primary px-1 text-[10px] font-medium text-on-primary">{coordination.pending > 99 ? '99+' : coordination.pending}</span>}</button>}
+          {coordination && <button
+            type="button" onClick={coordination.onToggle}
+            aria-haspopup="dialog" aria-expanded={coordination.open}
+            aria-label={coordinationLabel(coordination.pending)}
+            title="Connect chats in the same working folder and review agent notes"
+            className={`inline-flex items-center gap-1 rounded-md p-1.5 transition ${coordination.open ? 'bg-primary/15 text-primary' : 'text-ink-3 hover:bg-surface-3 hover:text-ink'}`}
+          >
+            <Link2 size={15} aria-hidden="true" />
+            {coordination.pending > 0 && <span aria-hidden="true" className="rounded bg-primary px-1 text-[10px] font-medium text-on-primary">{coordination.pending > 99 ? '99+' : coordination.pending}</span>}
+          </button>}
           {debug && <button type="button" onClick={debug.onToggle} aria-pressed={debug.open} aria-label="Toggle inference debug overlay" title="Inference timings" className={`rounded-md p-1.5 transition ${debug.open ? 'bg-accent/15 text-accent' : 'text-ink-3 hover:bg-surface-3 hover:text-ink'}`}><Activity size={15} /></button>}
           <ViewModeSwitch value={viewMode} onChange={onChangeViewMode} />
           {panel && (

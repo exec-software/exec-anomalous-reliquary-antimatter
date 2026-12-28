@@ -13,6 +13,7 @@ import { DEFAULT_SIDEBAR_VISIBILITY, type SidebarVisibility } from '../../lib/si
 
 interface Props {
   threads: Thread[];
+  assistantName?: string;
   projects: Project[];
   pinned: PinnedConversation[];
   activeProjectId: string;
@@ -45,12 +46,12 @@ function previewSnippet(text: string): string {
   return text.length > limit ? `${text.slice(0, limit)}…` : text;
 }
 
-const PreviewLine = memo(function PreviewLine({ thread, draft }: { thread: Thread; draft?: Draft }) {
+const PreviewLine = memo(function PreviewLine({ thread, draft, assistantName }: { thread: Thread; draft?: Draft; assistantName: string }) {
   const last = thread.messages[thread.messages.length - 1];
   const draftText = draft?.text.trim();
   return <span className="block truncate text-[11px] text-ink-3">
     {draftText ? <><span className="text-primary">Draft · </span>{previewSnippet(draftText)}</>
-      : last ? `${last.role === 'user' ? 'You' : importedChatSource(thread) ? 'Assistant' : 'Antimatter'}: ${previewSnippet(last.content || '…')}` : 'Empty chat'}
+      : last ? `${last.role === 'user' ? 'You' : importedChatSource(thread) ? 'Assistant' : assistantName}: ${previewSnippet(last.content || '…')}` : 'Empty chat'}
   </span>;
 });
 
@@ -70,7 +71,7 @@ function Section({ title, expanded, onToggle, actions, children, onDragOver, onD
   </section>;
 }
 
-export default function Sidebar({ threads, projects, pinned, activeProjectId, activeThreadId, search, onSelectThread, onSelectProject,
+export default function Sidebar({ threads, assistantName = 'Antimatter', projects, pinned, activeProjectId, activeThreadId, search, onSelectThread, onSelectProject,
   onOpenPinned, onUnpin, onDeleteThread, onRenameThread, onPinThread, drafts, working, onImportChats,
   visibility = DEFAULT_SIDEBAR_VISIBILITY, workspace }: Props) {
   const [editing, setEditing] = useState<{ id: string; title: string } | null>(null);
@@ -181,7 +182,7 @@ export default function Sidebar({ threads, projects, pinned, activeProjectId, ac
           <Icon size={14} className={`mt-0.5 shrink-0 ${active || working.has(thread.id) || section === 'pinned' ? 'text-primary' : 'text-ink-3'}`} />
           <span className="min-w-0 flex-1"><span className="flex items-center gap-1"><span className="min-w-0 flex-1 truncate text-[13px] font-medium text-ink-2">{thread.title}</span>
             {working.has(thread.id) && <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-primary" role="status" aria-label="Working" title="Answering now" />}</span>
-            {entry ? <span className="block truncate text-[11px] text-ink-3">{entry.sourceName} · {entry.snippet}</span> : <PreviewLine thread={thread} draft={drafts[thread.id]} />}
+            {entry ? <span className="block truncate text-[11px] text-ink-3">{entry.sourceName} · {entry.snippet}</span> : <PreviewLine thread={thread} draft={drafts[thread.id]} assistantName={assistantName} />}
           </span>
         </button>
         <div className="absolute right-1 top-2 flex opacity-0 focus-within:opacity-100 group-hover:opacity-100">

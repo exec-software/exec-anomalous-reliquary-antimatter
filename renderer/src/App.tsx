@@ -62,7 +62,7 @@ import {
   offerProjectLearning,
 } from './projectLearning';
 import { loadDebugOverlay, saveDebugOverlay, useInferenceMetrics } from './lib/inferenceMetrics';
-import type { AssistantSettings } from '../../src/api/setup';
+import { DEFAULT_ASSISTANT, type AssistantSettings } from '../../src/api/setup';
 import type { RemoteDesktopTurnsSnapshot } from '../../src/api/remoteDesktopTurns';
 import { DeveloperPage } from './components/developer/DeveloperPage';
 import { ImportChatsPage } from './components/imports/ImportChatsPage';
@@ -261,7 +261,7 @@ export default function App({ surface: initialSurface = 'legacy' }: { surface?: 
   const [surface, setSurface] = useState(initialSurface);
   const [chatOutputs] = useState(createChatOutputs);
   const lambdaSurface = surface === 'lambda';
-  const [assistant, setAssistant] = useState<AssistantSettings>({ name: 'Antimatter', personality: '' });
+  const [assistant, setAssistant] = useState<AssistantSettings>(() => ({ ...DEFAULT_ASSISTANT }));
   const [showSetup, setShowSetup] = useState(false);
   const [setupResolved, setSetupResolved] = useState(!window.electronAPI.setup);
   const hagExperimental = useHagExperimental();
@@ -2410,6 +2410,7 @@ export default function App({ surface: initialSurface = 'legacy' }: { surface?: 
       />
       <div className="min-h-0 flex-1 overflow-auto">
         <Sidebar
+          assistantName={assistant.name}
           visibility={sidebarSections}
           threads={threads}
           projects={sidebarWorkspace.state.projects}
@@ -2710,7 +2711,7 @@ export default function App({ surface: initialSurface = 'legacy' }: { surface?: 
     {
       id: 'universe',
       title: 'Universe',
-      says: 'The workbench this install is wearing, with Atoma alongside it.',
+      says: `Use the workbench with ${assistant.name} alongside it.`,
       /*
        * Atoma is passed as a callback rather than mounted inside the page: the conversation is
        * application state and where the panel sits is part of a universe's layout, so each side
@@ -2720,6 +2721,7 @@ export default function App({ surface: initialSurface = 'legacy' }: { surface?: 
       render: ({ leave, open }) => (
         <UniversePage
           onLeave={leave}
+          assistantName={assistant.name}
           // Code is a universe served by a page it already had. The switcher goes there rather
           // than assembling a worse copy of the Code tab out of generic panels.
           onOpenPage={(target) => open(target)}
@@ -2784,6 +2786,7 @@ export default function App({ surface: initialSurface = 'legacy' }: { surface?: 
             one, and the gate is the page's own presence rather than a route.
           */}
           <Avatar
+            assistantName={assistant.name}
             source={{
               providerId: resolvedProvider?.id ?? '',
               model: selectedModel?.id ?? '',
@@ -2863,6 +2866,11 @@ export default function App({ surface: initialSurface = 'legacy' }: { surface?: 
     What the host hands Lambda. Built here, beside the legacy render, so the two interfaces
     cannot drift: there is one composer and one transcript, and both shells show that one.
   */
+  const coordinationControl = activeThread && window.electronAPI.chatCoordination ? {
+    open: coordinationOpen,
+    pending: coordinationPending.threadId === activeThread.id ? coordinationPending.count : 0,
+    onToggle: () => setCoordinationOpen((current) => !current),
+  } : undefined;
   const chatSurface: ChatSurface = {
     listen: chatOutputs.listen,
     insertDraft(thread, text) {
@@ -2974,16 +2982,6 @@ export default function App({ surface: initialSurface = 'legacy' }: { surface?: 
     status: (
       <ChatHeader
         assistantName={assistant.name}
-        /*
-          The toggle for connected chats, which is only honest now that the panel it opens
-          renders in both shells. A button that opens nothing is worse than an absent one, so
-          while the panel was legacy-only this was deliberately left off.
-        */
-        coordination={activeThread && window.electronAPI.chatCoordination ? {
-          open: coordinationOpen,
-          pending: coordinationPending.threadId === activeThread.id ? coordinationPending.count : 0,
-          onToggle: () => setCoordinationOpen((current) => !current),
-        } : undefined}
         debug={{ open: debugOverlay, onToggle: toggleDebugOverlay }}
         stats={activeTurn.stats}
         inference={currentInference}
@@ -3038,6 +3036,7 @@ export default function App({ surface: initialSurface = 'legacy' }: { surface?: 
     pin: handlePinThread,
     streaming: activeThreadIsStreaming,
     title: activeThread?.title || 'New conversation',
+    coordination: coordinationControl,
     activityPanel: panelAvailable ? {
       open: panelShown && !coordinationOpen,
       toggle: () => {
@@ -3110,6 +3109,7 @@ export default function App({ surface: initialSurface = 'legacy' }: { surface?: 
         </aside>}
         <div className={sidebarOpen ? 'flex shrink-0' : 'hidden'}>
         <LeftRail
+          assistantName={assistant.name}
           onCollapse={() => setSidebarOpen(false)}
           threads={threads}
           workspace={sidebarWorkspace}
@@ -3153,11 +3153,7 @@ export default function App({ surface: initialSurface = 'legacy' }: { surface?: 
                 <>
                   <ChatHeader
                     assistantName={assistant.name}
-                    coordination={activeThread && window.electronAPI.chatCoordination ? {
-                      open: coordinationOpen,
-                      pending: coordinationPending.threadId === activeThread.id ? coordinationPending.count : 0,
-                      onToggle: () => setCoordinationOpen((current) => !current),
-                    } : undefined}
+                    coordination={coordinationControl}
                     debug={{ open: debugOverlay, onToggle: toggleDebugOverlay }}
                     stats={activeTurn.stats}
                     inference={currentInference}

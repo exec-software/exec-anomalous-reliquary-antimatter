@@ -91,6 +91,26 @@ def matrix(port, session, sdk):
         bridge(port, "matrix:poll", OWNER, token, status=422)
 
 
+def matrix_sdk_locations(package, root, sdk):
+    home = private_dir(root / "sdk-home")
+    profile = private_dir(root / "sdk-profile")
+    locations = [base / name / "sdk" for name in ("exec-nilf", "exec-nil-framework")
+                 for base in (home / "Desktop", home)]
+    for location in locations:
+        location.parent.mkdir(parents=True)
+        location.symlink_to(sdk, target_is_directory=True)
+    # Each restart removes the previous winner, including the explicit override.
+    for index, expected in enumerate([sdk, *locations]):
+        env = {"HOME": str(home)}
+        if expected == sdk:
+            env["ANTIMATTER_NIL_SDK"] = str(sdk)
+        with application(package, root / f"sdk-{index}", profile, extra_env=env) as (port, _):
+            ready = bridge(port, "matrix:toolchain", OWNER)
+            assert ready["available"] and ready["root"] == str(expected), ready
+        if expected != sdk:
+            expected.unlink()
+
+
 def relay(hub, client):
     bridge(hub, "lambda-relay:status", "invalid", status=403)
     bridge(hub, "lambda-relay:send", OWNER, {}, status=422)
@@ -158,4 +178,8 @@ if __name__ == "__main__":
     parser.add_argument("--node", type=Path, help="Node.js 22 executable for builds without a bundled Node runtime")
     args = parser.parse_args()
     with TemporaryDirectory(prefix="lambda-") as folder:
-        check(args.package.resolve(), Path(folder), args.sdk and args.sdk.resolve(), args.chrome, args.node)
+        package = args.package.resolve()
+        sdk = args.sdk and args.sdk.resolve()
+        if sdk:
+            matrix_sdk_locations(package, Path(folder), sdk)
+        check(package, Path(folder), sdk, args.chrome, args.node)

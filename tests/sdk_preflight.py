@@ -33,6 +33,65 @@ def write(path, content="", executable=False):
         path.chmod(0o700)
 
 
+def check_djinn(root):
+    # Run the real discovery script in a disposable sibling layout. The compiler
+    # stand-in writes its location into the installed bundle for inspection.
+    execute = root / "Antimatter Next/.execute"
+    script = execute / "djinn/code/scripts/build.sh"
+    write(script, (SCRIPTS.parent / ".execute/djinn/code/scripts/build.sh").read_text(), executable=True)
+    current, legacy = root / "exec-nilf", root / "exec-nil-framework"
+
+    def install(tree):
+        names = ("directory_names", "directory_exists", "escape_text", "read_regular_bytes",
+                 "from_bytes", "first_match", "capture_named", "run_wait")
+        write(tree / "nilstd/src/apis.ny", "".join(f"pub fn {name}()\n" for name in names))
+        write(tree / "build/bin/nilinterpreter", executable=True)
+        write(tree / "build/bin/nilcompiler",
+              '#!/bin/sh\nwhile [ "$#" -gt 1 ]; do shift; done\nprintf "%s" "$0" > "$1"\n',
+              executable=True)
+
+    def select(expected, *, flat=False, **env):
+        bundle = execute / "djinn.an"
+        bundle.unlink(missing_ok=True)
+        result = subprocess.run([script], env=dict(PATH=os.environ["PATH"], **env),
+                                capture_output=True, text=True, timeout=10)
+        if expected is None:
+            assert result.returncode == 2 and not bundle.exists(), result
+        else:
+            assert result.returncode == 0, result
+            assert Path(bundle.read_text()).resolve() == expected / ("nilcompiler" if flat else "build/bin/nilcompiler")
+
+    install(current)
+    select(current)
+    install(legacy)
+    select(legacy)
+    select(current, DJINN_SDK=str(current))
+    select(None, DJINN_SDK=str(root / "missing"))
+    (legacy / "nilstd/src/apis.ny").unlink()
+    select(current)
+
+    write(current / "VERSION", "1.2.3\n")
+    packages = current / ".execute/djinn-void/packages"
+    for release in ("nilf-v2.0.0", "nil-framework-v1.2.3", "nilf-v1.2.3"):
+        package = packages / release
+        write(package / "nilcompiler", (current / "build/bin/nilcompiler").read_text(), executable=True)
+        write(package / "nilinterpreter", executable=True)
+        write(package / "nilstd/prelude.ny", (current / "nilstd/src/apis.ny").read_text())
+        if release == "nilf-v2.0.0":
+            select(current)
+        else:
+            select(package, flat=True)
+    # Without its own runtime, the compiler would silently try PATH.
+    (packages / "nilf-v1.2.3/nilinterpreter").unlink()
+    select(packages / "nil-framework-v1.2.3", flat=True)
+    (packages / "nil-framework-v1.2.3/nilinterpreter").chmod(0o600)
+    select(current)
+    select(None, DJINN_SDK=str(packages / "nilf-v1.2.3"))
+    write(packages / "nilf-v1.2.3/nilinterpreter", executable=True)
+    write(current / "VERSION", "../unexpected")
+    select(current)
+
+
 def check(root):
     sdk, web, view = root / "NIL runtime", root / "Web", root / "WebView"
     std = sdk / "nilstd/src"
@@ -89,4 +148,5 @@ def check(root):
 if __name__ == "__main__":
     with TemporaryDirectory(prefix="antimatter-sdk-") as directory:
         check(Path(directory))
+        check_djinn(Path(directory))
     print("SDK layouts, missing API diagnostics and browser isolation passed.")

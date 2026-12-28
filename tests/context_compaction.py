@@ -8,6 +8,7 @@ from pathlib import Path
 import tempfile
 import time
 
+from assistant_setup import DEFAULT_IDENTITY
 from elf_package import packaged_server, private_env
 from hosted_chat import KEY, tls_server
 from local_chat import MODEL
@@ -16,7 +17,8 @@ from memory_tools import call, provider
 from smoke import bridge, serve
 from workspace_bridge import pick
 
-WINDOW = 2048
+# Keep room for the default assistant alongside both mandatory Memory exchanges.
+WINDOW = 2240
 REPLY = 96
 SETTINGS = {"contextTokens": WINDOW, "maxOutputTokens": REPLY}
 PLAIN = "plain"
@@ -49,7 +51,10 @@ def conversation(prompt, *, old=LARGE, latest=CURRENT):
 
 
 def wire_messages(messages):
-    return [{"role": row["role"], "content": row["content"]} for row in messages]
+    wire = [{"role": row["role"], "content": row["content"]} for row in messages]
+    if wire and wire[0]["role"] == "system":
+        wire[0]["content"] = DEFAULT_IDENTITY + "\n\n" + wire[0]["content"]
+    return wire
 
 
 def text_tokens(value):
@@ -211,7 +216,7 @@ def check(root, package):
         for index, (report, body) in enumerate(zip(reports[1:], rounds[1:]), 1):
             messages = body["messages"]
             assert messages[:2] == opening, messages[:2]
-            assert messages[-(index * 2 + 2):-index * 2] == latest
+            assert messages[-(index * 2 + 2):-index * 2] == latest, (report, [row["role"] for row in messages])
             assert [row["role"] for row in messages[-index * 2:]] == ["assistant", "tool"] * index
             for call_index in range(index):
                 sent, result = messages[-index * 2 + 2 * call_index:][:2]

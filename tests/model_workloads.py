@@ -10,6 +10,7 @@ import stat
 import tempfile
 from threading import Thread
 
+from assistant_setup import DEFAULT, DEFAULT_IDENTITY, use_legacy_assistant
 from elf_package import packaged_server, private_env
 from local_chat import start_payload, wait_for_update
 from memory_tools import Turn, call
@@ -127,12 +128,20 @@ def check(root, package):
             assert default_wire == {"model": MODEL, "stream": True, "max_tokens": 192,
                                     "cache_prompt": True, "return_progress": True,
                                     "stream_options": {"include_usage": True}, "messages": [
+                {"role": "system", "content": DEFAULT_IDENTITY},
                 {"role": "user", "content": "native default"},
             ]}, default_wire
 
             # Four UTF-16 code points outside the BMP occupy eight code units.
             # 4 overhead + ceil(8/3.2) + 2 output - 1 final position = 8.
             tiny = add_model(port, url, "tiny", "llama-cpp", execution=8)
+            # The identity alone exceeds this window. Never drop it silently.
+            before = len(requests)
+            probe = start_payload(tiny, "identity-overflow", "a", max_tokens=2)
+            probe.update(threadId="primary", useTools=False)
+            bridge(port, "chat:stream", probe, status=422)
+            assert len(requests) == before
+            use_legacy_assistant(port)
             assert turn(port, tiny, "🌕" * 4)["max_tokens"] == 2
             before = len(requests)
             excessive = start_payload(tiny, "tiny-overflow", "🌕" * 5, max_tokens=2)
@@ -142,6 +151,7 @@ def check(root, package):
             }, json.dumps({"channel": "chat:stream", "args": [excessive]}))
             assert status == 422 and b"context_length_exceeded" in body and b"8-token" in body, (status, body)
             assert len(requests) == before
+            bridge(port, "setup:assistant", DEFAULT)
 
             for invalid in ([], {"maxOutputTokens": "200"}, {"instructions": "\x00"}, {"thinkingLevel": "max"},
                             {"compaction": "auto"}, {"runtimeProfileId": "runtime"}, {"nodes": ["localhost:0"]}):
@@ -167,6 +177,12 @@ def check(root, package):
             assert updated["compaction"] == "drop" and updated["contextSource"] == "server", updated
             saved = save(port, {"thinkingLevel": "off"})
             assert saved == {**updated, "thinkingLevel": "off"}, saved
+            # The model only has 128 tokens left for input at this output limit.
+            # Exercise the same workload with and without the profile brief.
+            wire = turn(port, llama, "off", cap=320)
+            assert wire["messages"] == [{"role": "system", "content": DEFAULT_IDENTITY + "\n\nStanding fixture.\nKeep examples small."},
+                                        {"role": "user", "content": "off"}], wire
+            use_legacy_assistant(port)
             wire = turn(port, llama, "off")
             assert wire["messages"] == [{"role": "system", "content": "Standing fixture.\nKeep examples small."},
                                         {"role": "user", "content": "off"}], wire
@@ -198,6 +214,7 @@ def check(root, package):
             }, status=422)
             assert len(requests) == before
             roomy = add_model(port, url, "roomy", "llama-cpp", execution=8192)
+            bridge(port, "setup:assistant", DEFAULT)
             save(port, {"maxOutputTokens": 640, "thinkingLevel": "high", "instructions": "Standing fixture.",
                         "maxToolCallsPerMessage": 1}, "roomy")
             assert bridge(port, "prompt-library:reinterpret", {
@@ -207,11 +224,13 @@ def check(root, package):
             assert wire["max_tokens"] == 640 and wire["stream"] is False, wire
             assert "reasoning_budget_tokens" not in wire and "Standing fixture." not in wire["messages"][0]["content"], wire
             assert "Preserve every {{field}} placeholder" in wire["messages"][0]["content"], wire
+            assert "Atoma" not in json.dumps(wire), wire
 
             bridge(port, "memory:settings", {"enabled": True})
             round_trip = Turn(port, roomy, "tool-cap")
             failure = round_trip.finish("failed")
             assert "Memory call limit" in failure["error"] and not round_trip.activities(), failure
+            use_legacy_assistant(port)
 
         with service() as port:
             assert resolve(port)["thinkingLevel"] == "high"
@@ -297,7 +316,7 @@ def check_qwen4(root, package):
             ("user", "Current question"),
         ])]
         extended, _ = turn(llama, history=history, compaction="drop")
-        assert [message["content"] for message in extended["messages"]] == [message["content"] for message in history]
+        assert [message["content"] for message in extended["messages"]] == [DEFAULT_IDENTITY, *(message["content"] for message in history)]
         thinking, context = turn(llama, thinkingLevel="high")
         assert context == (1_048_576, "known")
         assert "reasoning_budget_tokens" not in thinking
@@ -324,6 +343,7 @@ def check_qwen4(root, package):
         shortened, context = turn(capped, history=history, compaction="drop")
         assert context == (10_240, "server")
         assert all(message["content"] != history[2]["content"] for message in shortened["messages"])
+        assert shortened["messages"][0] == {"role": "system", "content": DEFAULT_IDENTITY}
         assert shortened["messages"][-1]["content"] == history[-1]["content"]
 
         ollama = register("qwen4-ollama", "ollama")
