@@ -254,31 +254,53 @@ required API. Use compatible development builds for desktop qualification.
 | Input | Required capabilities |
 | --- | --- |
 | [NIL Framework](https://github.com/exec-software/exec-nilf) | Djinn needs a built compiler, the process runner with `run_wait`, bounded I/O and pattern support. The desktop needs a matching compiler, interpreter and standard library with verified rooted file operations including `read_versioned_rooted_snapshot`. |
-| [NIL Web](https://github.com/exec-software/exec-nil-framework-web) | The HTTP client needs verified HTTPS. The server needs `allow-large-post` for exact paths and `allow-large-post-segment` for a single identifier between fixed path components. |
-| [NIL WebView](https://github.com/exec-software/exec-nil-framework-webview) | [Public revision 42977ea](https://github.com/exec-software/exec-nil-framework-webview/commit/42977eabe09ad2908e2ec034f896c532d7ceb6f5) supplies the desktop APIs. Build the GTK provider and `nilwebview-open-text` together. Include the WebKit extension for preview inspection. |
+| [NIL Web](https://github.com/exec-software/exec-nilf-web) | The HTTP client needs verified HTTPS. The server needs `allow-large-post` for exact paths and `allow-large-post-segment` for a single identifier between fixed path components. |
+| [NIL WebView](https://github.com/exec-software/exec-nilf-webview) | [Public revision 42977ea](https://github.com/exec-software/exec-nilf-webview/commit/42977eabe09ad2908e2ec034f896c532d7ceb6f5) supplies the desktop APIs. Build the GTK provider and `nilwebview-open-text` together. Include the WebKit extension for preview inspection. |
 
-Export `DJINN_SDK` before setup. It selects a built framework tree or a
-flat SDK for the build tool. The public
-[process branch](https://github.com/exec-software/exec-nilf/tree/68c2b8e64e30364f0b854eb218a0953d0ed1592b)
-has the declarations Djinn checks, but it lacks the application's versioned
-file operations. Point `NIL_SDK` and `NIL_STD` at the matching runtime and
-standard library from a compatible application build.
+### Build Djinn with the public framework
 
-The example uses sibling source trees with out-of-tree builds named `build`.
-Here `nil-app` is the application framework checkout. Both SDKs may share
-one checkout if it supports all the required APIs. Configure native builds
-with `CMAKE_SKIP_RPATH=ON`.
+NIL now tracks the compiler, interpreter, standard library and other
+source units as Git submodules. For an existing framework checkout, run
+`git submodule update --init --recursive` there. For a fresh checkout,
+start in the directory that contains the Antimatter repository.
 
 ```sh
-export DJINN_SDK="$(cd ../exec-nil-framework && pwd)"
-export NIL_SDK="$(cd ../nil-app/build && pwd)"
-export NIL_STD="$(cd ../nil-app/nilstd/src && pwd)"
-export NIL_WEB_ROOT="$(cd ../exec-nil-framework-web && pwd)"
-export NIL_WEBVIEW_ROOT="$(cd ../exec-nil-framework-webview && pwd)"
-export NILWEBVIEW_PROVIDER="$NIL_WEBVIEW_ROOT/build/native/libnilwebview.so"
-./scripts/package-elf.sh --check-sdk
+git clone --recurse-submodules https://github.com/exec-software/exec-nilf.git
+cmake -S exec-nilf -B exec-nilf/build -DCMAKE_BUILD_TYPE=Release -DNIL_ENABLE_LLVM=OFF -DCMAKE_SKIP_RPATH=ON
+cmake --build exec-nilf/build --target nilcompiler nilinterpreter nilbuild
+cd exec-anomalous-reliquary-antimatter
 ./setup.sh
 .execute/djinn.an inspect
+```
+
+Set `DJINN_SDK` to choose another built framework tree or a flat SDK.
+The [earlier process revision](https://github.com/exec-software/exec-nilf/tree/68c2b8e64e30364f0b854eb218a0953d0ed1592b)
+documents the original Djinn requirements. The [21-unit framework](https://github.com/exec-software/exec-nilf/tree/76668871ca2a4da85434397f6640cb777ea52cdb)
+can build Djinn. Its standard library still lacks several desktop APIs,
+including verified file operations and background processes. The public
+Web checkout also lacks bounded HTTPS and per-route upload controls.
+
+### Select the desktop SDK
+
+Keep the application compiler, runtime and standard library together.
+Explicit environment variables take precedence over the project-local
+`build/nil-sdk` and `build/deps` directories. For sibling checkouts the
+scripts look for `exec-nilf`, `exec-nilf-web` and `exec-nilf-webview` first.
+The older `exec-nil-framework` names still work. An SDK in `sdk/` and
+source builds in `build/bin/` or `build/cmake/bin/` are supported.
+
+The following example assumes compatible development checkouts. Here
+`nil-app` is the application framework tree. Use `CMAKE_SKIP_RPATH=ON`
+for the native builds. For A2E use the application build directory with
+its CMake cache so the pattern adapter can verify the interpreter.
+
+```sh
+export NIL_SDK="$(cd ../nil-app/build && pwd)"
+export NIL_STD="$(cd ../nil-app/nilstd/src && pwd)"
+export NIL_WEB_ROOT="$(cd ../exec-nilf-web && pwd)"
+export NIL_WEBVIEW_ROOT="$(cd ../exec-nilf-webview && pwd)"
+export NILWEBVIEW_PROVIDER="$NIL_WEBVIEW_ROOT/build/native/libnilwebview.so"
+./scripts/package-elf.sh --check-sdk
 .execute/djinn.an build linux
 ./artifacts/current/linux/antimatter
 ```

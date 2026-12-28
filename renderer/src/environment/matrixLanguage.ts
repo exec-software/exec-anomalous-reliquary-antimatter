@@ -3,7 +3,7 @@ import { foldService, indentUnit, LanguageSupport, StreamLanguage, syntaxTree } 
 import type { EditorState } from '@codemirror/state';
 
 // Matrix is an end-delimited prose language, not a Ny spelling mode. These spellings
-// follow exec-nil-framework/matrix and its canonical VS Code grammar/snippets.
+// follow exec-nilf/matrix and its canonical VS Code grammar/snippets.
 const CONTROL = new Set('begin end when then otherwise provided consider holding repeat while for in forever stop continue repeating attempt caught anything always give raise again evaluate apply across now sleep'.split(' '));
 const DECLARATIONS = new Set('library book chapter read cite paragraph record choice class contract implementation extension test field means receives returns anonymous value variable constant'.split(' '));
 const MODIFIERS = new Set('public abstract virtual replaces inherits provides meeting requires mutable without reference more defaulting own borrow exclusively move into owned shared exclusive view override'.split(' '));

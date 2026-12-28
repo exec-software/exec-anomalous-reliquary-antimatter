@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Copyright (C) MMVIII - MMXXVI Execute Software.  All rights reserved.
 # Build Particle, run its checks, and regenerate its manual.
 #
 # Written in bash rather than Goblin, which is the house shell. Goblin exists as
@@ -12,19 +13,39 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$here"
 
-nil_framework="${NIL_FRAMEWORK:-$here/../../exec-nil-framework}"
-nil_shell="${NIL_SHELL:-$here/../../exec-nil-framework-shell}"
-nil_web="${NIL_WEB:-$here/../../exec-nil-framework-web}"
+# An incomplete new checkout must report its own missing parts, even when
+# an older build is still present next to it.
+particle_sibling() {
+  local current="$here/../../exec-nilf$1" legacy="$here/../../exec-nil-framework$1"
+  if [[ ! -e "$current" && ! -L "$current" && -d "$legacy" ]]; then
+    printf '%s\n' "$legacy"
+  else
+    printf '%s\n' "$current"
+  fi
+}
+
+nil_framework="${NIL_FRAMEWORK:-$(particle_sibling '')}"
+nil_shell="${NIL_SHELL:-$(particle_sibling -shell)}"
+nil_web="${NIL_WEB:-$(particle_sibling -web)}"
 
 compiler="$nil_framework/build/bin/nilcompiler"
+# The framework's SDK script puts its CMake build one directory deeper.
+if [[ ! -e "$compiler" && -x "$nil_framework/build/cmake/bin/nilcompiler" ]]; then
+  compiler="$nil_framework/build/cmake/bin/nilcompiler"
+fi
+if [[ -f "$nil_framework/nilf.units.json" && ! -f "$nil_framework/nilstd/src/prelude.ny" ]]; then
+  echo "Missing the nilstd source unit in $nil_framework." >&2
+  echo "Run git submodule update --init --recursive in that checkout, then rebuild NIL." >&2
+  exit 1
+fi
 if [[ ! -x "$compiler" ]]; then
   echo "no compiler at $compiler" >&2
-  echo "Set NIL_FRAMEWORK to a checkout of exec-nil-framework that has been built." >&2
+  echo "Set NIL_FRAMEWORK to a built checkout of exec-nilf." >&2
   exit 1
 fi
 if [[ ! -d "$nil_shell/src/nilshell" ]]; then
   echo "no nil-shell at $nil_shell" >&2
-  echo "Set NIL_SHELL to a checkout of exec-nil-framework-shell." >&2
+  echo "Set NIL_SHELL to a checkout of exec-nilf-shell." >&2
   exit 1
 fi
 

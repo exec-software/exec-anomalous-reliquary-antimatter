@@ -4,21 +4,8 @@ set -eu
 project_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 . "$project_root/scripts/instance.sh"
 antimatter_instance_configure
-sdk=${NIL_SDK:-"$project_root/build/nil-sdk"}
-if [ -z "${NIL_SDK:-}" ] && [ ! -d "$sdk" ]; then sdk="$project_root/../exec-nil-framework/sdk"; fi
-sdk_bin=$sdk
-if [ -d "$sdk/bin" ]; then sdk_bin=$sdk/bin; fi
-compiler=${NIL_COMPILER:-"$sdk_bin/nilcompiler"}
-interpreter=${NIL_INTERPRETER:-"$sdk_bin/nilinterpreter"}
-standard=${NIL_STD:-"$sdk/nilstd"}
-if [ -z "${NIL_STD:-}" ] && [ "$sdk" = "$project_root/build/nil-sdk" ]; then
-    standard="$project_root/build/deps/nil/nilstd/src"
-fi
-if [ -d "$standard/src" ]; then standard=$standard/src; fi
-webview=${NIL_WEBVIEW_ROOT:-"$project_root/build/deps/nil-webview"}
-if [ -z "${NIL_WEBVIEW_ROOT:-}" ] && [ ! -d "$webview" ]; then
-    webview="$project_root/../exec-nil-framework-webview"
-fi
+. "$project_root/scripts/sdk-preflight.sh"
+antimatter_sdk_paths "$project_root"
 
 case $(uname -s) in
     Darwin) provider_name=libnilwebview.dylib ;;
@@ -81,7 +68,7 @@ else
     antimatter_instance_profile
 fi
 
-"$compiler" --quiet --no-bundle --sdk-path "$standard" -I "$webview/src" -I "$project_root/backend" \
+"$compiler" --quiet --no-bundle --sdk-path "$stdlib" -I "$webview/src" -I "$project_root/backend" \
     -o "$build_dir/desktop.nil" "$project_root/desktop/main.matrix"
 
 ANTIMATTER_READY_TOKEN=$ready_token "$project_root/scripts/serve.sh" &

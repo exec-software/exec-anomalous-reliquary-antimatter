@@ -4,20 +4,8 @@ set -eu
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 . "$root/scripts/instance.sh"
 antimatter_instance_configure
-sdk=${NIL_SDK:-"$root/build/nil-sdk"}
-nil_web=${NIL_WEB_ROOT:-"$root/build/deps/nil-web"}
-if [ -z "${NIL_SDK:-}" ] && [ ! -d "$sdk" ]; then sdk="$root/../exec-nil-framework/sdk"; fi
-if [ -z "${NIL_WEB_ROOT:-}" ] && [ ! -d "$nil_web" ]; then nil_web="$root/../exec-nil-framework-web"; fi
-
-compiler=${NIL_COMPILER:-"$sdk/nilcompiler"}
-interpreter=${NIL_INTERPRETER:-"$sdk/nilinterpreter"}
-builder=${NIL_BUILDER:-"$sdk/nilbuild"}
-if [ ! -f "$compiler" ] && [ -z "${NIL_COMPILER:-}" ]; then compiler="$sdk/bin/nilcompiler"; fi
-if [ ! -f "$interpreter" ] && [ -z "${NIL_INTERPRETER:-}" ]; then interpreter="$sdk/bin/nilinterpreter"; fi
-if [ ! -f "$builder" ] && [ -z "${NIL_BUILDER:-}" ]; then builder="$sdk/bin/nilbuild"; fi
-stdlib=${NIL_STD:-"$sdk/nilstd"}
-if [ -z "${NIL_STD:-}" ] && [ "$sdk" = "$root/build/nil-sdk" ]; then stdlib="$root/build/deps/nil/nilstd/src"; fi
-if [ -d "$stdlib/src" ]; then stdlib="$stdlib/src"; fi
+. "$root/scripts/sdk-preflight.sh"
+antimatter_sdk_paths "$root"
 
 for executable in "$compiler" "$interpreter"; do
     if [ ! -f "$executable" ] || [ ! -x "$executable" ]; then
@@ -25,7 +13,6 @@ for executable in "$compiler" "$interpreter"; do
         exit 1
     fi
 done
-. "$root/scripts/sdk-preflight.sh"
 antimatter_check_sdk_sources "$stdlib" "$nil_web"
 
 ANTIMATTER_RENDERER_DIR=${ANTIMATTER_RENDERER_DIR:-"$root/dist"}

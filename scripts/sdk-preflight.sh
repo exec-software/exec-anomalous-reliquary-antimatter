@@ -1,4 +1,62 @@
-# Sourced after the caller has resolved its SDK layout and overrides.
+# Copyright (C) 2008 - 2026 Execute Software. All rights reserved.
+# SPDX-License-Identifier: MIT
+# Shared by the browser server, desktop launcher and Linux packager.
+# A selected SDK and its standard library must describe the same build.
+antimatter_sibling() {
+    if [ -d "$1/../exec-nilf$2" ] || [ ! -d "$1/../exec-nil-framework$2" ]; then
+        printf '%s\n' "$1/../exec-nilf$2"
+    else
+        printf '%s\n' "$1/../exec-nil-framework$2"
+    fi
+}
+
+antimatter_sdk_paths() {
+    sdk=${NIL_SDK:-"$1/build/nil-sdk"}
+    nil_web=${NIL_WEB_ROOT:-"$1/build/deps/nil-web"}
+    webview=${NIL_WEBVIEW_ROOT:-"$1/build/deps/nil-webview"}
+    if [ -z "${NIL_WEB_ROOT:-}" ] && [ ! -d "$nil_web" ]; then nil_web=$(antimatter_sibling "$1" -web); fi
+    if [ -z "${NIL_WEBVIEW_ROOT:-}" ] && [ ! -d "$webview" ]; then webview=$(antimatter_sibling "$1" -webview); fi
+    if [ -z "${NIL_SDK:-}" ] && [ ! -d "$sdk" ]; then
+        sdk=$(antimatter_sibling "$1" "")
+        if [ -f "$sdk/sdk/nilcompiler" ] || [ -f "$sdk/sdk/bin/nilcompiler" ]; then sdk=$sdk/sdk; fi
+    fi
+
+    # A framework checkout has *directories* named nilcompiler and nilbuild.
+    sdk_bin=$sdk
+    if [ ! -f "$sdk/nilcompiler" ]; then
+        sdk_bin=$sdk/bin
+        if [ -f "$sdk/build/bin/nilcompiler" ]; then
+            sdk_bin=$sdk/build/bin
+        elif [ -f "$sdk/build/cmake/bin/nilcompiler" ]; then
+            sdk_bin=$sdk/build/cmake/bin
+        fi
+    fi
+    compiler=${NIL_COMPILER:-"$sdk_bin/nilcompiler"}
+    interpreter=${NIL_INTERPRETER:-"$sdk_bin/nilinterpreter"}
+    builder=${NIL_BUILDER:-"$sdk_bin/nilbuild"}
+
+    stdlib=${NIL_STD:-"$sdk/nilstd"}
+    if [ -z "${NIL_STD:-}" ]; then
+        if [ "$sdk" = "$1/build/nil-sdk" ]; then
+            stdlib="$1/build/deps/nil/nilstd/src"
+        elif [ "${sdk##*/}" = build ] && [ ! -d "$stdlib" ] && [ -d "$sdk/../nilstd" ]; then
+            stdlib="$sdk/../nilstd"
+        fi
+    fi
+    if [ -d "$stdlib/src" ]; then stdlib=$stdlib/src; fi
+    if [ ! -f "$stdlib/prelude.ny" ]; then
+        case "$stdlib" in
+            */nilstd/src) framework_root=${stdlib%/nilstd/src} ;;
+            */nilstd) framework_root=${stdlib%/nilstd} ;;
+            *) return 0 ;;
+        esac
+        if [ -f "$framework_root/nilf.units.json" ]; then
+            printf 'NIL standard library missing in %s. Run git submodule update --init --recursive in the framework checkout.\n' "$framework_root" >&2
+            return 1
+        fi
+    fi
+}
+
 # Browser development needs only NIL and NIL Web. Packaging also needs WebView.
 antimatter_check_sdk_sources() (
     missing=0

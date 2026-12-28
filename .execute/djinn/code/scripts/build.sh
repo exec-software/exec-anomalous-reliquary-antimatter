@@ -41,11 +41,13 @@ resolve_sdk() {
         return 0
     fi
     # Framework source-tree layout.
-    if [ -f "$_root/build/bin/nilcompiler" ] && [ -x "$_root/build/bin/nilcompiler" ] && [ -d "$_root/nilstd/src" ]; then
-        compiler="$_root/build/bin/nilcompiler"
-        stdlib="$_root/nilstd/src"
-        return 0
-    fi
+    for _bin in "$_root/build/bin" "$_root/build/cmake/bin"; do
+        if [ -f "$_bin/nilcompiler" ] && [ -x "$_bin/nilcompiler" ] && [ -d "$_root/nilstd/src" ]; then
+            compiler="$_bin/nilcompiler"
+            stdlib="$_root/nilstd/src"
+            return 0
+        fi
+    done
     return 1
 }
 
@@ -70,6 +72,7 @@ if [ -n "${DJINN_SDK:-}" ]; then
     set -- "$DJINN_SDK"
 else
     set -- "$exec_dir/djinn-runtime/nil-sdk/bin" \
+        "$exec_dir/../../exec-nilf" \
         "$exec_dir/../../exec-nil-framework" \
         "${NIL_SDK:-}"
 fi

@@ -26,7 +26,7 @@ repository. Do not commit locally generated keys, images or runtime traces.
 
 Follow the [Linux dependency instructions](../readme.md#run-the-linux-development-build)
 and install the locked renderer dependencies with `npm ci`. Keep sibling
-checkouts of `exec-nil-framework` with a built compiler for Djinn,
+checkouts of [`exec-nilf` with its source units](guide.md#build-djinn-with-the-public-framework) for Djinn,
 `exec-anomalous-linux-a2eruntime` for packaging and `exec-anomalous` for
 independent verification. Override their locations with `DJINN_SDK`,
 `A2E_ROOT` and `ANOMALOUS_ROOT`. A2E needs x86-64 Linux, Python 3.11+ with `cryptography`, a C11

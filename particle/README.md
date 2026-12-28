@@ -47,14 +47,26 @@ the answer starts arriving. Each is a fact a person can act on.
 
 ## Getting it running
 
-Particle needs three checkouts beside each other and a built NIL framework:
+Particle uses NIL Framework and NIL Shell. NIL Web is optional and builds
+the manual. From the directory containing the Antimatter checkout, run
 
 ```sh
-NIL_FRAMEWORK=../../exec-nil-framework \
-NIL_SHELL=../../exec-nil-framework-shell \
-NIL_WEB=../../exec-nil-framework-web \
-  ./scripts/build.sh
+git clone --recurse-submodules https://github.com/exec-software/exec-nilf.git
+git clone https://github.com/exec-software/exec-nilf-shell.git
+git clone https://github.com/exec-software/exec-nilf-web.git
+cmake -S exec-nilf -B exec-nilf/build -DCMAKE_BUILD_TYPE=Release -DNIL_ENABLE_LLVM=OFF
+cmake --build exec-nilf/build --target nilcompiler nilinterpreter
+cd exec-anomalous-reliquary-antimatter/particle
+./scripts/build.sh
 ```
+
+For an existing framework checkout, run `git submodule update --init --recursive`
+there before rebuilding. Particle checks for the new sibling names first.
+For each missing sibling it also accepts the previous `exec-nil-framework`,
+`exec-nil-framework-shell` or `exec-nil-framework-web` directory. To choose
+other locations, set `NIL_FRAMEWORK`, `NIL_SHELL` and `NIL_WEB` to their
+source roots. Each override takes precedence over discovery. Particle also
+recognizes the compiler under `build/cmake/bin` from NIL's SDK build script.
 
 Then write a settings file and check it:
 
