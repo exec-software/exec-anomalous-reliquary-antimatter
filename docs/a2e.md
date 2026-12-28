@@ -143,6 +143,18 @@ value, ANPG reads and execution counts. For `main`, the receipt also
 includes the number of initialized globals and validated patterns and the
 captured stdout.
 
+For a known fresh profile, builds with [ADR 0019](adr/0019-a2e-default-profile.md)
+provide the same empty JSON text used by the Linux `user:get` fallback.
+
+```sh
+./a2e call antimatter-next.re server antimatter__preferences__default_profile
+```
+
+This function reads no saved settings. Use the regular bridge for an
+existing profile. To compare both paths before and after an edit, run
+`python3 -B tests/a2e_native.py artifacts/current --default-profile`
+from the application checkout. Omit this option for older pairs.
+
 ## Compare real entry points
 
 `exec` runs the role's compiled `main` through the guest interpreter.

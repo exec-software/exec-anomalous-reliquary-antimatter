@@ -18,6 +18,7 @@ from elf_package import HOST, bridge, packaged_server, private_env, request
 
 
 REVISION = "antimatter__workspace__valid_revision"
+DEFAULT_PROFILE = "antimatter__preferences__default_profile"
 ADDRESS = "antimatter__about_host__trusted_desktop_address"
 TITLE = "antimatter__desktop__main_window_title"
 EXECUTION = "anpg-native-nil"
@@ -36,6 +37,22 @@ def check_desktop(port, call):
     call("desktop", TITLE, base, instance="")
     name = f"a2e-{port}"
     call("desktop", TITLE, f"{base} — {name}", instance=name)
+
+
+def check_default_profile(port, call):
+    fresh = bridge(port, "user:get")
+    assert fresh == {"name": "", "pronouns": "", "about": "", "updatedAt": 0}
+    assert type(fresh["updatedAt"]) is int
+    expected = json.dumps(fresh, separators=(",", ":"))
+    call("server", DEFAULT_PROFILE, expected)
+
+    # A first partial edit must retain the other defaults. The signed
+    # accessor must still return blank data after the Linux profile changes.
+    saved = bridge(port, "user:set", {"name": "Fixture"})
+    assert type(saved["updatedAt"]) is int and saved["updatedAt"] > 0
+    assert saved == fresh | {"name": "Fixture", "updatedAt": saved["updatedAt"]}
+    assert bridge(port, "user:get") == saved
+    call("server", DEFAULT_PROFILE, expected)
 
 
 def check_workspace(port, workspace, call):
@@ -136,7 +153,7 @@ def probe_entry(guest, archive, role, root, env):
             "steps": int(steps), "calls": int(calls)}
 
 
-def check(linux, guest, report):
+def check(linux, guest, report, *, default_profile=False):
     archive = guest / "antimatter-next.re"
     originals = {role: sha256((linux / "share/antimatter" / f"{role}.nil").read_bytes()).hexdigest()
                  for role in ("server", "desktop")}
@@ -172,12 +189,16 @@ def check(linux, guest, report):
 
         with packaged_server(linux, root, private_env(root / "server"), startup_timeout=90) as port:
             check_desktop(port, call)
+            if default_profile:
+                check_default_profile(port, call)
             report["workspace"] = check_workspace(port, root / "test workspace", call)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pair", type=Path, metavar="PAIR", help="directory containing linux/ and anomalous/")
+    parser.add_argument("--default-profile", action="store_true",
+                        help="compare the signed empty profile with user:get before and after a first edit")
     parser.add_argument("--report", type=Path, help="write the guest results and Linux edition hashes as JSON")
     args = parser.parse_args()
     if not __debug__:
@@ -185,7 +206,7 @@ def main():
     report = {"status": "failed", "execution": EXECUTION}
     try:
         pair = args.pair.resolve(strict=True)
-        check(pair / "linux", pair / "anomalous", report)
+        check(pair / "linux", pair / "anomalous", report, default_profile=args.default_profile)
         report["status"] = "passed"
     except Exception as error:
         frame = traceback.extract_tb(error.__traceback__)[-1]
