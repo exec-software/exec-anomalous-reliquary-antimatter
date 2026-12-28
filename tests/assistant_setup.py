@@ -7,7 +7,7 @@ from stat import S_IMODE
 from tempfile import TemporaryDirectory
 import json
 
-from elf_package import DEFAULT_PACKAGE, bridge, packaged_server, private_env
+from elf_package import DEFAULT_PACKAGE, bridge, packaged_server, private_env, request
 
 
 LEGACY = {"name": "Antimatter", "personality": ""}
@@ -129,6 +129,20 @@ def fresh(bundle, root, profile, env):
             check_prompt(port, source, seen, "generic", "")
 
 
+def sessionless(bundle, root, profile, env):
+    path = profile / "setup.json"
+    with packaged_server(bundle, root, env, sessionless=True, startup_timeout=120) as port:
+        # Readiness itself already requested /healthz.
+        assert not path.exists()
+        assert request(port, "GET", "/healthz")[0] == 200
+        assert not path.exists()
+        assert request(port, "GET", "/")[0] == 200
+        assert_saved(path, DEFAULT)
+        saved = fingerprint(path)
+        assert bridge(port, "setup:get") == state(DEFAULT, show=True)
+        assert fingerprint(path) == saved
+
+
 def existing(bundle, root, profile, env):
     path = profile / "setup.json"
     private_record(profile / "user.json", {"name": "Existing"})
@@ -197,7 +211,7 @@ def invalid(bundle, root, profile, env):
 
 
 def main():
-    groups = {"fresh": fresh, "existing": existing, "invalid": invalid}
+    groups = {"fresh": fresh, "existing": existing, "invalid": invalid, "sessionless": sessionless}
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--package", type=Path, default=DEFAULT_PACKAGE)
     parser.add_argument("--group", choices=groups)

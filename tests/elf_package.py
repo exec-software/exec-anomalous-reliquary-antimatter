@@ -130,7 +130,8 @@ def require_port_closed(port):
 
 
 @contextmanager
-def packaged_server(bundle, cwd, env, *, use_fixture_exchange=False, abrupt_shutdown=False, startup_timeout=60):
+def packaged_server(bundle, cwd, env, *, use_fixture_exchange=False, abrupt_shutdown=False, startup_timeout=60,
+                    sessionless=False):
     port = unused_port()
     token = secrets.token_hex(16)
     env = env | {"ANTIMATTER_PORT": str(port), "ANTIMATTER_READY_TOKEN": token}
@@ -139,6 +140,9 @@ def packaged_server(bundle, cwd, env, *, use_fixture_exchange=False, abrupt_shut
         # The real launcher creates its own authority. This backend fixture supplies
         # a private exchange with synthetic folder replies and never opens a window.
         assert env.get("ANTIMATTER_FOLDER_EXCHANGE")
+    if sessionless:
+        assert not env.get("ANTIMATTER_FOLDER_EXCHANGE") and not env.get("ANTIMATTER_SESSION_DIR")
+    if use_fixture_exchange or sessionless:
         program = bundle / "share/antimatter"
         env = env | {"ANTIMATTER_RENDERER_DIR": str(program / "renderer")}
         command = [bundle / "bin/nilinterpreter", "--no-ai", "--memory-mode=safe", program / "server.nil"]
