@@ -11,8 +11,8 @@ check, and NILData also exports a size operation.
 
 ## Decision
 
-Qualify those calls with `nil.std.io`. The existing directory helper
-delegates to the same function. Keep the bundled SDK and the existing
+Use the [qualified imports from PR #11](https://github.com/exec-software/exec-anomalous-reliquary-antimatter/pull/11)
+for the directory helper and file size calls. Keep the bundled SDK and the existing
 `exec-nil-framework` sibling ahead of `exec-nilf` in the automatic search.
 An explicit `DJINN_SDK` remains authoritative. Keep the separate release
 SDK, Web and WebView settings from [ADR 0005](0005-nil-repository-links.md).
