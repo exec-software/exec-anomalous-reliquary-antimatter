@@ -114,6 +114,28 @@ class CatalogChecks(unittest.TestCase):
             with self.subTest(patch=patch), self.assertRaises(AssertionError):
                 compare.check_targets("server", meta | patch, requested)
 
+    def test_dedicated_server_clock_keeps_literal_interop_counts(self):
+        row = {"namespace": "intrinsic", "target": "file.exists", "sites": 1}
+        meta = {"interop_targets": [row], "direct_interop_sites": 1,
+                "unique_direct_interop_targets": 1, "service_families": {"intrinsic.file": 1},
+                "opcodes": {"TIME_NOW": 126, "TIME_SLEEP": 1}}
+        requested = ["std_time.now", "file.exists"]
+        original = deepcopy(meta)
+        compare.check_targets("server", meta, requested)
+        self.assertEqual(meta, original)
+        for counts in (None, [], {}, {"TIME_SLEEP": 1}, *({"TIME_NOW": n}
+                       for n in (0, -1, 1_000_001, True, 1.0, "1", None))):
+            with self.subTest(opcodes=counts), self.assertRaises(AssertionError):
+                compare.check_targets("server", meta | {"opcodes": counts}, requested)
+        for patch in ({"unique_direct_interop_targets": 2}, {"direct_interop_sites": 127},
+                      {"service_families": {"std_time": 126, "intrinsic.file": 1}}):
+            with self.subTest(patch=patch), self.assertRaises(AssertionError):
+                compare.check_targets("server", meta | patch, requested)
+        with self.assertRaises(AssertionError):
+            compare.check_targets("desktop", meta, requested)
+        with self.assertRaises(AssertionError):
+            compare.check_targets("server", meta, requested + ["std_time.monotonic_milliseconds"])
+
     def check_seeded(self, rows):
         state.check_catalog("catalog-seeded", rows, "7:9", "7:10", (1, 3))
 
@@ -146,6 +168,25 @@ class CatalogChecks(unittest.TestCase):
             rows[offset].update(patch)
             with self.subTest(offset=offset, patch=patch), self.assertRaises(AssertionError):
                 self.check_seeded(rows)
+
+    def test_catalog_declaration_in_split_sdk(self):
+        original = {"function": "nil__std__io__write_bytes_durable", "line": 609,
+                    "interop": "file.write_bytes_durable"}
+        split = original | {"line": 611}
+        empty = {"blocked": split, "calls": 55, "steps": 550,
+                 "before_journal": {"calls": 50, "steps": 500}}
+        seeded = empty | {"before_journal": {"calls": 52, "steps": 510}}
+        for stop in (original, split):
+            state.check_catalog_pair(empty | {"blocked": stop}, seeded | {"blocked": stop},
+                                     schema=state.PARTICLE_SCHEMA)
+        with self.assertRaises(AssertionError):
+            state.check_catalog_stop(empty, schema=state.HEALTH_SCHEMA)
+        with self.assertRaises(AssertionError):
+            state.check_catalog_pair(empty, seeded | {"blocked": original}, schema=state.PARTICLE_SCHEMA)
+        for patch in ({"line": 610}, {"line": 611.0}, {"line": True}, {"line": 612},
+                      {"function": "other"}, {"interop": "file.write"}, {"other": 1}):
+            with self.subTest(patch=patch), self.assertRaises(AssertionError):
+                state.check_catalog_stop(empty | {"blocked": split | patch}, schema=state.PARTICLE_SCHEMA)
 
     def test_only_compare_counters_before_journal_entropy(self):
         empty = {"blocked": state.SETTINGS_STOP, "calls": 55, "steps": 550,

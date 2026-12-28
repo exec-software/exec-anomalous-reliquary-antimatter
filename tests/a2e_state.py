@@ -60,6 +60,8 @@ CATALOG_ROWS = [
 ]
 SETTINGS_STOP = {"function": "nil__std__io__write_bytes_durable", "line": 609,
                  "interop": "file.write_bytes_durable"}
+# The split SDK adds two lines above the same declaration in io/file.ny.
+SPLIT_SETTINGS_STOP = SETTINGS_STOP | {"line": 611}
 INITIAL_BODY = b"ADKS1\x00"
 MIGRATION_FIELDS = (b"co.antimatter.next", b"co.antimatter.next.settings", b"migration",
                     b"legacy-profile", b"preference", b"1", b"text", b"default")
@@ -737,8 +739,9 @@ def linux_exit(linux, scenario, root, port=None):
         return result.returncode, result.stdout.decode("utf-8")
 
 
-def check_catalog_stop(receipt):
-    assert receipt["blocked"] == SETTINGS_STOP and type(receipt["blocked"]["line"]) is int, (
+def check_catalog_stop(receipt, *, schema=HEALTH_SCHEMA):
+    expected = (SETTINGS_STOP, SPLIT_SETTINGS_STOP) if schema == PARTICLE_SCHEMA else (SETTINGS_STOP,)
+    assert receipt["blocked"] in expected and type(receipt["blocked"]["line"]) is int, (
         "Unreviewed guest catalog startup barrier")
     before = receipt["before_journal"]
     assert set(before) == {"calls", "steps"} and all(
@@ -746,11 +749,12 @@ def check_catalog_stop(receipt):
     ), "Invalid pre-journal counters"
 
 
-def check_catalog_pair(empty, seeded):
+def check_catalog_pair(empty, seeded, *, schema=HEALTH_SCHEMA):
     # The journal uses fresh entropy. Only compare the deterministic work
     # done before that draw, including the guest's iteration over both rows.
     for receipt in (empty, seeded):
-        check_catalog_stop(receipt)
+        check_catalog_stop(receipt, schema=schema)
+    assert empty["blocked"] == seeded["blocked"], "Catalog probes stopped at different declarations"
     assert all(seeded["before_journal"][k] > empty["before_journal"][k] for k in ("calls", "steps")), (
         "The guest did not process the nonempty catalog before journal startup")
 
@@ -1244,7 +1248,7 @@ def compare_launch(linux, work, scenario, receipt, edition, image, bounds, *, sc
                 assert receipt["blocked"] == {"function": "nil__std__io__list_verified_rooted_directory",
                                               "line": 158, "interop": "file.list_verified_rooted_directory"}, receipt
             elif scenario in CATALOG:
-                check_catalog_stop(receipt)
+                check_catalog_stop(receipt, schema=schema)
                 receipt["catalog_stage"] = "settings-checksum"
             elif scenario in WITH_MOVIE:
                 assert receipt["blocked"] == {"function": "nil__std__net__wait",
@@ -1362,7 +1366,7 @@ def check(linux, guest, root, report, *, listing=LISTING, schema=HEALTH_SCHEMA):
     with ThreadPoolExecutor(max_workers=min(4, len(os.sched_getaffinity(0)))) as pool:
         results = dict(zip(scenarios, pool.map(run_scenario, scenarios), strict=True))
     if listing:
-        check_catalog_pair(*(results[name] for name in CATALOG))
+        check_catalog_pair(*(results[name] for name in CATALOG), schema=schema)
     if listing == LISTING:
         for scenario in REOPEN:
             initial = scenario.removesuffix("-reopen")

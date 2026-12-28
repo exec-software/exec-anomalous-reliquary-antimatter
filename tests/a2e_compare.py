@@ -144,6 +144,13 @@ def check_targets(role, meta, operations):
         families[family] += sites
     requested = {("std_time", op.removeprefix("std_time.")) if op.startswith("std_time.") else ("intrinsic", op)
                  for op in operations}
+    # Some compilers lower the wall clock directly. It can satisfy this
+    # server operation without contributing a single literal interop site.
+    if role == "server" and ("std_time", "now") in requested - targets:
+        opcodes = meta.get("opcodes")
+        count = opcodes.get("TIME_NOW") if type(opcodes) is dict else None
+        if type(count) is int and 0 < count <= 1_000_000:
+            requested.remove(("std_time", "now"))
     if (not requested <= targets or dict(families) != meta["service_families"]
             or type(meta["unique_direct_interop_targets"]) is not int or len(targets) != meta["unique_direct_interop_targets"]
             or type(meta["direct_interop_sites"]) is not int or sum(families.values()) != meta["direct_interop_sites"]
