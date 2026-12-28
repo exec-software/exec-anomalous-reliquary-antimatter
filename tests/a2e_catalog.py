@@ -169,6 +169,25 @@ class CatalogChecks(unittest.TestCase):
             with self.subTest(offset=offset, patch=patch), self.assertRaises(AssertionError):
                 self.check_seeded(rows)
 
+    def test_catalog_declaration_in_split_sdk(self):
+        original = {"function": "nil__std__io__write_bytes_durable", "line": 609,
+                    "interop": "file.write_bytes_durable"}
+        split = original | {"line": 611}
+        empty = {"blocked": split, "calls": 55, "steps": 550,
+                 "before_journal": {"calls": 50, "steps": 500}}
+        seeded = empty | {"before_journal": {"calls": 52, "steps": 510}}
+        for stop in (original, split):
+            state.check_catalog_pair(empty | {"blocked": stop}, seeded | {"blocked": stop},
+                                     schema=state.PARTICLE_SCHEMA)
+        with self.assertRaises(AssertionError):
+            state.check_catalog_stop(empty, schema=state.HEALTH_SCHEMA)
+        with self.assertRaises(AssertionError):
+            state.check_catalog_pair(empty, seeded | {"blocked": original}, schema=state.PARTICLE_SCHEMA)
+        for patch in ({"line": 610}, {"line": 611.0}, {"line": True}, {"line": 612},
+                      {"function": "other"}, {"interop": "file.write"}, {"other": 1}):
+            with self.subTest(patch=patch), self.assertRaises(AssertionError):
+                state.check_catalog_stop(empty | {"blocked": split | patch}, schema=state.PARTICLE_SCHEMA)
+
     def test_only_compare_counters_before_journal_entropy(self):
         empty = {"blocked": state.SETTINGS_STOP, "calls": 55, "steps": 550,
                  "before_journal": {"calls": 50, "steps": 500}}

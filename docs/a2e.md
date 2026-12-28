@@ -223,6 +223,9 @@ then verifies the journal's byte count, the private settings lock and the
 checksum operation for an empty settings store. No random bytes belong in
 the report. The guest stops at `file.write_bytes_durable` before it can
 accept HTTP requests. These two probes also return 1 with a blocked location.
+Both must identify the same durable-write declaration. The v11 comparison
+recognizes both the [split SDK location](adr/0018-public-desktop-sdk.md)
+and the earlier declaration.
 
 The v11 policy includes the following scenarios introduced across v6
 through v10. Each command runs in a disposable profile and exits 1 with

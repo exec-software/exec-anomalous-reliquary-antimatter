@@ -31,6 +31,13 @@ server wall clock only, a dedicated `TIME_NOW` opcode may fulfill the
 edition instruction limit. It adds no direct interop sites or service
 families. Preserve every other target requirement, grant and probe budget.
 
+The split standard library moved the durable settings write from line 609
+to 611 of `io/file.ny`. Accept both reviewed declarations for v11. Require
+the same function, operation and integer line in the empty and seeded
+catalog probes. Older profiles retain their original location. This keeps
+the comparison sensitive to a premature stop even when the process exits
+with the expected status.
+
 ## Tradeoffs
 
 The public source selection requires a recursive checkout and optional
@@ -51,6 +58,7 @@ persistence, workspace recovery and the WebKitGTK window.
 python3 -B tests/sdk_preflight.py
 python3 -B tests/sdk_paths.py
 python3 -B tests/a2e_catalog.py
+python3 -B tests/check_a2e_profiles.py
 .execute/djinn.an build linux
 python3 -B tests/elf_package.py --package artifacts/current/linux --gui
 python3 -B tests/assistant_setup.py --package artifacts/current/linux --group sessionless
