@@ -11,10 +11,20 @@ use the same WebView and the same optional vendor payloads.
 
 ## Build the pair
 
-For the full comparison, use [A2E with v11 support](https://github.com/exec-software/exec-anomalous-linux-a2eruntime/pull/2)
-and the matching SDK pattern adapter. The paired driver requests
-`--wide-locals` for the Particle-enabled server. This allows 288 local
-slots per frame for the movie and health probes. See
+Use the [public desktop SDK revisions](guide.md#select-the-desktop-sdk)
+with [A2E PR #5](https://github.com/exec-software/exec-anomalous-linux-a2eruntime/pull/5).
+The original v11 reader predates annotated NIL editions and typed global
+stores from this SDK. The compatible reader keeps the v11 service policy
+and budgets. Build its adapters from the same framework as the Linux
+package. To select the reviewed revision in a clean sibling checkout, run
+
+```sh
+git -C ../exec-anomalous-linux-a2eruntime fetch origin 92ad1a09fd189d188b38248ddd7b9c7b700ba366
+git -C ../exec-anomalous-linux-a2eruntime switch --detach FETCH_HEAD
+```
+
+The paired driver requests `--wide-locals` for the Particle-enabled server.
+This allows 288 local slots per frame for the movie and health probes. See
 [ADR 0014](adr/0014-a2e-particle-locals.md). The comparator also accepts
 earlier signed v4, v5 and v10 pairs and checks their original limits. The runtime
 checkout must contain `a2e/package.py`, `a2e/probe_hosted.py`,
