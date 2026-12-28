@@ -39,6 +39,12 @@ a release or change the daily installation.
   Keep desktop-only features and the browser bridge out of host mode.
   Native Anomalous service startup remains open.
 
+## Connected chats
+
+- Check [bounded conversation search](docs/adr/0007-connected-chat-search.md)
+  in Lambda and classic. Keep filtering local and check direct links at
+  tool dispatch, including revocation while a model response is in flight.
+
 ## Native Anomalous gates still open
 
 - Qualify the experimental signed A2E1 Reliquary profile or migrate it to
