@@ -1,6 +1,6 @@
 import {
-  CHAT_IMPORT_EXTENSIONS, CHAT_IMPORT_LABELS, isDefaultChatImportSource,
-  type ChatImportPreview, type ChatImportResult, type ChatImportSource, type ChatImportsAPI, type DefaultChatImportSource,
+  CHAT_IMPORT_EXTENSIONS, CHAT_IMPORT_LABELS, isExternalChatImportSource,
+  type ChatImportPreview, type ChatImportResult, type ChatImportSource, type ChatImportsAPI, type ExternalChatImportSource,
 } from '../api/chatImports';
 import { desktopWindowAuthority } from './desktopWindow';
 import { invoke, publishChatImport, publishImportedSidebar } from './transport';
@@ -267,13 +267,19 @@ async function chooseNativeImport(mode: 'folder' | 'defaults', source: ChatImpor
   }
 }
 
-async function chooseNativeDefaults(source: DefaultChatImportSource): Promise<ChatImportPreview | null> {
+async function chooseNativeDefaults(source: ExternalChatImportSource): Promise<ChatImportPreview | null> {
   const owner = desktopWindowAuthority();
-  if (!owner || !isDefaultChatImportSource(source)) throw new Error('Local chat discovery is unavailable for this source or window.');
+  if (!owner || !isExternalChatImportSource(source)) throw new Error('Local chat discovery is unavailable for this source or window.');
   return chooseNativeImport('defaults', source, owner);
 }
 
 export const chatImportsBridge: ChatImportsAPI = {
+  async databaseAvailable() {
+    const owner = desktopWindowAuthority();
+    if (!owner) return false;
+    const available = await invoke<boolean>('chat-import:database-available', owner);
+    return available === true && owner === desktopWindowAuthority();
+  },
   get chooseDefaults() {
     return desktopWindowAuthority() ? chooseNativeDefaults : undefined;
   },

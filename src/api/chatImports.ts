@@ -2,7 +2,6 @@
 export const CHAT_IMPORT_SOURCES = ['claude', 'codex', 'opencode', 'cursor', 'antigravity', 'gemini'] as const;
 export type ExternalChatImportSource = typeof CHAT_IMPORT_SOURCES[number];
 export type ChatImportSource = ExternalChatImportSource | 'antimatter';
-export type DefaultChatImportSource = Exclude<ExternalChatImportSource, 'opencode'>;
 
 export const CHAT_IMPORT_LABELS: Record<ChatImportSource, string> = {
   claude: 'Claude',
@@ -40,10 +39,6 @@ export function isExternalChatImportSource(value: unknown): value is ExternalCha
   return typeof value === 'string' && Object.hasOwn(CHAT_IMPORT_EXTENSIONS, value);
 }
 
-export function isDefaultChatImportSource(value: unknown): value is DefaultChatImportSource {
-  return isExternalChatImportSource(value) && value !== 'opencode';
-}
-
 export interface ImportedChatOrigin {
     source: ChatImportSource;
     format: ChatImportFormat;
@@ -77,8 +72,10 @@ export interface ChatImportResult {
     sidebarPending?: boolean;
 }
 export interface ChatImportsAPI {
+    /** Checks for read-only SQLite support without looking for a database. */
+    databaseAvailable?(): Promise<boolean>;
     /** The desktop asks for permission before reading any local sessions. */
-    chooseDefaults?(source: DefaultChatImportSource): Promise<ChatImportPreview | null>;
+    chooseDefaults?(source: ExternalChatImportSource): Promise<ChatImportPreview | null>;
     choose(options: {
         source: ChatImportSource;
         mode: 'files' | 'folder';

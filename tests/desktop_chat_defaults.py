@@ -54,7 +54,7 @@ def transcript(root, identifier):
     return root / identifier / ".system_generated/logs/transcript.jsonl"
 
 
-def verify(bundle, root, env):
+def verify(bundle, root, env, expect_export_only=False):
     home = Path(env["HOME"])
     projects = Path(env["CLAUDE_CONFIG_DIR"]) / "projects"
     codex = Path(env["CODEX_HOME"])
@@ -110,7 +110,13 @@ def verify(bundle, root, env):
         before = bridge(port, "mcp:workspaceState")
         reject(port, START, 403, "claude", WRONG_OWNER)
         reject(port, START, 400, "claude", owner, str(outside))
-        reject(port, START, 422, "opencode", owner)
+        reject(port, "chat-import:database-available", 403, WRONG_OWNER)
+        reject(port, "chat-import:database-available", 400, owner, str(outside))
+        available = bridge(port, "chat-import:database-available", owner)
+        if expect_export_only:
+            assert available is False
+        if not available:
+            reject(port, START, 422, "opencode", owner)
         reject(port, START, 422, "unknown", owner)
 
         def review(source, *keys, inspect=None):
@@ -228,6 +234,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--package", type=Path, required=True)
     parser.add_argument("--window-manager", type=Path, required=True)
+    parser.add_argument("--expect-export-only", action="store_true", help="Require a runtime without read-only SQLite.")
     args = parser.parse_args()
     if not os.environ.get("DISPLAY") or "window id" in xprop("-root", "_NET_SUPPORTING_WM_CHECK"):
         parser.error("Use an isolated Xvfb display without a window manager.")
@@ -244,7 +251,7 @@ def main():
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as manager:
             try:
                 until(lambda: "_NET_WM_STATE_SKIP_TASKBAR" in xprop("-root", "_NET_SUPPORTED"), "window manager")
-                verify(args.package.resolve(strict=True), root, env)
+                verify(args.package.resolve(strict=True), root, env, args.expect_export_only)
             finally:
                 manager.terminate()
                 manager.wait(timeout=5)

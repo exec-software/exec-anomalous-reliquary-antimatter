@@ -1483,16 +1483,25 @@ Choose individual files or a session folder to preview conversations.
 | --- | --- |
 | Claude | Extracted Claude export JSON or Claude Code session JSONL |
 | Codex | Current or archived rollout JSONL |
-| OpenCode | Session JSON from `opencode export` |
+| OpenCode | Session JSON from `opencode export` or a local database on supported desktops |
 | Cursor | Markdown exports or agent transcript JSONL |
 | Antigravity | `transcript.jsonl` from a recorded session |
 | Gemini CLI | Session JSON or JSONL, including edits and rewinds |
 
-For all sources except OpenCode, the desktop also offers **Preview local chats**.
+On the desktop, choose **Preview local chats** to find supported histories.
 Check the locations in the separate window and choose **Review chats** to
 inspect them. Antimatter skips links and looks for recognized session layouts.
 The newest files that fit the batch limits appear first. Select the chats
 and destination project before importing. Existing chats stay unchanged.
+
+For OpenCode, the button appears when the desktop runtime supports read-only
+SQLite. The dialog shows `$XDG_DATA_HOME/opencode/opencode.db`, or
+`~/.local/share/opencode/opencode.db` when the data directory is unset.
+Review up to 200 recent sessions. Antimatter skips pending reverts and
+recognizes sessions you already imported from JSON. Media stays unloaded.
+Tool history stays local and interrupted commands do not resume. If a session
+is missing, the database is busy or the button is unavailable, choose a
+session JSON export instead.
 
 Cursor, Antigravity and Gemini imports copy conversation text and leave out
 structured tool details. Some Cursor transcripts mix reasoning into replies.
