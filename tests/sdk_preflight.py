@@ -3,6 +3,7 @@
 
 import os
 from pathlib import Path
+from shutil import rmtree
 import subprocess
 from tempfile import TemporaryDirectory
 
@@ -13,7 +14,7 @@ NIL = {
         "read_versioned_rooted_snapshot replace_verified_rooted_snapshot is_executable "
         "create_verified_rooted_tree create_verified_rooted_file probe_verified_rooted_path "
         "remove_verified_rooted_entry read_verified_rooted_snapshot_with_permissions "
-        "read_regular_stream directory_names filesystem_space read_symbolic_link"
+        "read_regular_stream directory_names_bounded filesystem_space read_symbolic_link"
     ),
     "net/socket.ny": "resolve_async begin_tls listen_private_unix",
     "security/keyring.ny": "",
@@ -109,7 +110,9 @@ def check(root):
     fixed = "public allow-large-post receives server as engine\n"
     segmented = "public allow-large-post-segment receives server as engine\n"
     write(engine, fixed + segmented)
-    for module in ("folder", "window_control", "preview", "tray"):
+    window = view / "src/nilwebview/window_control.matrix"
+    write(window, "public set-minimum-window-size receives surface as Window\n")
+    for module in ("folder", "preview", "tray"):
         write(view / f"src/nilwebview/{module}.matrix")
     write(view / "build/native/libnilwebview.so")
     write(view / "build/native/nilwebview-open-text", "#!/bin/sh\nexit 99\n", executable=True)
@@ -120,17 +123,49 @@ def check(root):
         result = subprocess.run([SCRIPTS / script, *args], cwd=root, env=env,
                                 capture_output=True, text=True, timeout=10)
         assert result.returncode == (0 if success else 1), result
-        return result.stderr
+        return result.stdout if success else result.stderr
 
-    run("package-elf.sh", "--check-sdk", success=True)
+    def check_notices(*expected):
+        report = run("package-elf.sh", "--check-sdk", success=True)
+        prefix = "NIL license source: "
+        assert [line[len(prefix):] for line in report.splitlines() if line.startswith(prefix)] == [
+            str(path) for path in expected
+        ], report
+
+    installed = [sdk / "LICENSE.Unicode", sdk / "LICENSE.qrcodegen"]
+    legacy = [sdk / "third_party" / name / "LICENSE" for name in ("unicode", "qrcodegen")]
+    current = [sdk / "nilcompiler" / path.relative_to(sdk) for path in legacy]
+    for paths in (installed, legacy, current):
+        for path in paths:
+            write(path, path.name)
+        check_notices(sdk / "LICENSE", *paths)
+    rmtree(sdk / "nilcompiler")
+    for path in legacy + installed:
+        path.unlink()
+
     # The flat SDK convention and explicit source roots are also supported.
     for tool in (sdk / "bin").iterdir():
         tool.rename(sdk / tool.name)
     env["NIL_STD"] = str(std.parent)
     run("package-elf.sh", "--check-sdk", success=True)
+    # A combined license in an installed SDK wins over unrelated parent files.
+    write(root / "LICENSE", "parent")
+    write(sdk / "LICENSE", "MIT\nUnicode\nQR\n")
+    for item in list(std.iterdir()):
+        item.rename(std.parent / item.name)
+    std.rmdir()
+    std = std.parent
+    check_notices(sdk / "LICENSE")
+    write(root / "override", "selected")
+    env["NIL_LICENSE"] = str(root / "override")
+    check_notices(root / "override")
+    del env["NIL_LICENSE"]
     write(engine, fixed)
     assert "NIL_WEB_ROOT lacks allow-large-post-segment " in run("package-elf.sh", "--check-sdk")
     write(engine, fixed + segmented)
+    write(window, "!!! public set-minimum-window-size receives surface as Window\n")
+    assert "NIL_WEBVIEW_ROOT lacks set-minimum-window-size " in run("package-elf.sh", "--check-sdk")
+    write(window, "public set-minimum-window-size receives surface as Window\n")
     (view / "src/nilwebview/tray.matrix").unlink()
     assert "NIL_WEBVIEW_ROOT" in run("package-elf.sh", "--check-sdk")
 

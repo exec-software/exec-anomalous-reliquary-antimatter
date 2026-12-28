@@ -110,7 +110,7 @@ antimatter_check_sdk_sources() (
     check_source NIL_STD "$1/io/file.ny" read_versioned_rooted_snapshot replace_verified_rooted_snapshot \
         is_executable create_verified_rooted_tree create_verified_rooted_file probe_verified_rooted_path \
         remove_verified_rooted_entry read_verified_rooted_snapshot_with_permissions read_regular_stream \
-        directory_names filesystem_space read_symbolic_link
+        directory_names_bounded filesystem_space read_symbolic_link
     check_source NIL_STD "$1/net/socket.ny" resolve_async begin_tls listen_private_unix
     check_source NIL_STD "$1/security/keyring.ny"
     check_source NIL_STD "$1/security/base64.ny" decode_base64_bytes
@@ -125,7 +125,8 @@ antimatter_check_sdk_sources() (
     check_source NIL_WEB_ROOT "$2/src/nilweb/http/sse.matrix"
     check_source NIL_WEB_ROOT "$2/src/nilweb/server/engine.matrix" allow-large-post allow-large-post-segment
     if [ "$#" -eq 3 ]; then
-        for module in folder window_control preview tray; do
+        check_source NIL_WEBVIEW_ROOT "$3/src/nilwebview/window_control.matrix" set-minimum-window-size
+        for module in folder preview tray; do
             check_source NIL_WEBVIEW_ROOT "$3/src/nilwebview/$module.matrix"
         done
     fi

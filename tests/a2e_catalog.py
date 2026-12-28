@@ -114,6 +114,28 @@ class CatalogChecks(unittest.TestCase):
             with self.subTest(patch=patch), self.assertRaises(AssertionError):
                 compare.check_targets("server", meta | patch, requested)
 
+    def test_dedicated_server_clock_keeps_literal_interop_counts(self):
+        row = {"namespace": "intrinsic", "target": "file.exists", "sites": 1}
+        meta = {"interop_targets": [row], "direct_interop_sites": 1,
+                "unique_direct_interop_targets": 1, "service_families": {"intrinsic.file": 1},
+                "opcodes": {"TIME_NOW": 126, "TIME_SLEEP": 1}}
+        requested = ["std_time.now", "file.exists"]
+        original = deepcopy(meta)
+        compare.check_targets("server", meta, requested)
+        self.assertEqual(meta, original)
+        for counts in (None, [], {}, {"TIME_SLEEP": 1}, *({"TIME_NOW": n}
+                       for n in (0, -1, 1_000_001, True, 1.0, "1", None))):
+            with self.subTest(opcodes=counts), self.assertRaises(AssertionError):
+                compare.check_targets("server", meta | {"opcodes": counts}, requested)
+        for patch in ({"unique_direct_interop_targets": 2}, {"direct_interop_sites": 127},
+                      {"service_families": {"std_time": 126, "intrinsic.file": 1}}):
+            with self.subTest(patch=patch), self.assertRaises(AssertionError):
+                compare.check_targets("server", meta | patch, requested)
+        with self.assertRaises(AssertionError):
+            compare.check_targets("desktop", meta, requested)
+        with self.assertRaises(AssertionError):
+            compare.check_targets("server", meta, requested + ["std_time.monotonic_milliseconds"])
+
     def check_seeded(self, rows):
         state.check_catalog("catalog-seeded", rows, "7:9", "7:10", (1, 3))
 

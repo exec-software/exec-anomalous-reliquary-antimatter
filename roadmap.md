@@ -6,11 +6,11 @@ a release or change the daily installation.
 
 ## Build and comparison gates
 
-- Check [NIL source units and SDK selection](docs/adr/0017-nil-source-units.md)
-  with a fresh recursive checkout. The public compiler builds Djinn and
-  Particle. Keep the desktop on matching development sources until the
-  public standard library and Web APIs pass `scripts/package-elf.sh --check-sdk`
-  and the resulting packages pass the desktop tests.
+- Keep the [modular bootstrap](docs/adr/0017-nil-source-units.md) and
+  [public desktop build](docs/adr/0018-public-desktop-sdk.md) working together.
+  Verify the pinned Linux build with a relocated server and WebView after
+  any compiler, runtime or provider change. Repeat the signed A2E checks
+  separately when updating the guest reader or the adapter sources.
 - Follow [ADR 0015](docs/adr/0015-nilf-bootstrap.md) when refreshing Djinn.
   Keep file sizes and directory checks unambiguous in the application
   and the [shared Execute starter](https://github.com/exec-software/exec/pull/4).

@@ -52,14 +52,15 @@ Chat, file access and terminal sessions require the application host.
 
 ## Run the Linux development build
 
-**The desktop requires compatible development builds** of
+The desktop uses matching builds of
 [NIL Framework](https://github.com/exec-software/exec-nilf),
 [NIL Web](https://github.com/exec-software/exec-nilf-web) and
 [NIL WebView](https://github.com/exec-software/exec-nilf-webview).
 Clone NIL with `--recurse-submodules`. For an existing checkout, run
 `git submodule update --init --recursive` inside the framework repository.
-The public branches can [build Djinn](docs/guide.md#build-djinn-with-the-public-framework)
-but still lack some desktop APIs.
+Use the [tested public revisions and build flags](docs/guide.md#select-the-desktop-sdk)
+while the framework and Web reviews are open. Djinn can bootstrap with
+a smaller set of dependencies.
 Check the [SDK requirements](docs/guide.md#sdk-prerequisites) and
 [Linux packages](docs/guide.md#run-the-linux-development-build) before
 building. The desktop uses GTK4 and WebKitGTK 6.0.

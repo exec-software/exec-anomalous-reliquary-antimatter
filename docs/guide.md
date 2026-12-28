@@ -248,14 +248,14 @@ and `libxcb-shape0-dev` before configuring NIL WebView.
 
 This project uses the [Execute starter](https://github.com/exec-software/exec)
 with a source-built Djinn driver. The application and Djinn can use separate
-SDK builds. The current public default branches do not yet provide every
-required API. Use compatible development builds for desktop qualification.
+SDK builds. For a complete desktop, use the [tested source selection](#select-the-desktop-sdk).
+The selected public commits include changes under review.
 
 | Input | Required capabilities |
 | --- | --- |
 | [NIL Framework](https://github.com/exec-software/exec-nilf) | Djinn needs a built compiler, the process runner with `run_wait`, bounded I/O and pattern support. The desktop needs a matching compiler, interpreter and standard library with verified rooted file operations including `read_versioned_rooted_snapshot`. |
 | [NIL Web](https://github.com/exec-software/exec-nilf-web) | The HTTP client needs verified HTTPS. The server needs `allow-large-post` for exact paths and `allow-large-post-segment` for a single identifier between fixed path components. |
-| [NIL WebView](https://github.com/exec-software/exec-nilf-webview) | [Public revision 42977ea](https://github.com/exec-software/exec-nilf-webview/commit/42977eabe09ad2908e2ec034f896c532d7ceb6f5) supplies the desktop APIs. Build the GTK provider and `nilwebview-open-text` together. Include the WebKit extension for preview inspection. |
+| [NIL WebView](https://github.com/exec-software/exec-nilf-webview) | [Public revision 29c0a93](https://github.com/exec-software/exec-nilf-webview/commit/29c0a93ca881be9aa6df786aa3dd6111562fdc2a) supplies the desktop APIs. Build the GTK provider and `nilwebview-open-text` together. Include the WebKit extension for preview inspection. |
 
 ### Build Djinn with the public framework
 
@@ -278,10 +278,8 @@ flat SDK. Without it the build checks the installed runtime and then
 the existing `exec-nil-framework` sibling before `exec-nilf`. Set the
 variable when testing a new compiler beside an existing installation.
 The [earlier process revision](https://github.com/exec-software/exec-nilf/tree/68c2b8e64e30364f0b854eb218a0953d0ed1592b)
-documents the original Djinn requirements. The [21-unit framework](https://github.com/exec-software/exec-nilf/tree/76668871ca2a4da85434397f6640cb777ea52cdb)
-can build Djinn. Its standard library still lacks several desktop APIs,
-including verified file operations and background processes. The public
-Web checkout also lacks bounded HTTPS and per-route upload controls.
+documents the original Djinn requirements. A successful bootstrap verifies the driver. The application also needs
+the interpreter features, Web routes and native provider described below.
 
 ### Select the desktop SDK
 
@@ -295,17 +293,46 @@ a flat SDK under `sdk/` and compiler builds under `build/bin/`,
 under `.execute/djinn-void/packages/`, the version must match the framework's
 `VERSION` file. Both `nilf-v` and `nil-framework-v` package names are supported.
 
-The following example assumes compatible development checkouts. Here
-`nil-app` is the application framework tree. Use `CMAKE_SKIP_RPATH=ON`
-for the native builds. For A2E use the application build directory with
-its CMake cache so the pattern adapter can verify the interpreter.
+The following Linux x86-64 selection is built from public repositories.
+Use these revisions together while the reviews are open.
+
+| Component | Tested revision |
+| --- | --- |
+| Framework and its 21 pinned components | [e2d471a](https://github.com/exec-software/exec-nilf/tree/e2d471a2bd19382ed73d69b8b5a1680df8965c39) |
+| Web | [d6c8a8d](https://github.com/exec-software/exec-nilf-web/tree/d6c8a8df13982546eb13ef4ef4eb36b22e9cfdc9) |
+| WebView and native provider | [29c0a93](https://github.com/exec-software/exec-nilf-webview/tree/29c0a93ca881be9aa6df786aa3dd6111562fdc2a) |
+
+Install the C++ and LLVM development tools, CMake, pkg-config, GTK4,
+WebKitGTK 6.0 and development files for OpenSSL 3, GIO, ICU, libsecret,
+zlib, libyaml and static qrcodegen. Use clean sibling checkouts. From
+the Antimatter repository with the renderer dependencies installed,
+run the following. The explicit fetches work while reviews are pending.
+Keep the CMake build tree for the A2E adapter checks.
 
 ```sh
-export NIL_SDK="$(cd ../nil-app/build && pwd)"
-export NIL_STD="$(cd ../nil-app/nilstd/src && pwd)"
+git -C ../exec-nilf fetch origin e2d471a2bd19382ed73d69b8b5a1680df8965c39
+git -C ../exec-nilf switch --detach FETCH_HEAD
+git -C ../exec-nilf submodule update --init --recursive
+git -C ../exec-nilf-web fetch origin d6c8a8df13982546eb13ef4ef4eb36b22e9cfdc9
+git -C ../exec-nilf-web switch --detach FETCH_HEAD
+git -C ../exec-nilf-webview fetch origin 29c0a93ca881be9aa6df786aa3dd6111562fdc2a
+git -C ../exec-nilf-webview switch --detach FETCH_HEAD
+export DJINN_SDK="$(cd ../exec-nilf && pwd)"
+cmake -S "$DJINN_SDK" -B "$DJINN_SDK/build" -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_SKIP_RPATH=ON -DNIL_ENABLE_LLVM=ON -DNIL_ENABLE_OPENSSL_TLS=ON \
+  -DNIL_ENABLE_LIBSECRET_KEYRING=ON -DNIL_ENABLE_ICU_IDNA=ON \
+  -DNIL_ENABLE_DESKTOP_INHIBIT=ON -DNIL_ENABLE_ZLIB=ON \
+  -DNIL_ENABLE_QR_PNG=ON -DNIL_ENABLE_LIBYAML=ON
+cmake --build "$DJINN_SDK/build" --target nilcompiler nilinterpreter nilbuild
+cmake -S ../exec-nilf-webview -B ../exec-nilf-webview/build \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_SKIP_RPATH=ON -DBUILD_TESTING=OFF
+cmake --build ../exec-nilf-webview/build --target nilwebview nilwebview-open-text nilwebview-preview-inspection
+export NIL_SDK="$DJINN_SDK/build"
+export NIL_STD="$DJINN_SDK/nilstd/src"
 export NIL_WEB_ROOT="$(cd ../exec-nilf-web && pwd)"
 export NIL_WEBVIEW_ROOT="$(cd ../exec-nilf-webview && pwd)"
 export NILWEBVIEW_PROVIDER="$NIL_WEBVIEW_ROOT/build/native/libnilwebview.so"
+./setup.sh
 ./scripts/package-elf.sh --check-sdk
 .execute/djinn.an build linux
 ./artifacts/current/linux/antimatter

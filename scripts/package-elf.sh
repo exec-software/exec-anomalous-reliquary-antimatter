@@ -58,8 +58,27 @@ esac
 . "$root/scripts/sdk-preflight.sh"
 antimatter_sdk_paths "$root"
 
-nil_license=${NIL_LICENSE:-"$stdlib/../../LICENSE"}
-if [ -z "${NIL_LICENSE:-}" ] && [ ! -f "$nil_license" ]; then nil_license="$sdk/LICENSE"; fi
+# Installed SDKs keep all notices in LICENSE. Source trees keep the
+# compiler notices in its unit, or at the framework root before the split.
+nil_source=${stdlib%/}
+case $nil_source in
+    */nilstd/src) nil_source=${nil_source%/nilstd/src} ;;
+    *) nil_source=$sdk ;;
+esac
+nil_license=${NIL_LICENSE:-"$sdk/LICENSE"}
+if [ -z "${NIL_LICENSE:-}" ] && [ ! -f "$nil_license" ]; then nil_license="$nil_source/LICENSE"; fi
+
+nil_notice() {
+    for candidate in "$nil_source/nilcompiler/third_party/$1/LICENSE" \
+                     "$nil_source/third_party/$1/LICENSE" "$sdk/LICENSE.$2"; do
+        if [ -f "$candidate" ]; then
+            printf '%s\n' "$candidate"
+            return
+        fi
+    done
+}
+unicode_license=$(nil_notice unicode Unicode)
+qrcodegen_license=$(nil_notice qrcodegen qrcodegen)
 
 provider=${NILWEBVIEW_PROVIDER:-"$webview/build/native/libnilwebview.so"}
 case $provider in
@@ -79,6 +98,11 @@ inspection=$provider_directory/preview-inspection/libnilwebview-preview-inspecti
 [ -f "$root/scripts/elf-launcher.sh" ] || fail 'The Antimatter ELF launcher is missing.'
 [ -f "$nil_license" ] || fail "NIL license unavailable at $nil_license. Set NIL_LICENSE to the SDK's license file."
 if [ "$requested" = --check-sdk ]; then
+    for notice in "$nil_license" "$unicode_license" "$qrcodegen_license"; do
+        [ -n "$notice" ] || continue
+        [ -r "$notice" ] || fail "Cannot read the NIL license at $notice"
+        printf 'NIL license source: %s\n' "$notice"
+    done
     printf '%s\n' 'SDK paths and required source declarations found. Run the Linux build to verify the native ABI and compile the application.'
     exit 0
 fi
@@ -236,12 +260,9 @@ unexpected=$(find "$renderer" -mindepth 1 \( ! -type d ! -type f -o -name node_m
 
 install -m 0644 -- "$root/license" "$stage/licenses/Antimatter.txt"
 install -m 0644 -- "$nil_license" "$stage/licenses/NIL.txt"
-unicode_license="$stdlib/../../third_party/unicode/LICENSE"
-if [ ! -f "$unicode_license" ]; then unicode_license="$sdk/LICENSE.Unicode"; fi
 if [ -f "$unicode_license" ]; then
     install -m 0644 -- "$unicode_license" "$stage/licenses/Unicode.txt"
 fi
-qrcodegen_license="$stdlib/../../third_party/qrcodegen/LICENSE"
 if [ -f "$qrcodegen_license" ]; then
     install -m 0644 -- "$qrcodegen_license" "$stage/licenses/qrcodegen.txt"
 fi
