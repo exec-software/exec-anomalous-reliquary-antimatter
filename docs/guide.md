@@ -273,7 +273,10 @@ cd exec-anomalous-reliquary-antimatter
 .execute/djinn.an inspect
 ```
 
-Set `DJINN_SDK` to choose another built framework tree or a flat SDK.
+For Djinn, an explicit `DJINN_SDK` selects a built framework tree or
+flat SDK. Without it the build checks the installed runtime and then
+the existing `exec-nil-framework` sibling before `exec-nilf`. Set the
+variable when testing a new compiler beside an existing installation.
 The [earlier process revision](https://github.com/exec-software/exec-nilf/tree/68c2b8e64e30364f0b854eb218a0953d0ed1592b)
 documents the original Djinn requirements. The [21-unit framework](https://github.com/exec-software/exec-nilf/tree/76668871ca2a4da85434397f6640cb777ea52cdb)
 can build Djinn. Its standard library still lacks several desktop APIs,
@@ -285,7 +288,7 @@ Web checkout also lacks bounded HTTPS and per-route upload controls.
 Keep the application compiler, runtime and standard library together.
 Explicit environment variables take precedence over the project-local
 `build/nil-sdk` and `build/deps` directories. For sibling checkouts the
-scripts look for `exec-nilf`, `exec-nilf-web` and `exec-nilf-webview` first.
+application scripts look for `exec-nilf`, `exec-nilf-web` and `exec-nilf-webview` first.
 The older `exec-nil-framework` names still work. An SDK in `sdk/` and
 source builds in `build/bin/` or `build/cmake/bin/` are supported.
 

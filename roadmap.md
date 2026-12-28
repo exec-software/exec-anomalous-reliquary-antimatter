@@ -6,14 +6,15 @@ a release or change the daily installation.
 
 ## Build and comparison gates
 
-- Check [NIL source units and SDK selection](docs/adr/0015-nil-source-units.md)
+- Check [NIL source units and SDK selection](docs/adr/0017-nil-source-units.md)
   with a fresh recursive checkout. The public compiler builds Djinn and
   Particle. Keep the desktop on matching development sources until the
   public standard library and Web APIs pass `scripts/package-elf.sh --check-sdk`
   and the resulting packages pass the desktop tests.
-- Keep Djinn's file size calls explicit and use the standard library's
-  directory check directly. The new compiler diagnoses both ambiguous
-  imports. Apply the same fixes to the shared Execute starter.
+- Follow [ADR 0015](docs/adr/0015-nilf-bootstrap.md) when refreshing Djinn.
+  Keep file sizes and directory checks unambiguous in the application
+  and the shared Execute starter. Verify SDK selection separately from
+  the application preflight.
 
 - Check the [Particle resume result](docs/adr/0003-particle-resume-result.md)
   against the public and development compilers when changing shared history.

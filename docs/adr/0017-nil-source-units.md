@@ -1,4 +1,4 @@
-# 0015 · Build Djinn from the modular NIL checkout
+# 0017 · Build Djinn from the modular NIL checkout
 
 Proposed on 2026-12-28 for Antimatter, Lambda and Particle.
 
@@ -24,7 +24,9 @@ explicit setting and before the two older paths. A sessionless start keeps
 the existing signed A2E relay probes. No new guest filesystem access is
 required.
 
-Use the standard directory check directly and qualify file size in Djinn.
+Use the qualified directory and file size calls from [ADR 0006](0006-djinn-qualified-nil-imports.md).
+Keep the established Djinn search order from [ADR 0015](0015-nilf-bootstrap.md).
+The desktop and Particle prefer the shorter names for sibling checkouts.
 Keep the Djinn and application SDK selections independent. The public
 framework at `76668871` builds the driver and Particle. The desktop still
 needs compatible standard library and Web sources for verified files,
