@@ -70,8 +70,11 @@ try {
             await until(() => document.querySelector('#setup-title')?.textContent === 'Your assistant');
             check(document.querySelector('[role="dialog"] input[placeholder="Atoma"]')?.value === initial.name &&
               style().value === initial.personality, 'Wizard ' + initial.name);
-            root.render(<AssistantPanel />);
+            let visits = 0;
+            root.render(<AssistantPanel onOpenRemoteSettings={() => { visits++; }} />);
             await until(() => button('Save assistant') && field()?.disabled === false);
+            button('Open Remote settings').click();
+            check(visits === 1 && document.querySelector('#atoma-host-title')?.innerText === 'Atoma Host', 'Remote shortcut');
             check(field().value === initial.name && style().value === initial.personality, 'Settings ' + initial.name);
           }
           check(writes.length === 0, 'Viewing an existing assistant must not overwrite it');
