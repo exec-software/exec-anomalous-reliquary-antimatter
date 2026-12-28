@@ -18,6 +18,10 @@ startup. The full desktop still runs on Linux.
 
 ## Work in Antimatter
 
+New profiles start with **Atoma**. You can change the assistant’s name and
+working style under **Settings → General → Your assistant**. Existing profiles
+keep their settings. [How the assistant profile works](docs/guide.md#choose-your-assistant)
+
 | Task | Where to start |
 | --- | --- |
 | Connect a model | Open **Settings → Models**, add a source and test its connection. [Configure a provider](docs/guide.md#connect-a-model). |

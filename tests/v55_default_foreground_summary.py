@@ -11,7 +11,8 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 
 from agent_tasks import application
-from context_compaction import conversation, text_tokens
+from assistant_setup import DEFAULT_IDENTITY
+from context_compaction import SYSTEM, conversation, text_tokens
 from elf_package import HOST, bridge
 from foreground_context_summary import ANSWER, FACT, PAGE, REPLY, WINDOW, finish
 from hosted_chat import KEY, MODEL, tls_server
@@ -81,7 +82,7 @@ def verify(bundle, room, browser=None, baseline=False):
             if native == "responses":
                 assert request["store"] is False
             if source == NO_PROFILE:
-                assert reply == (256 if summary else 4096)
+                assert reply == (256 if summary else MAX_BARE // 4)
             else:
                 assert reply == REPLY
             assert request["model"] == MODEL
@@ -165,6 +166,9 @@ def verify(bundle, room, browser=None, baseline=False):
             aux, main = calls[case]
             key = "input" if ROUTES[source][1] == "responses" else "messages"
             assert aux["stream"] is False and "tools" not in aux and PAST in contents(aux[key][0])
+            assert DEFAULT_IDENTITY not in contents(aux[key][0]) and "system" not in aux
+            identity = main["system"] if source == "hosted-messages" else contents(main[key][0])
+            assert identity == DEFAULT_IDENTITY + "\n\n" + SYSTEM
             assert main["stream"] is True and "Current user request for " + case in contents(main[key][-1])
             assert (FACT in json.dumps(main)) is not fallback
             if fallback:

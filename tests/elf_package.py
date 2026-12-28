@@ -185,8 +185,10 @@ def check_server(bundle, renderer, cwd, env, workspace, *, startup_timeout=60):
         for asset in assets:
             assert request(port, "GET", "/" + asset.relative_to(renderer).as_posix()) == (200, asset.read_bytes())
 
-        assert bridge(port, "setup:get")["showOnStartup"] is True
-        assert bridge(port, "setup:complete")["showOnStartup"] is False
+        initial_setup = bridge(port, "setup:get")
+        assert initial_setup["showOnStartup"] is True and initial_setup["assistant"]["name"] == "Atoma"
+        completed = bridge(port, "setup:complete")
+        assert completed["showOnStartup"] is False and completed["assistant"] == initial_setup["assistant"]
         bridge(port, "conversations:save", {
             "version": 1,
             "threads": [{"id": thread, "title": "Package workspace", "createdAt": 1, "messages": []}],
@@ -208,7 +210,7 @@ def check_server(bundle, renderer, cwd, env, workspace, *, startup_timeout=60):
         assert stat.S_IMODE(path.stat().st_mode) == 0o640
 
     with packaged_server(bundle, cwd, env, startup_timeout=startup_timeout) as port:
-        assert bridge(port, "setup:get")["showOnStartup"] is False
+        assert bridge(port, "setup:get") == completed
         assert bridge(port, "conversations:load")["activeThreadId"] == thread
         assert bridge(port, "mcp:workspaceState", thread) == {
             "path": root, "identity": identity, "confirmed": True, "available": True,

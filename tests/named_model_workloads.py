@@ -8,6 +8,7 @@ from pathlib import Path
 import stat
 import tempfile
 
+from assistant_setup import DEFAULT_IDENTITY
 from elf_package import packaged_server, private_env
 from hosted_chat import KEY, tls_server
 from local_chat import start_payload, wait_for_update
@@ -18,6 +19,10 @@ from workspace_bridge import create_threads
 OTHER_MODEL = "qwen3-fixture-other"
 EXPECTED_NODES = ["127.0.0.1:9", "fixture.invalid:443", "[::1]:65535"]
 MESSAGES_KEY = "fixture-messages-workload-key"
+
+
+def system(instructions=""):
+    return {"role": "system", "content": DEFAULT_IDENTITY + ("\n\n" + instructions if instructions else "")}
 
 
 def check(root, package):
@@ -123,16 +128,16 @@ def check(root, package):
             assert settings["contextTokens"] == 512 and settings["contextSource"] == "override"
             result = turn(port, local, MODEL, "Named turn.", workloadId=standard)
             wire = requests[-1]
-            assert wire["messages"][0] == {"role": "system", "content": "Review fixture."}
+            assert wire["messages"][0] == system("Review fixture.")
             assert wire["max_tokens"] == 96 and wire["reasoning_budget_tokens"] == 95
             assert wire["chat_template_kwargs"] == {"enable_thinking": True}
             assert "nodes" not in wire
             assert result["contextReports"] == [{
                 "runId": f"workload-turn-{sequence}", "modelId": MODEL, "contextTokens": 512,
                 "contextSource": "override", "maxOutputTokens": 96, "budgetTokens": 374,
-                "estimatedTokens": 17, "overflowTokens": 0, "compacted": 0,
+                "estimatedTokens": 180, "overflowTokens": 0, "compacted": 0,
                 "summarized": False, "minimumRecentMet": True,
-            }]
+            }], result["contextReports"]
 
             assert workloads(port, "setThinking", code, "low")["thinkingLevel"] == "low"
             assert workloads(port, "resolve", code)["instructions"] == "Review fixture."
@@ -147,12 +152,12 @@ def check(root, package):
             workloads(port, "update", code, {"settings": {"instructions": "New brief.", "maxOutputTokens": 181, "thinkingLevel": "medium"}})
             turn(port, local, OTHER_MODEL, "Different model.")
             assert requests[-1]["max_tokens"] == 4096 and "reasoning_effort" not in requests[-1]
-            assert requests[-1]["messages"] == [{"role": "user", "content": "Different model."}]
+            assert requests[-1]["messages"] == [system(), {"role": "user", "content": "Different model."}]
             turn(port, alias, MODEL, "Different source.")
             assert requests[-1]["max_tokens"] == 192 and "reasoning_effort" not in requests[-1]
             turn(port, hosted, MODEL, "Private hosted request.")
             assert hosted_requests == [{"model": MODEL, "stream": True, "max_tokens": 4096, "messages": [
-                {"role": "user", "content": "Private hosted request."},
+                system(), {"role": "user", "content": "Private hosted request."},
             ]}]
             baseline = workloads(port, "create", {"name": "Hosted brief", "settings": {
                 "instructions": "Use the hosted fixture default.", "maxOutputTokens": 224,
@@ -166,12 +171,12 @@ def check(root, package):
             selected(port, code)
             turn(port, hosted, MODEL, "Private hosted default.")
             assert hosted_requests[-1]["max_tokens"] == 224
-            assert hosted_requests[-1]["messages"][0] == {"role": "system", "content": "Use the hosted fixture default."}
+            assert hosted_requests[-1]["messages"][0] == system("Use the hosted fixture default.")
             assert workloads(port, "activate", hosted_review, provider="private-tls")["workloadId"] == hosted_review
             assert bridge(port, "model:get") == {"providerId": "private-tls", "modelId": MODEL, "workloadId": hosted_review}
             turn(port, hosted, MODEL, "Private hosted selection.")
             assert hosted_requests[-1]["max_tokens"] == 107
-            assert hosted_requests[-1]["messages"][0] == {"role": "system", "content": "Summarize the hosted fixture."}
+            assert hosted_requests[-1]["messages"][0] == system("Summarize the hosted fixture.")
             protocols = (("openai-responses", "openai", KEY), ("anthropic-messages", "anthropic", MESSAGES_KEY))
             for protocol, kind, api_key in protocols:
                 converted = bridge(port, "providers:add", {
@@ -186,15 +191,17 @@ def check(root, package):
                 turn(port, converted, MODEL, "Private protocol selection.")
                 workloads(port, "remove", profile_id, provider=protocol)
             messages = native_requests["/v1/messages"]
-            assert messages["system"] == "Private anthropic-messages instructions." and messages["max_tokens"] == 87
+            assert messages["system"] == system("Private anthropic-messages instructions.")["content"]
+            assert messages["max_tokens"] == 87
             responses = native_requests["/v1/responses"]
-            assert responses["input"][0] == {"role": "system", "content": "Private openai-responses instructions."}
+            assert responses["input"][0] == system("Private openai-responses instructions.")
             assert responses["max_output_tokens"] == 87 and responses["store"] is False
             workloads(port, "activate", code)
             assert bridge(port, "prompt-library:reinterpret", {"providerId": "local-llama", "modelId": MODEL,
                                                              "text": "Rewrite {{this}}."}) == {"text": "Fixture reply."}
             assert requests[-1]["max_tokens"] == 225 and requests[-1]["stream"] is False
             assert "New brief." not in requests[-1]["messages"][0]["content"]
+            assert "Atoma" not in json.dumps(requests[-1])
 
         with service() as port:
             selected(port, code)

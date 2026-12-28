@@ -6,6 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from agent_tasks import application
+from assistant_setup import DEFAULT_IDENTITY
 from elf_package import bridge
 from image_preview import choose
 from local_chat import MODEL, add_source, start_payload
@@ -51,12 +52,18 @@ def verify(package, room):
                 [payload, *rest] = args
                 assert not rest
                 request = payload | {"responseMessageId": payload["requestId"] + "-answer"}
+                request["messages"] = [{"id": "editor-style", "role": "system", "content": "Be brief beside code."},
+                                       *request["messages"]]
                 return bridge(target, "chat:stream-avatar", request, OWNER, page, *editor_args)
             return bridge(target, channel, *args)
 
         read = Turn(port, model, "read-the-fixture", thread=thread, mode="read", invoke_bridge=avatar_bridge)
         read.finish()
         assert "read_file" in names(received["read-the-fixture"][0])
+        for request in received["read-the-fixture"]:
+            system, = [item["content"] for item in request["messages"] if item["role"] == "system"]
+            assert system.startswith(DEFAULT_IDENTITY + "\n\nBe brief beside code.")
+            assert system.count(DEFAULT_IDENTITY) == 1
         assert any("Private editor fixture text." in result["content"]
                    for result in tool_results(received["read-the-fixture"][-1]))
         assert any(activity["toolName"] == "write_file" and activity["status"] == "denied" for activity in read.activities())

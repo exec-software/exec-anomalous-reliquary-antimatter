@@ -1,3 +1,5 @@
+# Copyright (C) MMVIII - MMXXVI Execute Software.  All rights reserved.
+# SPDX-License-Identifier: MIT
 """Compare desktop startup, WebView events and a fresh renderer setup against Linux."""
 
 from hashlib import sha256
@@ -52,21 +54,28 @@ def run_window(command, cwd, env, expected, *, linux=False, timeout=60):
     if not xvfb or not dbus:
         raise AssertionError("Desktop probe requires dbus-run-session and xvfb-run")
     xvfb = Path(xvfb).absolute()
-    env = env | {"PATH": f"{xvfb.parent}:{SYSTEM_PATH}"}
     # D-Bus services and Xvfb can write their own diagnostics. Capture only
     # the application's two streams, including the blocked window probe exit.
-    wrapped = [dbus, "--", xvfb, "-a", "/bin/sh", "-c",
-               'exec "$@" >receipt.json 2>probe.stderr', "probe", *command]
-    with launch(wrapped, cwd, env) as (process, _):
-        code = process.wait(timeout=timeout)
-        stderr = (cwd / "probe.stderr").read_bytes()
-        assert code == expected, (code, stderr)
-        stdout = (cwd / "receipt.json").read_bytes()
-        if linux:
-            # Direct WebKit can report software rendering warnings on Xvfb.
-            return {"value": code, "stdout": stdout.decode("utf-8")}
-        assert not stderr, stderr
-        return json.loads(stdout)
+    # Let the test own the Xauthority directory. xvfb-run's exit trap
+    # can otherwise fail during removal and mask the child's exit with 5.
+    # Some wrappers split the -auth path at spaces. D-Bus and WebKit
+    # also need a short runtime path before the provider starts.
+    with tempfile.TemporaryDirectory(prefix="a2ex-", dir="/tmp") as runtime:
+        env = env | {"PATH": f"{xvfb.parent}:{SYSTEM_PATH}", "XDG_RUNTIME_DIR": runtime}
+        cookie = Path(runtime) / "Xauthority"
+        cookie.touch(mode=0o600)
+        wrapped = [dbus, "--", xvfb, "-a", "-f", str(cookie), "/bin/sh", "-c",
+                   'exec "$@" >receipt.json 2>probe.stderr', "probe", *command]
+        with launch(wrapped, cwd, env) as (process, _):
+            code = process.wait(timeout=timeout)
+            stderr = (cwd / "probe.stderr").read_bytes()
+            assert code == expected, (code, stderr)
+            stdout = (cwd / "receipt.json").read_bytes()
+            if linux:
+                # Direct WebKit can report software rendering warnings on Xvfb.
+                return {"value": code, "stdout": stdout.decode("utf-8")}
+            assert not stderr, stderr
+            return json.loads(stdout)
 
 
 def reference_bridge(port):
@@ -82,10 +91,7 @@ def linux_smoke(linux, root, paired):
         setup = replies["setup:get"]["value"] if paired else bridge(port, "setup:get")
         assert setup["showOnStartup"] is True, setup
         command = desktop_command(linux, f"http://127.0.0.1:{port}/")
-        # WebKit's D-Bus proxy needs several distinct Unix socket names.
-        # Long relocation paths can truncate them to the same address.
-        with tempfile.TemporaryDirectory(prefix="a2el-", dir="/tmp") as runtime:
-            reference = run_window(command, root, env | {"XDG_RUNTIME_DIR": runtime}, 0, linux=True)
+        reference = run_window(command, root, env, 0, linux=True)
         assert reference["stdout"] == LOADED, reference
         if paired:
             reference["bridge"] = replies
@@ -229,6 +235,9 @@ def check_guest_window(receipt, address, start_ms, end_ms):
     assert receipt["status"] == "returned" and receipt["network"] == "private-loopback", receipt
     assert type(receipt["value"]) is int and receipt["value"] == 0 and receipt["stdout"] == LOADED, receipt
     assert all(type(receipt[k]) is int and receipt[k] > 0 for k in ("globals", "patterns")), receipt
+    # The last script result can fit the clock budget and still leave no
+    # service request for close. Count the entire trace, including sleeps.
+    assert len(receipt["services"]) <= 256, "Desktop exceeded the A2E service limit"
 
     history = WebViewHistory(receipt)
     assert history.completion("navigate", 3, address=address) == address

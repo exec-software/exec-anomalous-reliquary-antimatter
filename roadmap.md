@@ -27,6 +27,13 @@ a release or change the daily installation.
   test runtime. Compare native URL, title and revision results with real
   Linux inputs and record both entry-point barriers independently.
 
+## Assistant profiles
+
+- Keep [first-run setup](docs/adr/0004-profile-assistant.md) consistent
+  across the renderer, Linux host and signed A2E reader. Exercise upgrades,
+  interrupted setup, named-profile isolation and the main Chat request
+  alongside the existing context and specialist tests.
+
 ## Native Anomalous gates still open
 
 - Qualify the experimental signed A2E1 Reliquary profile or migrate it to
@@ -42,9 +49,12 @@ a release or change the daily installation.
   desktop and listener clock grants and separate server wall time.
   Keep the desktop smoke through setup and exit 0 working without the Linux
   NIL interpreter. The v5 probes list empty and populated download directories
-  and reach the first durable write for the private settings store. Verify
-  that write, advance the guest server to accepting HTTP requests and
-  connect it to WebKit. Keep comparing `setup:get`,
+  and reach the first durable write for the private settings store.
+  The v11 comparison checks that write and the read-only restart,
+  relay and engine discovery, an idle turn and one private HTTP request
+  per launch. Keep the signed local limits and the additional Particle
+  clock samples covered. Exercise repeated requests and renderer traffic before
+  connecting the guest server to WebKit. Keep comparing `setup:get`,
   `surface:get`, `surface:open-layout` and `user:get` against the Linux
   server in the paired desktop probe.
   Verify the setup wizard and Lambda desktop separately from the page check.

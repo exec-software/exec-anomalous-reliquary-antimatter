@@ -6,6 +6,7 @@ from pathlib import Path
 import tempfile
 from urllib.parse import parse_qs, urlsplit
 
+from assistant_setup import DEFAULT_IDENTITY
 from hosted_chat import tls_server
 from local_chat import wait_for_update
 from smoke import bridge, serve
@@ -64,7 +65,7 @@ def main():
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             assert payload["stream"] is True and payload["max_tokens"] == 32
             assert payload["model"] == SECOND and "tools" not in payload
-            assert payload["system"] == "System guidance"
+            assert payload["system"] == DEFAULT_IDENTITY + "\n\nSystem guidance"
             assert all(message["role"] in ("user", "assistant") for message in payload["messages"])
             prompt = payload["messages"][-1]["content"][0]["text"]
             if prompt == "JSON":

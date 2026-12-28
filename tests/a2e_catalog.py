@@ -1,3 +1,5 @@
+# Copyright (C) MMVIII - MMXXVI Execute Software.  All rights reserved.
+# SPDX-License-Identifier: MIT
 """Exercise the signed probe comparison with synthetic policy and service mutations."""
 
 from copy import deepcopy
@@ -36,6 +38,65 @@ class CatalogChecks(unittest.TestCase):
                           {"missing": []}, {"lock": "other.lock"}, {"checksum": "other"}):
                 with self.subTest(patch=patch), self.assertRaises(AssertionError):
                     compare.check_probe_policy(dict(policy, catalog=policy["catalog"] | patch), "adapter")
+
+    def test_health_policy_extends_the_exact_catalog_scope(self):
+        policy = deepcopy(compare.expected_probe_policy(compare.HEALTH_SCHEMA, "adapter", "matcher"))
+        policy.update(desktop_anpg="desktop", listener_anpg="listener")
+        compare.check_probe_policy(policy, "adapter", "matcher")
+        prior = compare.expected_probe_policy(compare.CATALOG_SCHEMA, "adapter")
+        self.assertEqual(policy["catalog"], prior["catalog"])
+        self.assertEqual(policy["operations"]["desktop"], prior["operations"]["desktop"])
+        for matcher in (None, "other"):
+            with self.subTest(matcher=matcher), self.assertRaises(AssertionError):
+                compare.check_probe_policy(policy, "adapter", matcher)
+        for family, field, value in (
+                ("catalog", "limit", 4096.0), ("settings", "reopen", "rewrite"),
+                ("relay", "draws", True), ("engine", "keyring", "auto"),
+                ("movie", "clock_limit", 128), ("health", "clients", 2),
+                ("health", "request", dict(policy["health"]["request"], path="/")),
+                ("health", "wait", dict(policy["health"]["wait"], count=3)),
+                ("health", "response", dict(policy["health"]["response"], max_bytes=1025))):
+            changed = deepcopy(policy)
+            changed[family][field] = value
+            with self.subTest(family=family, field=field), self.assertRaises(AssertionError):
+                compare.check_probe_policy(changed, "adapter", "matcher")
+        for role in ("server", "desktop"):
+            changed = deepcopy(policy)
+            changed["operations"][role].append("net.accept")
+            with self.subTest(role=role), self.assertRaises(AssertionError):
+                compare.check_probe_policy(changed, "adapter", "matcher")
+
+    def test_local_limits_bound_to_signed_schema(self):
+        old = compare.expected_probe_policy(compare.HEALTH_SCHEMA, "adapter", "matcher")
+        for schema, limit, other in ((compare.HEALTH_SCHEMA, 256, 288), (compare.PARTICLE_SCHEMA, 288, 256)):
+            policy = deepcopy(old)
+            policy.update(schema=schema, desktop_anpg="desktop", listener_anpg="listener")
+            for family in ("movie", "health"):
+                policy[family]["local_limit"] = limit
+            compare.check_probe_policy(policy, "adapter", "matcher")
+            for movie, health in ((other, limit), (limit, other), (other, other),
+                                  (limit + 1, limit), (limit, float(limit)), (True, limit)):
+                bad = deepcopy(policy)
+                bad["movie"]["local_limit"] = movie
+                bad["health"]["local_limit"] = health
+                with self.subTest(schema=schema, movie=movie, health=health), self.assertRaises(AssertionError):
+                    compare.check_probe_policy(bad, "adapter", "matcher")
+
+    def test_profile_clocks_are_specific_to_each_schema(self):
+        for schema, other, idle, busy, index in (
+                (compare.HEALTH_SCHEMA, compare.PARTICLE_SCHEMA, 75, 110, 40),
+                (compare.PARTICLE_SCHEMA, compare.HEALTH_SCHEMA, 77, 113, 41)):
+            for name in state.WITH_MOVIE:
+                values = [1] * index + [101] * (idle - index) if name in state.MOVIE else [1] * busy
+                receipt = {"anpg": {"grants": ["edition_read", "clock_read"], "monotonic_ms": values}}
+                with self.subTest(schema=schema, name=name):
+                    state.check_clock(name, receipt, 1, 101, schema=schema)
+                    with self.assertRaises(AssertionError):
+                        state.check_clock(name, receipt, 1, 101, schema=other)
+                    if name in state.MOVIE:
+                        values[index] = 1
+                        with self.assertRaisesRegex(AssertionError, "wait returned early"):
+                            state.check_clock(name, receipt, 1, 101, schema=schema)
 
     def test_target_inventory(self):
         rows = [{"namespace": "std_time", "target": "now", "sites": 2},
