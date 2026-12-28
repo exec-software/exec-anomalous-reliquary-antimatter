@@ -43,7 +43,7 @@ a release or change the daily installation.
   interrupted setup, named-profile isolation and the main Chat request
   alongside the existing context and specialist tests.
 
-- Verify [Atoma Host](docs/adr/0006-atoma-host.md) on standalone Linux with
+- Verify [Atoma Host](docs/adr/0016-atoma-host.md) on standalone Linux with
   one ordinary profile owner, paired TLS resume and a scheduled task.
   Keep desktop-only features and the browser bridge out of host mode.
   Native Anomalous service startup remains open.
