@@ -247,18 +247,54 @@ thread-array receives entries as array of Thread-entry returns `Value` begin par
     give build `Value` with encoded being ("[" plus (join with (vec-from with rows), ",") plus "]")
 end paragraph
 
+Pin-key begin record
+    field identifier as text
+    field thread as text
+    field message as text
+end record
+
+!!! The sidebar removes a pin by id and toggles it by thread and message.
+!!! A new local row cannot take a saved id or add the same bookmark twice.
+pin-conflicts receives seen as array of Pin-key, candidate as Pin-key returns boolean begin paragraph
+    repeat for each saved in seen
+        when saved.identifier equals candidate.identifier or
+            (saved.thread equals candidate.thread and saved.message equals candidate.message) then give yes end when
+    end repeat
+    give no
+end paragraph
+
 filtered-pins receives pins as `Value`, live as array of Thread-entry returns Result of `Value`, text begin paragraph
+    give select-pins with pins, live, pins, []
+end paragraph
+
+select-pins receives pins as `Value`, live as array of Thread-entry, submitted as `Value`,
+    fresh as array of Thread-entry returns Result of `Value`, text begin paragraph
     variable accumulated is (new-array with nothing).unwrap with nothing
-    value count is (chat-json-size with pins).unwrap with nothing
     value nil-node is (null-value with nothing).unwrap with nothing
-    repeat for offset from 0 to count
-        value pin is ((array-get-bounded with pins, offset, chat-value-byte-limit).unwrap with nothing).unwrap with nothing
-        value id is chat-json-text with (field-or with pin, "threadId", nil-node)
-        when id.is-ok with nothing and (entry-index with live, (id.unwrap with nothing)) is at least 0 then
+    variable seen as array of Pin-key is []
+    value merging is (the length of fresh) is greater than 0
+    value passes is when merging give 2 otherwise give 1 end when
+    repeat for pass from 0 to passes
+        value source is when pass equals 0 give pins otherwise give submitted end when
+        value allowed is when pass equals 0 give live otherwise give fresh end when
+        value count is (chat-json-size with source).unwrap with nothing
+        repeat for offset from 0 to count
+            value pin is ((array-get-bounded with source, offset, chat-value-byte-limit).unwrap with nothing).unwrap with nothing
+            value owner is (chat-json-text with (field-or with pin, "threadId", nil-node)).unwrap-or with ""
+            when (entry-index with allowed, owner) is less than 0 then continue repeating end when
+            when merging then
+                value identifier is (chat-json-text with (field-or with pin, "id", nil-node)).unwrap-or with ""
+                value target is (chat-json-text with (field-or with pin, "messageId", nil-node)).unwrap-or with ""
+                value key is build Pin-key with identifier being identifier, thread being owner, message being target
+                when pass equals 1 and (identifier equals "" or target equals "" or (pin-conflicts with seen, key)) then
+                    continue repeating
+                end when
+                append key to seen
+            end when
             value added is chat-json-append with accumulated, pin
             when added.is-error with nothing then give added end when
             set accumulated to added.unwrap with nothing
-        end when
+        end repeat
     end repeat
     give Result.Ok holding accumulated
 end paragraph
@@ -267,18 +303,17 @@ filtered-drafts receives drafts as `Value`, live as array of Thread-entry return
     give select-drafts with drafts, live, drafts, []
 end paragraph
 
-!!! A draft is versioned by the store, independently of its thread. A stale
-!!! checkpoint cannot replace a newer draft or undo a clear. Only unsaved
-!!! threads absent from the current store can introduce drafts in that case.
-stale-drafts receives stored as `Value`, submitted as `Value`, live as array of Thread-entry,
-    existing as array of Thread-entry, incoming as array of Thread-entry returns Result of `Value`, text begin paragraph
+!!! Message pins and drafts belong to the store revision. Only genuinely
+!!! new threads can supply either from an older checkpoint.
+fresh-threads receives existing as array of Thread-entry, incoming as array of Thread-entry
+    returns array of Thread-entry begin paragraph
     variable fresh as array of Thread-entry is []
     repeat for each row in incoming
         when (revision-of with row.node) equals 0 and (entry-index with existing, row.identifier) is less than 0 then
             append row to fresh
         end when
     end repeat
-    give select-drafts with stored, live, submitted, fresh
+    give fresh
 end paragraph
 
 select-drafts receives drafts as `Value`, live as array of Thread-entry, submitted as `Value`,
@@ -720,15 +755,23 @@ save-conversations receives state-root as text, patch as `Value`, current as `Va
     when active-id.is-error with nothing or (entry-index with live, (active-id.unwrap with nothing)) is less than 0 then
         set active to nil-node
     end when
-    value pins is field-or with patch, "pinned", (field-or with current, "pinned", nil-node)
+    value stored-pins is field-or with current, "pinned", nil-node
+    value pins is field-or with patch, "pinned", stored-pins
     value stored-drafts is field-or with current, "drafts", nil-node
     value drafts is field-or with patch, "drafts", stored-drafts
     when not (is-shape with pins, "array") or not (is-shape with drafts, "object") then
         give Result.Error holding "Invalid pinned conversations or drafts."
     end when
-    value safe-pins is filtered-pins with pins, live
-    value safe-drafts is when requested is less than current-revision
-        give (stale-drafts with stored-drafts, drafts, live, (existing.unwrap with nothing), (incoming.unwrap with nothing))
+    value stale is requested is less than current-revision
+    variable fresh as array of Thread-entry is []
+    when stale and not unchanged then
+        set fresh to fresh-threads with (existing.unwrap with nothing), (incoming.unwrap with nothing)
+    end when
+    value safe-pins is when stale
+        give (select-pins with stored-pins, (existing.unwrap with nothing), pins, fresh)
+        otherwise give (filtered-pins with pins, live) end when
+    value safe-drafts is when stale
+        give (select-drafts with stored-drafts, live, drafts, fresh)
         otherwise give (filtered-drafts with drafts, live) end when
     when safe-pins.is-error with nothing then give Result.Error holding (safe-pins.unwrap-error with nothing) end when
     when safe-drafts.is-error with nothing then give Result.Error holding (safe-drafts.unwrap-error with nothing) end when
