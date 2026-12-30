@@ -213,6 +213,14 @@ end paragraph
 reconcile-threads receives incoming as array of Thread-entry, current as array of Thread-entry, stale as boolean,
     after-remote-deletion as boolean returns Result of array of Thread-entry, text begin paragraph
     variable accumulated as array of Thread-entry is []
+    !!! An older checkpoint knows its row edits, but not the latest order.
+    !!! Seed a separate list so omitted rows keep their places and new rows
+    !!! can be appended without changing the current snapshot.
+    when stale then
+        repeat for each saved in current
+            append saved to accumulated
+        end repeat
+    end when
     repeat for each next in incoming
         value offset is entry-index with current, next.identifier
         !!! Previously saved conversations missing from a newer host snapshot
@@ -224,18 +232,16 @@ reconcile-threads receives incoming as array of Thread-entry, current as array o
             otherwise give Option.None end when
         value revised is update-thread with next.node, previous
         when revised.is-error with nothing then give Result.Error holding (revised.unwrap-error with nothing) end when
-        append (build Thread-entry with identifier being next.identifier, node being (revised.unwrap with nothing)) to accumulated
+        value row is build Thread-entry with identifier being next.identifier, node being (revised.unwrap with nothing)
+        when stale and offset is at least 0 then
+            set accumulated at offset to row
+            continue repeating
+        end when
+        when (the length of accumulated) equals snapshot-thread-limit then
+            give Result.Error holding "Reload conversations before saving these changes."
+        end when
+        append row to accumulated
     end repeat
-    when stale then
-        repeat for each old-entry in current
-            when (entry-index with incoming, old-entry.identifier) is less than 0 then
-                when (the length of accumulated) equals snapshot-thread-limit then
-                    give Result.Error holding "Reload conversations before saving these changes."
-                end when
-                append old-entry to accumulated
-            end when
-        end repeat
-    end when
     give Result.Ok holding accumulated
 end paragraph
 
@@ -745,12 +751,14 @@ save-conversations receives state-root as text, patch as `Value`, current as `Va
     value incoming is when unchanged give existing
         otherwise give (read-threads-against with proposed-threads, (existing.unwrap with nothing)) end when
     when incoming.is-error with nothing then give Result.Error holding (incoming.unwrap-error with nothing) end when
+    value stale is requested is less than current-revision
     value last-remote-deletion is (as-i64 with (field-or with current, "remoteDeletionRevision", ((integer-value with "0").unwrap with nothing))).unwrap-or with 0
     value revised is when unchanged give existing otherwise give (reconcile-threads with (incoming.unwrap with nothing),
-        (existing.unwrap with nothing), (requested is less than current-revision), (requested is less than last-remote-deletion)) end when
+        (existing.unwrap with nothing), stale, (requested is less than last-remote-deletion)) end when
     when revised.is-error with nothing then give Result.Error holding (revised.unwrap-error with nothing) end when
     value live is revised.unwrap with nothing
-    variable active is field-or with patch, "activeThreadId", (field-or with current, "activeThreadId", nil-node)
+    variable active is field-or with current, "activeThreadId", nil-node
+    when not stale then set active to field-or with patch, "activeThreadId", active end when
     value active-id is chat-json-text with active
     when active-id.is-error with nothing or (entry-index with live, (active-id.unwrap with nothing)) is less than 0 then
         set active to nil-node
@@ -762,7 +770,6 @@ save-conversations receives state-root as text, patch as `Value`, current as `Va
     when not (is-shape with pins, "array") or not (is-shape with drafts, "object") then
         give Result.Error holding "Invalid pinned conversations or drafts."
     end when
-    value stale is requested is less than current-revision
     variable fresh as array of Thread-entry is []
     when stale and not unchanged then
         set fresh to fresh-threads with (existing.unwrap with nothing), (incoming.unwrap with nothing)
