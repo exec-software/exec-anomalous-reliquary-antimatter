@@ -1264,7 +1264,7 @@ export default function App({ surface: initialSurface = 'legacy' }: { surface?: 
   /**
    * Read last session's conversations once, on the way in.
    *
-   * Keep empty conversations when someone left a draft, pinned the chat, or confirmed a workspace.
+   * Restore the saved selection before the first automatic checkpoint.
    */
   useEffect(() => {
     let cancelled = false;
@@ -1307,7 +1307,9 @@ export default function App({ surface: initialSurface = 'legacy' }: { surface?: 
             return settleRestoredMessage(message);
           }),
         }));
-        const { threads: kept, pinned: keptPins } = restorable(restored, storedDrafts, stored.pinned ?? []);
+        const { threads: kept, pinned: keptPins } = restorable(
+          restored, storedDrafts, stored.pinned ?? [], stored.activeThreadId
+        );
         if (kept.length) {
           setThreads(kept);
           const chosen = kept.find((thread) => thread.id === stored.activeThreadId) ?? kept[0];
