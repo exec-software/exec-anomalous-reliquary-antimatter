@@ -123,16 +123,21 @@ export function sidebarLists(
 }
 
 /**
- * Restore conversations with messages, drafts, pins, or a confirmed workspace.
- * Keep only message pins whose conversation is restored.
+ * Keep the saved selection even when the chat is empty. The first automatic
+ * checkpoint treats any omitted row as a deletion, including its notes.
+ * Inactive empty placeholders can still be discarded.
  */
 export function restorable(
   threads: Thread[],
   drafts: Record<string, Draft>,
-  pinnedMessages: PinnedConversation[]
+  pinnedMessages: PinnedConversation[],
+  activeThreadId: string | null
 ): { threads: Thread[]; pinned: PinnedConversation[] } {
-  const kept = threads.filter((thread) => thread.messages.length > 0 || !!drafts[thread.id]?.text ||
-    isPinnedThread(thread) || thread.workspaceBinding?.confirmed === true);
+  const kept = threads.filter((thread) => {
+    const draft = drafts[thread.id];
+    return thread.id === activeThreadId || thread.messages.length > 0 || !!draft?.text ||
+      !!draft?.attachments?.length || isPinnedThread(thread) || thread.workspaceBinding?.confirmed === true;
+  });
   const ids = new Set(kept.map((thread) => thread.id));
   return { threads: kept, pinned: pinnedMessages.filter((entry) => ids.has(entry.threadId)) };
 }
